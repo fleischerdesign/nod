@@ -2,6 +2,7 @@
 //!
 //! Depends on Domain only through ports (ADR-001).
 
+pub mod build_placement;
 pub mod context;
 pub mod pipeline;
 pub mod selection;

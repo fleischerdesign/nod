@@ -1,8 +1,14 @@
-//! Evaluator port: Nix host discovery and toplevel closure building.
+//! Evaluator port: Nix host discovery, closure resolution and realization.
+//!
+//! Resolution and realization are separate operations (ADR-047): resolution
+//! evaluates what the flake declares without building it, realization makes
+//! the declared derivations present in the local store. Inspection uses the
+//! former, deployment the latter.
 
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
+use crate::domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use crate::domain::errors::NodError;
 use crate::domain::host::{BuilderHost, HostEntity};
 
@@ -61,6 +67,70 @@ pub trait EvaluatorPort: Send + Sync {
         builder: Option<&'a BuilderHost>,
         verbose: bool,
     ) -> Result<PathBuf, NodError>;
+
+    /// Evaluates the closures a batch of targets declares, without building
+    /// them (ADR-047).
+    ///
+    /// One entry is returned per request, in request order. Only failures
+    /// that belong to no single target (an unusable flake, an unlaunchable
+    /// Nix) are returned as the outer error; a per-target evaluation failure
+    /// belongs in that target's result.
+    ///
+    /// The provided default is an error rather than a build fallback: a test
+    /// adapter that cannot resolve must not silently build, or the production
+    /// promise that inspection never builds would be untestable.
+    async fn resolve_closures(
+        &self,
+        flake_path: &Path,
+        requests: &[ClosureRequest],
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+        let _ = (flake_path, requests, verbose);
+        Err(NodError::internal(
+            "resolve_closures not implemented for this evaluator",
+        ))
+    }
+
+    /// Realizes a batch of closures into the local store (ADR-047).
+    ///
+    /// A request that carries a [`ClosureRequest::declared`] closure is
+    /// realized from its derivation; one that does not is resolved first.
+    /// `builder` names the remote builder for the whole batch, so callers
+    /// group requests by placement before calling this.
+    ///
+    /// The provided default fans out to [`Self::build_toplevel`] so existing
+    /// test adapters keep working; the Nix adapter overrides it with one
+    /// batched realization. Like resolution, it returns one entry per request
+    /// in request order.
+    async fn realize_closures<'a>(
+        &self,
+        flake_path: &Path,
+        requests: &[ClosureRequest],
+        builder: Option<&'a BuilderHost>,
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let result = self
+                .build_toplevel(
+                    flake_path,
+                    &request.target,
+                    request.closure_attr.clone(),
+                    builder,
+                    verbose,
+                )
+                .await
+                .map(|path| RealizedClosure {
+                    target: request.target.clone(),
+                    path,
+                });
+            results.push(TargetResult {
+                target: request.target.clone(),
+                result,
+            });
+        }
+        Ok(results)
+    }
 
     /// Evaluates a Nix attribute expression in the context of a host configuration (ADR-016).
     async fn eval_expr(

@@ -33,7 +33,8 @@ nod test [TARGET/GLOB] [--all]
 # Set a configuration as default for next boot without live switching
 nod boot [TARGET/GLOB] [--all]
 
-# Build system toplevel closure (optionally using a dedicated builder node)
+# Build system toplevel closure on each host's configured build host
+# (config.nod.build.buildHost; --builder overrides it for this run)
 nod build [TARGET] [--builder <BUILDER_HOST>] [--out-link <PATH>]
 
 # Dry-run deployment plan with closure and package diff preview

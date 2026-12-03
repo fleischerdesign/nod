@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::domain::closure::{BuildPlacement, DeclaredClosure};
 use crate::domain::errors::NodError;
-use crate::domain::host::{BuilderHost, HostEntity};
+use crate::domain::host::HostEntity;
 
 /// What an individual target plan asks the pipeline to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,9 +95,6 @@ pub struct DeploymentOptions {
     pub verbose: bool,
     /// Optional symlink target for build closures (`nod build --out-link`).
     pub out_link: Option<PathBuf>,
-    /// Optional builder fleet host on which to compile closures remotely
-    /// (`nod build --builder`). Empty for a plain local build.
-    pub builder: Option<BuilderHost>,
 }
 
 impl DeploymentOptions {
@@ -112,7 +110,6 @@ impl DeploymentOptions {
             action: DeploymentAction::Switch,
             verbose: false,
             out_link: None,
-            builder: None,
         }
     }
 
@@ -157,6 +154,42 @@ pub struct TargetPlan {
     /// Hosts that must be deployed before this target.
     #[serde(default)]
     pub depends_on: Vec<String>,
+}
+
+/// A runtime deployment target: the host plus everything the build phase
+/// needs to realize its closure without evaluating it again (ADR-047).
+///
+/// This value is deliberately not serializable: it carries a
+/// [`BuildPlacement::Remote`] connection profile, which belongs to the
+/// invocation, not to a saved plan.
+#[derive(Debug, Clone)]
+pub struct DeploymentTarget {
+    /// The host to deploy.
+    pub host: HostEntity,
+    /// An inspection result the build phase may reuse instead of resolving.
+    pub declared: Option<DeclaredClosure>,
+    /// Where the closure is built.
+    pub placement: BuildPlacement,
+}
+
+impl DeploymentTarget {
+    /// Builds a target with no prior evaluation and the given placement.
+    pub fn new(
+        host: HostEntity,
+        declared: Option<DeclaredClosure>,
+        placement: BuildPlacement,
+    ) -> Self {
+        Self {
+            host,
+            declared,
+            placement,
+        }
+    }
+
+    /// Builds a local target without a prior evaluation.
+    pub fn local(host: HostEntity) -> Self {
+        Self::new(host, None, BuildPlacement::Local)
+    }
 }
 
 /// A full, ordered deployment preview (ADR-003 planning stage).
@@ -483,28 +516,19 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_has_no_builder() {
+    fn default_policy_has_no_out_link() {
         let options = DeploymentOptions::default_policy();
-        assert!(options.builder.is_none());
         assert!(options.out_link.is_none());
     }
 
     #[test]
-    fn deployment_options_round_trip_with_builder() {
+    fn deployment_options_round_trip() {
         let mut options = DeploymentOptions::default_policy();
-        options.builder = Some(BuilderHost {
-            target_host: "buildy".to_string(),
-            profile: crate::domain::host::SshProfile::new("dep", 2200),
-        });
+        options.concurrency = 7;
+        options.action = DeploymentAction::Build;
         let json = serde_json::to_string(&options).unwrap();
         let back: DeploymentOptions = serde_json::from_str(&json).unwrap();
-        if let Some(builder) = back.builder {
-            assert_eq!(builder.target_host, "buildy");
-            assert_eq!(builder.profile.user(), "dep");
-            assert_eq!(builder.profile.port(), 2200);
-        } else {
-            panic!("expected the builder to survive serialization");
-        }
+        assert_eq!(back, options);
     }
 
     #[test]

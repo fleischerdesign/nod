@@ -1,12 +1,11 @@
-# nod — Build via Builder Host (`nod build --builder`)
+# nod — Build Placement and Distributed Compilation
 
-> Gherkin feature specification for distributed remote compilation through a
-> configured fleet host (ADR-005 one-host-at-a-time shape, ADR-006 unified
-> target selector, ADR-001 port/sei). The builder is a **configured NixOS host
-> of the fleet**, selected exactly like any other target; the Nix `--builders`
-> SSH transport remains encapsulated in the infrastructure evaluator adapter.
-> Each `Feature` is behavior-observable against **mock adapters** — no real
-> Nix/SSH/network is required.
+> Gherkin feature specification for placing a target's build on a configured
+> fleet host (ADR-005 concurrency shape, ADR-006 target selector, ADR-047
+> evaluate-once/realize-once). The builder is a **configured NixOS host of the
+> fleet**; the Nix `--builders` SSH transport remains encapsulated in the
+> infrastructure evaluator adapter. Each `Feature` is behavior-observable
+> against **mock adapters** — no real Nix/SSH/network is required.
 
 ---
 
@@ -23,7 +22,8 @@ Feature: A built closure can be compiled on a configured builder host
     When `nod build web-01 --builder buildy` runs
     Then exactly one builder host `buildy` is resolved via the unified target
       selector (ADR-006)
-    And the `nix build` invocation for `web-01` passes `--builders ssh://buildy`
+    And the realization invocation for `web-01` passes
+      `--option builders ssh://buildy`
     And the built closure is returned to the requesting store (Nix transports
       the result back automatically)
     And the host is reported as `Prepared` without transfer or activation
@@ -43,71 +43,127 @@ Feature: A built closure can be compiled on a configured builder host
       candidates
     And nothing is built
 
-  Scenario: without `--builder` the build stays local
+  Scenario: without a builder source the build stays local
     Given a fleet with host `web-01` with no `config.nod.build.buildHost`
+      And no `.nod.toml` build host for `web-01`
     When `nod build web-01` runs (no `--builder`)
-    Then the `nix build` invocation has no `--builders` argument
-    And the build is a plain local build (today's behavior)
+    Then the realization invocation has no `--option builders` argument
+    And the build is a plain local build
 
   Scenario: the flake `buildHost` default supplies the builder
     Given host `web-01` declares `config.nod.build.buildHost = "buildy"`
     When `nod build web-01` runs (no `--builder`)
-    Then the builder host defaults to `buildy` (lower cascade tier)
-    And the `nix build` invocation for `web-01` passes `--builders ssh://buildy`
+    Then the builder host defaults to `buildy` (flake tier)
+    And the realization invocation for `web-01` passes
+      `--option builders ssh://buildy`
 
-  Scenario: an explicit `--builder` overrides the flake default
+  Scenario: the TOML tier overrides the flake default
+    Given host `web-01` declares `config.nod.build.buildHost = "buildy"`
+      And `.nod.toml` declares `[hosts.web-01.build] build_host = "fast-builder"`
+    When `nod build web-01` runs (no `--builder`)
+    Then the builder host defaults to `fast-builder` (TOML tier)
+    And `buildy` is not used
+
+  Scenario: an explicit `--builder` overrides every lower tier
     Given host `web-01` declares `config.nod.build.buildHost = "buildy"`
       And the fleet additionally declares `fast-builder`
     When `nod build web-01 --builder fast-builder` runs
     Then the explicit `--builder fast-builder` wins (highest cascade tier)
-    And the flake `buildHost` default is ignored
+    And the flake `buildHost` default and the TOML value are ignored
 
   Scenario: a builder resolving to the local host is a plain local build
     Given the local machine is a configured fleet host
     When `nod build web-01 --builder local` runs
-    Then `--builders` is not appended (identity to today's local behavior)
+    Then `--option builders` is not appended (identity to the local behavior)
 
   Scenario: `--out-link` stays orthogonal to the builder
     Given `nod build web-01 --builder buildy --out-link /tmp/result` runs
-    Then the closure is built via `--builders ssh://buildy`
+    Then the closure is realized via `--option builders ssh://buildy`
     And the out-link symlink is created at `/tmp/result` on the requesting
       store exactly as in a plain local build
 ```
 
 ---
 
-## Cascade tier (builder selection)
+## Feature: per-target placement on multi-target builds and rollouts
+
+```gherkin
+@builder @sync @placement
+Feature: Every target uses its own configured build host
+
+  Scenario: a multi-target build uses each host's default
+    Given `web-01` declares `buildHost = "buildy"`
+      And `db-01` declares no `buildHost`
+    When `nod build --all` runs
+    Then `web-01` is realized with `--option builders ssh://buildy`
+    And `db-01` is realized locally
+    And the build is not refused because the targets have different builders
+
+  Scenario: `nod sync` honors the per-host buildHost
+    Given the reconciler selected `web-01` as drifted
+      And `web-01` declares `buildHost = "buildy"`
+    When one reconciliation cycle runs
+    Then the realization of `web-01` targets `buildy`
+    And the built closure is then copied to and activated on `web-01`
+
+  Scenario: `nod daemon` uses the same placement policy as `nod sync`
+    Given the daemon selected `web-01` and it declares `buildHost = "buildy"`
+    When the daemon runs a cycle
+    Then the placement resolves exactly as in a one-shot sync
+
+  Scenario: a broken buildHost fails only its target
+    Given `web-01` declares `buildHost = "missing"`
+      And `db-01` declares no build host
+    When a fleet build runs
+    Then `web-01` is reported `Failed` naming the unknown builder
+    And `db-01` is still built and reported `Prepared`
+
+  Scenario: one builder group is one Nix invocation
+    Given three drifted hosts all resolve to `buildy`
+    When the deployment build phase runs
+    Then exactly one realization invocation is made for that builder group
+    And it receives all three derivations together
+```
+
+---
+
+## Cascade (builder selection)
 
 ```
-Operator override --builder <HOST>   ← highest (CLI, ADR-004 tier 1)
-Flake config.nod.build.buildHost     ← host default (ADR-004 tier 3)
-(no builder source)                  → plain local build (today's behavior)
+Operator override --builder <HOST>       ← highest (CLI, ADR-004 tier 1)
+.nod.toml [hosts.<name>.build].build_host  ← persistent per-host (ADR-004 tier 2)
+Flake config.nod.build.buildHost          ← host default (ADR-004 tier 3)
+(no builder source)                       → plain local build
 ```
 
 Consistent with the existing four-tier override cascade (`--user`/`--port`
-beat `.nod.toml` beat flake beat compiled defaults). `--builder` is the
-per-run ad-hoc override; `buildHost` is the stationary per-host default; the
-two are one decision at different granularity, not two parallel concepts.
+beat `.nod.toml` beat flake beat compiled defaults). `--builder` is the per-run
+ad-hoc override; `buildHost` is the stationary per-host default; the two are
+one decision at different granularity, not two parallel concepts.
+
+The placement is resolved per target, not per run, so a multi-target build or a
+reconciler cycle can have several builder groups. `--concurrency` bounds the
+number of groups realized at once, not the derivations inside one Nix
+invocation (ADR-047).
 
 ---
 
 ## Edge cases
 
 Covered:
-- Zero-match builder selector → typed `no hosts matched` [scenario 2]
-- Multi-match selector (`web-*`) → typed `multiple hosts matched` [scenario 3]
-- No builder source → plain local build [scenario 4]
-- Flake `buildHost` default → applied [scenario 5]
-- CLI `--builder` overrides flake default [scenario 6]
-- Builder resolves local → identity to local build [scenario 7]
-- `--out-link` orthogonal to builder [scenario 8]
+- Zero-match builder selector → typed `no hosts matched`
+- Multi-match selector (`web-*`) → typed `multiple hosts matched`
+- No builder source → plain local build
+- Flake `buildHost` default → applied
+- TOML `build_host` → overrides the flake default
+- CLI `--builder` overrides every lower tier
+- Builder resolves local → identity to a local build
+- `--out-link` orthogonal to the builder
+- Multi-target builds with per-host builders
+- Sync and daemon use the same placement policy
+- Unknown per-host builder fails only that target
 
-Not covered (explicitly out of scope for this change):
-- **Multi-host builds with per-host different `buildHost` defaults** — the
-  cascade lower tier applies when the build run resolves to **exactly one**
-  built target; a fleet-wide glob build with mixed per-host builders is not
-  supported in this iteration (would need per-host builder plumbing through
-  the use case; the roadmap's `single-host build` shape does not require it).
+Not covered (explicitly out of scope):
 - **Builder hosts that are not configured NixOS fleet hosts** — the builder
   must be discoverable in `nixosConfigurations` (discovery/select); raw
   SSH-URL-only build servers are out of scope.
@@ -116,27 +172,24 @@ Not covered (explicitly out of scope for this change):
   `~/.ssh/authorized_keys`, `trusted-users`); no new auth capability.
 - **Proxy-jump / advanced Nix `--builders` forms** (system-features,
   `ssh://…?ssh-key=…`) — only the simple `ssh://user@port` URI is emitted.
-- **`.nod.toml` `[hosts.<name>.build.build_host]` as a lower tier** — the
-  cascade lower tier is the flake `config.nod.build.buildHost` (which the
-  `HostEntity` already materializes); TOML build-section defaults remain
-  out of scope.
+- **Forcing remote-only builds** — `buildHost` is a preference. The adapter
+  does not pass `--max-jobs 0`, so Nix may build locally when the builder is
+  unreachable.
 
 ---
 
 ## Out of scope (explicit)
 
 - No change to transfer/activation semantics (build action is
-  `DeploymentAction::Build` today: build + optional out-link, never deploy).
-- No new SSH/no new builder-adapter protocol beyond the single `--builders`
-  URI mapping in the infra evaluator adapter.
+  `DeploymentAction::Build`: build + optional out-link, never deploy).
+- No new SSH/no new builder-adapter protocol beyond the `--builders` URI
+  mapping in the infra evaluator adapter.
 - No new CLI surface beyond `--builder <HOST>` on `nod build`.
 
 ---
 
 ## Sizing
 
-- Can be implemented in one focused session (~2–4h): one domain VO, one
-  field on `DeploymentOptions`, one optional parameter on `EvaluatorPort`,
-  one URI-mapping helper + selector resolution in the build command, and
-  updated mocks/call-sites (6 build_toplevel callers, 5 DeploymentOptions
-  literals). Right-sized.
+Small and layered: a domain placement policy, one optional field on the runtime
+deployment target, the evaluator's batched realization API, and the command
+call sites. Covered by the ADR-047 implementation slices.

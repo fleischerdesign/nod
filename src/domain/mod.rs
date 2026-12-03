@@ -6,6 +6,7 @@
 pub mod adoption;
 pub mod audit;
 pub mod cache;
+pub mod closure;
 pub mod config;
 pub mod desired;
 pub mod errors;

@@ -128,6 +128,15 @@ impl AppContext {
             .ok_or_else(|| NodError::missing_binding("ConfigStorePort"))
     }
 
+    /// The config store when one is registered.
+    ///
+    /// Build placement uses this because the configuration tiers above the
+    /// flake are optional: a context without `.nod.toml` simply starts its
+    /// cascade at the flake tier.
+    pub fn config_store_opt(&self) -> Option<Arc<dyn ConfigStorePort>> {
+        self.config_store.clone()
+    }
+
     /// Registers an audit store.
     pub fn with_audit_store(mut self, value: Arc<dyn AuditStorePort>) -> Self {
         self.audit_store = Some(value);

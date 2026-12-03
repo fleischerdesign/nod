@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::application::build_placement::BuilderOverride;
 use crate::application::context::AppContext;
 use crate::application::pipeline::state_machine::DeploymentState;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
@@ -58,7 +59,6 @@ pub async fn execute_lifecycle(
         action,
         verbose: params.verbose,
         out_link: None,
-        builder: None,
     };
 
     let hosts = evaluator
@@ -67,6 +67,7 @@ pub async fn execute_lifecycle(
     let local_hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_default();
+    let inventory = hosts.clone();
     let targets = targets::select(
         hosts,
         &local_hostname,
@@ -96,7 +97,15 @@ pub async fn execute_lifecycle(
 
     let audit_store_res = ctx.audit_store();
     let use_case = DeployFleetUseCase::new(Arc::new(ctx));
-    let summary = use_case.execute(staged, options, flake_path).await?;
+    let summary = use_case
+        .execute_placed(
+            staged,
+            &inventory,
+            BuilderOverride::None,
+            options,
+            flake_path,
+        )
+        .await?;
 
     if !params.dry_run {
         if let Ok(audit_store) = audit_store_res {
@@ -275,6 +284,9 @@ mod tests {
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
         store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
+        store
             .expect_resolve()
             .returning(|h| Ok(SshProfile::for_host(h)));
 
@@ -302,6 +314,9 @@ mod tests {
 
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         store
             .expect_resolve()
             .returning(|h| Ok(SshProfile::for_host(h)));

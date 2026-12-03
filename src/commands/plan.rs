@@ -68,7 +68,6 @@ pub async fn execute(
         action: DeploymentAction::Switch,
         verbose,
         out_link: None,
-        builder: None,
     };
 
     let use_case = GeneratePlanUseCase::new(Arc::new(ctx));

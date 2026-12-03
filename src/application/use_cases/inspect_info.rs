@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 
+use crate::application::build_placement::effective_build_host;
 use crate::application::context::AppContext;
 use crate::domain::errors::NodError;
 use crate::domain::host::HostEntity;
@@ -122,7 +123,9 @@ impl InspectInfoUseCase {
                 tags: host.tags.clone(),
                 ssh_user: profile.user().to_string(),
                 ssh_port: profile.port(),
-                builder: host.nod_config.build.build_host.clone(),
+                builder: effective_build_host(&self.ctx, host)
+                    .await
+                    .unwrap_or_else(|_| host.nod_config.build.build_host.clone()),
                 active_generation,
                 current_closure,
                 booted_closure,

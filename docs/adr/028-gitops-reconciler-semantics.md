@@ -71,10 +71,12 @@ a sweep earlier than its cadence.
 2. Integration is fast-forward only (`git merge --ff-only`). A non-fast-forward
    head means the history was rewritten; the reconciler refuses and reports,
    rather than resetting someone's checkout.
-3. After the fast-forward, each host's toplevel is evaluated and compared with
-   its running closure (`current_closure()`). Equal closures skip activation. On a
-   fleet this is the main efficiency gain: a commit that touches one host leaves
-   the others untouched.
+3. After the fast-forward, each host's declared toplevel is *resolved* in one
+   batched evaluation and compared with its running closure
+   (`current_closure()`). Equal closures skip activation. On a fleet this is the
+   main efficiency gain: a commit that touches one host leaves the others
+   untouched. Resolution does not build; only the drift set is realized by the
+   deployment.
 4. A target whose revision is not a descendant of the last applied revision is a
    downgrade. It is refused unless `--allow-downgrade` is given.
 
@@ -83,8 +85,9 @@ a sweep earlier than its cadence.
 ```
 preflight   lock, clean tree, remote, branch, free disk space
 fetch       ls-remote gate → fetch → ff-only
-evaluate    one batched evaluation per host, concurrent under --concurrency
-build/copy  substituters first; local build only on a miss
+resolve     one batched, build-free evaluation of every reachable target
+  drift     declared output vs live closure; only the difference proceeds
+build       one realization per builder group, before the first activation
 deploy      waves (all | canary | batch) → activate → health → rollback on failure
 report      per-host outcomes, exit status (ADR-027), audit entry, notify hooks
 ```
@@ -114,6 +117,18 @@ therefore cannot be an unreachable host and cannot hold back the fleet, and no
 election mechanism is needed: under `--strategy canary` the first host in
 deployment order is logged as the canary, so the journal states the order
 instead of leaving it to inference.
+
+Build placement uses the same cascade as every build path (ADR-047):
+
+```
+CLI --builder  >  .nod.toml build_host  >  flake config.nod.build.buildHost  >  local
+```
+
+so `nod sync` and `nod daemon` honor a host's configured builder. A per-host
+resolve or build failure is reported as that host's `Failed` and does not stop
+healthy hosts from deploying; `--fail-fast` aborts before the first activation.
+A failure before activation never rolls back, because nothing on the host was
+changed.
 
 ### 6. Health and rollback
 

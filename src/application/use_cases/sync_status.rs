@@ -2,8 +2,9 @@
 //!
 //! The command answers three questions without touching the fleet: where is the
 //! checkout, where is the branch, and what did the last cycle record. Drift is
-//! opt-in because it builds every selected host's closure; the cheap view is
-//! the one an operator or an agent asks for most often.
+//! opt-in because it evaluates every selected host's declared closure; it does
+//! not build, so the cheap view stays cheap and a status query cannot change
+//! the store.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -86,7 +87,11 @@ impl SyncStatusUseCase {
                     drifted: inspection.drifted(),
                     unreachable: inspection.is_unreachable(),
                     current: inspection.current.map(|path| path.display().to_string()),
-                    target: inspection.target.map(|path| path.display().to_string()),
+                    target: inspection
+                        .declared
+                        .closure()
+                        .map(|closure| closure.out_path.display().to_string()),
+                    error: inspection.declared.failure().map(|error| error.to_string()),
                     health: state
                         .hosts
                         .get(&inspection.host.name)

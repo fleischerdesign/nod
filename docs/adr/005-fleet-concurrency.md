@@ -59,6 +59,23 @@ Default strategy is `Batch` (conservative); tactic and scheduling order (`canary
 
 The recovery policy is decided **per host outcome**: it is applied by the rollout controller after each per-host task completion (check outcome → `FailFast`?).
 
+### Build phase and concurrency (ADR-047)
+
+Closure realization is a phase of its own, before the first activation wave.
+Targets are grouped by build placement and each group is realized with one Nix
+invocation; inspection has already resolved the derivations, so the build phase
+does not evaluate them again.
+
+`--concurrency` bounds concurrently realizing builder groups and activation
+waves. It deliberately does **not** bound the derivations inside one Nix
+invocation: Nix schedules a batch itself, and slicing it would recreate the
+per-host serialization that ADR-047 removes.
+
+A build failure is a per-host outcome and never enters rollback; nothing on
+that host was activated. Under `FailFast`, any build failure aborts the run
+before the first activation, and the hosts that were not activated are reported
+as aborted.
+
 ## Consequences
 
 ### Positive

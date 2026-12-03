@@ -41,6 +41,15 @@ Feature: Every options.nod option has a deserializable peer in the domain model 
     And the field show_trace maps to build.showTrace
     And the field impure maps to build.impure
 
+  Scenario: buildHost applies to every build path
+    Given host `web-01` declares `config.nod.build.buildHost = "buildy"`
+      And `buildy` is a discovered fleet host
+    When `nod build`, `nod switch`, `nod test`, `nod boot`, `nod sync`, or the
+      daemon builds `web-01`
+    Then the shared placement policy resolves `buildy`
+    And the realization passes `--option builders ssh://buildy`
+    And no command silently ignores a configured, resolvable builder
+
   Scenario: rollout and health-check groups pair across all three spellings
     Given: the module declares nod.rollout.priority as ints.unsigned (default 100)
     And the module declares nod.rollout.action as an enum of

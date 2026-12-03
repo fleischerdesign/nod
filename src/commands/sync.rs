@@ -10,7 +10,7 @@ use std::sync::Arc;
 use colored::Colorize;
 
 use crate::application::context::AppContext;
-use crate::application::selection::TargetSelection;
+use crate::application::selection::{HostSelection, TargetSelection};
 use crate::application::use_cases::sync_reconciler::SyncReconcilerUseCase;
 use crate::commands::wiring;
 use crate::domain::errors::NodError;
@@ -152,13 +152,16 @@ pub fn select_hosts(
     mut hosts: Vec<HostEntity>,
     options: &SyncOptions,
     local_hostname: &str,
-) -> Result<Vec<HostEntity>, NodError> {
+) -> Result<HostSelection, NodError> {
     // Only NixOS hosts have a system closure this reconciler can build, compare
     // and activate. Agentless devices carry no such closure even though the
     // entity has a closure attribute; their own reconcilers own them. Filtering
     // by `has_closure()` would keep them in and report them as permanently
     // drifted.
     hosts.retain(|host| host.target_kind == TargetKind::Nixos);
+    // The inventory keeps hosts that were not selected: a target's configured
+    // build host may be one of them.
+    let inventory = hosts.clone();
     let mut selected = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |host: HostEntity| {
@@ -207,7 +210,10 @@ pub fn select_hosts(
         return Err(NodError::config("no hosts matched the selection"));
     }
 
-    Ok(selected)
+    Ok(HostSelection {
+        targets: selected,
+        inventory,
+    })
 }
 
 /// Renders the report as human-readable text or JSON.
@@ -305,8 +311,8 @@ mod tests {
         let mut options = options();
         options.targets = vec!["atlas".into(), "a*".into()];
         let selected = select_hosts(hosts, &options, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "atlas");
     }
 
     #[test]
@@ -338,8 +344,8 @@ mod tests {
         let mut everything = options();
         everything.all = true;
         let selected = select_hosts(vec![agentless.clone(), nixos], &everything, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "atlas");
 
         // Naming one explicitly is a scope mistake, not a silent skip.
         let mut explicit = options();

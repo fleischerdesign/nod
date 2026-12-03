@@ -822,11 +822,10 @@ async fn run(cli: Cli) -> Result<()> {
                             role: target_args.role,
                             ..options.clone()
                         };
-                        Some(nod::commands::sync::select_hosts(
-                            discovered,
-                            &scope,
-                            &local_hostname,
-                        )?)
+                        Some(
+                            nod::commands::sync::select_hosts(discovered, &scope, &local_hostname)?
+                                .targets,
+                        )
                     } else {
                         None
                     };

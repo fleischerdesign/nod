@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
@@ -11,11 +12,20 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use crate::domain::config::NodConfig;
 use crate::domain::errors::NodError;
 use crate::domain::host::{BuilderHost, HostEntity, HostRole, TargetKind};
 use crate::domain::ports::evaluator::EvaluatorPort;
 use serde::Deserialize;
+
+/// One entry of `nix build --dry-run --json` (ADR-047).
+#[derive(Debug, Deserialize)]
+struct BuildJsonEntry {
+    #[serde(rename = "drvPath")]
+    drv_path: String,
+    outputs: BTreeMap<String, String>,
+}
 
 /// Parsed per-host flake metadata (`config.nod`) with graceful fallbacks
 /// (ADR-004 tier 3). JSON keys are camelCase via serde renaming; the nested
@@ -411,6 +421,372 @@ impl NixCliEvaluator {
 
         Ok(meta_results)
     }
+
+    /// Builds the flake installable for one closure attribute.
+    fn installable(flake_path: &Path, closure_attr: &str) -> String {
+        format!(
+            "{}#{}",
+            flake_path.display(),
+            closure_attr.trim_start_matches('#')
+        )
+    }
+
+    /// The argv of one batched, build-free resolution (ADR-047).
+    fn resolve_args(installables: &[String]) -> Vec<String> {
+        let mut args = vec![
+            "build".to_string(),
+            "--dry-run".to_string(),
+            "--json".to_string(),
+            "--no-link".to_string(),
+        ];
+        args.extend(installables.iter().cloned());
+        args
+    }
+
+    /// The argv of one batched realization (ADR-047).
+    fn realize_args(drvs: &[String], builder: Option<&BuilderHost>) -> Vec<String> {
+        let mut args = vec!["--realise".to_string(), "--keep-going".to_string()];
+        if let Some(builder) = builder {
+            args.push("--option".to_string());
+            args.push("builders".to_string());
+            args.push(build_builder_uri(builder));
+        }
+        args.extend(drvs.iter().cloned());
+        args
+    }
+
+    /// Converts one `nix build --dry-run --json` entry into a declared closure.
+    fn declared_from_entry(
+        target: &str,
+        entry: BuildJsonEntry,
+    ) -> Result<DeclaredClosure, NodError> {
+        let out = entry.outputs.get("out").ok_or_else(|| {
+            NodError::evaluation(format!(
+                "nix build --dry-run returned no `out` output for '{target}'"
+            ))
+        })?;
+        let drv_path = PathBuf::from(entry.drv_path);
+        let out_path = PathBuf::from(out);
+        if !drv_path.starts_with("/nix/store/") || !out_path.starts_with("/nix/store/") {
+            return Err(NodError::evaluation(format!(
+                "target '{target}' resolved to a path outside the Nix store"
+            )));
+        }
+        Ok(DeclaredClosure {
+            target: target.to_string(),
+            drv_path,
+            out_path,
+        })
+    }
+
+    /// The last part of a Nix stderr, for a per-target failure detail.
+    fn stderr_tail(stderr: &[u8]) -> String {
+        let text = String::from_utf8_lossy(stderr);
+        let text = text.trim();
+        if text.is_empty() {
+            return "nix reported no detail".to_string();
+        }
+        let mut chars = text.chars().rev().take(2_000).collect::<Vec<_>>();
+        chars.reverse();
+        chars.into_iter().collect()
+    }
+
+    /// Parses the output of `nix-store --check-validity --print-invalid`.
+    fn parse_invalid(stdout: &[u8]) -> HashSet<PathBuf> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// Resolves one request on its own, for per-target attribution after a
+    /// failed batch.
+    async fn resolve_one(
+        canonical: &Path,
+        request: &ClosureRequest,
+        _verbose: bool,
+    ) -> Result<DeclaredClosure, NodError> {
+        let attr = request.closure_attr.as_deref().ok_or_else(|| {
+            NodError::config(format!(
+                "target '{}' declares no closure to build",
+                request.target
+            ))
+        })?;
+        let installable = Self::installable(canonical, attr);
+        let args = Self::resolve_args(std::slice::from_ref(&installable));
+        let output = Command::new("nix")
+            .args(&args)
+            .output()
+            .await
+            .map_err(|error| {
+                NodError::evaluation(format!(
+                    "failed to launch `nix build --dry-run` for '{}': {error}",
+                    request.target
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(NodError::evaluation(format!(
+                "cannot resolve closure for '{}': {}",
+                request.target,
+                Self::stderr_tail(&output.stderr)
+            )));
+        }
+        let entries =
+            serde_json::from_slice::<Vec<BuildJsonEntry>>(&output.stdout).map_err(|_| {
+                NodError::parse_failure(format!(
+                    "nix build --dry-run JSON for '{}'",
+                    request.target
+                ))
+            })?;
+        let entry = entries.into_iter().next().ok_or_else(|| {
+            NodError::evaluation(format!(
+                "nix build --dry-run returned no result for '{}'",
+                request.target
+            ))
+        })?;
+        Self::declared_from_entry(&request.target, entry)
+    }
+
+    /// Resolves a batch of declared closures in one invocation, falling back
+    /// to per-target evaluation when the batch cannot be attributed.
+    async fn resolve_batch_with_canonical(
+        &self,
+        canonical: &Path,
+        requests: &[ClosureRequest],
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+        let mut outcomes = requests
+            .iter()
+            .map(|_| Err(NodError::internal("closure was not resolved")))
+            .collect::<Vec<_>>();
+        let mut included = Vec::new();
+        let mut installables = Vec::new();
+
+        for (index, request) in requests.iter().enumerate() {
+            if let Some(declared) = &request.declared {
+                outcomes[index] = Ok(declared.clone());
+                continue;
+            }
+            let Some(attr) = request.closure_attr.as_deref() else {
+                outcomes[index] = Err(NodError::config(format!(
+                    "target '{}' declares no closure to build",
+                    request.target
+                )));
+                continue;
+            };
+            included.push(index);
+            installables.push(Self::installable(canonical, attr));
+        }
+
+        if installables.is_empty() {
+            return Ok(requests
+                .iter()
+                .zip(outcomes)
+                .map(|(request, result)| TargetResult {
+                    target: request.target.clone(),
+                    result,
+                })
+                .collect());
+        }
+
+        let start = Instant::now();
+        let args = Self::resolve_args(&installables);
+        let output = Command::new("nix").args(&args).output().await;
+
+        if let Ok(output) = &output {
+            if output.status.success() {
+                if let Ok(entries) = serde_json::from_slice::<Vec<BuildJsonEntry>>(&output.stdout) {
+                    if entries.len() == included.len() {
+                        for (slot, entry) in included.iter().zip(entries) {
+                            outcomes[*slot] =
+                                Self::declared_from_entry(&requests[*slot].target, entry);
+                        }
+                        if verbose {
+                            println!(
+                                "  {}",
+                                format!(
+                                    "Resolved {} closure(s) in {:?}",
+                                    installables.len(),
+                                    start.elapsed()
+                                )
+                                .dimmed()
+                            );
+                        }
+                        return Ok(requests
+                            .iter()
+                            .zip(outcomes)
+                            .map(|(request, result)| TargetResult {
+                                target: request.target.clone(),
+                                result,
+                            })
+                            .collect());
+                    }
+                }
+            }
+        }
+
+        // A batch carries no per-target attribution when Nix cannot evaluate it
+        // (it emits no JSON at all). Resolve each target separately so one
+        // broken host does not hide the closable rest, with the same bounded
+        // fan-out ADR-024 uses for discovery fallback.
+        let semaphore = Arc::new(Semaphore::new(8));
+        let mut set = JoinSet::new();
+        for index in included {
+            let canonical = canonical.to_path_buf();
+            let request = requests[index].clone();
+            let permit = semaphore.clone();
+            set.spawn(async move {
+                let _permit = permit.acquire().await;
+                let result = Self::resolve_one(&canonical, &request, verbose).await;
+                (index, result)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (index, result) = joined
+                .map_err(|error| NodError::internal(format!("resolve task failed: {error}")))?;
+            outcomes[index] = result;
+        }
+
+        Ok(requests
+            .iter()
+            .zip(outcomes)
+            .map(|(request, result)| TargetResult {
+                target: request.target.clone(),
+                result,
+            })
+            .collect())
+    }
+
+    /// Asks Nix which of `outputs` are not valid store paths.
+    async fn invalid_outputs(outputs: &[PathBuf]) -> HashSet<PathBuf> {
+        if outputs.is_empty() {
+            return HashSet::new();
+        }
+        let mut args = vec![
+            "--check-validity".to_string(),
+            "--print-invalid".to_string(),
+        ];
+        args.extend(outputs.iter().map(|path| path.display().to_string()));
+        match Command::new("nix-store").args(&args).output().await {
+            Ok(output) if output.status.success() => Self::parse_invalid(&output.stdout),
+            _ => outputs
+                .iter()
+                .filter(|path| !path.exists())
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Realizes a batch of closures in one `nix-store --realise` invocation.
+    async fn realize_with_canonical(
+        &self,
+        canonical: &Path,
+        requests: &[ClosureRequest],
+        builder: Option<&BuilderHost>,
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+        let mut resolved = Vec::with_capacity(requests.len());
+        let mut missing = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            match &request.declared {
+                Some(declared) => resolved.push(Ok(declared.clone())),
+                None => {
+                    resolved.push(Err(NodError::internal("closure was not resolved")));
+                    missing.push(index);
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let subset = missing
+                .iter()
+                .map(|index| requests[*index].clone())
+                .collect::<Vec<_>>();
+            let subset_results = self
+                .resolve_batch_with_canonical(canonical, &subset, verbose)
+                .await?;
+            for (slot, outcome) in missing.into_iter().zip(subset_results) {
+                resolved[slot] = outcome.result;
+            }
+        }
+
+        let mut drvs = Vec::new();
+        let mut outputs = Vec::new();
+        for declared in resolved.iter().flatten() {
+            drvs.push(declared.drv_path.display().to_string());
+            outputs.push(declared.out_path.clone());
+        }
+
+        if drvs.is_empty() {
+            return Ok(requests
+                .iter()
+                .zip(resolved)
+                .map(|(request, result)| TargetResult {
+                    target: request.target.clone(),
+                    result: result.map(|declared| RealizedClosure {
+                        target: request.target.clone(),
+                        path: declared.out_path,
+                    }),
+                })
+                .collect());
+        }
+
+        let pb = Self::create_braille_spinner(&format!("Building {} closure(s)...", drvs.len()));
+        let start = Instant::now();
+        let args = Self::realize_args(&drvs, builder);
+        let output = Command::new("nix-store").args(&args).output().await;
+        pb.finish_and_clear();
+
+        let output = output.map_err(|error| {
+            NodError::evaluation(format!("failed to launch `nix-store --realise`: {error}"))
+        })?;
+        let invalid = Self::invalid_outputs(&outputs).await;
+        let stderr = Self::stderr_tail(&output.stderr);
+
+        let mut results = Vec::with_capacity(requests.len());
+        for (request, outcome) in requests.iter().zip(resolved) {
+            let target = request.target.clone();
+            let result = match outcome {
+                Err(error) => Err(error),
+                Ok(declared) => {
+                    if invalid.contains(&declared.out_path) {
+                        let detail = if output.status.success() {
+                            "the output is missing after `nix-store --realise`".to_string()
+                        } else {
+                            stderr.clone()
+                        };
+                        Err(NodError::build_failure(&target, detail))
+                    } else {
+                        Ok(RealizedClosure {
+                            target: target.clone(),
+                            path: declared.out_path,
+                        })
+                    }
+                }
+            };
+            results.push(TargetResult { target, result });
+        }
+
+        if verbose {
+            let built = results
+                .iter()
+                .filter(|result| result.result.is_ok())
+                .count();
+            println!(
+                "  {}",
+                format!(
+                    "Realized {built}/{} closure(s) in {:?}",
+                    results.len(),
+                    start.elapsed()
+                )
+                .dimmed()
+            );
+        }
+
+        Ok(results)
+    }
 }
 
 #[async_trait]
@@ -468,6 +844,58 @@ impl EvaluatorPort for NixCliEvaluator {
         Ok(hosts)
     }
 
+    async fn resolve_closures(
+        &self,
+        flake_path: &Path,
+        requests: &[ClosureRequest],
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+        let canonical = Self::canonical_flake(flake_path)?;
+        let pb =
+            Self::create_braille_spinner(&format!("Resolving {} closure(s)...", requests.len()));
+        let result = self
+            .resolve_batch_with_canonical(&canonical, requests, verbose)
+            .await;
+        pb.finish_and_clear();
+        result
+    }
+
+    async fn realize_closures<'a>(
+        &self,
+        flake_path: &Path,
+        requests: &[ClosureRequest],
+        builder: Option<&'a BuilderHost>,
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+        let canonical = Self::canonical_flake(flake_path)?;
+
+        // A single target without a prior evaluation is one `nix build`: there
+        // is nothing to batch, and a separate dry-run would only add an
+        // evaluator warmup to a single-host switch.
+        if let [request] = requests {
+            if request.declared.is_none() {
+                let target = request.target.clone();
+                let result = self
+                    .build_toplevel(
+                        &canonical,
+                        &request.target,
+                        request.closure_attr.clone(),
+                        builder,
+                        verbose,
+                    )
+                    .await
+                    .map(|path| RealizedClosure {
+                        target: target.clone(),
+                        path,
+                    });
+                return Ok(vec![TargetResult { target, result }]);
+            }
+        }
+
+        self.realize_with_canonical(&canonical, requests, builder, verbose)
+            .await
+    }
+
     async fn build_toplevel<'a>(
         &self,
         flake_path: &Path,
@@ -478,67 +906,71 @@ impl EvaluatorPort for NixCliEvaluator {
     ) -> Result<PathBuf, NodError> {
         let pb = Self::create_braille_spinner(&format!("Building closure for {}...", host_name));
 
-        // The attribute was resolved once, at discovery, by the expression that knows
-        // whether a name is a host or an inventory target. A target without one is
-        // never built: selection skips it by name, so reaching this is a bug made
-        // audible rather than a failed `nix build`.
+        // The attribute was resolved once, at discovery, by the expression that
+        // knows whether a name is a host or an inventory target. A target
+        // without one is never built: selection skips it by name, so reaching
+        // this is a bug made audible rather than a failed `nix build`.
         let Some(attr) = closure_attr else {
             return Err(NodError::config(format!(
                 "target '{host_name}' declares no closure to build: nod tracks its reachability, not a generation"
             )));
         };
-        let flake_attr = format!("{}#{}", flake_path.display(), attr.trim_start_matches('#'));
+        let canonical = Self::canonical_flake(flake_path)?;
+        let flake_attr = Self::installable(&canonical, &attr);
 
         let start = Instant::now();
 
         // Remote build: compile the closure on the selected builder host over
         // the Nix `--builders` SSH transport (`ssh://<user>@<host>[:<port>]`).
         // A plain local build keeps the SSH-specific flags out of the vector.
-        let mut args = Vec::<String>::new();
-        args.push("build".to_string());
-        args.push("--json".to_string());
-        args.push(flake_attr.clone());
-        if let Some(b) = builder {
-            args.push("--builders".to_string());
-            args.push(build_builder_uri(b));
+        let mut args = vec![
+            "build".to_string(),
+            "--json".to_string(),
+            flake_attr,
+            "--no-link".to_string(),
+        ];
+        if let Some(builder) = builder {
+            args.push("--option".to_string());
+            args.push("builders".to_string());
+            args.push(build_builder_uri(builder));
         }
-        args.push("--no-link".to_string());
 
         let output = Command::new("nix").args(&args).output().await;
-
         pb.finish_and_clear();
 
-        if output.is_err() {
+        let output = output.map_err(|error| {
+            NodError::evaluation(format!(
+                "failed to launch `nix build` for '{host_name}': {error}"
+            ))
+        })?;
+        if !output.status.success() {
             return Err(NodError::build_failure(
                 host_name,
-                "failed to launch `nix build`",
+                Self::stderr_tail(&output.stderr),
             ));
         }
-        let output = output.unwrap();
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(NodError::build_failure(host_name, stderr));
-        }
-
-        let build_json = serde_json::from_slice::<serde_json::Value>(&output.stdout);
-        if build_json.is_err() {
-            return Err(NodError::parse_failure("nix build JSON"));
-        }
-        let build_json = build_json.unwrap();
-
-        let out_path = build_json[0]["outputs"]["out"]
-            .as_str()
-            .ok_or_else(|| NodError::parse_failure("build JSON contained no `out` store path"))?;
+        let entries = serde_json::from_slice::<Vec<BuildJsonEntry>>(&output.stdout)
+            .map_err(|_| NodError::parse_failure("nix build JSON"))?;
+        let entry = entries
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodError::parse_failure("nix build returned no result"))?;
+        let declared = Self::declared_from_entry(host_name, entry)?;
 
         if verbose {
             println!(
                 "  {}",
-                format!("Build completed in {:?} -> {}", start.elapsed(), out_path).dimmed()
+                format!(
+                    "Build completed in {:?} -> {}",
+                    start.elapsed(),
+                    declared.out_path.display()
+                )
+                .dimmed()
             );
         }
 
-        Ok(PathBuf::from(out_path))
+        Ok(declared.out_path)
     }
 
     async fn eval_expr(
@@ -680,6 +1112,233 @@ mod tests {
             profile: SshProfile::for_host(&HostEntity::new("jello", "jello-machine", true)),
         };
         assert_eq!(build_builder_uri(&builder), "ssh://root@jello");
+    }
+
+    #[test]
+    fn installable_trims_a_leading_hash() {
+        assert_eq!(
+            NixCliEvaluator::installable(
+                Path::new("/flake"),
+                "#nixosConfigurations.atlas.config.system.build.toplevel"
+            ),
+            "/flake#nixosConfigurations.atlas.config.system.build.toplevel"
+        );
+    }
+
+    #[test]
+    fn resolve_args_are_build_free_and_batched() {
+        let args = NixCliEvaluator::resolve_args(&["/flake#a".to_string(), "/flake#b".to_string()]);
+        assert_eq!(args[0], "build");
+        assert!(args.iter().any(|arg| arg == "--dry-run"));
+        assert!(args.iter().any(|arg| arg == "--json"));
+        assert!(args.iter().any(|arg| arg == "--no-link"));
+        assert!(!args.iter().any(|arg| arg == "--builders"));
+        assert_eq!(&args[args.len() - 2..], ["/flake#a", "/flake#b"]);
+    }
+
+    #[test]
+    fn realize_args_use_keep_going_and_the_builder_option() {
+        let builder = BuilderHost {
+            target_host: "buildy".to_string(),
+            profile: SshProfile::new("builder", 2222),
+        };
+        let args = NixCliEvaluator::realize_args(
+            &[
+                "/nix/store/a.drv".to_string(),
+                "/nix/store/b.drv".to_string(),
+            ],
+            Some(&builder),
+        );
+        assert_eq!(args[0], "--realise");
+        assert!(args.iter().any(|arg| arg == "--keep-going"));
+        let option = args
+            .iter()
+            .position(|arg| arg == "--option")
+            .expect("builder option");
+        assert_eq!(args[option + 1], "builders");
+        assert_eq!(args[option + 2], "ssh://builder@buildy:2222");
+    }
+
+    #[test]
+    fn realize_args_without_a_builder_stay_local() {
+        let args = NixCliEvaluator::realize_args(&["/nix/store/a.drv".to_string()], None);
+        assert!(!args.iter().any(|arg| arg == "--option"));
+        assert_eq!(args.last().map(String::as_str), Some("/nix/store/a.drv"));
+    }
+
+    #[test]
+    fn declared_from_entry_parses_the_out_output() {
+        let entry = BuildJsonEntry {
+            drv_path: "/nix/store/a.drv".to_string(),
+            outputs: BTreeMap::from([("out".to_string(), "/nix/store/a-system".to_string())]),
+        };
+        let declared = NixCliEvaluator::declared_from_entry("atlas", entry).unwrap();
+        assert_eq!(declared.target, "atlas");
+        assert_eq!(declared.drv_path, PathBuf::from("/nix/store/a.drv"));
+        assert_eq!(declared.out_path, PathBuf::from("/nix/store/a-system"));
+    }
+
+    #[test]
+    fn declared_from_entry_rejects_a_path_outside_the_store() {
+        let entry = BuildJsonEntry {
+            drv_path: "/tmp/a.drv".to_string(),
+            outputs: BTreeMap::from([("out".to_string(), "/nix/store/a-system".to_string())]),
+        };
+        let error = NixCliEvaluator::declared_from_entry("atlas", entry).unwrap_err();
+        assert!(error.to_string().contains("outside the Nix store"));
+    }
+
+    #[test]
+    fn declared_from_entry_requires_an_out_output() {
+        let entry = BuildJsonEntry {
+            drv_path: "/nix/store/a.drv".to_string(),
+            outputs: BTreeMap::new(),
+        };
+        let error = NixCliEvaluator::declared_from_entry("atlas", entry).unwrap_err();
+        assert!(error.to_string().contains("no `out` output"));
+    }
+
+    #[test]
+    fn parse_invalid_reads_one_path_per_line() {
+        let invalid =
+            NixCliEvaluator::parse_invalid(b"/nix/store/a-system\n\n/nix/store/b-system\n");
+        assert_eq!(invalid.len(), 2);
+        assert!(invalid.contains(&PathBuf::from("/nix/store/a-system")));
+        assert!(invalid.contains(&PathBuf::from("/nix/store/b-system")));
+    }
+
+    #[test]
+    fn stderr_tail_keeps_the_end_and_never_panics_on_unicode() {
+        let stderr = format!("{}boom", "x".repeat(3_000)).into_bytes();
+        let tail = NixCliEvaluator::stderr_tail(&stderr);
+        assert!(tail.ends_with("boom"));
+        assert!(tail.chars().count() <= 2_000);
+        assert_eq!(NixCliEvaluator::stderr_tail(b""), "nix reported no detail");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a working Nix installation"]
+    async fn resolves_and_realizes_a_temporary_flake() {
+        let dir = tempfile::tempdir().unwrap();
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap_or_default().to_string_lossy()
+        );
+        let flake = format!(
+            r#"{{
+  outputs = {{ self }}: let
+    mk = name: derivation {{
+      inherit name;
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "echo $name > $out" ];
+    }};
+  in {{
+    a = mk "nod-a-{unique}";
+    b = mk "nod-b-{unique}";
+  }};
+}}"#
+        );
+        std::fs::write(dir.path().join("flake.nix"), flake).unwrap();
+
+        let evaluator = NixCliEvaluator::new();
+        let requests = vec![
+            ClosureRequest::new("a", Some("#a".to_string())),
+            ClosureRequest::new("b", Some("#b".to_string())),
+        ];
+        let declared = evaluator
+            .resolve_closures(dir.path(), &requests, false)
+            .await
+            .unwrap();
+        assert_eq!(declared.len(), 2);
+        let declared = declared
+            .into_iter()
+            .map(|result| result.result.unwrap())
+            .collect::<Vec<_>>();
+        assert!(declared.iter().all(|closure| closure.drv_path.exists()));
+
+        let realize_requests = declared
+            .iter()
+            .map(|closure| {
+                ClosureRequest::with_declared(closure.target.clone(), None, closure.clone())
+            })
+            .collect::<Vec<_>>();
+        let realized = evaluator
+            .realize_closures(dir.path(), &realize_requests, None, false)
+            .await
+            .unwrap();
+        assert!(realized
+            .iter()
+            .all(|result| result.result.as_ref().unwrap().path.exists()));
+
+        // The single-target compatibility path is one `nix build`, not a
+        // resolve/render pair.
+        let built = evaluator
+            .build_toplevel(dir.path(), "a", Some("#a".to_string()), None, false)
+            .await
+            .unwrap();
+        assert!(built.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a working Nix installation"]
+    async fn a_failed_build_is_attributed_and_healthy_closures_still_realize() {
+        let dir = tempfile::tempdir().unwrap();
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap_or_default().to_string_lossy()
+        );
+        let flake = format!(
+            r#"{{
+  outputs = {{ self }}: let
+    mk = name: script: derivation {{
+      inherit name;
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" script ];
+    }};
+  in {{
+    healthy = mk "nod-healthy-{unique}" "echo healthy > $out";
+    broken = mk "nod-broken-{unique}" "echo boom >&2; exit 1";
+  }};
+}}"#
+        );
+        std::fs::write(dir.path().join("flake.nix"), flake).unwrap();
+
+        let evaluator = NixCliEvaluator::new();
+        let requests = vec![
+            ClosureRequest::new("healthy", Some("#healthy".to_string())),
+            ClosureRequest::new("broken", Some("#broken".to_string())),
+        ];
+        let declared = evaluator
+            .resolve_closures(dir.path(), &requests, false)
+            .await
+            .unwrap();
+        let requests = declared
+            .into_iter()
+            .map(|result| {
+                let closure = result.result.unwrap();
+                ClosureRequest::with_declared(closure.target.clone(), None, closure)
+            })
+            .collect::<Vec<_>>();
+
+        let realized = evaluator
+            .realize_closures(dir.path(), &requests, None, false)
+            .await
+            .unwrap();
+        let healthy = realized
+            .iter()
+            .find(|result| result.target == "healthy")
+            .unwrap();
+        assert!(healthy.result.as_ref().unwrap().path.exists());
+        let broken = realized
+            .iter()
+            .find(|result| result.target == "broken")
+            .unwrap();
+        let error = broken.result.as_ref().unwrap_err().to_string();
+        assert!(error.contains("broken"), "got: {error}");
     }
 
     #[test]

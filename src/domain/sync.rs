@@ -678,6 +678,9 @@ pub struct SyncHostStatus {
     pub current: Option<String>,
     /// Declared closure, when the host answered.
     pub target: Option<String>,
+    /// Why the declared closure could not be evaluated, when it could not.
+    #[serde(default)]
+    pub error: Option<String>,
     /// What the last deployment concluded about this host's health.
     #[serde(default)]
     pub health: Option<crate::domain::health::HealthVerdict>,
