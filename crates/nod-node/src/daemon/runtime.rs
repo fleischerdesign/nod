@@ -37,6 +37,7 @@ use nod_domain::control::{
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
 use nod_domain::governance::PolicySet;
+use nod_domain::identity::NodeId;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ownership::{Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
@@ -86,6 +87,8 @@ pub struct DaemonConfig {
     pub runtime_environment: Option<CapabilityEnvironment>,
     /// Capability registry used to compute effective capabilities.
     pub capability_registry: NodeCapabilitySet,
+    /// Loaded/generated node identity public key, when identity is enabled.
+    pub node_identity: Option<NodeId>,
 }
 
 impl DaemonConfig {
@@ -106,6 +109,7 @@ impl DaemonConfig {
             node_config: NodeConfig::default(),
             runtime_environment: None,
             capability_registry: NodeCapabilitySet::builtin(),
+            node_identity: None,
         }
     }
 
@@ -172,6 +176,12 @@ impl DaemonConfig {
     /// Overrides the capability registry (built-ins plus plugin descriptors).
     pub fn with_capability_registry(mut self, registry: NodeCapabilitySet) -> Self {
         self.capability_registry = registry;
+        self
+    }
+
+    /// Binds the loaded/generated node identity public key.
+    pub fn with_node_identity(mut self, node_identity: Option<NodeId>) -> Self {
+        self.node_identity = node_identity;
         self
     }
 }
@@ -665,12 +675,15 @@ impl DaemonRuntime {
         let environment = config.runtime_environment.clone().unwrap_or_else(|| {
             nod_infrastructure::capabilities::detect_runtime_environment(&config.node_config)
         });
-        let node_descriptor = config.node_config.descriptor(
+        let mut node_descriptor = config.node_config.descriptor(
             config.version.clone(),
             vec![format!("{NODE_PROTOCOL_NAME}/{NODE_PROTOCOL_VERSION}")],
             &config.capability_registry,
             &environment,
         );
+        if let Some(node_id) = config.node_identity {
+            node_descriptor.node_id = node_id.to_hex();
+        }
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -3818,7 +3831,7 @@ tags = ["prod"]
 roles = ["executor"]
 
 [identity]
-node_id = "node-1"
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [trust]
 tenant = "acme"
@@ -3852,7 +3865,10 @@ max_streams = 32
             .with_runtime_environment(environment);
         let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
         let descriptor = runtime.handle().snapshot().node_descriptor;
-        assert_eq!(descriptor.node_id, "node-1");
+        assert_eq!(
+            descriptor.node_id,
+            "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+        );
         assert_eq!(descriptor.tenant.as_deref(), Some("acme"));
         assert_eq!(descriptor.trust_domain.as_deref(), Some("default"));
         assert_eq!(

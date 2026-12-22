@@ -3,10 +3,12 @@
 pub mod capabilities;
 pub mod config;
 pub mod control;
+pub mod crypto;
 pub mod deployment;
 pub mod git;
 pub mod health;
 pub mod identity;
+pub mod identity_store;
 pub mod input_files;
 pub mod nix;
 pub mod process_runner;

@@ -563,15 +563,14 @@ async fn cli_run_mode_node_config_advertises_node_descriptor() {
     let _guard = RUN_DAEMON_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let node_config = dir.path().join("node.toml");
-    std::fs::write(
-        &node_config,
-        r#"
+    let key_path = dir.path().join("private/node.key");
+    let raw_node_config = r#"
 labels = { region = "eu" }
 tags = ["prod"]
 roles = ["executor"]
 
 [identity]
-node_id = "node-cli-test"
+key_path = "PLACEHOLDER"
 
 [trust]
 tenant = "acme"
@@ -582,9 +581,9 @@ enabled = ["exec.status", "transport.iroh"]
 
 [transport.iroh]
 enabled = true
-"#,
-    )
-    .unwrap();
+"#
+    .replace("PLACEHOLDER", key_path.to_str().unwrap());
+    std::fs::write(&node_config, raw_node_config).unwrap();
     let (_dir, socket, flake, mut child) = spawn_run_daemon_with(Some(&node_config)).await;
     wait_run_daemon_ready(&socket, &flake).await;
 
@@ -605,7 +604,15 @@ enabled = true
     );
     let lines = parse_stdout(&output);
     let descriptor = &lines[0]["data"]["snapshot"]["node_descriptor"];
-    assert_eq!(descriptor["node_id"], "node-cli-test");
+    let node_id = descriptor["node_id"].as_str().unwrap();
+    assert_eq!(node_id.len(), 64);
+    assert!(node_id.chars().all(|c| c.is_ascii_hexdigit()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     assert_eq!(descriptor["tenant"], "acme");
     assert_eq!(descriptor["trust_domain"], "default");
     assert_eq!(descriptor["labels"]["region"], "eu");

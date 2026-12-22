@@ -1148,6 +1148,7 @@ dependencies = [
  "jsonschema",
  "mockall",
  "nod-domain",
+ "nod-protocol",
  "schemars",
  "serde",
  "serde_json",
@@ -1179,6 +1180,7 @@ dependencies = [
  "base64",
  "chrono",
  "chrono-tz",
+ "ed25519-dalek",
  "schemars",
  "serde",
  "serde_json",
@@ -1261,9 +1263,13 @@ dependencies = [
 name = "nod-protocol"
 version = "3.0.0"
 dependencies = [
+ "base64",
+ "chrono",
+ "nod-domain",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
 ]
 
@@ -1271,11 +1277,15 @@ dependencies = [
 name = "nod-testkit"
 version = "3.0.0"
 dependencies = [
+ "async-trait",
  "nod-application",
  "nod-domain",
+ "nod-infrastructure",
  "nod-protocol",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

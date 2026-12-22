@@ -17,6 +17,7 @@ use crate::capability::{
     builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
 use crate::errors::NodError;
+use crate::identity::{NodeId, TrustAnchors};
 
 /// Complete node configuration document (`node.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -183,6 +184,42 @@ impl NodeConfig {
             },
         }
     }
+
+    /// Whether node identity material is enabled by key path or pinned id.
+    pub fn identity_enabled(&self) -> bool {
+        self.identity.key_path.is_some() || self.identity.node_id.is_some()
+    }
+
+    /// The pinned node id, when configured.
+    pub fn pinned_node_id(&self) -> Result<Option<NodeId>, NodError> {
+        self.identity
+            .node_id
+            .as_deref()
+            .map(|value| {
+                NodeId::parse_hex(value)
+                    .map_err(|error| NodError::config(format!("identity.node_id: {error}")))
+            })
+            .transpose()
+    }
+
+    /// The configured trust anchors parsed as Ed25519 node ids.
+    pub fn trust_anchors(&self) -> Result<TrustAnchors, NodError> {
+        TrustAnchors::parse(&self.trust.trust_anchors)
+            .map_err(|error| NodError::config(format!("trust.trust_anchors: {error}")))
+    }
+
+    /// The pinned coordinator node id, when configured.
+    pub fn coordinator_node_id(&self) -> Result<Option<NodeId>, NodError> {
+        self.enrollment
+            .coordinator_node_id
+            .as_deref()
+            .map(|value| {
+                NodeId::parse_hex(value).map_err(|error| {
+                    NodError::config(format!("enrollment.coordinator_node_id: {error}"))
+                })
+            })
+            .transpose()
+    }
 }
 
 /// Identity key path and pinned node id placeholder.
@@ -203,7 +240,7 @@ impl IdentityConfig {
             validate_path("identity.key_path", path)?;
         }
         if let Some(node_id) = &self.node_id {
-            validate_token("identity.node_id", node_id)?;
+            validate_node_id("identity.node_id", node_id)?;
         }
         Ok(())
     }
@@ -233,14 +270,14 @@ impl EnrollmentConfig {
             validate_path("enrollment.token_file", path)?;
         }
         if let Some(node_id) = &self.coordinator_node_id {
-            validate_token("enrollment.coordinator_node_id", node_id)?;
+            validate_node_id("enrollment.coordinator_node_id", node_id)?;
         }
         validate_non_empty_list(
             "enrollment.coordinator_addresses",
             &self.coordinator_addresses,
         )?;
         if let Some(anchor) = &self.trust_anchor {
-            validate_token("enrollment.trust_anchor", anchor)?;
+            validate_node_id("enrollment.trust_anchor", anchor)?;
         }
         Ok(())
     }
@@ -272,7 +309,7 @@ impl TrustConfig {
         if let Some(domain) = &self.trust_domain {
             validate_token("trust.trust_domain", domain)?;
         }
-        validate_unique_non_empty("trust.trust_anchors", &self.trust_anchors)?;
+        validate_node_ids("trust.trust_anchors", &self.trust_anchors)?;
         if let Some(path) = &self.revocation_file {
             validate_path("trust.revocation_file", path)?;
         }
@@ -606,7 +643,7 @@ impl PolicyConfig {
         if let Some(path) = &self.local_path {
             validate_absolute_path("policy.local_path", path)?;
         }
-        validate_unique_non_empty("policy.trust_anchors", &self.trust_anchors)?;
+        validate_node_ids("policy.trust_anchors", &self.trust_anchors)?;
         Ok(())
     }
 }
@@ -741,13 +778,13 @@ impl CoordinatorConfig {
             let node_id = self.node_id.as_deref().ok_or_else(|| {
                 NodError::config("coordinator.enabled requires coordinator.node_id")
             })?;
-            validate_token("coordinator.node_id", node_id)?;
+            validate_node_id("coordinator.node_id", node_id)?;
         } else if let Some(node_id) = &self.node_id {
-            validate_token("coordinator.node_id", node_id)?;
+            validate_node_id("coordinator.node_id", node_id)?;
         }
         validate_non_empty_list("coordinator.addresses", &self.addresses)?;
         if let Some(anchor) = &self.trust_anchor {
-            validate_token("coordinator.trust_anchor", anchor)?;
+            validate_node_id("coordinator.trust_anchor", anchor)?;
         }
         Ok(())
     }
@@ -787,9 +824,9 @@ impl AuthorityConfig {
                     "authority.kind = coordinator requires authority.coordinator_node_id",
                 )
             })?;
-            validate_token("authority.coordinator_node_id", node_id)?;
+            validate_node_id("authority.coordinator_node_id", node_id)?;
         } else if let Some(node_id) = &self.coordinator_node_id {
-            validate_token("authority.coordinator_node_id", node_id)?;
+            validate_node_id("authority.coordinator_node_id", node_id)?;
         }
         if let Some(tenant) = &self.tenant {
             validate_token("authority.tenant", tenant)?;
@@ -946,6 +983,18 @@ fn validate_unique_non_empty(field: &str, values: &[String]) -> Result<(), NodEr
     Ok(())
 }
 
+fn validate_node_id(field: &str, value: &str) -> Result<(), NodError> {
+    NodeId::parse_hex(value)
+        .map(|_| ())
+        .map_err(|error| NodError::config(format!("{field}: {error}")))
+}
+
+fn validate_node_ids(field: &str, values: &[String]) -> Result<(), NodError> {
+    TrustAnchors::parse(values)
+        .map(|_| ())
+        .map_err(|error| NodError::config(format!("{field}: {error}")))
+}
+
 fn validate_url_list(field: &str, urls: &[String], require_https: bool) -> Result<(), NodError> {
     validate_unique_non_empty(field, urls)?;
     for url in urls {
@@ -1053,18 +1102,18 @@ roles = ["executor"]
 
 [identity]
 key_path = "/var/lib/nod/private/node.key"
-node_id = "node-placeholder"
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [enrollment]
 token_file = "/run/secrets/enroll-token"
-coordinator_node_id = "coord-node"
+coordinator_node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 coordinator_addresses = ["https://coord.example.org"]
-trust_anchor = "coord-public-key"
+trust_anchor = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 
 [trust]
 tenant = "acme"
 trust_domain = "acme.example"
-trust_anchors = ["anchor-a", "anchor-b"]
+trust_anchors = ["ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1", "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"]
 revocation_file = "/etc/nod/revocations.json"
 
 [capabilities]
@@ -1100,7 +1149,7 @@ shared_dir = "/var/lib/nod/shared"
 [policy]
 system_path = "/etc/nod/policy.toml"
 local_path = "/etc/nod/local-policy.toml"
-trust_anchors = ["policy-key"]
+trust_anchors = ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]
 
 [providers]
 config_dir = "/etc/nod/providers"
@@ -1119,13 +1168,13 @@ flake_path = "/srv/nod"
 
 [coordinator]
 enabled = true
-node_id = "coord-node"
+node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 addresses = ["https://coord.example.org"]
-trust_anchor = "coord-public-key"
+trust_anchor = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 
 [authority]
 kind = "coordinator"
-coordinator_node_id = "coord-node"
+coordinator_node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 tenant = "acme"
 
 [lease]
@@ -1143,6 +1192,15 @@ timeout_secs = 30
         assert_eq!(config.providers.enabled.len(), 1);
         assert!(config.transport.tls_fallback.as_ref().unwrap().enabled);
         assert_eq!(config.lease.as_ref().unwrap().ttl_secs, 60);
+        assert_eq!(config.trust_anchors().unwrap().len(), 2);
+        assert_eq!(
+            config.pinned_node_id().unwrap().unwrap().to_hex(),
+            "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+        );
+        assert_eq!(
+            config.coordinator_node_id().unwrap().unwrap().to_hex(),
+            "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+        );
     }
 
     #[test]
@@ -1226,6 +1284,17 @@ timeout_secs = 30
     }
 
     #[test]
+    fn trust_anchor_and_node_id_fields_require_valid_node_ids() {
+        assert!(NodeConfig::parse("[identity]\nnode_id = \"not-a-node-id\"\n").is_err());
+        assert!(NodeConfig::parse("[trust]\ntrust_anchors = [\"anchor-a\"]\n").is_err());
+        assert!(NodeConfig::parse(
+            "[trust]\ntrust_anchors = [\"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1\", \"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse("[enrollment]\ncoordinator_node_id = \"coord-node\"\n").is_err());
+    }
+
+    #[test]
     fn state_paths_must_be_absolute() {
         assert!(NodeConfig::parse("[state]\nroot = \"relative/state\"\n").is_err());
         assert!(
@@ -1242,7 +1311,7 @@ timeout_secs = 30
         assert!(NodeConfig::parse("[coordinator]\nenabled = true\n").is_err());
         assert!(NodeConfig::parse("[authority]\nkind = \"local_gitops\"\n").is_ok());
         assert!(NodeConfig::parse(
-            "[authority]\nkind = \"coordinator\"\ncoordinator_node_id = \"node-a\"\n"
+            "[authority]\nkind = \"coordinator\"\ncoordinator_node_id = \"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\"\n"
         )
         .is_ok());
     }
@@ -1256,7 +1325,7 @@ tags = ["prod"]
 roles = ["executor"]
 
 [identity]
-node_id = "node-1"
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [trust]
 tenant = "acme"
@@ -1279,7 +1348,10 @@ max_streams = 64
             &NodeCapabilitySet::builtin(),
             &environment,
         );
-        assert_eq!(descriptor.node_id, "node-1");
+        assert_eq!(
+            descriptor.node_id,
+            "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+        );
         assert_eq!(descriptor.tenant.as_deref(), Some("acme"));
         assert_eq!(descriptor.trust_domain.as_deref(), Some("default"));
         assert_eq!(

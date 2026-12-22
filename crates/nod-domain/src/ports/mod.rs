@@ -15,6 +15,7 @@ pub mod events;
 pub mod flake;
 pub mod git;
 pub mod health_checker;
+pub mod identity;
 pub mod input_files;
 pub mod policy_loader;
 pub mod process;

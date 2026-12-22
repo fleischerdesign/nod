@@ -90,6 +90,9 @@ pub async fn execute(
         Some(path) => crate::infrastructure::config::node_config::load(path)?,
         None => NodeConfig::default(),
     };
+    let node_identity =
+        crate::infrastructure::identity_store::load_or_generate_node_identity(&node_config)?;
+    let node_identity = node_identity.map(|keypair| keypair.node_id());
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
@@ -99,7 +102,8 @@ pub async fn execute(
         .with_agent_service(agent_service)
         .with_approval_service(approval_service)
         .with_audit_service(audit_service)
-        .with_node_config(node_config);
+        .with_node_config(node_config)
+        .with_node_identity(node_identity);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

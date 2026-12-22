@@ -97,18 +97,18 @@
           roles = [ "executor" ];
           identity = {
             keyPath = "/var/lib/nod/private/node.key";
-            nodeId = "node-placeholder";
+            nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
           };
           enrollment = {
             tokenFile = "/run/secrets/enroll-token";
-            coordinatorNodeId = "coord-node";
+            coordinatorNodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
             coordinatorAddresses = [ "https://coord.example.org" ];
-            trustAnchor = "coord-key";
+            trustAnchor = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
           };
           trust = {
             tenant = "acme";
             trustDomain = "default";
-            trustAnchors = [ "trust-anchor" ];
+            trustAnchors = [ "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17" ];
           };
           capabilities.enabled = [ "exec.status" "transport.iroh" ];
           transport.iroh = {
@@ -124,7 +124,7 @@
           };
           policy = {
             systemPath = "/etc/nod/policy.toml";
-            trustAnchors = [ "policy-key" ];
+            trustAnchors = [ "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1" ];
           };
           providers = {
             configDir = "/etc/nod/providers";
@@ -143,11 +143,11 @@
           };
           coordinator = {
             enabled = true;
-            nodeId = "coord-node";
+            nodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
           };
           authority = {
             kind = "coordinator";
-            coordinatorNodeId = "coord-node";
+            coordinatorNodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
           };
           lease = {
             ttlSecs = 60;

@@ -10,6 +10,7 @@ pub mod concurrency;
 pub mod context;
 pub mod contract;
 pub mod governance;
+pub mod identity;
 pub mod observability;
 pub mod operations;
 pub mod pipeline;

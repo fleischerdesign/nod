@@ -79,6 +79,7 @@ let
 
   node = config.nod.node;
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
+  nodeIdType = lib.types.strMatching "^[0-9a-f]{64}$";
 
   stripNulls =
     value:
@@ -967,10 +968,10 @@ in
                   '';
                 };
                 nodeId = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
+                  type = lib.types.nullOr nodeIdType;
                   default = null;
                   description = ''
-                    Pinned/advertised node id placeholder.
+                    Pinned/advertised node id (64 lowercase hex Ed25519 key).
                   '';
                 };
               };
@@ -992,10 +993,10 @@ in
                   '';
                 };
                 coordinatorNodeId = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
+                  type = lib.types.nullOr nodeIdType;
                   default = null;
                   description = ''
-                    Coordinator NodeId to enroll with.
+                    Coordinator NodeId to enroll with (64 lowercase hex).
                   '';
                 };
                 coordinatorAddresses = lib.mkOption {
@@ -1006,10 +1007,10 @@ in
                   '';
                 };
                 trustAnchor = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
+                  type = lib.types.nullOr nodeIdType;
                   default = null;
                   description = ''
-                    Pinned coordinator trust anchor.
+                    Pinned coordinator trust anchor (64 lowercase hex).
                   '';
                 };
               };
@@ -1038,10 +1039,10 @@ in
                   '';
                 };
                 trustAnchors = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
+                  type = lib.types.listOf nodeIdType;
                   default = [ ];
                   description = ''
-                    Trusted Ed25519 public keys/anchors.
+                    Trusted Ed25519 public keys/anchors (64 lowercase hex).
                   '';
                 };
                 revocationFile = lib.mkOption {
@@ -1314,10 +1315,10 @@ in
                   '';
                 };
                 trustAnchors = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
+                  type = lib.types.listOf nodeIdType;
                   default = [ ];
                   description = ''
-                    Trusted policy signer anchors.
+                    Trusted policy signer anchors (64 lowercase hex).
                   '';
                 };
               };
@@ -1433,10 +1434,10 @@ in
                     '';
                   };
                   nodeId = lib.mkOption {
-                    type = lib.types.nullOr lib.types.str;
+                    type = lib.types.nullOr nodeIdType;
                     default = null;
                     description = ''
-                      Coordinator NodeId.
+                      Coordinator NodeId (64 lowercase hex).
                     '';
                   };
                   addresses = lib.mkOption {
@@ -1447,10 +1448,10 @@ in
                     '';
                   };
                   trustAnchor = lib.mkOption {
-                    type = lib.types.nullOr lib.types.str;
+                    type = lib.types.nullOr nodeIdType;
                     default = null;
                     description = ''
-                      Pinned coordinator trust anchor.
+                      Pinned coordinator trust anchor (64 lowercase hex).
                     '';
                   };
                 };
@@ -1476,10 +1477,10 @@ in
                     '';
                   };
                   coordinatorNodeId = lib.mkOption {
-                    type = lib.types.nullOr lib.types.str;
+                    type = lib.types.nullOr nodeIdType;
                     default = null;
                     description = ''
-                      Coordinator NodeId when `kind = coordinator`.
+                      Coordinator NodeId when `kind = coordinator` (64 lowercase hex).
                     '';
                   };
                   tenant = lib.mkOption {
