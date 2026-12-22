@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::artifacts::ArtifactService;
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
@@ -60,6 +61,7 @@ pub struct AppContext {
     actor: Option<Actor>,
     policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
+    artifact_service: Option<Arc<ArtifactService>>,
     state_dir: Option<std::path::PathBuf>,
 }
 
@@ -97,6 +99,7 @@ impl AppContext {
             actor: None,
             policy: None,
             approvals: None,
+            artifact_service: None,
             state_dir: None,
         }
     }
@@ -432,6 +435,24 @@ impl AppContext {
     /// The bound shared state directory, when one was set.
     pub fn state_dir(&self) -> Option<std::path::PathBuf> {
         self.state_dir.clone()
+    }
+
+    /// Binds the local artifact/store service.
+    pub fn with_artifact_service(mut self, service: Arc<ArtifactService>) -> Self {
+        self.artifact_service = Some(service);
+        self
+    }
+
+    /// Resolves the local artifact/store service.
+    pub fn artifact_service(&self) -> Result<Arc<ArtifactService>, NodError> {
+        self.artifact_service
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("ArtifactService"))
+    }
+
+    /// The local artifact/store service, when bound.
+    pub fn artifact_service_opt(&self) -> Option<Arc<ArtifactService>> {
+        self.artifact_service.clone()
     }
 }
 

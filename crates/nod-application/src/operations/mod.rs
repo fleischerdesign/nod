@@ -32,6 +32,7 @@ pub mod dispatch;
 pub mod fleet;
 pub mod inputs;
 pub mod provider;
+pub mod store;
 pub mod sync;
 
 pub use crate::catalog::validate_scope;

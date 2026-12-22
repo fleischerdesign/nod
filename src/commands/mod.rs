@@ -1,6 +1,7 @@
 pub mod adopt;
 pub mod agent;
 pub mod approve;
+pub mod artifacts;
 pub mod audit;
 pub mod boot;
 pub mod bootstrap;

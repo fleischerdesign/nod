@@ -1,0 +1,305 @@
+{
+  "$defs": {
+    "ArtifactPullReport": {
+      "additionalProperties": false,
+      "description": "Operator-facing result of pulling one artifact.",
+      "properties": {
+        "already_present": {
+          "default": false,
+          "description": "Whether the root was already present before import.",
+          "type": "boolean"
+        },
+        "artifact_id": {
+          "description": "Artifact identifier.",
+          "type": "string"
+        },
+        "bytes_downloaded": {
+          "description": "Payload bytes downloaded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_deduplicated": {
+          "description": "Chunks reused from the local cache.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_downloaded": {
+          "description": "Chunks fetched over the network.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_total": {
+          "description": "Total chunks in the manifest.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "closure_paths": {
+          "default": [],
+          "description": "Closure paths, when the artifact is a Nix closure.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "content_hash": {
+          "description": "Content hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "gc_root": {
+          "default": null,
+          "description": "GC root link created for the root path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idempotent_replay": {
+          "default": false,
+          "description": "Whether a recorded idempotent result was returned.",
+          "type": "boolean"
+        },
+        "imported_paths": {
+          "default": [],
+          "description": "Paths imported or verified in the Nix store.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "manifest_hash": {
+          "description": "Hash of the canonical signed manifest blob.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nix_store_path": {
+          "default": null,
+          "description": "Root Nix store path, when the artifact is a Nix closure.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size_bytes": {
+          "description": "Payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "content_hash",
+        "manifest_hash",
+        "size_bytes",
+        "chunks_total",
+        "chunks_downloaded",
+        "chunks_deduplicated",
+        "bytes_downloaded"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactPullReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

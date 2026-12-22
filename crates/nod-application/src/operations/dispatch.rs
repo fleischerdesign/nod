@@ -26,6 +26,9 @@ use crate::operations::provider::{
     provider_apply, provider_plan, provider_rollback, provider_status, ProviderApplyInput,
     ProviderPlanInput, ProviderRollbackInput, ProviderStatusInput,
 };
+use crate::operations::store::{
+    cache_serve, store_pull, store_serve, CacheServeInput, StorePullInput, StoreServeInput,
+};
 use crate::operations::sync::{sync_apply, sync_plan, sync_status, SyncStatusInput};
 use crate::operations::OperationsContext;
 use nod_domain::control::DaemonTarget;
@@ -142,6 +145,18 @@ pub async fn execute_capability(
             let input: ApprovalRequestInput = parse_input(id, args)?;
             serialize_output(id, approval_request(ctx, input).await?)
         }
+        CapabilityId::StorePull => {
+            let input: StorePullInput = parse_input(id, args)?;
+            serialize_output(id, store_pull(ctx, input).await?)
+        }
+        CapabilityId::StoreServe => {
+            let input: StoreServeInput = parse_input(id, args)?;
+            serialize_output(id, store_serve(ctx, input).await?)
+        }
+        CapabilityId::CacheServe => {
+            let input: CacheServeInput = parse_input(id, args)?;
+            serialize_output(id, cache_serve(ctx, input).await?)
+        }
     }
 }
 
@@ -182,7 +197,7 @@ mod tests {
         let value = execute_capability(CapabilityId::CapabilitiesList, &ctx, json!({}))
             .await
             .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 26);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 29);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
     }
 

@@ -271,9 +271,12 @@ fn operation_id(command: &Commands) -> &'static str {
         },
         Commands::Store { command } => match command {
             StoreCommands::Optimize { .. } => "store_optimize",
+            StoreCommands::Pull { .. } => CapabilityId::StorePull.as_str(),
+            StoreCommands::Serve { .. } => CapabilityId::StoreServe.as_str(),
         },
         Commands::Cache { command } => match command {
             nod::config::options::CacheCommands::Push { .. } => "cache_push",
+            nod::config::options::CacheCommands::Serve { .. } => CapabilityId::CacheServe.as_str(),
         },
         Commands::Graph { .. } => "graph",
         Commands::Export { .. } => "export",
@@ -1012,6 +1015,50 @@ async fn run(
                 )
                 .await?;
             }
+            StoreCommands::Pull {
+                source,
+                transport,
+                manifest_file,
+                manifest_hash,
+                idempotency_key,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::artifacts::execute_pull(
+                    governance,
+                    &flake_path,
+                    &source,
+                    transport.as_deref(),
+                    manifest_file.as_deref(),
+                    manifest_hash,
+                    idempotency_key,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            StoreCommands::Serve {
+                paths,
+                artifact_id,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::artifacts::execute_serve(
+                    governance,
+                    &flake_path,
+                    paths,
+                    artifact_id,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
         },
         Commands::Cache { command } => match command {
             nod::config::options::CacheCommands::Push {
@@ -1034,6 +1081,25 @@ async fn run(
                     &target_args,
                     options,
                     verbose,
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Serve {
+                artifact_ids,
+                hashes,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::artifacts::execute_cache_serve(
+                    governance,
+                    &flake_path,
+                    artifact_ids,
+                    hashes,
+                    approval_id,
+                    node_config.as_deref(),
                     output,
                 )
                 .await?;

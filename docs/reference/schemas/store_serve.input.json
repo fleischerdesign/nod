@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `store_serve`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifact_id": {
+      "default": null,
+      "description": "Optional artifact id override (only with a single path).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paths": {
+      "default": [],
+      "description": "Explicit Nix store paths to export and expose for serving.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "title": "StoreServeInput",
+  "type": "object"
+}

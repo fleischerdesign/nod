@@ -1243,6 +1243,62 @@ pub enum StoreCommands {
         #[arg(long, default_value = ".")]
         flake: String,
     },
+    /// Pull and verify a content-addressed store artifact over Iroh blobs
+    Pull {
+        /// Source Iroh endpoint ticket or HTTP cache base URL
+        #[arg(long)]
+        source: String,
+
+        /// Explicit source transport (`iroh` or `http`); inferred when omitted
+        #[arg(long)]
+        transport: Option<String>,
+
+        /// File containing a signed artifact manifest JSON document
+        #[arg(long, value_name = "PATH")]
+        manifest_file: Option<PathBuf>,
+
+        /// Hash of the canonical signed manifest blob to fetch from the source
+        #[arg(long)]
+        manifest_hash: Option<String>,
+
+        /// Idempotency key for safe retries
+        #[arg(long)]
+        idempotency_key: Option<String>,
+
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Strict node configuration TOML file (artifacts, identity, transport)
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Export explicit Nix store closures and expose them for serving
+    Serve {
+        /// Explicit Nix store path to export (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+
+        /// Artifact id override (single path only)
+        #[arg(long)]
+        artifact_id: Option<String>,
+
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Strict node configuration TOML file (artifacts, identity, transport)
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1267,6 +1323,28 @@ pub enum CacheCommands {
         /// Preview cache push operations without uploading
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Expose explicitly named cached artifacts or blob hashes for serving
+    Serve {
+        /// Cached artifact id to expose (repeatable)
+        #[arg(long = "artifact-id", value_name = "ID")]
+        artifact_ids: Vec<String>,
+
+        /// Cached blob hash to expose (repeatable)
+        #[arg(long = "hash", value_name = "HEX")]
+        hashes: Vec<String>,
+
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Strict node configuration TOML file (artifacts, identity, transport)
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
     },
 }
 

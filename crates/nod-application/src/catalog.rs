@@ -27,6 +27,9 @@ use crate::operations::provider::{
     ProviderApplyInput, ProviderPlanInput, ProviderReconcileOutput, ProviderRollbackInput,
     ProviderRollbackOutput, ProviderStatusInput, ProviderStatusOutput,
 };
+use crate::operations::store::{
+    CacheServeInput, CacheServeOutput, StorePullInput, StoreServeInput, StoreServeOutput,
+};
 use crate::operations::sync::SyncStatusInput;
 use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
@@ -64,11 +67,14 @@ pub enum CapabilityId {
     ProviderRollback,
     AuditList,
     ApprovalRequest,
+    StorePull,
+    StoreServe,
+    CacheServe,
 }
 
 impl CapabilityId {
     /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 26] = [
+    pub const ALL: [CapabilityId; 29] = [
         CapabilityId::CapabilitiesList,
         CapabilityId::FleetStatus,
         CapabilityId::FleetPlan,
@@ -95,6 +101,9 @@ impl CapabilityId {
         CapabilityId::ProviderRollback,
         CapabilityId::AuditList,
         CapabilityId::ApprovalRequest,
+        CapabilityId::StorePull,
+        CapabilityId::StoreServe,
+        CapabilityId::CacheServe,
     ];
 
     /// The stable operation id / MCP tool name.
@@ -126,6 +135,9 @@ impl CapabilityId {
             CapabilityId::ProviderRollback => "provider_rollback",
             CapabilityId::AuditList => "audit_list",
             CapabilityId::ApprovalRequest => "approval_request",
+            CapabilityId::StorePull => "store_pull",
+            CapabilityId::StoreServe => "store_serve",
+            CapabilityId::CacheServe => "cache_serve",
         }
     }
 }
@@ -197,6 +209,8 @@ pub enum CapabilityGroup {
     Provider,
     Audit,
     Approval,
+    Store,
+    Cache,
 }
 
 /// MCP-style annotation mapping derived from a capability spec.
@@ -328,7 +342,7 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 26] = [
+static CATALOG: [CapabilitySpec; 29] = [
     CapabilitySpec {
         id: CapabilityId::CapabilitiesList,
         title: "List capabilities",
@@ -749,6 +763,57 @@ static CATALOG: [CapabilitySpec; 26] = [
         input_schema: || schema_of::<ApprovalRequestInput>(),
         output_schema: || envelope_schema::<ApprovalRequest>(),
     },
+    CapabilitySpec {
+        id: CapabilityId::StorePull,
+        title: "Pull store artifact",
+        description:
+            "Pull a content-addressed artifact or Nix store closure over Iroh blobs, verify hashes, signatures and closure completeness, and import it into the local Nix store.",
+        group: CapabilityGroup::Store,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["store.pull"],
+        input_schema: || schema_of::<StorePullInput>(),
+        output_schema: || envelope_schema::<nod_domain::artifact::ArtifactPullReport>(),
+    },
+    CapabilitySpec {
+        id: CapabilityId::StoreServe,
+        title: "Serve store artifact",
+        description:
+            "Export explicit Nix store closures into the content-addressed cache and allow trusted peers to fetch them over Iroh blobs.",
+        group: CapabilityGroup::Store,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["store.serve"],
+        input_schema: || schema_of::<StoreServeInput>(),
+        output_schema: || envelope_schema::<StoreServeOutput>(),
+    },
+    CapabilitySpec {
+        id: CapabilityId::CacheServe,
+        title: "Serve local cache",
+        description:
+            "Expose explicitly named cached artifacts or blob hashes to trusted peers through the local artifact cache.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.serve"],
+        input_schema: || schema_of::<CacheServeInput>(),
+        output_schema: || envelope_schema::<CacheServeOutput>(),
+    },
 ];
 
 /// The full v1 catalog in deterministic order.
@@ -807,11 +872,11 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 26);
+        assert_eq!(entries.len(), 29);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, CapabilityId::ALL.to_vec());
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 26);
+        assert_eq!(unique.len(), 29);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -847,7 +912,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            25
+            28
         );
     }
 
@@ -923,6 +988,8 @@ mod tests {
                 CapabilityId::SyncApply,
                 CapabilityId::ProviderPlan,
                 CapabilityId::ProviderApply,
+                CapabilityId::StorePull,
+                CapabilityId::StoreServe,
             ]
             .into_iter()
             .collect()
@@ -1060,6 +1127,9 @@ mod tests {
         assert!(required(CapabilityId::ProviderApply).contains(&"provider.run".to_string()));
         assert!(required(CapabilityId::AuditList).contains(&"sign.audit".to_string()));
         assert!(required(CapabilityId::ApprovalRequest).contains(&"approvals.mediate".to_string()));
+        assert!(required(CapabilityId::StorePull).contains(&"store.pull".to_string()));
+        assert!(required(CapabilityId::StoreServe).contains(&"store.serve".to_string()));
+        assert!(required(CapabilityId::CacheServe).contains(&"cache.serve".to_string()));
     }
 
     #[test]

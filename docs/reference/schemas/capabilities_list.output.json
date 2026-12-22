@@ -141,7 +141,9 @@
         "daemon",
         "provider",
         "audit",
-        "approval"
+        "approval",
+        "store",
+        "cache"
       ],
       "type": "string"
     },
@@ -173,7 +175,10 @@
         "provider_apply",
         "provider_rollback",
         "audit_list",
-        "approval_request"
+        "approval_request",
+        "store_pull",
+        "store_serve",
+        "cache_serve"
       ],
       "type": "string"
     },

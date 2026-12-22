@@ -1,0 +1,527 @@
+{
+  "$defs": {
+    "ArtifactChunk": {
+      "additionalProperties": false,
+      "description": "One contiguous chunk descriptor in an artifact manifest.",
+      "properties": {
+        "hash": {
+          "description": "BLAKE3-256 hash of the chunk bytes.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "index": {
+          "description": "Chunk index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "length": {
+          "description": "Byte length of the chunk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Byte offset in the payload.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "offset",
+        "length",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "ArtifactKind": {
+      "description": "Artifact kind.",
+      "oneOf": [
+        {
+          "const": "generic",
+          "description": "Opaque content-addressed payload.",
+          "type": "string"
+        },
+        {
+          "const": "nix_store_closure",
+          "description": "A Nix store closure exported as a Nix export stream.",
+          "type": "string"
+        }
+      ]
+    },
+    "ArtifactManifest": {
+      "additionalProperties": false,
+      "description": "Canonical, signed artifact manifest.",
+      "properties": {
+        "artifact_id": {
+          "description": "Stable artifact identifier.",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Contiguous chunk descriptors.",
+          "items": {
+            "$ref": "#/$defs/ArtifactChunk"
+          },
+          "type": "array"
+        },
+        "content_hash": {
+          "description": "BLAKE3-256 hash of the complete payload.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "created_at": {
+          "description": "Creation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ArtifactKind",
+          "default": "generic",
+          "description": "Artifact kind."
+        },
+        "manifest_signature": {
+          "default": null,
+          "description": "Ed25519 signature over the canonical manifest without this field.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Opaque non-secret metadata.",
+          "type": "object"
+        },
+        "nix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactNixMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Nix closure metadata, when the artifact is a Nix store closure."
+        },
+        "nix_store_path": {
+          "default": null,
+          "description": "Root Nix store path, when the artifact is a Nix store closure.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serving_node_id": {
+          "description": "Node identity that signed and serves the manifest.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Total payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Manifest format version (must be [`ARTIFACT_MANIFEST_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "version",
+        "content_hash",
+        "size_bytes",
+        "chunks",
+        "serving_node_id",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ArtifactNixMetadata": {
+      "additionalProperties": false,
+      "description": "Nix store closure metadata carried by a manifest.",
+      "properties": {
+        "paths": {
+          "description": "Every path in the closure, sorted by path, including the root.",
+          "items": {
+            "$ref": "#/$defs/ArtifactNixPath"
+          },
+          "type": "array"
+        },
+        "root": {
+          "description": "Root store path of the closure.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "paths"
+      ],
+      "type": "object"
+    },
+    "ArtifactNixPath": {
+      "additionalProperties": false,
+      "description": "One Nix store path in an artifact closure.",
+      "properties": {
+        "content_addressed": {
+          "default": false,
+          "description": "Whether Nix considers the path content-addressed (inherently trusted).",
+          "type": "boolean"
+        },
+        "deriver": {
+          "default": null,
+          "description": "Store derivation that produced the path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nar_hash": {
+          "default": null,
+          "description": "NAR hash (`sha256-<base64>`) recorded by Nix.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nar_size": {
+          "default": null,
+          "description": "NAR size in bytes recorded by Nix.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Full store path (`/nix/store/<hash>-<name>`).",
+          "type": "string"
+        },
+        "references": {
+          "default": [],
+          "description": "Direct references of the store path, sorted and unique.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signatures": {
+          "default": [],
+          "description": "Nix signatures (`<key-name>:<base64>`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "CacheServeOutput": {
+      "additionalProperties": false,
+      "description": "Output for `cache_serve`.",
+      "properties": {
+        "artifacts": {
+          "description": "Cached artifacts exposed for serving.",
+          "items": {
+            "$ref": "#/$defs/ServedArtifact"
+          },
+          "type": "array"
+        },
+        "served_hashes": {
+          "description": "Individual blob hashes exposed for serving.",
+          "items": {
+            "description": "BLAKE3-256 content hash encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_ticket": {
+          "default": null,
+          "description": "Local Iroh endpoint ticket, when an endpoint is attached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "artifacts",
+        "served_hashes"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "ServedArtifact": {
+      "additionalProperties": false,
+      "description": "One artifact exposed for serving.",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact identifier.",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Chunk descriptors.",
+          "items": {
+            "$ref": "#/$defs/ArtifactChunk"
+          },
+          "type": "array"
+        },
+        "content_hash": {
+          "description": "Content hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "manifest": {
+          "$ref": "#/$defs/ArtifactManifest",
+          "description": "Canonical signed manifest."
+        },
+        "manifest_hash": {
+          "description": "Hash of the canonical signed manifest blob.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nix_store_path": {
+          "default": null,
+          "description": "Root Nix store path, when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serving_node_id": {
+          "description": "Signing/serving node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "content_hash",
+        "manifest_hash",
+        "manifest",
+        "size_bytes",
+        "chunks",
+        "serving_node_id"
+      ],
+      "type": "object"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CacheServeOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -435,7 +435,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 28);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = CapabilityId::ALL

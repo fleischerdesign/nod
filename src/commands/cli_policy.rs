@@ -155,6 +155,12 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         Commands::Store {
             command: StoreCommands::Optimize { .. },
         } => cli("cli_store", Effect::StateChanging),
+        Commands::Store {
+            command: StoreCommands::Pull { .. },
+        } => already("store_pull", "catalog_operation"),
+        Commands::Store {
+            command: StoreCommands::Serve { .. },
+        } => already("store_serve", "catalog_operation"),
         Commands::Cache {
             command: CacheCommands::Push { dry_run, .. },
         } => cli(
@@ -165,6 +171,9 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                 Effect::StateChanging
             },
         ),
+        Commands::Cache {
+            command: CacheCommands::Serve { .. },
+        } => already("cache_serve", "catalog_operation"),
         Commands::Graph { .. } => cli("cli_graph", Effect::ReadOnly),
         Commands::Export { .. } => cli("cli_export", Effect::ReadOnly),
         Commands::Bootstrap { .. } => cli("cli_bootstrap", Effect::Destructive),

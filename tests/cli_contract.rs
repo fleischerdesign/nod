@@ -41,7 +41,7 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 26);
+    assert_eq!(operations.len(), 29);
     assert_eq!(operations[0]["id"], "capabilities_list");
     assert_eq!(operations[23]["id"], "provider_rollback");
     assert_eq!(operations[23]["effect"], "destructive");
@@ -56,6 +56,18 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(operations[25]["idempotency"], "non_idempotent");
     assert_eq!(operations[25]["open_world"], false);
     assert_eq!(operations[25]["mcp_exposed"], true);
+    assert_eq!(operations[26]["id"], "store_pull");
+    assert_eq!(operations[26]["effect"], "state_changing");
+    assert_eq!(operations[26]["open_world"], true);
+    assert_eq!(operations[26]["mcp_exposed"], true);
+    assert_eq!(operations[27]["id"], "store_serve");
+    assert_eq!(operations[27]["effect"], "state_changing");
+    assert_eq!(operations[27]["open_world"], true);
+    assert_eq!(operations[27]["mcp_exposed"], true);
+    assert_eq!(operations[28]["id"], "cache_serve");
+    assert_eq!(operations[28]["effect"], "state_changing");
+    assert_eq!(operations[28]["open_world"], true);
+    assert_eq!(operations[28]["mcp_exposed"], true);
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);

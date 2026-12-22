@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_serve`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifact_ids": {
+      "default": [],
+      "description": "Cached artifact ids to expose for serving.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "hashes": {
+      "default": [],
+      "description": "Cached blob hashes to expose for serving.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "title": "CacheServeInput",
+  "type": "object"
+}
