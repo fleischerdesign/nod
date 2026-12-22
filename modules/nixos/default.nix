@@ -58,6 +58,7 @@ let
     "--concurrency"
     (toString cfg.concurrency)
   ]
+  ++ [ "--node-config" "/etc/nod/node.toml" ]
   ++ lib.optionals (configFileArg != null) [ "--config" configFileArg ]
   ++ lib.optionals (policyFileArg != null) [ "--policy" policyFileArg ]
   ++ lib.optionals (eventNotifyArg != null) [ "--event-notify" eventNotifyArg ]
@@ -74,6 +75,122 @@ let
   ++ lib.concatMap (host: [ "--last-host" (escapeArg host) ]) cfg.lastHosts
   ++ lib.optional cfg.reconcileProviders "--reconcile-providers"
   ++ map escapeArg cfg.extraArgs;
+
+
+  node = config.nod.node;
+  capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
+
+  stripNulls =
+    value:
+    if builtins.isAttrs value then
+      lib.mapAttrs (_: item: stripNulls item) (lib.filterAttrs (_: item: item != null) value)
+    else if builtins.isList value then
+      map stripNulls value
+    else
+      value;
+
+  nodeConfigAttrs = {
+    inherit (node) labels tags roles;
+    identity = {
+      key_path = node.identity.keyPath;
+      node_id = node.identity.nodeId;
+    };
+    enrollment = {
+      token_file = node.enrollment.tokenFile;
+      coordinator_node_id = node.enrollment.coordinatorNodeId;
+      coordinator_addresses = node.enrollment.coordinatorAddresses;
+      trust_anchor = node.enrollment.trustAnchor;
+    };
+    trust = {
+      tenant = node.trust.tenant;
+      trust_domain = node.trust.trustDomain;
+      trust_anchors = node.trust.trustAnchors;
+      revocation_file = node.trust.revocationFile;
+    };
+    capabilities = {
+      enabled = node.capabilities.enabled;
+    };
+    transport = {
+      iroh = {
+        enabled = node.transport.iroh.enabled;
+        relay_mode = node.transport.iroh.relayMode;
+        relay_urls = node.transport.iroh.relayUrls;
+        discovery = {
+          enabled = node.transport.iroh.discovery.enabled;
+          urls = node.transport.iroh.discovery.urls;
+        };
+        bind_addr = node.transport.iroh.bindAddr;
+        ipv4 = node.transport.iroh.ipv4;
+        ipv6 = node.transport.iroh.ipv6;
+        port = node.transport.iroh.port;
+        max_connections = node.transport.iroh.maxConnections;
+        max_streams = node.transport.iroh.maxStreams;
+        idle_timeout_secs = node.transport.iroh.idleTimeoutSecs;
+        keepalive_interval_secs = node.transport.iroh.keepaliveIntervalSecs;
+        alpn = node.transport.iroh.alpn;
+      };
+    } // lib.optionalAttrs (node.transport.tlsFallback != null) {
+      tls_fallback = {
+        enabled = node.transport.tlsFallback.enabled;
+        endpoint = node.transport.tlsFallback.endpoint;
+        server_name = node.transport.tlsFallback.serverName;
+        trust_anchor = node.transport.tlsFallback.trustAnchor;
+        timeout_secs = node.transport.tlsFallback.timeoutSecs;
+      };
+    };
+    state = {
+      root = node.state.root;
+      private_dir = node.state.privateDir;
+      shared_dir = node.state.sharedDir;
+    };
+    policy = {
+      system_path = node.policy.systemPath;
+      local_path = node.policy.localPath;
+      trust_anchors = node.policy.trustAnchors;
+    };
+    providers = {
+      config_dir = node.providers.configDir;
+      enabled = map (provider: {
+        name = provider.name;
+        command = provider.command;
+        settings_file = provider.settingsFile;
+        capabilities = provider.capabilities;
+      }) node.providers.enabled;
+    };
+    exec = {
+      command = {
+        enabled = node.exec.command.enabled;
+        timeout_secs = node.exec.command.timeoutSecs;
+      };
+    };
+  } // lib.optionalAttrs (node.gitops != null) {
+    gitops = {
+      remote = node.gitops.remote;
+      branch = node.gitops.branch;
+      interval_secs = node.gitops.intervalSecs;
+      flake_path = node.gitops.flakePath;
+    };
+  } // lib.optionalAttrs (node.coordinator != null) {
+    coordinator = {
+      enabled = node.coordinator.enabled;
+      node_id = node.coordinator.nodeId;
+      addresses = node.coordinator.addresses;
+      trust_anchor = node.coordinator.trustAnchor;
+    };
+  } // lib.optionalAttrs (node.authority != null) {
+    authority = {
+      kind = node.authority.kind;
+      coordinator_node_id = node.authority.coordinatorNodeId;
+      tenant = node.authority.tenant;
+    };
+  } // lib.optionalAttrs (node.lease != null) {
+    lease = {
+      ttl_secs = node.lease.ttlSecs;
+      renew_interval_secs = node.lease.renewIntervalSecs;
+    };
+  };
+
+  nodeConfigFile = (pkgs.formats.toml { }).generate "nod-node.toml" (stripNulls nodeConfigAttrs);
 
   # systemd's StateDirectory entries are relative to /var/lib.
   stateDirectory =
@@ -812,6 +929,647 @@ in
       '';
     };
 
+
+    node = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          labels = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = ''
+              Node labels advertised in the node descriptor.
+            '';
+          };
+          tags = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Operator tags advertised in the node descriptor.
+            '';
+          };
+          roles = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Role presets advertised in the node descriptor. Roles are
+              configuration presets over capabilities, never fixed modes.
+            '';
+          };
+          identity = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                keyPath = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Path to the node Ed25519 key in private state (placeholder
+                    until I2; never stored in the world-readable config).
+                  '';
+                };
+                nodeId = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Pinned/advertised node id placeholder.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Node identity placeholders (key path and NodeId).
+            '';
+          };
+          enrollment = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                tokenFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    File containing a one-time enrollment token. Tokens are
+                    never stored inline in the Nix store.
+                  '';
+                };
+                coordinatorNodeId = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Coordinator NodeId to enroll with.
+                  '';
+                };
+                coordinatorAddresses = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Coordinator addresses/tickets.
+                  '';
+                };
+                trustAnchor = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Pinned coordinator trust anchor.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Enrollment placeholders (token file, coordinator NodeId and trust
+              anchor).
+            '';
+          };
+          trust = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                tenant = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Tenant binding advertised when connected.
+                  '';
+                };
+                trustDomain = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Trust domain advertised when connected.
+                  '';
+                };
+                trustAnchors = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Trusted Ed25519 public keys/anchors.
+                  '';
+                };
+                revocationFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Optional revocation list path.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Tenant/trust-domain and trust-anchor placeholders.
+            '';
+          };
+          capabilities = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                enabled = lib.mkOption {
+                  type = lib.types.listOf capabilityIdType;
+                  default = [ ];
+                  description = ''
+                    Explicitly enabled node capabilities (for example
+                    `exec.status`, `exec.build`, `provider.run`). Empty means
+                    no capabilities; there are no implicit all-capable defaults.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Enabled node capabilities.
+            '';
+          };
+          transport = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                iroh = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = ''
+                          Enable the Iroh QUIC endpoint (schema fixed in I1;
+                          transport adapter lands in I3).
+                        '';
+                      };
+                      relayMode = lib.mkOption {
+                        type = lib.types.enum [
+                          "disabled"
+                          "direct_only"
+                          "configured"
+                          "default"
+                        ];
+                        default = "direct_only";
+                        description = ''
+                          Relay mode: `disabled`, `direct_only`, `configured`
+                          (use `relayUrls`) or explicit opt-in `default`.
+                        '';
+                      };
+                      relayUrls = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = ''
+                          Relay URLs; required when `relayMode = configured`.
+                        '';
+                      };
+                      discovery = lib.mkOption {
+                        type = lib.types.submodule {
+                          options = {
+                            enabled = lib.mkOption {
+                              type = lib.types.bool;
+                              default = false;
+                              description = ''
+                                Enable discovery (off by default; no mandatory
+                                public discovery).
+                              '';
+                            };
+                            urls = lib.mkOption {
+                              type = lib.types.listOf lib.types.str;
+                              default = [ ];
+                              description = ''
+                                Optional discovery service URLs.
+                              '';
+                            };
+                          };
+                        };
+                        default = { };
+                        description = ''
+                          Iroh discovery settings.
+                        '';
+                      };
+                      bindAddr = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = ''
+                          Bind IP address; unset binds according to `ipv4`/`ipv6`.
+                        '';
+                      };
+                      ipv4 = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = ''
+                          Bind IPv4.
+                        '';
+                      };
+                      ipv6 = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = ''
+                          Bind IPv6.
+                        '';
+                      };
+                      port = lib.mkOption {
+                        type = lib.types.ints.between 0 65535;
+                        default = 0;
+                        description = ''
+                          UDP port; `0` selects an ephemeral port.
+                        '';
+                      };
+                      maxConnections = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.positive;
+                        default = null;
+                        description = ''
+                          Maximum concurrent connections.
+                        '';
+                      };
+                      maxStreams = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.positive;
+                        default = null;
+                        description = ''
+                          Maximum concurrent streams per connection.
+                        '';
+                      };
+                      idleTimeoutSecs = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.positive;
+                        default = null;
+                        description = ''
+                          Idle connection timeout in seconds.
+                        '';
+                      };
+                      keepaliveIntervalSecs = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.positive;
+                        default = null;
+                        description = ''
+                          Keepalive interval in seconds.
+                        '';
+                      };
+                      alpn = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = ''
+                          ALPN/protocol identifier.
+                        '';
+                      };
+                    };
+                  };
+                  default = { };
+                  description = ''
+                    `[transport.iroh]` settings (relay, discovery, bind,
+                    limits). No inbound TCP listener is opened; firewall
+                    guidance: allow outbound UDP/QUIC to relays/peers and
+                    optionally inbound UDP for direct connections.
+                  '';
+                };
+                tlsFallback = lib.mkOption {
+                  type = lib.types.nullOr (
+                    lib.types.submodule {
+                      options = {
+                        enabled = lib.mkOption {
+                          type = lib.types.bool;
+                          default = false;
+                          description = ''
+                            Enable the optional TLS gateway fallback transport.
+                          '';
+                        };
+                        endpoint = lib.mkOption {
+                          type = lib.types.nullOr lib.types.str;
+                          default = null;
+                          description = ''
+                            Outbound mTLS endpoint URL (`https://...`); required
+                            when enabled.
+                          '';
+                        };
+                        serverName = lib.mkOption {
+                          type = lib.types.nullOr lib.types.str;
+                          default = null;
+                          description = ''
+                            Expected server name/SNI.
+                          '';
+                        };
+                        trustAnchor = lib.mkOption {
+                          type = lib.types.nullOr lib.types.str;
+                          default = null;
+                          description = ''
+                            Pinned trust anchor.
+                          '';
+                        };
+                        timeoutSecs = lib.mkOption {
+                          type = lib.types.nullOr lib.types.ints.positive;
+                          default = null;
+                          description = ''
+                            Connect/operation timeout in seconds.
+                          '';
+                        };
+                      };
+                    }
+                  );
+                  default = null;
+                  description = ''
+                    Optional `[transport.tls_fallback]` (validated and unused
+                    until I3).
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Transport configuration.
+            '';
+          };
+          state = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                root = lib.mkOption {
+                  type = lib.types.str;
+                  default = cfg.stateDir;
+                  description = ''
+                    Root state directory (must match `nod.daemon.stateDir`).
+                  '';
+                };
+                privateDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Private state directory (defaults to `<root>/private`).
+                  '';
+                };
+                sharedDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Shared state directory (defaults to `<root>/shared`).
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              State directory layout.
+            '';
+          };
+          policy = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                systemPath = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Mandatory system policy path.
+                  '';
+                };
+                localPath = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Local policy path.
+                  '';
+                };
+                trustAnchors = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Trusted policy signer anchors.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Policy paths and trust anchors.
+            '';
+          };
+          providers = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                configDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Directory holding provider manifests/configurations.
+                  '';
+                };
+                enabled = lib.mkOption {
+                  type = lib.types.listOf (
+                    lib.types.submodule {
+                      options = {
+                        name = lib.mkOption {
+                          type = lib.types.str;
+                          description = ''
+                            Provider name.
+                          '';
+                        };
+                        command = lib.mkOption {
+                          type = lib.types.nullOr lib.types.str;
+                          default = null;
+                          description = ''
+                            Provider executable path.
+                          '';
+                        };
+                        settingsFile = lib.mkOption {
+                          type = lib.types.nullOr lib.types.str;
+                          default = null;
+                          description = ''
+                            Provider settings file path.
+                          '';
+                        };
+                        capabilities = lib.mkOption {
+                          type = lib.types.listOf capabilityIdType;
+                          default = [ ];
+                          description = ''
+                            Capabilities this provider offers.
+                          '';
+                        };
+                      };
+                    }
+                  );
+                  default = [ ];
+                  description = ''
+                    Explicitly enabled provider runners.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Provider runner configuration.
+            '';
+          };
+          gitops = lib.mkOption {
+            type = lib.types.nullOr (
+              lib.types.submodule {
+                options = {
+                  remote = lib.mkOption {
+                    type = lib.types.str;
+                    description = ''
+                      Git remote name.
+                    '';
+                  };
+                  branch = lib.mkOption {
+                    type = lib.types.str;
+                    description = ''
+                      Git branch to reconcile.
+                    '';
+                  };
+                  intervalSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 60;
+                    description = ''
+                      Poll interval in seconds.
+                    '';
+                  };
+                  flakePath = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Optional flake root.
+                    '';
+                  };
+                };
+              }
+            );
+            default = null;
+            description = ''
+              Optional local GitOps loop configuration.
+            '';
+          };
+          coordinator = lib.mkOption {
+            type = lib.types.nullOr (
+              lib.types.submodule {
+                options = {
+                  enabled = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Whether the coordinator role is enabled.
+                    '';
+                  };
+                  nodeId = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Coordinator NodeId.
+                    '';
+                  };
+                  addresses = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = ''
+                      Coordinator addresses/tickets.
+                    '';
+                  };
+                  trustAnchor = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Pinned coordinator trust anchor.
+                    '';
+                  };
+                };
+              }
+            );
+            default = null;
+            description = ''
+              Optional coordinator peer configuration.
+            '';
+          };
+          authority = lib.mkOption {
+            type = lib.types.nullOr (
+              lib.types.submodule {
+                options = {
+                  kind = lib.mkOption {
+                    type = lib.types.enum [
+                      "platform"
+                      "coordinator"
+                      "local_gitops"
+                    ];
+                    description = ''
+                      Desired-state authority kind.
+                    '';
+                  };
+                  coordinatorNodeId = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Coordinator NodeId when `kind = coordinator`.
+                    '';
+                  };
+                  tenant = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Tenant binding for platform authority.
+                    '';
+                  };
+                };
+              }
+            );
+            default = null;
+            description = ''
+              Optional desired-state authority configuration.
+            '';
+          };
+          lease = lib.mkOption {
+            type = lib.types.nullOr (
+              lib.types.submodule {
+                options = {
+                  ttlSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 60;
+                    description = ''
+                      Lease lifetime in seconds.
+                    '';
+                  };
+                  renewIntervalSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 20;
+                    description = ''
+                      Renew interval in seconds.
+                    '';
+                  };
+                };
+              }
+            );
+            default = null;
+            description = ''
+              Optional desired-state lease configuration.
+            '';
+          };
+          exec = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                command = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = ''
+                          Enable the optional argv-only `exec.command`
+                          capability (disabled by default; no PTY, no MCP
+                          exposure).
+                        '';
+                      };
+                      timeoutSecs = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.positive;
+                        default = null;
+                        description = ''
+                          Per-command timeout in seconds.
+                        '';
+                      };
+                    };
+                  };
+                  default = { };
+                  description = ''
+                    Optional `exec.command` settings.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Optional command execution capability.
+            '';
+          };
+        };
+      };
+      default = { };
+      description = ''
+        Unified node runtime configuration (strict TOML schema shared with
+        `NodeConfig`). Rendered to `/etc/nod/node.toml` and passed to the
+        daemon as `--node-config`. Capabilities are explicit opt-ins; there
+        are no implicit all-capable defaults.
+      '';
+    };
+
   };
 
   config = {
@@ -822,6 +1580,13 @@ in
       cfg.enable && cfg.policyFile != null && cfg.policyFile != "/etc/nod/policy.toml"
     ) {
       source = cfg.policyFile;
+      mode = "0644";
+    };
+
+    # Generated node config from options.nod.node (same strict schema as
+    # NodeConfig; no secrets: enrollment tokens are file paths only).
+    environment.etc."nod/node.toml" = lib.mkIf cfg.enable {
+      source = nodeConfigFile;
       mode = "0644";
     };
 
@@ -849,6 +1614,10 @@ in
       {
         assertion = !cfg.enable || cfg.flakePath != null;
         message = "options.nod.daemon.flakePath must be set when options.nod.daemon.enable is true";
+      }
+      {
+        assertion = !cfg.enable || node.state.root == cfg.stateDir;
+        message = "options.nod.node.state.root must match options.nod.daemon.stateDir";
       }
     ];
 

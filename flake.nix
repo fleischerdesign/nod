@@ -85,6 +85,80 @@
           policyFile = "/srv/nod/policy.toml";
         };
       });
+      moduleNode = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+        };
+        nod.node = {
+          labels = { region = "eu"; };
+          tags = [ "prod" ];
+          roles = [ "executor" ];
+          identity = {
+            keyPath = "/var/lib/nod/private/node.key";
+            nodeId = "node-placeholder";
+          };
+          enrollment = {
+            tokenFile = "/run/secrets/enroll-token";
+            coordinatorNodeId = "coord-node";
+            coordinatorAddresses = [ "https://coord.example.org" ];
+            trustAnchor = "coord-key";
+          };
+          trust = {
+            tenant = "acme";
+            trustDomain = "default";
+            trustAnchors = [ "trust-anchor" ];
+          };
+          capabilities.enabled = [ "exec.status" "transport.iroh" ];
+          transport.iroh = {
+            enabled = true;
+            relayMode = "configured";
+            relayUrls = [ "https://relay.example.org" ];
+            maxConnections = 16;
+            maxStreams = 32;
+          };
+          transport.tlsFallback = {
+            enabled = false;
+            endpoint = "https://gateway.example.org";
+          };
+          policy = {
+            systemPath = "/etc/nod/policy.toml";
+            trustAnchors = [ "policy-key" ];
+          };
+          providers = {
+            configDir = "/etc/nod/providers";
+            enabled = [
+              {
+                name = "cloudflare";
+                command = "/run/current-system/sw/bin/nod-provider-cloudflare";
+                capabilities = [ "provider.run" ];
+              }
+            ];
+          };
+          gitops = {
+            remote = "origin";
+            branch = "main";
+            intervalSecs = 30;
+          };
+          coordinator = {
+            enabled = true;
+            nodeId = "coord-node";
+          };
+          authority = {
+            kind = "coordinator";
+            coordinatorNodeId = "coord-node";
+          };
+          lease = {
+            ttlSecs = 60;
+            renewIntervalSecs = 20;
+          };
+          exec.command = {
+            enabled = false;
+            timeoutSecs = 30;
+          };
+        };
+      });
       enabledService = moduleEnabled.config.systemd.services.nod-daemon;
       defaultService = moduleDefault.config.systemd.services.nod-daemon;
       moduleExecStart = pkgs.writeText "nod-module-execstart"
@@ -131,6 +205,13 @@
         assert
           modulePolicy.config.environment.etc."nod/policy.toml".source == "/srv/nod/policy.toml";
         assert modulePolicy.config.environment.etc."nod/policy.toml".mode == "0644";
+        assert moduleNode.config.nod.node.capabilities.enabled == [
+          "exec.status"
+          "transport.iroh"
+        ];
+        assert moduleNode.config.nod.node.transport.iroh.relayMode == "configured";
+        assert moduleNode.config.environment.etc."nod/node.toml".mode == "0644";
+        assert moduleDefault.config.environment.etc."nod/node.toml".mode == "0644";
         assert !(moduleDisabled.config.systemd.services ? nod-daemon);
         assert
           builtins.length
@@ -165,6 +246,10 @@
           grep -qF -- '--last-host target' ${moduleExecStart}
           grep -qF -- '--reconcile-providers' ${moduleExecStart}
           grep -qF -- '--verbose' ${moduleExecStart}
+          grep -qF -- '--node-config /etc/nod/node.toml' ${moduleExecStart}
+          grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
     in
