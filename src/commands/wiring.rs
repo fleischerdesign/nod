@@ -78,8 +78,20 @@ pub struct Governance {
 impl Governance {
     /// Loads governance from the CLI/env policy path and `.nod.toml`
     /// `[defaults].policy`, resolving the current actor and approval store.
+    ///
+    /// CLI commands resolve config relative to the invocation cwd.
     pub fn load(cli_policy: Option<&Path>) -> Result<Self, NodError> {
-        let policy_path = effective_policy(cli_policy, Path::new("."))?;
+        Self::load_from(cli_policy, Path::new("."))
+    }
+
+    /// Loads governance with `.nod.toml` discovery starting at `search_start`.
+    ///
+    /// `nod mcp --flake PATH` uses the resolved flake root here so a policy
+    /// configured in the flake's `.nod.toml` is honoured and a foreign cwd
+    /// config cannot affect (or break) MCP startup. Explicit `--policy` /
+    /// `NOD_POLICY` still wins over `[defaults].policy`.
+    pub fn load_from(cli_policy: Option<&Path>, search_start: &Path) -> Result<Self, NodError> {
+        let policy_path = effective_policy(cli_policy, search_start)?;
         let policy = policy_path
             .as_deref()
             .map(load_policy)
@@ -182,5 +194,27 @@ mod tests {
              not the primitive fallback"
         );
         assert_ne!(profile, SshProfile::for_host(&host));
+    }
+
+    #[test]
+    fn governance_load_from_uses_the_given_search_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let flake = dir.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        std::fs::write(
+            flake.join(".nod.toml"),
+            "[defaults]\npolicy = \"policy.toml\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            flake.join("policy.toml"),
+            "version = 1\ndefault = \"allow\"\n[[rules]]\nid = \"deny\"\nactors = [\"*\"]\ncapabilities = [\"audit_list\"]\neffect = \"deny\"\n",
+        )
+        .unwrap();
+
+        let governance = Governance::load_from(None, &flake).unwrap();
+        let policy = governance.policy.expect("policy from flake config");
+        assert_eq!(policy.rules.len(), 1);
+        assert_eq!(policy.rules[0].id, "deny");
     }
 }

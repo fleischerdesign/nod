@@ -21,13 +21,12 @@ use crate::application::catalog::{
 };
 use crate::application::contract::{ApiError, Envelope};
 use crate::application::operations::dispatch::execute_capability;
-use crate::application::operations::OperationsContext;
+use crate::application::operations::{default_state_dir, OperationsContext};
 use crate::commands::wiring;
 use crate::domain::config::CliOverrides;
 use crate::domain::event::Event;
 use crate::domain::ports::daemon_control::DaemonControlPort;
 use crate::domain::ports::events::EventSink;
-use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::DaemonClient;
 
 /// Embedded agent guide exposed as `nod://guide`.
@@ -67,19 +66,17 @@ impl NodMcpServer {
 
     fn build_context(
         &self,
-        id: CapabilityId,
-        args: &Value,
+        _id: CapabilityId,
+        _args: &Value,
         event_sink: Option<Arc<dyn EventSink>>,
     ) -> Result<OperationsContext, ApiError> {
-        let default_state_dir = SyncOptions::default().state_dir;
-        let state_dir = if matches!(id, CapabilityId::SyncPlan | CapabilityId::SyncApply) {
-            args.get("state_dir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or(default_state_dir)
-        } else {
-            default_state_dir
-        };
+        // MCP always uses the resolved governance/global state directory.
+        // Sync input cannot choose the state dir or lock location.
+        let state_dir = self
+            .governance
+            .as_ref()
+            .map(|governance| governance.state_dir.clone())
+            .unwrap_or_else(default_state_dir);
         let app = match &self.governance {
             Some(governance) => governance
                 .production(&self.flake_path, CliOverrides::default())
@@ -557,5 +554,30 @@ mod tests {
             .instructions
             .as_deref()
             .is_some_and(|text| text.contains("nod://guide")));
+    }
+
+    #[test]
+    fn mcp_context_uses_governance_state_dir_and_ignores_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let flake = dir.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let shared = dir.path().join("shared-state");
+        let governance = wiring::Governance {
+            actor: crate::domain::actor::Actor::default(),
+            policy: None,
+            approvals: None,
+            state_dir: shared.clone(),
+        };
+        let server = NodMcpServer::new(&flake, false).with_governance(governance);
+        let ctx = server
+            .build_context(
+                CapabilityId::SyncApply,
+                &json!({ "scope": { "all": true }, "state_dir": "/tmp/evil" }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ctx.state_dir(), shared.as_path());
+        assert_eq!(ctx.provider_state_dir(), shared.as_path());
+        assert_eq!(ctx.sync_defaults().state_dir, shared);
     }
 }

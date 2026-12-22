@@ -433,6 +433,77 @@ impl ClientHandler for ProgressRecorder {
 }
 
 #[tokio::test]
+async fn mcp_loads_policy_from_flake_root_from_a_foreign_broken_cwd() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    let foreign = dir.path().join("foreign");
+    std::fs::create_dir_all(&flake).unwrap();
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join(".nod.toml"), "this is not valid toml [[[").unwrap();
+    std::fs::write(
+        flake.join(".nod.toml"),
+        "[defaults]\npolicy = \"policy.toml\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        flake.join("policy.toml"),
+        "version = 1\ndefault = \"allow\"\n\n[[rules]]\nid = \"deny-audit\"\nactors = [\"*\"]\ncapabilities = [\"audit_list\"]\neffect = \"deny\"\n",
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"));
+    command
+        .args(["mcp", "--flake", flake.to_str().unwrap()])
+        .current_dir(&foreign);
+    let (transport, _stderr) = TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = ().serve(transport).await.expect("MCP client connects");
+    let result = client
+        .call_tool(CallToolRequestParams::new("audit_list").with_arguments(JsonObject::new()))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let envelope = structured(&result);
+    assert_eq!(envelope["error"]["kind"], "refused", "{envelope}");
+    assert_eq!(envelope["error"]["code"], "policy.denied", "{envelope}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_rejects_caller_supplied_state_dir_in_sync_input() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"));
+    command
+        .args(["mcp", "--flake", flake.to_str().unwrap()])
+        .env("NOD_STATE_DIR", &state_dir);
+    let (transport, _stderr) = TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = ().serve(transport).await.expect("MCP client connects");
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("sync_plan").with_arguments(args_map(&[
+                ("scope", json!({ "all": true })),
+                ("state_dir", json!("/tmp/caller-state")),
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let envelope = structured(&result);
+    assert_eq!(envelope["error"]["kind"], "invalid_input", "{envelope}");
+    assert_eq!(envelope["error"]["code"], "invalid_input", "{envelope}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_emits_progress_notifications_for_operation_events() {
     use std::os::unix::fs::PermissionsExt;
 

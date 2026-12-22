@@ -6,22 +6,17 @@
 use crate::domain::actor::Actor;
 
 /// Resolves the identity of the current process.
+///
+/// Uses the same account-database resolution (`getpwuid_r` + `getgrouplist`)
+/// as [`actor_for_uid`], so a process and a control-socket peer with the same
+/// uid see the same groups (including `group:<name>` policy rules). Process
+/// `getgroups` is deliberately not used: it reflects the groups granted at
+/// login and can lag behind account/NSS membership changes.
 pub fn current_actor() -> Actor {
     #[cfg(unix)]
     {
         let uid = unsafe { libc::geteuid() };
-        let mut actor = actor_for_uid(uid);
-        let mut groups = process_group_names();
-        let primary = primary_group_name(uid);
-        if let Some(primary) = primary {
-            if !groups.iter().any(|name| name == &primary) {
-                groups.push(primary);
-            }
-        }
-        if !groups.is_empty() {
-            actor.groups = groups;
-        }
-        actor
+        actor_for_uid(uid)
     }
     #[cfg(not(unix))]
     {
@@ -29,7 +24,12 @@ pub fn current_actor() -> Actor {
     }
 }
 
-/// Resolves an actor for a numeric uid (used for control-socket peers).
+/// Resolves an actor for a numeric uid (used for control-socket peers and by
+/// [`current_actor`]).
+///
+/// Groups come from the account database: the primary group from passwd plus
+/// `getgrouplist` supplementary groups, deduplicated. This is the single
+/// resolution path for CLI/MCP processes and daemon socket peers.
 pub fn actor_for_uid(uid: u32) -> Actor {
     #[cfg(unix)]
     {
@@ -93,11 +93,6 @@ fn passwd_for_uid(uid: u32) -> Option<(String, libc::gid_t)> {
 }
 
 #[cfg(unix)]
-fn primary_group_name(uid: u32) -> Option<String> {
-    passwd_for_uid(uid).and_then(|(_, gid)| group_name(gid))
-}
-
-#[cfg(unix)]
 fn group_name(gid: libc::gid_t) -> Option<String> {
     use std::ffi::CStr;
 
@@ -126,29 +121,6 @@ fn group_name(gid: libc::gid_t) -> Option<String> {
         }
     }
     None
-}
-
-#[cfg(unix)]
-fn process_group_names() -> Vec<String> {
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if count <= 0 {
-        return Vec::new();
-    }
-    let mut gids = vec![0 as libc::gid_t; count as usize];
-    let filled = unsafe { libc::getgroups(count, gids.as_mut_ptr()) };
-    if filled < 0 {
-        return Vec::new();
-    }
-    gids.truncate(filled as usize);
-    let mut names = Vec::new();
-    for gid in gids {
-        if let Some(name) = group_name(gid) {
-            if !names.iter().any(|existing| existing == &name) {
-                names.push(name);
-            }
-        }
-    }
-    names
 }
 
 #[cfg(unix)]
@@ -213,6 +185,30 @@ mod tests {
             let actor = actor_for_uid(uid);
             assert_eq!(actor.uid, uid);
             assert!(!actor.user.is_empty());
+        }
+    }
+
+    #[test]
+    fn current_actor_uses_the_same_account_group_resolution_as_peer_lookup() {
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let current = current_actor();
+            let peer = actor_for_uid(uid);
+            assert_eq!(current, peer);
+            let mut unique = current.groups.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), current.groups.len(), "duplicate groups");
+            if let Some((_, primary_gid)) = passwd_for_uid(uid) {
+                if let Some(primary) = group_name(primary_gid) {
+                    assert!(
+                        current.groups.contains(&primary),
+                        "primary group {primary} missing from {:?}",
+                        current.groups
+                    );
+                }
+            }
         }
     }
 

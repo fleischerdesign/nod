@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -53,7 +53,25 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(error.exit_code());
     }
 
-    let governance = match Governance::load(cli.policy.as_deref()) {
+    let mcp_flake = match &cli.command {
+        Commands::Mcp { flake, .. } => match effective_flake(Path::new(flake), Path::new(".")) {
+            Ok(flake_path) => Some(flake_path),
+            Err(error) => {
+                let error = ApiError::from(error);
+                let _ = output.emit_error(operation, &error);
+                return std::process::ExitCode::from(error.exit_code());
+            }
+        },
+        _ => None,
+    };
+    let governance = match &cli.command {
+        Commands::Mcp { .. } => {
+            let search_start = mcp_flake.as_deref().unwrap_or_else(|| Path::new("."));
+            Governance::load_from(cli.policy.as_deref(), search_start)
+        }
+        _ => Governance::load(cli.policy.as_deref()),
+    };
+    let governance = match governance {
         Ok(governance) => governance,
         Err(error) => {
             let error = ApiError::from(error);
@@ -64,7 +82,7 @@ async fn main() -> std::process::ExitCode {
 
     tracing::debug!(operation, "running nod command");
 
-    match run(cli, &output, &governance).await {
+    match run(cli, &output, &governance, mcp_flake).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             let _ = output.emit_error(operation, &error);
@@ -238,7 +256,12 @@ fn operation_id(command: &Commands) -> &'static str {
     }
 }
 
-async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Result<(), ApiError> {
+async fn run(
+    cli: Cli,
+    output: &OutputOptions,
+    governance: &Governance,
+    mcp_flake: Option<PathBuf>,
+) -> Result<(), ApiError> {
     let verbose = output.verbose;
     let quiet = output.quiet;
     match cli.command {
@@ -247,7 +270,10 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             nod::commands::capabilities::execute(ctx, output).await?;
         }
         Commands::Mcp { flake, read_only } => {
-            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let flake_path = match mcp_flake {
+                Some(path) => path,
+                None => effective_flake(Path::new(&flake), Path::new("."))?,
+            };
             nod::commands::mcp::execute_with_governance(
                 &flake_path,
                 read_only,

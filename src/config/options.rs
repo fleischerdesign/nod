@@ -97,8 +97,9 @@ pub struct SyncArgs {
     #[arg(long, default_value_t = 10)]
     pub jitter: u8,
 
-    /// Directory holding the reconciler state document and lock
-    #[arg(long, default_value = "/var/lib/nod")]
+    /// Directory holding the reconciler state document and lock.
+    /// `NOD_STATE_DIR` is the environment fallback when the flag is omitted.
+    #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
     pub state_dir: PathBuf,
 
     /// Rollout strategy: all, canary or batch
@@ -844,7 +845,7 @@ pub enum Commands {
         env: Vec<String>,
 
         /// Directory holding the reconciler state (plan records)
-        #[arg(long, default_value = "/var/lib/nod")]
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
         state_dir: PathBuf,
 
         /// Custom path to flake root directory
@@ -1256,7 +1257,7 @@ pub enum ProviderCommands {
         #[arg(long)]
         env: Vec<String>,
         /// Directory holding the reconciler state (ownership record)
-        #[arg(long, default_value = "/var/lib/nod")]
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
         state_dir: PathBuf,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
@@ -1270,7 +1271,7 @@ pub enum ProviderCommands {
         /// Provider name (default: every declared provider)
         provider: Option<String>,
         /// Directory holding the reconciler state (ownership record)
-        #[arg(long, default_value = "/var/lib/nod")]
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
         state_dir: PathBuf,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]

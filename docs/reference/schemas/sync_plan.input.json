@@ -193,14 +193,6 @@
       "$ref": "#/$defs/TargetScope",
       "description": "Host scope to reconcile."
     },
-    "state_dir": {
-      "default": null,
-      "description": "Directory holding the reconciler state document and lock.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "strategy": {
       "default": null,
       "description": "Rollout strategy: `all`, `canary` or `batch`.",

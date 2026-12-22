@@ -1,7 +1,5 @@
 //! Shared typed inputs for machine-facing operations.
 
-use std::path::PathBuf;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -108,9 +106,6 @@ pub struct SyncRunInput {
     /// Target Git branch.
     #[serde(default)]
     pub branch: Option<String>,
-    /// Directory holding the reconciler state document and lock.
-    #[serde(default)]
-    pub state_dir: Option<String>,
     /// Rollout strategy: `all`, `canary` or `batch`.
     #[serde(default)]
     pub strategy: Option<String>,
@@ -186,9 +181,6 @@ impl SyncRunInput {
         }
         if let Some(branch) = &self.branch {
             options.branch = branch.clone();
-        }
-        if let Some(state_dir) = &self.state_dir {
-            options.state_dir = PathBuf::from(state_dir);
         }
         if let Some(strategy) = &self.strategy {
             options.strategy = strategy.clone();
@@ -311,5 +303,14 @@ mod tests {
         assert_eq!(options.concurrency, 2);
         assert_eq!(options.remote, defaults.remote);
         assert!(!options.json);
+    }
+
+    #[test]
+    fn sync_run_input_rejects_a_caller_state_dir() {
+        let parsed = serde_json::from_value::<SyncRunInput>(serde_json::json!({
+            "scope": { "all": true },
+            "state_dir": "/tmp/caller-state"
+        }));
+        assert!(parsed.is_err(), "state_dir must not be an input field");
     }
 }

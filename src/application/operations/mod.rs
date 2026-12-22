@@ -53,19 +53,30 @@ pub struct OperationsContext {
 
 /// Default shared governance state directory (`NOD_STATE_DIR` or `/var/lib/nod`).
 pub fn default_state_dir() -> PathBuf {
-    std::env::var_os("NOD_STATE_DIR")
+    state_dir_from_env(std::env::var_os("NOD_STATE_DIR"))
+}
+
+/// Resolves `NOD_STATE_DIR` from an explicit environment value; empty means
+/// unset. Kept pure so tests can check the fallback without mutating the
+/// process environment.
+pub fn state_dir_from_env(value: Option<std::ffi::OsString>) -> PathBuf {
+    value
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/nod"))
 }
 
+fn sync_defaults_for(state_dir: &Path) -> SyncOptions {
+    SyncOptions {
+        state_dir: state_dir.to_path_buf(),
+        ..Default::default()
+    }
+}
+
 impl OperationsContext {
     /// Builds a context over a seeded application context and flake root.
     pub fn new(app: Arc<AppContext>, flake_path: impl Into<PathBuf>) -> Self {
-        let state_dir = app
-            .state_dir()
-            .or_else(|| Some(default_state_dir()))
-            .unwrap_or_else(default_state_dir);
+        let state_dir = app.state_dir().unwrap_or_else(default_state_dir);
         Self {
             actor: app.actor(),
             policy: app.policy(),
@@ -75,26 +86,27 @@ impl OperationsContext {
             flake_path: flake_path.into(),
             verbose: false,
             daemon: None,
-            sync_defaults: SyncOptions::default(),
+            sync_defaults: sync_defaults_for(&state_dir),
             provider_config: None,
-            provider_state_dir: state_dir.clone(),
+            provider_state_dir: state_dir,
         }
     }
 
     /// Builds a context with no application bindings (for catalog-only calls).
     pub fn bare(flake_path: impl Into<PathBuf>) -> Self {
+        let state_dir = default_state_dir();
         Self {
             app: None,
             flake_path: flake_path.into(),
             verbose: false,
             daemon: None,
-            sync_defaults: SyncOptions::default(),
+            sync_defaults: sync_defaults_for(&state_dir),
             provider_config: None,
-            provider_state_dir: default_state_dir(),
+            provider_state_dir: state_dir.clone(),
             actor: None,
             policy: None,
             approvals: None,
-            state_dir: default_state_dir(),
+            state_dir,
         }
     }
 
@@ -209,8 +221,13 @@ impl OperationsContext {
     }
 
     /// Sets the shared governance state directory.
+    ///
+    /// Also points the sync defaults and provider state at the same directory
+    /// so operations cannot accidentally read/write a different state root.
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
-        self.state_dir = state_dir;
+        self.state_dir = state_dir.clone();
+        self.provider_state_dir = state_dir.clone();
+        self.sync_defaults.state_dir = state_dir;
         self
     }
 
@@ -319,4 +336,31 @@ pub(crate) async fn apply_config_to_hosts(
         staged.push(store.apply_to(host).await?);
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_from_env_handles_value_empty_and_unset() {
+        assert_eq!(
+            state_dir_from_env(Some("/srv/nod-state".into())),
+            PathBuf::from("/srv/nod-state")
+        );
+        assert_eq!(
+            state_dir_from_env(Some("".into())),
+            PathBuf::from("/var/lib/nod")
+        );
+        assert_eq!(state_dir_from_env(None), PathBuf::from("/var/lib/nod"));
+    }
+
+    #[test]
+    fn with_state_dir_aligns_governance_sync_and_provider_state() {
+        let shared = PathBuf::from("/srv/shared-nod-state");
+        let ctx = OperationsContext::bare("/flake").with_state_dir(shared.clone());
+        assert_eq!(ctx.state_dir(), shared.as_path());
+        assert_eq!(ctx.provider_state_dir(), shared.as_path());
+        assert_eq!(ctx.sync_defaults().state_dir, shared);
+    }
 }

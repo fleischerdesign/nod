@@ -48,7 +48,7 @@ impl SyncAuthorization {
             approvals: ctx.approvals(),
             state_dir: ctx
                 .state_dir()
-                .unwrap_or_else(|| PathBuf::from("/var/lib/nod")),
+                .unwrap_or_else(crate::application::operations::default_state_dir),
             plan_hash: None,
             approval_id: None,
         }
