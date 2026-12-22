@@ -1,13 +1,15 @@
 //! JSON audit store adapter (v3).
 //!
 //! The file is a versioned document `{"version":3,"entries":[...]}` written
-//! atomically (temp file + rename) with mode 0644. `record` appends an
-//! already-built entry; `entries` reads newest-first with optional host filter
+//! atomically (unique temp file + rename) with mode 0660 and the state
+//! directory's group so operators in the service group share it. `record`
+//! holds a blocking `flock` across read/append/write so concurrent writers
+//! never lose entries; `entries` reads newest-first with optional host filter
 //! and count cap. A missing file reads as an empty history; a corrupt or
 //! unsupported document is a configuration error and is never overwritten.
 
 use async_trait::async_trait;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::audit::AuditEntry;
 use crate::domain::errors::NodError;
 use crate::domain::ports::audit_store::AuditStorePort;
+use crate::infrastructure::state::shared::{open_shared_lock, write_atomic_shared};
 
 /// On-disk audit history format version.
 pub const AUDIT_FORMAT_VERSION: u32 = 3;
@@ -54,6 +57,11 @@ impl JsonAuditStore {
     /// The file this store reads and appends to.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The lock file guarding concurrent appends.
+    pub fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
     }
 
     /// Builds a store pointed at an explicit `path`.
@@ -103,15 +111,6 @@ impl JsonAuditStore {
 
     /// Atomically writes `entries` to the backing file, creating parent dirs.
     fn write(&self, entries: Vec<AuditEntry>) -> Result<(), NodError> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            NodError::config(format!(
-                "cannot create history dir {}: {}",
-                parent.display(),
-                e
-            ))
-        })?;
-
         let document = AuditFile {
             version: AUDIT_FORMAT_VERSION,
             entries,
@@ -119,47 +118,34 @@ impl JsonAuditStore {
         let raw = serde_json::to_vec_pretty(&document)
             .map_err(|e| NodError::config(format!("cannot serialise history: {}", e)))?;
 
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("history.json");
-        let temp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
-
-        if let Err(error) = std::fs::write(&temp_path, &raw) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(NodError::config(format!(
+        write_atomic_shared(&self.path, &raw).map_err(|error| {
+            NodError::config(format!(
                 "cannot write history {}: {}",
                 self.path.display(),
                 error
-            )));
-        }
-        // The history holds host names, outcomes and timestamps - no secrets -
-        // and an operator must be able to read it while the reconciler writes
-        // as its service account.
-        if let Err(error) =
-            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))
-        {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(NodError::config(format!(
-                "cannot make history readable {}: {}",
-                self.path.display(),
-                error
-            )));
-        }
-        if let Err(error) = std::fs::rename(&temp_path, &self.path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(NodError::config(format!(
-                "cannot replace history {}: {}",
-                self.path.display(),
-                error
-            )));
-        }
-        Ok(())
+            ))
+        })
     }
 
-    /// Appends one entry.
+    /// Appends one entry under the store's cross-process lock.
     fn append(&self, entry: AuditEntry) -> Result<(), NodError> {
+        let lock_path = self.lock_path();
+        let lock = open_shared_lock(&lock_path).map_err(|error| {
+            NodError::config(format!(
+                "cannot open history lock {}: {}",
+                lock_path.display(),
+                error
+            ))
+        })?;
+        let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(NodError::config(format!(
+                "cannot lock history {}: {}",
+                lock_path.display(),
+                error
+            )));
+        }
         let mut all = self.read()?;
         all.push(entry);
         self.write(all)
@@ -208,6 +194,8 @@ mod tests {
     use super::*;
     use crate::domain::audit::AuditOperation;
     use crate::domain::time::from_unix_secs;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::tempdir;
 
     fn entry(host: &str, outcome: &str, secs: u64) -> AuditEntry {
@@ -252,8 +240,38 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["version"], 3);
         assert_eq!(value["entries"].as_array().unwrap().len(), 1);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
+        let dir_meta = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o770);
+        let file_meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(file_meta.gid(), dir_meta.gid());
+        let lock_meta = std::fs::metadata(store.lock_path()).unwrap();
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(lock_meta.gid(), dir_meta.gid());
+    }
+
+    #[test]
+    fn concurrent_appends_preserve_every_entry() {
+        let dir = tempdir().unwrap();
+        let store = std::sync::Arc::new(JsonAuditStore::at(dir.path().join("history.json")));
+        let mut handles = Vec::new();
+        for index in 0..16 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store.append(entry(
+                    &format!("host{index}"),
+                    "completed",
+                    index as u64 + 1,
+                ))
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let all = store.read().unwrap();
+        assert_eq!(all.len(), 16);
+        let hosts: BTreeSet<&str> = all.iter().map(|item| item.host.as_str()).collect();
+        assert_eq!(hosts.len(), 16);
     }
 
     #[test]

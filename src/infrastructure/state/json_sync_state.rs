@@ -5,15 +5,16 @@
 //! refused, and a lock left by a dead process is reclaimed.
 
 use async_trait::async_trait;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::domain::errors::NodError;
 use crate::domain::ports::sync_state::SyncStatePort;
 use crate::domain::sync::{SyncState, STATE_VERSION};
+use crate::infrastructure::state::shared::{
+    create_shared_file_new, ensure_shared_dir, write_atomic_shared,
+};
 
 /// Name of the state document inside the state directory.
 const STATE_FILE: &str = "state.json";
@@ -77,8 +78,12 @@ impl SyncStatePort for JsonSyncStateStore {
     }
 
     async fn save(&self, state: &SyncState) -> Result<(), NodError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_shared_dir(parent).map_err(|e| {
                 NodError::internal(format!(
                     "cannot create state directory {}: {e}",
                     parent.display()
@@ -96,26 +101,9 @@ impl SyncStatePort for JsonSyncStateStore {
         state.saved_at = Some(crate::domain::sync::now_secs());
         let serialized = serde_json::to_vec_pretty(&state)
             .map_err(|e| NodError::internal(format!("cannot serialize sync state: {e}")))?;
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, &serialized).map_err(|e| {
+        write_atomic_shared(&self.path, &serialized).map_err(|e| {
             NodError::internal(format!(
                 "cannot write sync state {}: {e}",
-                temporary.display()
-            ))
-        })?;
-        // The document holds revisions, host names and counters - no secrets -
-        // and `nod sync status` must be able to read it as a normal user. The
-        // daemon's own umask is deliberately strict, so the mode is set here
-        // instead of widening it for every file the unit touches.
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).map_err(|e| {
-            NodError::internal(format!(
-                "cannot make sync state readable {}: {e}",
-                temporary.display()
-            ))
-        })?;
-        fs::rename(&temporary, &self.path).map_err(|e| {
-            NodError::internal(format!(
-                "cannot replace sync state {}: {e}",
                 self.path.display()
             ))
         })
@@ -143,7 +131,7 @@ impl SyncLock {
 
     /// Acquires the lock, reclaiming it when the recorded owner is dead.
     pub fn acquire(dir: &Path) -> Result<Self, NodError> {
-        fs::create_dir_all(dir).map_err(|e| {
+        ensure_shared_dir(dir).map_err(|e| {
             NodError::internal(format!(
                 "cannot create state directory {}: {e}",
                 dir.display()
@@ -152,9 +140,8 @@ impl SyncLock {
 
         let path = dir.join(LOCK_FILE);
         for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
+            match create_shared_file_new(&path, format!("{}\n", std::process::id()).as_bytes()) {
+                Ok(()) => {
                     return Ok(Self { path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -221,6 +208,7 @@ fn lock_is_stale(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::domain::sync::SyncState;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[tokio::test]
     async fn state_round_trips_and_missing_file_is_none() {
@@ -254,6 +242,13 @@ mod tests {
     fn lock_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let first = SyncLock::acquire(dir.path()).unwrap();
+        let lock_path = dir.path().join(LOCK_FILE);
+        let lock_meta = std::fs::metadata(&lock_path).unwrap();
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(
+            lock_meta.gid(),
+            std::fs::metadata(dir.path()).unwrap().gid()
+        );
         assert!(SyncLock::acquire(dir.path()).is_err());
 
         drop(first);
@@ -270,20 +265,18 @@ mod tests {
 
     #[tokio::test]
     async fn state_is_readable_by_other_accounts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let store = JsonSyncStateStore::new(dir.path());
         store.save(&SyncState::new("repo", "main")).await.unwrap();
 
-        let mode = std::fs::metadata(store.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let dir_meta = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o770);
+        let file_meta = std::fs::metadata(store.path()).unwrap();
         assert_eq!(
-            mode, 0o644,
-            "`nod sync status` must be able to read the state as a normal user"
+            file_meta.permissions().mode() & 0o777,
+            0o660,
+            "shared state is group-readable and group-writable"
         );
+        assert_eq!(file_meta.gid(), dir_meta.gid());
     }
 }

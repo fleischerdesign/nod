@@ -4,10 +4,12 @@
 # process, UDS socket permissions, peer credentials, event journal, follow
 # stream, control operations, reload/SIGHUP and drain. The flake is an empty
 # local store flake so startup never needs network or a real deployment.
-{ pkgs, nod, nodModule }:
+{ pkgs, nod, nodModule, providerExample }:
 let
   nodBin = "${nod}/bin/nod";
   runuser = "${pkgs.util-linux}/bin/runuser";
+  envBin = "${pkgs.coreutils}/bin/env";
+  exampleProviderBin = "${providerExample}/bin/nod-provider-example";
   minimalFlake = pkgs.writeTextFile {
     name = "nod-vm-daemon-flake";
     destination = "/flake.nix";
@@ -59,6 +61,7 @@ in
     environment.etc."nod/policy.toml".text = ''
       version = 1
       default = "deny"
+      approvers = ["user:operator"]
 
       [[rules]]
       id = "daemon-service"
@@ -77,6 +80,18 @@ in
       actors = ["user:reader"]
       capabilities = ["daemon_trigger"]
       effect = "deny"
+
+      [[rules]]
+      id = "reader-provider-plan"
+      actors = ["user:reader"]
+      capabilities = ["provider_plan"]
+      effect = "allow"
+
+      [[rules]]
+      id = "reader-provider-approval"
+      actors = ["user:reader"]
+      capabilities = ["provider_apply"]
+      effect = "require_approval"
     '';
 
     nod = {
@@ -107,6 +122,8 @@ in
 
     nod = "${nodBin}"
     runuser = "${runuser}"
+    env_bin = "${envBin}"
+    example_provider = "${exampleProviderBin}"
 
     def parse_json(out):
         lines = [line for line in out.strip().splitlines() if line.strip()]
@@ -147,10 +164,17 @@ in
     assert owner_group == "nod:nod", f"socket owner is {owner_group}, expected nod:nod"
     service_user = machine.succeed("systemctl show -p User --value nod-daemon.service").strip()
     assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
+    service_env = machine.succeed("systemctl show -p Environment --value nod-daemon.service").strip()
+    assert "NOD_AUDIT_PATH=/var/lib/nod/history.json" in service_env, service_env
     state_mode = machine.succeed("stat -c '%a' /var/lib/nod").strip()
     state_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod").strip()
     assert state_mode == "770", f"state dir mode is {state_mode}, expected 770"
     assert state_owner == "nod:nod", f"state dir owner is {state_owner}, expected nod:nod"
+    machine.wait_until_succeeds("test -e /var/lib/nod/sync.lock")
+    file_mode = machine.succeed("stat -c '%a' /var/lib/nod/sync.lock").strip()
+    file_group = machine.succeed("stat -c '%G' /var/lib/nod/sync.lock").strip()
+    assert file_mode == "660", f"sync.lock mode is {file_mode}, expected 660"
+    assert file_group == "nod", f"sync.lock group is {file_group}, expected nod"
 
     status = wait_for_json(
         f"{nod} --json daemon status",
@@ -173,6 +197,10 @@ in
     )
 
     machine.wait_until_succeeds("test -s /var/lib/nod/events.jsonl")
+    events_mode = machine.succeed("stat -c '%a' /var/lib/nod/events.jsonl").strip()
+    events_group = machine.succeed("stat -c '%G' /var/lib/nod/events.jsonl").strip()
+    assert events_mode == "660", f"events.jsonl mode is {events_mode}, expected 660"
+    assert events_group == "nod", f"events.jsonl group is {events_group}, expected nod"
     page = run_json(f"{nod} --json daemon events --tail 50")
     records = page["data"]["records"]
     assert records, "expected event records in the journal"
@@ -298,6 +326,93 @@ in
         f"{runuser} -u operator -- {nod} --json daemon trigger"
     )
     assert operator_trigger["data"]["outcome"] in ("started", "queued"), operator_trigger
+
+    # Cross-user approvals and shared audit/provider state: the operator
+    # approves a provider plan and the reader consumes it. Both accounts are
+    # only in group nod, never the owner of the state directory.
+    machine.succeed("mkdir -p /tmp/nod-provider && chmod 755 /tmp/nod-provider")
+    machine.succeed(
+        "cat > /tmp/nod-provider/desired.json <<'EOF'\n"
+        '{"resources": []}\n'
+        "EOF\n"
+    )
+    machine.succeed(
+        "cat > /tmp/nod-provider/config.toml <<'EOF'\n"
+        "[providers.example]\n"
+        f'command = "{example_provider}"\n'
+        'desired = "/tmp/nod-provider/desired.json"\n'
+        "apply = true\n\n"
+        "[providers.example.settings]\n"
+        'state = "/tmp/nod-provider-state.json"\n'
+        "EOF\n"
+    )
+    machine.succeed("chmod 644 /tmp/nod-provider/*.json /tmp/nod-provider/config.toml")
+    reader_common = (
+        f"{runuser} -u reader -- {env_bin} "
+        f"NOD_AUDIT_PATH=/var/lib/nod/history.json "
+        f"NOD_STATE_DIR=/var/lib/nod {nod} --policy /etc/nod/policy.toml "
+        f"--json reconcile example --config /tmp/nod-provider/config.toml "
+        "--state-dir /var/lib/nod "
+        "--flake /tmp/nod-provider"
+    )
+    plan = run_json(reader_common)
+    assert plan["operation"] == "provider_plan", plan
+    plan_hash = plan["data"]["plan_hash"]
+    assert plan_hash.startswith("sha256:"), plan_hash
+
+    approve = run_json(
+        f"{runuser} -u operator -- {nod} --policy /etc/nod/policy.toml "
+        "--json approve --capability provider_apply "
+        f"--plan-hash {plan_hash} --ttl 5m --state-dir /var/lib/nod"
+    )
+    approval_id = approve["data"]["id"]
+    for path in ["/var/lib/nod/approvals.json", "/var/lib/nod/approvals.lock"]:
+        file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
+        file_group = machine.succeed(f"stat -c '%G' {path}").strip()
+        assert file_mode == "660", f"{path} mode is {file_mode}, expected 660"
+        assert file_group == "nod", f"{path} group is {file_group}, expected nod"
+
+    applied = run_json(
+        f"{reader_common} --apply --plan-hash {plan_hash} "
+        f"--approval-id {approval_id}",
+        timeout=120,
+    )
+    assert applied["operation"] == "provider_apply", applied
+
+    approvals = run_json(
+        f"{runuser} -u operator -- {nod} --json approvals --state-dir /var/lib/nod"
+    )
+    entry = next(
+        item for item in approvals["data"]["approvals"] if item["id"] == approval_id
+    )
+    assert entry["used_at"] is not None, entry
+    assert entry["created_by"]["user"] == "operator", entry
+
+    for path in [
+        "/var/lib/nod/providers",
+        "/var/lib/nod/providers/example.ownership.json",
+    ]:
+        file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
+        file_group = machine.succeed(f"stat -c '%G' {path}").strip()
+        expected = "770" if path.endswith("providers") else "660"
+        assert file_mode == expected, f"{path} mode is {file_mode}, expected {expected}"
+        assert file_group == "nod", f"{path} group is {file_group}, expected nod"
+    for path in ["/var/lib/nod/history.json", "/var/lib/nod/history.lock"]:
+        file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
+        file_group = machine.succeed(f"stat -c '%G' {path}").strip()
+        assert file_mode == "660", f"{path} mode is {file_mode}, expected 660"
+        assert file_group == "nod", f"{path} group is {file_group}, expected nod"
+
+    audit = run_json(
+        f"{runuser} -u operator -- {env_bin} "
+        f"NOD_AUDIT_PATH=/var/lib/nod/history.json {nod} --json audit "
+        "--flake /tmp/nod-provider"
+    )
+    entries = audit["data"]["entries"]
+    assert any(
+        entry.get("actor") and entry["actor"]["user"] == "reader"
+        for entry in entries
+    ), entries
 
     drain = run_json(f"{nod} --json daemon drain")
     assert drain["data"]["draining"] is True

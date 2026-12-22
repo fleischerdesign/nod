@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::errors::NodError;
 use crate::domain::ownership::Ownership;
+use crate::infrastructure::state::shared::{ensure_shared_dir, write_atomic_shared};
 
 /// Stores one record per provider under `<state_dir>/providers/`.
 pub struct ProviderOwnershipStore {
@@ -40,36 +41,28 @@ impl ProviderOwnershipStore {
     /// Records `ownership`, replacing any previous record for the provider.
     pub fn save(&self, ownership: &Ownership) -> Result<(), NodError> {
         let path = self.path(&ownership.provider)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                NodError::config(format!(
-                    "cannot create ownership directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
-            }
-        }
+        let state_dir = self.root.parent().unwrap_or_else(|| Path::new("."));
+        ensure_shared_dir(state_dir).map_err(|error| {
+            NodError::config(format!(
+                "cannot create ownership directory {}: {error}",
+                state_dir.display()
+            ))
+        })?;
+        ensure_shared_dir(&self.root).map_err(|error| {
+            NodError::config(format!(
+                "cannot create ownership directory {}: {error}",
+                self.root.display()
+            ))
+        })?;
 
         let raw = serde_json::to_vec_pretty(ownership)
             .map_err(|error| NodError::config(format!("cannot serialise ownership: {error}")))?;
-        std::fs::write(&path, raw).map_err(|error| {
+        write_atomic_shared(&path, &raw).map_err(|error| {
             NodError::config(format!(
                 "cannot write ownership {}: {error}",
                 path.display()
             ))
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
-        }
-
-        Ok(())
+        })
     }
 
     /// Reads the record for `provider`, when one was written.
@@ -131,6 +124,7 @@ impl crate::domain::ownership::OwnershipSink for OwnershipFileSink<'_> {
 mod tests {
     use super::*;
     use crate::domain::ownership::OwnedId;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn record(provider: &str) -> Ownership {
         let mut record = Ownership {
@@ -156,6 +150,16 @@ mod tests {
         assert!(loaded.contains("per-member", "authentik.group", "ada"));
         assert!(!loaded.contains("per-member", "authentik.group", "zoe"));
         assert!(loaded.owns("authentik.application", "static"));
+
+        let state_meta = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!(state_meta.permissions().mode() & 0o777, 0o770);
+        let providers_meta = std::fs::metadata(dir.path().join("providers")).unwrap();
+        assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
+        assert_eq!(providers_meta.gid(), state_meta.gid());
+        let record_meta =
+            std::fs::metadata(dir.path().join("providers/authentik.ownership.json")).unwrap();
+        assert_eq!(record_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(record_meta.gid(), state_meta.gid());
 
         store.clear("authentik").unwrap();
         assert!(store.load("authentik").unwrap().is_none());

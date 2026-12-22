@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::errors::NodError;
 use crate::domain::provider::RollbackPlan;
+use crate::infrastructure::state::shared::{ensure_shared_dir, write_atomic_shared};
 
 /// Stores one plan per provider under `<state_dir>/providers/`.
 pub struct ProviderPlanStore {
@@ -39,37 +40,25 @@ impl ProviderPlanStore {
     /// Records `plan`, replacing any previous plan for the same provider.
     pub fn save(&self, plan: &RollbackPlan) -> Result<(), NodError> {
         let path = self.path(&plan.provider)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                NodError::config(format!(
-                    "cannot create plan directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
-            // The daemon runs under a strict umask; a plan an operator cannot
-            // read is not a record. The directory stays traversable.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
-            }
-        }
+        let state_dir = self.root.parent().unwrap_or_else(|| Path::new("."));
+        ensure_shared_dir(state_dir).map_err(|error| {
+            NodError::config(format!(
+                "cannot create plan directory {}: {error}",
+                state_dir.display()
+            ))
+        })?;
+        ensure_shared_dir(&self.root).map_err(|error| {
+            NodError::config(format!(
+                "cannot create plan directory {}: {error}",
+                self.root.display()
+            ))
+        })?;
 
         let raw = serde_json::to_vec_pretty(plan)
             .map_err(|error| NodError::config(format!("cannot serialise plan: {error}")))?;
-        std::fs::write(&path, raw).map_err(|error| {
+        write_atomic_shared(&path, &raw).map_err(|error| {
             NodError::config(format!("cannot write plan {}: {error}", path.display()))
-        })?;
-
-        // The plan holds resource ids and attributes, no secrets; an operator
-        // must be able to read it while the daemon writes as its account.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
-        }
-
-        Ok(())
+        })
     }
 
     /// Reads the plan for `provider`, when one was recorded.
@@ -109,6 +98,7 @@ impl ProviderPlanStore {
 mod tests {
     use super::*;
     use crate::domain::provider::{Change, ChangeKind, DesiredResource, InverseChange};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn plan(provider: &str) -> RollbackPlan {
         RollbackPlan {
@@ -139,6 +129,15 @@ mod tests {
         let loaded = store.load("cloudflare").unwrap().expect("recorded");
         assert_eq!(loaded.provider, "cloudflare");
         assert_eq!(loaded.changes.len(), 1);
+
+        let state_meta = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!(state_meta.permissions().mode() & 0o777, 0o770);
+        let providers_meta = std::fs::metadata(dir.path().join("providers")).unwrap();
+        assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
+        assert_eq!(providers_meta.gid(), state_meta.gid());
+        let plan_meta = std::fs::metadata(dir.path().join("providers/cloudflare.json")).unwrap();
+        assert_eq!(plan_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(plan_meta.gid(), state_meta.gid());
 
         store.clear("cloudflare").unwrap();
         assert!(store.load("cloudflare").unwrap().is_none());

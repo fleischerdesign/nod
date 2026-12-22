@@ -4,6 +4,7 @@ pub mod approval_store;
 pub mod event_journal;
 pub mod json_sync_state;
 pub mod provider_lock;
+pub(crate) mod shared;
 pub mod sync_lock;
 
 pub use approval_store::FileApprovalStore;

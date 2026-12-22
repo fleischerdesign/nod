@@ -850,7 +850,7 @@ mod tests {
     use crate::domain::actor::Actor;
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::errors::NodError;
-    use crate::domain::governance::PolicyDocument;
+    use crate::domain::governance::{PolicyDocument, PolicyEffect, PolicyRule};
     use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::approval_store::{
@@ -1691,18 +1691,26 @@ require_plan = true
             Arc::new(local),
             Arc::new(MockFakeDeployer::new()),
         );
-        let plan_policy = policy(
-            r#"version = 1
-default = "allow"
-
-[[rules]]
-id = "rollback-plan"
-actors = ["*"]
-capabilities = ["rollback_apply"]
-effect = "allow"
-require_plan = true
-"#,
-        );
+        // A policy file with this rule is rejected at load time; build the
+        // document directly to keep the operation's defense-in-depth check
+        // covered for programmatic policies too.
+        let plan_policy = Arc::new(PolicyDocument {
+            version: 1,
+            default: PolicyEffect::Allow,
+            approvers: Vec::new(),
+            rules: vec![PolicyRule {
+                id: "rollback-plan".into(),
+                actors: vec!["*".into()],
+                capabilities: vec!["rollback_apply".into()],
+                scope: None,
+                effect: PolicyEffect::Allow,
+                require_plan: true,
+                max_hosts: None,
+                windows: vec![],
+                canary_hold_secs: None,
+                require_canary_healthy: false,
+            }],
+        });
         let unsupported = rollback_apply(
             &OperationsContext::new(Arc::new(app), "/flake")
                 .with_actor(test_actor())

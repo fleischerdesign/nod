@@ -475,6 +475,17 @@ impl PolicyDocument {
                     rule.id
                 )));
             }
+            if rule.require_plan
+                && rule
+                    .capabilities
+                    .iter()
+                    .any(|pattern| glob_match(pattern, "rollback_apply"))
+            {
+                return Err(NodError::config(format!(
+                    "policy rule '{}' sets require_plan but matches 'rollback_apply', which cannot be bound to a plan hash",
+                    rule.id
+                )));
+            }
             for window in &rule.windows {
                 window.validate().map_err(|reason| {
                     NodError::config(format!("policy rule '{}': {reason}", rule.id))
@@ -1108,6 +1119,28 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             "[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"a\"]\neffect = \"allow\"\n[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"b\"]\neffect = \"deny\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn validation_rejects_require_plan_rules_that_match_rollback_apply() {
+        for capability in ["rollback_apply", "rollback_*", "*"] {
+            let raw = format!(
+                "[[rules]]\nid = \"rollback-plan\"\nactors = [\"*\"]\ncapabilities = [\"{capability}\"]\neffect = \"allow\"\nrequire_plan = true\n"
+            );
+            let error = PolicyDocument::from_toml_str(&raw).unwrap_err();
+            assert!(
+                error.to_string().contains("rollback_apply"),
+                "capability {capability}: {error}"
+            );
+        }
+        assert!(PolicyDocument::from_toml_str(
+            "[[rules]]\nid = \"deploy-plan\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\nrequire_plan = true\n"
+        )
+        .is_ok());
+        assert!(PolicyDocument::from_toml_str(
+            "[[rules]]\nid = \"rollback-approval\"\nactors = [\"*\"]\ncapabilities = [\"rollback_apply\"]\neffect = \"require_approval\"\n"
+        )
+        .is_ok());
     }
 
     #[test]

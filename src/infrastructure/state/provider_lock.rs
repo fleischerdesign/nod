@@ -5,12 +5,12 @@
 //! reconciler fights itself. The lock is a file with the owning pid; a lock
 //! whose owner is gone, or which is older than an hour, is reclaimed.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::domain::errors::NodError;
+use crate::infrastructure::state::shared::{create_shared_file_new, ensure_shared_dir};
 
 /// A lock older than this is abandoned even when its pid is still alive.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
@@ -34,25 +34,23 @@ impl ProviderLock {
         }
 
         let directory = state_dir.join("providers");
-        fs::create_dir_all(&directory).map_err(|error| {
+        ensure_shared_dir(state_dir).map_err(|error| {
+            NodError::internal(format!(
+                "cannot create state directory {}: {error}",
+                state_dir.display()
+            ))
+        })?;
+        ensure_shared_dir(&directory).map_err(|error| {
             NodError::internal(format!(
                 "cannot create lock directory {}: {error}",
                 directory.display()
             ))
         })?;
-        // A 0700 lock directory would also hide the rollback plans stored next
-        // to it; operators must be able to read them.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o755));
-        }
         let path = directory.join(format!("{provider}.lock"));
 
         for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
+            match create_shared_file_new(&path, format!("{}\n", std::process::id()).as_bytes()) {
+                Ok(()) => {
                     return Ok(Self { path });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -109,11 +107,18 @@ fn is_stale(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn a_second_acquire_is_refused_while_the_first_is_alive() {
         let dir = tempfile::tempdir().unwrap();
         let first = ProviderLock::acquire(dir.path(), "cloudflare").unwrap();
+        let lock_path = dir.path().join("providers/cloudflare.lock");
+        let lock_meta = fs::metadata(&lock_path).unwrap();
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(lock_meta.gid(), fs::metadata(dir.path()).unwrap().gid());
+        let providers_meta = fs::metadata(dir.path().join("providers")).unwrap();
+        assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
         let second = ProviderLock::acquire(dir.path(), "cloudflare");
         assert!(second.is_err(), "a live lock must not be taken twice");
         drop(first);

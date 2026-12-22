@@ -15,7 +15,7 @@
 //! follow task can close the subscription with reason `lagged`.
 
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,6 +27,7 @@ use crate::domain::event::{EventCursor, EventRecord, EventsPage};
 use crate::domain::ports::events::{
     EventBroadcastPort, EventLogPort, EventSubscriptionError, EventSubscriptionPort,
 };
+use crate::infrastructure::state::shared::{ensure_shared_dir, open_shared_append};
 
 /// Rotation threshold for the current journal file (8 MiB).
 pub const MAX_EVENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -220,7 +221,7 @@ impl JsonlEventLog {
 impl EventLogPort for JsonlEventLog {
     fn append(&self, record: EventRecord) -> Result<(), NodError> {
         let _guard = self.lock.lock().unwrap();
-        fs::create_dir_all(&self.state_dir).map_err(|error| {
+        ensure_shared_dir(&self.state_dir).map_err(|error| {
             NodError::config(format!(
                 "cannot create event journal dir {}: {error}",
                 self.state_dir.display()
@@ -236,16 +237,12 @@ impl EventLogPort for JsonlEventLog {
             self.rotate()?;
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| {
-                NodError::config(format!(
-                    "cannot open event journal {}: {error}",
-                    path.display()
-                ))
-            })?;
+        let mut file = open_shared_append(&path).map_err(|error| {
+            NodError::config(format!(
+                "cannot open event journal {}: {error}",
+                path.display()
+            ))
+        })?;
         file.write_all(line.as_bytes()).map_err(|error| {
             NodError::config(format!(
                 "cannot append event journal {}: {error}",
@@ -404,11 +401,19 @@ mod tests {
 
     #[test]
     fn append_then_read_after_cursor_returns_later_records() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempdir().unwrap();
         let log = JsonlEventLog::new(dir.path());
         for seq in 1..=3 {
             log.append(record("I", seq)).unwrap();
         }
+        let mode = fs::metadata(log.current_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o660);
         let cursor = EventCursor::new("I", 1);
         let page = log.read(Some(&cursor), None, None).unwrap();
         assert_eq!(

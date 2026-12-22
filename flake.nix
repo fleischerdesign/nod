@@ -93,7 +93,10 @@
         assert enabledService.serviceConfig.User == "nodsvc";
         assert enabledService.serviceConfig.Group == "nodsvc";
         assert enabledService.serviceConfig.SupplementaryGroups == [ "nodsvc" ];
-        assert enabledService.serviceConfig.Environment == [ "HOME=/var/lib/nod" ];
+        assert enabledService.serviceConfig.Environment == [
+          "HOME=/var/lib/nod"
+          "NOD_AUDIT_PATH=/var/lib/nod/history.json"
+        ];
         assert enabledService.serviceConfig.Restart == "on-failure";
         assert enabledService.serviceConfig.KillSignal == "SIGTERM";
         assert enabledService.serviceConfig.TimeoutStopSec == 45;
@@ -110,7 +113,10 @@
         assert defaultService.serviceConfig.SupplementaryGroups == [ "nod" ];
         assert defaultService.serviceConfig.StateDirectoryMode == "0770";
         assert defaultService.serviceConfig.UMask == "0007";
-        assert defaultService.serviceConfig.Environment == [ "HOME=/var/lib/nod" ];
+        assert defaultService.serviceConfig.Environment == [
+          "HOME=/var/lib/nod"
+          "NOD_AUDIT_PATH=/var/lib/nod/history.json"
+        ];
         assert !(moduleEnabled.config.users.users ? nod);
         assert !(moduleEnabled.config.users.groups ? nod);
         assert !(moduleDisabled.config.systemd.services ? nod-daemon);
@@ -250,6 +256,7 @@
         vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;
+          providerExample = self.packages.${system}.nod-provider-example;
         });
 
         vm-fleet = pkgs.testers.nixosTest (import ./tests/nixos/vm-fleet.nix {

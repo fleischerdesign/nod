@@ -859,7 +859,10 @@ in
         User = cfg.user;
         Group = cfg.group;
         SupplementaryGroups = [ cfg.group ];
-        Environment = [ "HOME=${cfg.stateDir}" ];
+        Environment = [
+          "HOME=${cfg.stateDir}"
+          "NOD_AUDIT_PATH=${cfg.stateDir}/history.json"
+        ];
       }
       // lib.optionalAttrs (cfg.flakePath != null) {
         WorkingDirectory = cfg.flakePath;

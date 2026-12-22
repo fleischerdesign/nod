@@ -289,6 +289,48 @@ require_plan = true
 }
 
 #[test]
+fn policy_load_rejects_require_plan_rules_matching_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("bad-policy.toml");
+    std::fs::write(
+        &policy_path,
+        r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "rollback-plan"
+actors = ["*"]
+capabilities = ["rollback_*", "*"]
+effect = "allow"
+require_plan = true
+"#,
+    )
+    .unwrap();
+
+    let output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "capabilities",
+        ])
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["kind"], "config");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rollback_apply"),
+        "{value}"
+    );
+}
+
+#[test]
 fn policy_flag_and_env_enforce_cli_governance() {
     let dir = tempfile::tempdir().unwrap();
     let policy_path = dir.path().join("deny.toml");

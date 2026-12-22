@@ -1,22 +1,24 @@
 //! File-backed approval store with an exclusive file lock (P1).
 //!
 //! Approvals live in `<state-dir>/approvals.json` (versioned, atomic replace,
-//! mode 0644 so operators can inspect them). Consumption holds a blocking
-//! `flock` on `<state-dir>/approvals.lock` across read/validate/claim/write so
-//! two concurrent operations can never reuse one approval.
+//! mode 0660 and the state directory's group so operators in the service group
+//! can share them). Consumption holds a blocking `flock` on
+//! `<state-dir>/approvals.lock` across read/validate/claim/write so two
+//! concurrent operations can never reuse one approval.
 
 use async_trait::async_trait;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::domain::errors::NodError;
 use crate::domain::ports::approval_store::{
     validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
+};
+use crate::infrastructure::state::shared::{
+    ensure_shared_dir, open_shared_lock, write_atomic_shared,
 };
 
 /// On-disk approvals document version.
@@ -60,7 +62,7 @@ impl FileApprovalStore {
 
     fn ensure_parent(&self) -> Result<(), NodError> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| {
+        ensure_shared_dir(parent).map_err(|error| {
             NodError::config(format!(
                 "cannot create approval state dir {}: {error}",
                 parent.display()
@@ -69,19 +71,12 @@ impl FileApprovalStore {
     }
 
     fn lock(&self) -> Result<File, NodError> {
-        self.ensure_parent()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock_path)
-            .map_err(|error| {
-                NodError::config(format!(
-                    "cannot open approval lock {}: {error}",
-                    self.lock_path.display()
-                ))
-            })?;
+        let file = open_shared_lock(&self.lock_path).map_err(|error| {
+            NodError::config(format!(
+                "cannot open approval lock {}: {error}",
+                self.lock_path.display()
+            ))
+        })?;
         let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if result != 0 {
             let error = std::io::Error::last_os_error();
@@ -122,40 +117,18 @@ impl FileApprovalStore {
 
     fn write_unlocked(&self, approvals: Vec<Approval>) -> Result<(), NodError> {
         self.ensure_parent()?;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let document = ApprovalFile {
             version: APPROVALS_FORMAT_VERSION,
             approvals,
         };
         let raw = serde_json::to_vec_pretty(&document)
             .map_err(|error| NodError::config(format!("cannot serialize approvals: {error}")))?;
-        let temp = parent.join(format!(
-            ".approvals.json.tmp-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        if let Err(error) = fs::write(&temp, &raw) {
-            let _ = fs::remove_file(&temp);
-            return Err(NodError::config(format!(
+        write_atomic_shared(&self.path, &raw).map_err(|error| {
+            NodError::config(format!(
                 "cannot write approvals {}: {error}",
                 self.path.display()
-            )));
-        }
-        if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o644)) {
-            let _ = fs::remove_file(&temp);
-            return Err(NodError::config(format!(
-                "cannot make approvals readable {}: {error}",
-                self.path.display()
-            )));
-        }
-        if let Err(error) = fs::rename(&temp, &self.path) {
-            let _ = fs::remove_file(&temp);
-            return Err(NodError::config(format!(
-                "cannot replace approvals {}: {error}",
-                self.path.display()
-            )));
-        }
-        Ok(())
+            ))
+        })
     }
 
     fn create_sync(&self, approval: Approval) -> Result<(), NodError> {
@@ -216,7 +189,9 @@ mod tests {
     use super::*;
     use crate::domain::actor::Actor;
     use crate::domain::time::from_unix_secs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::tempdir;
+    use uuid::Uuid;
 
     fn actor(uid: u32, user: &str) -> Actor {
         Actor {
@@ -269,8 +244,18 @@ mod tests {
         let raw = fs::read_to_string(store.path()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["version"], 1);
-        let mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
+        let dir_meta = fs::metadata(dir.path()).unwrap();
+        let dir_mode = dir_meta.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o770);
+        let file_meta = fs::metadata(store.path()).unwrap();
+        let mode = file_meta.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        assert_eq!(file_meta.gid(), dir_meta.gid());
+        let lock_path = dir.path().join("approvals.lock");
+        let lock_meta = fs::metadata(&lock_path).unwrap();
+        let lock_mode = lock_meta.permissions().mode() & 0o777;
+        assert_eq!(lock_mode, 0o660);
+        assert_eq!(lock_meta.gid(), dir_meta.gid());
     }
 
     #[tokio::test]
@@ -305,25 +290,25 @@ mod tests {
         assert!(store.list().await.unwrap()[0].used_at.is_none());
     }
 
-    #[tokio::test]
-    async fn concurrent_consume_only_succeeds_once() {
+    #[test]
+    fn concurrent_consume_only_succeeds_once() {
         let dir = tempdir().unwrap();
         let store = std::sync::Arc::new(FileApprovalStore::new(dir.path()));
         let approval = approval("deploy_apply", Some("sha256:abc"));
-        store.create(approval.clone()).await.unwrap();
+        store.create_sync(approval.clone()).unwrap();
 
-        let mut tasks = Vec::new();
+        let mut handles = Vec::new();
         for _ in 0..8 {
             let store = store.clone();
             let approval = approval.clone();
-            tasks.push(tokio::spawn(async move {
-                store.consume(check(&approval)).await
+            handles.push(std::thread::spawn(move || {
+                store.consume_sync(check(&approval))
             }));
         }
         let mut successes = 0;
         let mut used = 0;
-        for task in tasks {
-            match task.await.unwrap() {
+        for handle in handles {
+            match handle.join().unwrap() {
                 Ok(_) => successes += 1,
                 Err(ApprovalError::Used) => used += 1,
                 Err(other) => panic!("unexpected error: {other:?}"),
