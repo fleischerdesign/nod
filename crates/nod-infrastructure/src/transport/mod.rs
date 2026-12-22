@@ -11,8 +11,8 @@ pub mod uds;
 
 pub use iroh::{
     endpoint_id_from_node_id, endpoint_id_from_node_keypair, node_id_from_endpoint_id,
-    IrohBindOptions, IrohEndpointTicket, IrohRelayState, IrohTransport, IrohTransportEvent,
-    IrohTransportStatus, DEFAULT_ALPN,
+    IrohBindOptions, IrohEndpointTicket, IrohProtocolHandler, IrohRelayState, IrohTransport,
+    IrohTransportEvent, IrohTransportStatus, ProtocolHandlerAdapter, DEFAULT_ALPN,
 };
 pub use memory::{InProcessNetwork, InProcessTransport};
 pub use tls::{

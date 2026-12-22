@@ -32,12 +32,20 @@ fn direct_config() -> IrohTransportConfig {
 }
 
 async fn bind_direct(seed: u8, config: IrohTransportConfig) -> std::sync::Arc<IrohTransport> {
+    bind_direct_with_timeout(seed, config, Duration::from_secs(3)).await
+}
+
+async fn bind_direct_with_timeout(
+    seed: u8,
+    config: IrohTransportConfig,
+    connect_timeout: Duration,
+) -> std::sync::Arc<IrohTransport> {
     let keypair = NodeKeypair::from_secret_bytes([seed; 32]);
     IrohTransport::bind_with_options(
         &config,
         &keypair,
         IrohBindOptions {
-            connect_timeout: Some(Duration::from_secs(3)),
+            connect_timeout: Some(connect_timeout),
             ..Default::default()
         },
     )
@@ -163,7 +171,9 @@ async fn iroh_enforces_connection_and_stream_limits() {
 #[tokio::test]
 async fn iroh_maps_invalid_ticket_closed_and_unreachable_errors() {
     let server = bind_direct(88, direct_config()).await;
-    let client = bind_direct(89, direct_config()).await;
+    // Use a short connect timeout so the unreachable and wrong-ALPN cases
+    // still exercise timeout/error mapping without waiting 3s each.
+    let client = bind_direct_with_timeout(89, direct_config(), Duration::from_secs(1)).await;
 
     let error = match client
         .connect(&TransportEndpoint::new("not-a-ticket"))
@@ -209,7 +219,7 @@ async fn iroh_maps_invalid_ticket_closed_and_unreachable_errors() {
         alpn: Some("wrong-alpn/1".into()),
         ..direct_config()
     };
-    let wrong_client = bind_direct(91, wrong_alpn).await;
+    let wrong_client = bind_direct_with_timeout(91, wrong_alpn, Duration::from_secs(1)).await;
     let endpoint = server.transport_endpoint().unwrap();
     let error = match tokio::time::timeout(Duration::from_secs(5), wrong_client.connect(&endpoint))
         .await
@@ -326,7 +336,8 @@ async fn bind_relay(
         IrohBindOptions {
             extra_tls_roots: roots,
             relay_only: true,
-            connect_timeout: Some(Duration::from_secs(2)),
+            connect_timeout: Some(Duration::from_secs(1)),
+            additional_alpns: Vec::new(),
         },
     )
     .await
@@ -412,13 +423,14 @@ async fn iroh_relay_failover_uses_surviving_local_relay() {
         .find(|relay| relay.connected)
         .map(|relay| relay.url.clone());
     let selected_is_a = selected.as_deref() == Some(relay_a.url.as_str());
-    let surviving = if selected_is_a {
+    let surviving_url = if selected_is_a {
         relay_a.shutdown().await;
         relay_b.url.clone()
     } else {
         relay_b.shutdown().await;
         relay_a.url.clone()
     };
+    let surviving = surviving_url.clone();
     // Allow the watcher's failover removal and fresh report to move the home
     // relay to the surviving server before dialing its ticket.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -466,4 +478,9 @@ async fn iroh_relay_failover_uses_surviving_local_relay() {
     server_conn.close().await.unwrap();
     client.close().await.unwrap();
     server.close().await.unwrap();
+    if selected_is_a {
+        relay_b.shutdown().await;
+    } else {
+        relay_a.shutdown().await;
+    }
 }

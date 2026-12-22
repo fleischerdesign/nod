@@ -9,7 +9,8 @@ use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::{IrohRelayMode, NodeConfig};
 use nod_domain::ports::transport::TransportPort;
-use nod_infrastructure::transport::{IrohTransport, TlsFallbackTransport};
+use nod_infrastructure::artifacts::ARTIFACT_BLOBS_ALPN;
+use nod_infrastructure::transport::{IrohBindOptions, IrohTransport, TlsFallbackTransport};
 
 /// Running transport adapters owned by one daemon runtime.
 pub struct RuntimeTransports {
@@ -32,8 +33,16 @@ impl RuntimeTransports {
                     "transport.iroh is enabled but no node identity keypair is loaded; configure identity.key_path or identity.node_id",
                 )
             })?;
+            let options = IrohBindOptions {
+                additional_alpns: if config.artifacts.enabled {
+                    vec![ARTIFACT_BLOBS_ALPN.to_vec()]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
             Some(
-                IrohTransport::bind(&config.transport.iroh, keypair)
+                IrohTransport::bind_with_options(&config.transport.iroh, keypair, options)
                     .await
                     .map_err(|error| {
                         NodError::config(format!("cannot start Iroh transport: {error}"))
@@ -201,5 +210,30 @@ mod tests {
         assert_eq!(parsed.node_id().unwrap(), keypair.node_id());
         transports.shutdown().await;
         assert!(!transports.iroh().unwrap().status().ready);
+    }
+
+    #[tokio::test]
+    async fn artifacts_service_attaches_to_the_shared_iroh_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = NodeConfig::parse(&format!(
+            "[transport.iroh]\nenabled = true\nbind_addr = \"127.0.0.1\"\nipv4 = true\nipv6 = false\nport = 0\n[state]\nroot = \"{}\"\n[artifacts]\nenabled = true\n",
+            temp.path().display()
+        ))
+        .unwrap();
+        let keypair = NodeKeypair::from_secret_bytes([45; 32]);
+        let transports = RuntimeTransports::start(&config, Some(&keypair))
+            .await
+            .unwrap();
+        let artifacts = nod_infrastructure::artifacts::RuntimeArtifacts::start(
+            &config,
+            Some(&keypair),
+            transports.iroh(),
+        )
+        .await
+        .unwrap();
+        assert!(artifacts.data_plane().is_some());
+        assert!(artifacts.service().local_ticket().is_some());
+        artifacts.shutdown().await;
+        transports.shutdown().await;
     }
 }

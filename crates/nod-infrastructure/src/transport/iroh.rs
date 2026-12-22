@@ -17,7 +17,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -41,6 +43,7 @@ use ::iroh::endpoint::{
     QuicTransportConfig, ReadError as IrohReadError, ReadExactError as IrohReadExactError,
     RecvStream as IrohRecvStream, SendStream as IrohSendStream, VarInt,
 };
+use ::iroh::protocol::{AcceptError, ProtocolHandler};
 use ::iroh::{
     address_lookup::PkarrResolver, Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap,
     RelayMode, RelayUrl, SecretKey, Watcher,
@@ -233,6 +236,38 @@ pub fn node_id_from_endpoint_id(endpoint_id: &EndpointId) -> Result<NodeId, Tran
         .map_err(|error| TransportError::Rejected(format!("invalid endpoint id: {error}")))
 }
 
+/// Object-safe adapter for additional Iroh protocol handlers mounted on the
+/// same endpoint (for example `iroh-blobs`).
+pub trait IrohProtocolHandler: Send + Sync + fmt::Debug {
+    /// Handles one incoming connection for this handler's ALPN.
+    fn accept(
+        &self,
+        connection: IrohConnectionHandle,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AcceptError>> + Send + '_>>;
+
+    /// Called when the transport shuts down.
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+/// Wraps any `iroh::protocol::ProtocolHandler` as an [`IrohProtocolHandler`].
+#[derive(Debug)]
+pub struct ProtocolHandlerAdapter<T: ProtocolHandler>(pub T);
+
+impl<T: ProtocolHandler> IrohProtocolHandler for ProtocolHandlerAdapter<T> {
+    fn accept(
+        &self,
+        connection: IrohConnectionHandle,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AcceptError>> + Send + '_>> {
+        Box::pin(self.0.accept(connection))
+    }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.shutdown())
+    }
+}
+
 /// Optional bind-time settings for the Iroh adapter.
 #[derive(Debug, Clone, Default)]
 pub struct IrohBindOptions {
@@ -244,7 +279,13 @@ pub struct IrohBindOptions {
     pub relay_only: bool,
     /// Override the connect/accept timeout (defaults to 10 seconds).
     pub connect_timeout: Option<Duration>,
+    /// Additional ALPNs advertised by the endpoint and dispatched to mounted
+    /// protocol handlers (for example `iroh_blobs::ALPN`).
+    pub additional_alpns: Vec<Vec<u8>>,
 }
+
+/// Shared registry of additional protocol handlers mounted on one endpoint.
+type ProtocolRegistry = Arc<RwLock<HashMap<Vec<u8>, Arc<dyn IrohProtocolHandler>>>>;
 
 /// Iroh transport endpoint (listener and client).
 pub struct IrohTransport {
@@ -252,6 +293,8 @@ pub struct IrohTransport {
     node_id: NodeId,
     config: IrohTransportConfig,
     alpn: Vec<u8>,
+    advertised_alpns: Vec<Vec<u8>>,
+    extra_protocols: ProtocolRegistry,
     connect_timeout: Duration,
     closed: Arc<AtomicBool>,
     connection_slots: Arc<Semaphore>,
@@ -302,6 +345,13 @@ impl IrohTransport {
             .unwrap_or(DEFAULT_ALPN)
             .as_bytes()
             .to_vec();
+        let mut advertised_alpns = vec![alpn.clone()];
+        for extra in &options.additional_alpns {
+            if !extra.is_empty() && !advertised_alpns.contains(extra) {
+                advertised_alpns.push(extra.clone());
+            }
+        }
+        let extra_protocols: ProtocolRegistry = Arc::new(RwLock::new(HashMap::new()));
         let max_streams = config.max_streams.unwrap_or(DEFAULT_MAX_STREAMS).max(1);
         let max_connections = config
             .max_connections
@@ -339,7 +389,7 @@ impl IrohTransport {
 
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
-            .alpns(vec![alpn.clone()])
+            .alpns(advertised_alpns.clone())
             .clear_address_lookup()
             .relay_mode(relay_mode.clone())
             .transport_config(transport_builder.build())
@@ -424,12 +474,16 @@ impl IrohTransport {
             connections.clone(),
             active.clone(),
             incoming_tx,
+            alpn.clone(),
+            extra_protocols.clone(),
         ));
         let transport = Arc::new(Self {
             endpoint,
             node_id,
             config: config.clone(),
             alpn,
+            advertised_alpns,
+            extra_protocols,
             connect_timeout,
             closed,
             connection_slots,
@@ -520,6 +574,36 @@ impl IrohTransport {
         &self.alpn
     }
 
+    /// The underlying Iroh endpoint (shared by mounted protocols such as
+    /// `iroh-blobs`).
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint.clone()
+    }
+
+    /// Mounts an additional protocol handler for an ALPN advertised at bind
+    /// time through [`IrohBindOptions::additional_alpns`].
+    pub fn register_protocol(
+        &self,
+        alpn: Vec<u8>,
+        handler: Arc<dyn IrohProtocolHandler>,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        if !self.advertised_alpns.contains(&alpn) {
+            return Err(TransportError::Rejected(format!(
+                "ALPN {} was not advertised when the Iroh endpoint was bound",
+                String::from_utf8_lossy(&alpn)
+            )));
+        }
+        let mut protocols = self
+            .extra_protocols
+            .write()
+            .map_err(|_| TransportError::Unavailable("protocol registry poisoned".into()))?;
+        protocols.insert(alpn, handler);
+        Ok(())
+    }
+
     /// Waits until at least one configured relay is connected.
     pub async fn wait_online(&self, timeout: Duration) -> Result<(), TransportError> {
         tokio::time::timeout(timeout, self.endpoint.online())
@@ -580,6 +664,8 @@ async fn spawn_accept_loop(
     connections: Arc<Mutex<HashMap<EndpointId, Weak<IrohConnectionInner>>>>,
     active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
     incoming_tx: mpsc::Sender<IncomingItem>,
+    node_alpn: Vec<u8>,
+    extra_protocols: ProtocolRegistry,
 ) {
     while !closed.load(Ordering::SeqCst) {
         let Some(incoming) = endpoint.accept().await else {
@@ -627,6 +713,24 @@ async fn spawn_accept_loop(
         if closed.load(Ordering::SeqCst) {
             connection.close(VarInt::from_u32(0), b"nod transport closed");
             break;
+        }
+        let negotiated_alpn = connection.alpn().to_vec();
+        if negotiated_alpn != node_alpn {
+            let handler = extra_protocols
+                .read()
+                .ok()
+                .and_then(|protocols| protocols.get(&negotiated_alpn).cloned());
+            if let Some(handler) = handler {
+                tokio::spawn(async move {
+                    if let Err(error) = handler.accept(connection).await {
+                        tracing::debug!(%error, "Iroh protocol handler failed");
+                    }
+                    drop(permit);
+                });
+                continue;
+            }
+            connection.close(VarInt::from_u32(0), b"unsupported ALPN");
+            continue;
         }
         let remote = connection.remote_id();
         let inner = Arc::new(IrohConnectionInner::new(

@@ -126,7 +126,7 @@ async fn iroh_direct_loopback_transport_passes_conformance_suite() {
 }
 
 struct LocalRelay {
-    server: RelayServer,
+    server: Option<RelayServer>,
     url: RelayUrl,
     cert_der: Vec<u8>,
 }
@@ -156,10 +156,16 @@ impl LocalRelay {
             .https_url()
             .ok_or_else(|| TransportError::Unavailable("local relay has no https url".into()))?;
         Ok(Self {
-            server,
+            server: Some(server),
             url,
             cert_der,
         })
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(server) = self.server.take() {
+            let _ = server.shutdown().await;
+        }
     }
 }
 
@@ -206,6 +212,7 @@ impl TransportFixture for IrohRelayFixture {
             extra_tls_roots: vec![self.relay.cert_der.clone()],
             relay_only: true,
             connect_timeout: Some(Duration::from_secs(1)),
+            additional_alpns: Vec::new(),
         };
         let server =
             IrohTransport::bind_with_options(&self.config(), &server_key, options.clone()).await?;
@@ -226,10 +233,11 @@ impl TransportFixture for IrohRelayFixture {
 
 #[tokio::test]
 async fn iroh_local_relay_transport_passes_conformance_suite() {
-    let fixture = IrohRelayFixture::new(61)
+    let mut fixture = IrohRelayFixture::new(61)
         .await
         .expect("spawn local relay fixture");
     run_transport_conformance(&fixture)
         .await
         .expect("Iroh local relay transport conformance");
+    fixture.relay.shutdown().await;
 }

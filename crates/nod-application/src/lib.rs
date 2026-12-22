@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod artifacts;
 pub mod audit;
 pub mod catalog;
 pub mod concurrency;

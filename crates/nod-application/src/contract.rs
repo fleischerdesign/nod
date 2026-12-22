@@ -556,6 +556,22 @@ impl From<NodError> for ApiError {
                 }
                 api
             }
+            NodError::Artifact { code, detail } => {
+                let (kind, retryable) = if code.starts_with("artifact.trust")
+                    || code.starts_with("artifact.signature")
+                {
+                    (ErrorKind::Auth, false)
+                } else if code.starts_with("artifact.unavailable") {
+                    (ErrorKind::Unavailable, true)
+                } else if code.starts_with("artifact.busy") {
+                    (ErrorKind::Busy, true)
+                } else if code.starts_with("artifact.invalid") {
+                    (ErrorKind::InvalidInput, false)
+                } else {
+                    (ErrorKind::Deployment, false)
+                };
+                Self::new(kind, code, detail, retryable)
+            }
             NodError::CursorExpired {
                 detail,
                 earliest_cursor,
@@ -578,6 +594,12 @@ impl From<NodError> for ApiError {
                 api
             }
         }
+    }
+}
+
+impl From<nod_domain::artifact::ArtifactError> for ApiError {
+    fn from(error: nod_domain::artifact::ArtifactError) -> Self {
+        Self::from(NodError::from(error))
     }
 }
 

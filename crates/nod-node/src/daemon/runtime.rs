@@ -55,6 +55,7 @@ use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
+use nod_infrastructure::artifacts::RuntimeArtifacts;
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
 /// Configuration for one daemon runtime.
@@ -896,6 +897,29 @@ impl DaemonRuntime {
                 return Err(error);
             }
         };
+        let artifacts = if config.node_config.artifacts.enabled {
+            match RuntimeArtifacts::start(
+                &config.node_config,
+                config.node_keypair.as_deref(),
+                transports.iroh(),
+            )
+            .await
+            {
+                Ok(artifacts) => Some(artifacts),
+                Err(error) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    if let Err(flush_error) = event_bus.flush() {
+                        tracing::warn!(%flush_error, "cannot flush daemon journal after artifact startup refusal");
+                    }
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let transport_descriptors = transports.descriptors(&config.node_config);
 
         let mut next_sweep = Instant::now();
@@ -927,6 +951,9 @@ impl DaemonRuntime {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
+                if let Some(artifacts) = &artifacts {
+                    artifacts.shutdown().await;
+                }
                 transports.shutdown().await;
                 event_bus.shutdown();
                 drain_event_notifications(&event_bus).await;
@@ -1473,6 +1500,10 @@ impl DaemonRuntime {
                 }
             }
         }
+        if let Some(artifacts) = &artifacts {
+            artifacts.shutdown().await;
+        }
+        transports.shutdown().await;
         Ok(())
     }
 }
