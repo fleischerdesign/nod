@@ -733,6 +733,14 @@
             "null"
           ]
         },
+        "transports": {
+          "default": [],
+          "description": "Configured transport readiness and public addresses.",
+          "items": {
+            "$ref": "#/$defs/NodeTransportDescriptor"
+          },
+          "type": "array"
+        },
         "trust_domain": {
           "default": null,
           "description": "Trust domain binding, when configured.",
@@ -769,6 +777,70 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "NodeTransportDescriptor": {
+      "additionalProperties": false,
+      "description": "Secret-free descriptor of one configured transport's runtime readiness.",
+      "properties": {
+        "address": {
+          "default": null,
+          "description": "Public address/ticket/endpoint, when the transport exposes one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connected_relays": {
+          "default": [],
+          "description": "Relay URLs with an established connection.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "detail": {
+          "default": null,
+          "description": "Optional safe status/error detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the transport is enabled in configuration.",
+          "type": "boolean"
+        },
+        "ready": {
+          "default": false,
+          "description": "Whether the adapter is bound/usable.",
+          "type": "boolean"
+        },
+        "relay_mode": {
+          "default": null,
+          "description": "Relay mode for relay-capable transports.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relay_urls": {
+          "default": [],
+          "description": "Configured relay URLs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "transport": {
+          "description": "Transport identifier (`iroh`, `tls_fallback`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transport"
+      ],
       "type": "object"
     },
     "ProviderOrder": {
@@ -1087,6 +1159,7 @@
             "roles": [],
             "tags": [],
             "tenant": null,
+            "transports": [],
             "trust_domain": null
           },
           "description": "Secret-free node descriptor with effective capabilities."

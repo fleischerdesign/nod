@@ -1,5 +1,5 @@
 //! nod node runtime: unified daemon, local UDS API server, capability
-//! providers and (in later phases) Iroh transports.
+//! providers and Iroh/TLS transport adapters.
 
 pub mod daemon;
 pub mod local;

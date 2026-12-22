@@ -626,6 +626,17 @@ enabled = true
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
     assert_eq!(capabilities, vec!["exec.status", "transport.iroh"]);
+    let transports = descriptor["transports"]
+        .as_array()
+        .expect("transport descriptor list");
+    assert_eq!(transports.len(), 1);
+    assert_eq!(transports[0]["transport"], "iroh");
+    assert_eq!(transports[0]["ready"], true);
+    assert_eq!(transports[0]["relay_mode"], "direct_only");
+    assert!(transports[0]["address"]
+        .as_str()
+        .expect("Iroh endpoint ticket")
+        .starts_with("nod-iroh:v1:"));
 
     let output = run_nod(&[
         "--json",

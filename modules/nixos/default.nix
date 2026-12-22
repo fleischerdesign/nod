@@ -1088,8 +1088,16 @@ in
                         type = lib.types.bool;
                         default = false;
                         description = ''
-                          Enable the Iroh QUIC endpoint (schema fixed in I1;
-                          transport adapter lands in I3).
+                          Enable the Iroh QUIC endpoint. Iroh opens UDP sockets
+                          only; there is no inbound TCP listener. Firewall
+                          guidance: allow outbound UDP/QUIC to configured
+                          relays and peers, and optionally inbound UDP for
+                          direct connections. Direct connections are an
+                          optimization; outbound-only networks can use a
+                          configured relay. Relay outages degrade to direct
+                          paths when reachable or trigger the configured TLS
+                          fallback/backoff; public n0 relays are never used
+                          unless `relayMode = "default"` is explicitly set.
                         '';
                       };
                       relayMode = lib.mkOption {
@@ -1101,15 +1109,19 @@ in
                         ];
                         default = "direct_only";
                         description = ''
-                          Relay mode: `disabled`, `direct_only`, `configured`
-                          (use `relayUrls`) or explicit opt-in `default`.
+                          Relay mode: `disabled`/`direct_only` use no relay;
+                          `configured` uses the self-hosted `relayUrls` with
+                          failover between them; `default` explicitly opts in
+                          to public n0 relays.
                         '';
                       };
                       relayUrls = lib.mkOption {
                         type = lib.types.listOf lib.types.str;
                         default = [ ];
                         description = ''
-                          Relay URLs; required when `relayMode = configured`.
+                          HTTPS relay URLs; required when `relayMode =
+                          configured`. Multiple URLs are used for failover
+                          when the active relay is unavailable.
                         '';
                       };
                       discovery = lib.mkOption {
@@ -1119,22 +1131,24 @@ in
                               type = lib.types.bool;
                               default = false;
                               description = ''
-                                Enable discovery (off by default; no mandatory
-                                public discovery).
+                                Enable explicit discovery via `urls` (off by
+                                default; no mandatory public discovery).
                               '';
                             };
                             urls = lib.mkOption {
                               type = lib.types.listOf lib.types.str;
                               default = [ ];
                               description = ''
-                                Optional discovery service URLs.
+                                Optional discovery service URLs. Endpoints are
+                                normally exchanged as explicit NodeAddr/tickets
+                                or through configured relays.
                               '';
                             };
                           };
                         };
                         default = { };
                         description = ''
-                          Iroh discovery settings.
+                          Iroh discovery settings (disabled by default).
                         '';
                       };
                       bindAddr = lib.mkOption {
@@ -1183,7 +1197,7 @@ in
                         type = lib.types.nullOr lib.types.ints.positive;
                         default = null;
                         description = ''
-                          Idle connection timeout in seconds.
+                          Idle connection timeout in seconds (default 60).
                         '';
                       };
                       keepaliveIntervalSecs = lib.mkOption {
@@ -1197,7 +1211,7 @@ in
                         type = lib.types.nullOr lib.types.str;
                         default = null;
                         description = ''
-                          ALPN/protocol identifier.
+                          ALPN/protocol identifier (default `nod-node/1`).
                         '';
                       };
                     };
@@ -1207,7 +1221,10 @@ in
                     `[transport.iroh]` settings (relay, discovery, bind,
                     limits). No inbound TCP listener is opened; firewall
                     guidance: allow outbound UDP/QUIC to relays/peers and
-                    optionally inbound UDP for direct connections.
+                    optionally inbound UDP for direct connections. Relay
+                    outages degrade to direct paths or the optional TLS
+                    fallback with typed status/errors and backoff; public n0
+                    relays are never selected unless explicitly configured.
                   '';
                 };
                 tlsFallback = lib.mkOption {
@@ -1218,15 +1235,18 @@ in
                           type = lib.types.bool;
                           default = false;
                           description = ''
-                            Enable the optional TLS gateway fallback transport.
+                            Enable the optional outbound mTLS/HTTP2 gateway
+                            fallback transport. Off by default; strict
+                            Iroh-only deployments leave it disabled and cannot
+                            traverse networks that block UDP/QUIC.
                           '';
                         };
                         endpoint = lib.mkOption {
                           type = lib.types.nullOr lib.types.str;
                           default = null;
                           description = ''
-                            Outbound mTLS endpoint URL (`https://...`); required
-                            when enabled.
+                            Outbound mTLS gateway URL (`https://...`); required
+                            when enabled. No inbound TCP listener is opened.
                           '';
                         };
                         serverName = lib.mkOption {
@@ -1240,7 +1260,9 @@ in
                           type = lib.types.nullOr lib.types.str;
                           default = null;
                           description = ''
-                            Pinned trust anchor.
+                            Pinned trust anchor: path to a CA certificate
+                            file (PEM or DER) for the gateway. When unset, the
+                            compiled-in Mozilla root set is used.
                           '';
                         };
                         timeoutSecs = lib.mkOption {
@@ -1255,8 +1277,9 @@ in
                   );
                   default = null;
                   description = ''
-                    Optional `[transport.tls_fallback]` (validated and unused
-                    until I3).
+                    Optional `[transport.tls_fallback]` outbound mTLS/HTTP2
+                    gateway transport (same node protocol; never SSH). Off by
+                    default; used where UDP/QUIC is blocked when enabled.
                   '';
                 };
               };

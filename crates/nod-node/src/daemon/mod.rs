@@ -8,8 +8,10 @@ pub mod event_bus;
 pub mod event_notify;
 pub mod ownership;
 pub mod runtime;
+pub mod transports;
 
 pub use event_bus::EventBus;
 pub use event_notify::EventNotifier;
 pub use nod_domain::control::{EventSubscription, FollowCloseReason, FollowItem};
 pub use runtime::{ControlCommand, ControlResult, DaemonConfig, DaemonRuntime, RuntimeHandle};
+pub use transports::RuntimeTransports;

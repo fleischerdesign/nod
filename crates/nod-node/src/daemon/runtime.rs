@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::daemon::event_bus::EventBus;
+use crate::daemon::transports::RuntimeTransports;
 use crate::daemon::EventSubscription;
 use nod_application::agent::AgentService;
 use nod_application::approval::ApprovalService;
@@ -37,7 +38,7 @@ use nod_domain::control::{
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
 use nod_domain::governance::PolicySet;
-use nod_domain::identity::NodeId;
+use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ownership::{Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
@@ -89,6 +90,8 @@ pub struct DaemonConfig {
     pub capability_registry: NodeCapabilitySet,
     /// Loaded/generated node identity public key, when identity is enabled.
     pub node_identity: Option<NodeId>,
+    /// Loaded/generated node keypair used to start the Iroh/TLS transports.
+    pub node_keypair: Option<Arc<NodeKeypair>>,
 }
 
 impl DaemonConfig {
@@ -110,6 +113,7 @@ impl DaemonConfig {
             runtime_environment: None,
             capability_registry: NodeCapabilitySet::builtin(),
             node_identity: None,
+            node_keypair: None,
         }
     }
 
@@ -182,6 +186,12 @@ impl DaemonConfig {
     /// Binds the loaded/generated node identity public key.
     pub fn with_node_identity(mut self, node_identity: Option<NodeId>) -> Self {
         self.node_identity = node_identity;
+        self
+    }
+
+    /// Binds the loaded/generated node keypair used by node transports.
+    pub fn with_node_keypair(mut self, node_keypair: Option<Arc<NodeKeypair>>) -> Self {
+        self.node_keypair = node_keypair;
         self
     }
 }
@@ -681,7 +691,9 @@ impl DaemonRuntime {
             &config.capability_registry,
             &environment,
         );
-        if let Some(node_id) = config.node_identity {
+        if let Some(keypair) = &config.node_keypair {
+            node_descriptor.node_id = keypair.node_id().to_hex();
+        } else if let Some(node_id) = config.node_identity {
             node_descriptor.node_id = node_id.to_hex();
         }
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
@@ -867,6 +879,25 @@ impl DaemonRuntime {
             return Ok(());
         }
 
+        let transports = match RuntimeTransports::start(
+            &config.node_config,
+            config.node_keypair.as_deref(),
+        )
+        .await
+        {
+            Ok(transports) => transports,
+            Err(error) => {
+                event_bus.emit(Event::DaemonStopped {});
+                if let Err(flush_error) = event_bus.flush() {
+                    tracing::warn!(%flush_error, "cannot flush daemon journal after transport startup refusal");
+                }
+                event_bus.shutdown();
+                drain_event_notifications(&event_bus).await;
+                return Err(error);
+            }
+        };
+        let transport_descriptors = transports.descriptors(&config.node_config);
+
         let mut next_sweep = Instant::now();
         let mut next_gate = (config.options.gate_interval_secs > 0).then(Instant::now);
         let mut lifecycle = Lifecycle::Running;
@@ -882,6 +913,7 @@ impl DaemonRuntime {
                 backoff_rev.clone(),
             );
             current.providers = provider_snapshots(&providers);
+            current.node_descriptor.transports = transport_descriptors;
         });
         event_bus.emit(Event::DaemonStarted {
             pid: std::process::id(),
@@ -894,9 +926,11 @@ impl DaemonRuntime {
         loop {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
-                event_bus.flush()?;
+                let flush_result = event_bus.flush();
+                transports.shutdown().await;
                 event_bus.shutdown();
                 drain_event_notifications(&event_bus).await;
+                flush_result?;
                 return Ok(());
             }
 

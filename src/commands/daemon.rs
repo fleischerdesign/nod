@@ -92,7 +92,8 @@ pub async fn execute(
     };
     let node_identity =
         crate::infrastructure::identity_store::load_or_generate_node_identity(&node_config)?;
-    let node_identity = node_identity.map(|keypair| keypair.node_id());
+    let node_identity_id = node_identity.as_ref().map(|keypair| keypair.node_id());
+    let node_keypair = node_identity.map(Arc::new);
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
@@ -103,7 +104,8 @@ pub async fn execute(
         .with_approval_service(approval_service)
         .with_audit_service(audit_service)
         .with_node_config(node_config)
-        .with_node_identity(node_identity);
+        .with_node_identity(node_identity_id)
+        .with_node_keypair(node_keypair);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);
@@ -446,6 +448,15 @@ fn render_status(snapshot: &RuntimeSnapshot) {
             .unwrap_or("-"),
         capabilities
     );
+    for transport in &snapshot.node_descriptor.transports {
+        println!(
+            "  transport: {} ready={} address={} relays={}",
+            transport.transport,
+            transport.ready,
+            transport.address.as_deref().unwrap_or("-"),
+            transport.relay_mode.as_deref().unwrap_or("-")
+        );
+    }
     println!(
         "  schedule: interval {}s  gate {}s  next sweep {}  next gate {}",
         snapshot.schedule.interval_secs,
