@@ -1,0 +1,1374 @@
+//! Iroh QUIC transport adapter implementing the transport-neutral ports.
+//!
+//! One endpoint is bound per node runtime and uses the node's Ed25519 keypair
+//! as its Iroh identity, so the Iroh `EndpointId` and the nod `NodeId` are the
+//! same public key. Each peer connection is a single QUIC connection carrying
+//! independent bidirectional streams. Frames are length-prefixed and bounded
+//! by [`MAX_TRANSPORT_FRAME_BYTES`]; per-stream queues are bounded so a slow
+//! consumer applies backpressure to the sender.
+//!
+//! Network/firewall model: Iroh opens UDP sockets only (no inbound TCP
+//! listener). Outbound UDP/QUIC to configured relays and peers is required;
+//! inbound UDP is optional and only improves direct connectivity. A relay
+//! outage degrades to direct paths when reachable, otherwise connections fail
+//! with typed [`TransportError`] values and relay status events. Public n0
+//! relays are never selected unless `relay_mode = "default"` is explicitly
+//! configured; discovery is disabled by default.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+
+use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig};
+use nod_domain::ports::transport::{
+    ConnectionPort, StreamPort, TransportEndpoint, TransportError, TransportPort,
+    DEFAULT_CONNECTION_BUFFER, DEFAULT_STREAM_BUFFER, MAX_TRANSPORT_FRAME_BYTES,
+};
+
+use ::iroh::endpoint::presets;
+use ::iroh::endpoint::{
+    Connection as IrohConnectionHandle, ConnectionError as IrohConnectionError, IdleTimeout,
+    QuicTransportConfig, ReadError as IrohReadError, ReadExactError as IrohReadExactError,
+    RecvStream as IrohRecvStream, SendStream as IrohSendStream, VarInt,
+};
+use ::iroh::{
+    address_lookup::PkarrResolver, Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap,
+    RelayMode, RelayUrl, SecretKey, Watcher,
+};
+
+/// Default ALPN when the node configuration does not override it.
+pub const DEFAULT_ALPN: &str = "nod-node/1";
+/// Default maximum concurrent connections per endpoint.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 64;
+/// Default maximum concurrent streams per connection.
+pub const DEFAULT_MAX_STREAMS: u32 = 128;
+/// Default idle timeout applied when the configuration leaves it unset.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+/// Timeout for establishing a connection or opening a stream.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+const TICKET_PREFIX: &str = "nod-iroh:v1:";
+const STREAM_PREFACE: &[u8] = b"NODIROH1";
+
+/// A portable Iroh endpoint ticket (versioned base64url JSON).
+///
+/// The ticket contains the public endpoint id and addressing information
+/// (direct IP addresses and/or relay URL). It never contains private key
+/// material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrohEndpointTicket {
+    address: EndpointAddr,
+}
+
+impl IrohEndpointTicket {
+    /// Wraps an endpoint address.
+    pub fn new(address: EndpointAddr) -> Self {
+        Self { address }
+    }
+
+    /// The underlying Iroh endpoint address.
+    pub fn endpoint_addr(&self) -> &EndpointAddr {
+        &self.address
+    }
+
+    /// The node identity encoded by the ticket.
+    pub fn node_id(&self) -> Result<NodeId, TransportError> {
+        NodeId::from_bytes(*self.address.id.as_bytes())
+            .map_err(|error| TransportError::Rejected(format!("invalid endpoint id: {error}")))
+    }
+
+    /// Encodes the ticket as a portable string.
+    pub fn encode(&self) -> Result<String, TransportError> {
+        let json = serde_json::to_vec(&self.address).map_err(|error| {
+            TransportError::Io(format!("cannot encode endpoint ticket: {error}"))
+        })?;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        Ok(format!("{TICKET_PREFIX}{encoded}"))
+    }
+
+    /// Parses a ticket string.
+    pub fn parse(value: &str) -> Result<Self, TransportError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(TransportError::Rejected(
+                "empty Iroh endpoint ticket".into(),
+            ));
+        }
+        let json = if let Some(encoded) = value.strip_prefix(TICKET_PREFIX) {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded.as_bytes())
+                .map_err(|error| {
+                    TransportError::Rejected(format!("invalid Iroh endpoint ticket: {error}"))
+                })?
+        } else if value.starts_with('{') {
+            value.as_bytes().to_vec()
+        } else if let Ok(node_id) = NodeId::parse_hex(value) {
+            let public = ::iroh::PublicKey::from_bytes(node_id.as_bytes()).map_err(|error| {
+                TransportError::Rejected(format!("invalid Iroh endpoint id: {error}"))
+            })?;
+            return Ok(Self::new(EndpointAddr::new(public)));
+        } else {
+            return Err(TransportError::Rejected(
+                "unsupported Iroh endpoint ticket format".into(),
+            ));
+        };
+        let address: EndpointAddr = serde_json::from_slice(&json).map_err(|error| {
+            TransportError::Rejected(format!("invalid Iroh endpoint ticket payload: {error}"))
+        })?;
+        Ok(Self::new(address))
+    }
+}
+
+impl fmt::Display for IrohEndpointTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.encode() {
+            Ok(encoded) => f.write_str(&encoded),
+            Err(_) => Err(fmt::Error),
+        }
+    }
+}
+
+impl FromStr for IrohEndpointTicket {
+    type Err = TransportError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+/// One configured relay's current connection state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrohRelayState {
+    /// Relay URL.
+    pub url: String,
+    /// Whether the endpoint currently has an established relay connection.
+    pub connected: bool,
+    /// Most recent failure, when disconnected.
+    pub error: Option<String>,
+}
+
+/// Transport-level events emitted by the Iroh adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrohTransportEvent {
+    /// A relay connection was established.
+    RelayConnected {
+        /// Relay URL.
+        url: String,
+    },
+    /// A relay connection failed or was lost.
+    RelayDegraded {
+        /// Relay URL.
+        url: String,
+        /// Failure description.
+        error: String,
+    },
+    /// A previously failed relay connection recovered.
+    RelayRecovered {
+        /// Relay URL.
+        url: String,
+    },
+    /// All configured relays are unavailable; direct connectivity may still
+    /// work, or a configured TLS fallback may be used by the runtime.
+    FallbackSuggested {
+        /// Why fallback is suggested.
+        reason: String,
+    },
+}
+
+/// Snapshot of the adapter's runtime state for status reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrohTransportStatus {
+    /// Whether the endpoint is bound and accepting traffic.
+    pub ready: bool,
+    /// Local node identity (equal to the Iroh endpoint id).
+    pub node_id: NodeId,
+    /// Current portable endpoint ticket.
+    pub ticket: String,
+    /// Configured relay mode.
+    pub relay_mode: IrohRelayMode,
+    /// Configured relay URLs.
+    pub relay_urls: Vec<String>,
+    /// Current relay connection states.
+    pub relays: Vec<IrohRelayState>,
+    /// Number of live connections currently tracked by the endpoint.
+    pub active_connections: usize,
+}
+
+/// Converts a nod node keypair into the Iroh secret key.
+///
+/// The public key produced by Iroh must match [`NodeKeypair::node_id`].
+pub(crate) fn secret_key_from_node_keypair(keypair: &NodeKeypair) -> SecretKey {
+    let mut secret = keypair.secret_bytes_for_store();
+    let key = SecretKey::from_bytes(&secret);
+    secret.fill(0);
+    key
+}
+
+/// Maps a node keypair to its Iroh endpoint id and verifies byte equality.
+pub fn endpoint_id_from_node_keypair(keypair: &NodeKeypair) -> Result<EndpointId, TransportError> {
+    let public = ::iroh::PublicKey::from_bytes(keypair.node_id().as_bytes())
+        .map_err(|error| TransportError::Rejected(format!("invalid node key: {error}")))?;
+    Ok(public)
+}
+
+/// Maps a nod node id to an Iroh endpoint id.
+pub fn endpoint_id_from_node_id(node_id: &NodeId) -> Result<EndpointId, TransportError> {
+    ::iroh::PublicKey::from_bytes(node_id.as_bytes())
+        .map_err(|error| TransportError::Rejected(format!("invalid node id: {error}")))
+}
+
+/// Maps an Iroh endpoint id to a nod node id.
+pub fn node_id_from_endpoint_id(endpoint_id: &EndpointId) -> Result<NodeId, TransportError> {
+    NodeId::from_bytes(*endpoint_id.as_bytes())
+        .map_err(|error| TransportError::Rejected(format!("invalid endpoint id: {error}")))
+}
+
+/// Optional bind-time settings for the Iroh adapter.
+#[derive(Debug, Clone, Default)]
+pub struct IrohBindOptions {
+    /// Additional DER-encoded TLS root certificates trusted when connecting to
+    /// configured self-hosted relays (for example a local test relay).
+    pub extra_tls_roots: Vec<Vec<u8>>,
+    /// Do not bind IP transports; use relays only. Intended for forced-relay
+    /// tests and deployments that explicitly disable direct paths.
+    pub relay_only: bool,
+    /// Override the connect/accept timeout (defaults to 10 seconds).
+    pub connect_timeout: Option<Duration>,
+}
+
+/// Iroh transport endpoint (listener and client).
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    node_id: NodeId,
+    config: IrohTransportConfig,
+    alpn: Vec<u8>,
+    connect_timeout: Duration,
+    closed: Arc<AtomicBool>,
+    connection_slots: Arc<Semaphore>,
+    max_streams: u32,
+    connections: Arc<Mutex<HashMap<EndpointId, Weak<IrohConnectionInner>>>>,
+    active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<IncomingItem>>,
+    relay_states: Arc<RwLock<Vec<IrohRelayState>>>,
+    events: broadcast::Sender<IrohTransportEvent>,
+    watcher: Mutex<Option<JoinHandle<()>>>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl IrohTransport {
+    /// Binds an Iroh endpoint for `config` using the node keypair identity.
+    pub async fn bind(
+        config: &IrohTransportConfig,
+        keypair: &NodeKeypair,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::bind_with_options(config, keypair, IrohBindOptions::default()).await
+    }
+
+    /// Binds an Iroh endpoint with additional adapter options.
+    pub async fn bind_with_options(
+        config: &IrohTransportConfig,
+        keypair: &NodeKeypair,
+        options: IrohBindOptions,
+    ) -> Result<Arc<Self>, TransportError> {
+        config
+            .validate()
+            .map_err(|error| TransportError::Rejected(error.to_string()))?;
+        if !config.enabled {
+            return Err(TransportError::Unavailable(
+                "transport.iroh is not enabled".into(),
+            ));
+        }
+        if options.relay_only && config.relay_mode == IrohRelayMode::DirectOnly {
+            return Err(TransportError::Rejected(
+                "relay_only requires a configured or default relay".into(),
+            ));
+        }
+
+        let secret_key = secret_key_from_node_keypair(keypair);
+        let expected_id = endpoint_id_from_node_keypair(keypair)?;
+        let alpn = config
+            .alpn
+            .as_deref()
+            .unwrap_or(DEFAULT_ALPN)
+            .as_bytes()
+            .to_vec();
+        let max_streams = config.max_streams.unwrap_or(DEFAULT_MAX_STREAMS).max(1);
+        let max_connections = config
+            .max_connections
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+            .max(1);
+
+        let mut transport_builder = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(VarInt::from_u32(max_streams))
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
+            .stream_receive_window(VarInt::from_u32(256 * 1024))
+            .receive_window(VarInt::from_u32(2 * 1024 * 1024));
+        let idle_secs = config
+            .idle_timeout_secs
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+            .max(1);
+        let idle = IdleTimeout::try_from(Duration::from_secs(idle_secs))
+            .map_err(|error| TransportError::Rejected(format!("invalid idle timeout: {error}")))?;
+        transport_builder = transport_builder.max_idle_timeout(Some(idle));
+        if let Some(keepalive_secs) = config.keepalive_interval_secs {
+            transport_builder =
+                transport_builder.keep_alive_interval(Duration::from_secs(keepalive_secs.max(1)));
+        }
+
+        let relay_mode = match config.relay_mode {
+            IrohRelayMode::Disabled | IrohRelayMode::DirectOnly => RelayMode::Disabled,
+            IrohRelayMode::Default => RelayMode::Default,
+            IrohRelayMode::Configured => {
+                let map = RelayMap::try_from_iter(config.relay_urls.iter().map(String::as_str))
+                    .map_err(|error| {
+                        TransportError::Rejected(format!("invalid relay URL: {error}"))
+                    })?;
+                RelayMode::Custom(map)
+            }
+        };
+
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .alpns(vec![alpn.clone()])
+            .clear_address_lookup()
+            .relay_mode(relay_mode.clone())
+            .transport_config(transport_builder.build())
+            .clear_ip_transports();
+
+        if !options.extra_tls_roots.is_empty() {
+            let roots = options
+                .extra_tls_roots
+                .iter()
+                .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+                .collect::<Vec<_>>();
+            builder =
+                builder.ca_tls_config(::iroh::tls::CaTlsConfig::embedded().with_extra_roots(roots));
+        }
+
+        if config.discovery.enabled {
+            for raw_url in &config.discovery.urls {
+                let url = url::Url::parse(raw_url).map_err(|error| {
+                    TransportError::Rejected(format!("invalid discovery URL `{raw_url}`: {error}"))
+                })?;
+                builder = builder.address_lookup(PkarrResolver::builder(url));
+            }
+        }
+
+        if !options.relay_only {
+            let port = config.port;
+            if let Some(bind_addr) = &config.bind_addr {
+                let ip: IpAddr = bind_addr.parse().map_err(|_| {
+                    TransportError::Rejected(format!("invalid bind address `{bind_addr}`"))
+                })?;
+                builder = builder
+                    .bind_addr(SocketAddr::new(ip, port))
+                    .map_err(|error| {
+                        TransportError::Rejected(format!("invalid bind address: {error}"))
+                    })?;
+            } else {
+                if config.ipv4 {
+                    builder = builder
+                        .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                        .map_err(|error| {
+                            TransportError::Rejected(format!("invalid IPv4 bind address: {error}"))
+                        })?;
+                }
+                if config.ipv6 {
+                    builder = builder
+                        .bind_addr(SocketAddr::from(([0u16; 8], port)))
+                        .map_err(|error| {
+                            TransportError::Rejected(format!("invalid IPv6 bind address: {error}"))
+                        })?;
+                }
+            }
+        }
+
+        let endpoint = builder.bind().await.map_err(|error| {
+            TransportError::Unavailable(format!("cannot bind Iroh endpoint: {error}"))
+        })?;
+        if endpoint.id() != expected_id {
+            endpoint.close().await;
+            return Err(TransportError::Rejected(
+                "Iroh endpoint identity does not match node identity".into(),
+            ));
+        }
+
+        let node_id = node_id_from_endpoint_id(&endpoint.id())?;
+        let connect_timeout = options
+            .connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
+        let (events, _) = broadcast::channel(32);
+        let relay_states = Arc::new(RwLock::new(relay_states_from_endpoint(&endpoint)));
+        let closed = Arc::new(AtomicBool::new(false));
+        let connection_slots = Arc::new(Semaphore::new(max_connections as usize));
+        let connections = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(Mutex::new(Vec::new()));
+        let (incoming_tx, incoming_rx) = mpsc::channel(DEFAULT_CONNECTION_BUFFER);
+        let accept_task = tokio::spawn(spawn_accept_loop(
+            endpoint.clone(),
+            closed.clone(),
+            connection_slots.clone(),
+            max_connections,
+            max_streams,
+            connect_timeout,
+            connections.clone(),
+            active.clone(),
+            incoming_tx,
+        ));
+        let transport = Arc::new(Self {
+            endpoint,
+            node_id,
+            config: config.clone(),
+            alpn,
+            connect_timeout,
+            closed,
+            connection_slots,
+            max_streams,
+            connections,
+            active,
+            incoming: tokio::sync::Mutex::new(incoming_rx),
+            relay_states: relay_states.clone(),
+            events: events.clone(),
+            watcher: Mutex::new(None),
+            accept_task: Mutex::new(Some(accept_task)),
+        });
+        let relay_map = match &relay_mode {
+            RelayMode::Custom(map) => Some(map.clone()),
+            _ => None,
+        };
+        let watcher_handle = spawn_relay_watcher(
+            transport.endpoint.clone(),
+            config.relay_mode,
+            relay_map,
+            relay_states,
+            events,
+        );
+        *transport.watcher.lock().unwrap() = Some(watcher_handle);
+        Ok(transport)
+    }
+
+    /// The local node identity (same bytes as the Iroh endpoint id).
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// The current Iroh endpoint address.
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// The current portable endpoint ticket.
+    pub fn ticket(&self) -> Result<IrohEndpointTicket, TransportError> {
+        Ok(IrohEndpointTicket::new(self.endpoint_addr()))
+    }
+
+    /// The ticket as a [`TransportEndpoint`] address string.
+    pub fn transport_endpoint(&self) -> Result<TransportEndpoint, TransportError> {
+        Ok(TransportEndpoint::new(self.ticket()?.encode()?))
+    }
+
+    /// Current relay states.
+    pub fn relay_states(&self) -> Vec<IrohRelayState> {
+        self.relay_states
+            .read()
+            .map(|states| states.clone())
+            .unwrap_or_default()
+    }
+
+    /// Subscribes to relay/fallback events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<IrohTransportEvent> {
+        self.events.subscribe()
+    }
+
+    /// Current runtime status.
+    pub fn status(&self) -> IrohTransportStatus {
+        IrohTransportStatus {
+            ready: !self.closed.load(Ordering::SeqCst) && !self.endpoint.is_closed(),
+            node_id: self.node_id,
+            ticket: self
+                .ticket()
+                .and_then(|ticket| ticket.encode())
+                .unwrap_or_default(),
+            relay_mode: self.config.relay_mode,
+            relay_urls: self.config.relay_urls.clone(),
+            relays: self.relay_states(),
+            active_connections: self
+                .active
+                .lock()
+                .map(|active| {
+                    active
+                        .iter()
+                        .filter(|weak| weak.upgrade().is_some_and(|inner| !inner.is_closed()))
+                        .count()
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    /// The configured ALPN bytes.
+    pub fn alpn(&self) -> &[u8] {
+        &self.alpn
+    }
+
+    /// Waits until at least one configured relay is connected.
+    pub async fn wait_online(&self, timeout: Duration) -> Result<(), TransportError> {
+        tokio::time::timeout(timeout, self.endpoint.online())
+            .await
+            .map_err(|_| TransportError::Timeout)
+    }
+
+    /// Notifies the endpoint of a potential network change, triggering a fresh
+    /// relay/path report (used for failover and NAT rebinding).
+    pub async fn notify_network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    fn connection_is_live(&self, endpoint_id: &EndpointId) -> Option<Arc<IrohConnectionInner>> {
+        let mut cache = self.connections.lock().ok()?;
+        let weak = cache.get(endpoint_id)?;
+        let inner = weak.upgrade()?;
+        if inner.is_closed() {
+            cache.remove(endpoint_id);
+            return None;
+        }
+        Some(inner)
+    }
+
+    fn register_connection(&self, endpoint_id: EndpointId, inner: Arc<IrohConnectionInner>) {
+        register_connection_shared(&self.connections, &self.active, endpoint_id, inner);
+    }
+}
+
+fn register_connection_shared(
+    connections: &Arc<Mutex<HashMap<EndpointId, Weak<IrohConnectionInner>>>>,
+    active: &Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
+    endpoint_id: EndpointId,
+    inner: Arc<IrohConnectionInner>,
+) {
+    if let Ok(mut cache) = connections.lock() {
+        cache.insert(endpoint_id, Arc::downgrade(&inner));
+    }
+    if let Ok(mut active) = active.lock() {
+        active.retain(|weak| weak.upgrade().is_some());
+        active.push(Arc::downgrade(&inner));
+    }
+}
+
+enum IncomingItem {
+    Connection(Box<dyn ConnectionPort>),
+    Error(TransportError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_accept_loop(
+    endpoint: Endpoint,
+    closed: Arc<AtomicBool>,
+    connection_slots: Arc<Semaphore>,
+    max_connections: u32,
+    max_streams: u32,
+    connect_timeout: Duration,
+    connections: Arc<Mutex<HashMap<EndpointId, Weak<IrohConnectionInner>>>>,
+    active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
+    incoming_tx: mpsc::Sender<IncomingItem>,
+) {
+    while !closed.load(Ordering::SeqCst) {
+        let Some(incoming) = endpoint.accept().await else {
+            break;
+        };
+        let permit = match connection_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                incoming.refuse();
+                tracing::warn!(
+                    max_connections,
+                    "Iroh connection refused: connection limit reached"
+                );
+                let error = TransportError::Rejected(format!(
+                    "connection limit reached (max {max_connections})"
+                ));
+                if incoming_tx.send(IncomingItem::Error(error)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let connection = match tokio::time::timeout(connect_timeout, incoming).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "Iroh incoming handshake failed");
+                let error = TransportError::Rejected(format!("incoming handshake failed: {error}"));
+                if incoming_tx.send(IncomingItem::Error(error)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => {
+                tracing::debug!("Iroh incoming handshake timed out");
+                if incoming_tx
+                    .send(IncomingItem::Error(TransportError::Timeout))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        if closed.load(Ordering::SeqCst) {
+            connection.close(VarInt::from_u32(0), b"nod transport closed");
+            break;
+        }
+        let remote = connection.remote_id();
+        let inner = Arc::new(IrohConnectionInner::new(
+            connection,
+            max_streams,
+            Some(permit),
+        ));
+        register_connection_shared(&connections, &active, remote, inner.clone());
+        if incoming_tx
+            .send(IncomingItem::Connection(Box::new(IrohConnection { inner })))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[async_trait]
+impl TransportPort for IrohTransport {
+    async fn connect(
+        &self,
+        endpoint: &TransportEndpoint,
+    ) -> Result<Box<dyn ConnectionPort>, TransportError> {
+        if self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let ticket = IrohEndpointTicket::parse(&endpoint.address)?;
+        let address = ticket.endpoint_addr().clone();
+        let remote = address.id;
+
+        if let Some(inner) = self.connection_is_live(&remote) {
+            return Ok(Box::new(IrohConnection { inner }));
+        }
+
+        let permit = self
+            .connection_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                TransportError::Rejected(format!(
+                    "connection limit reached (max {})",
+                    self.config
+                        .max_connections
+                        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+                ))
+            })?;
+
+        let connection = tokio::time::timeout(
+            self.connect_timeout,
+            self.endpoint.connect(address, &self.alpn),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(map_connect_error)?;
+
+        let inner = Arc::new(IrohConnectionInner::new(
+            connection,
+            self.max_streams,
+            Some(permit),
+        ));
+        if let Some(existing) = self.connection_is_live(&remote) {
+            inner.close_sync();
+            return Ok(Box::new(IrohConnection { inner: existing }));
+        }
+        self.register_connection(remote, inner.clone());
+        Ok(Box::new(IrohConnection { inner }))
+    }
+
+    async fn accept(&self) -> Result<Box<dyn ConnectionPort>, TransportError> {
+        if self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let mut incoming = self.incoming.lock().await;
+        match incoming.recv().await.ok_or(TransportError::Closed)? {
+            IncomingItem::Connection(connection) => Ok(connection),
+            IncomingItem::Error(error) => Err(error),
+        }
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let active: Vec<Arc<IrohConnectionInner>> = self
+            .active
+            .lock()
+            .map(|mut list| {
+                list.drain(..)
+                    .filter_map(|weak| weak.upgrade())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for connection in active {
+            connection.close_sync();
+        }
+        if let Ok(mut cache) = self.connections.lock() {
+            cache.clear();
+        }
+        if let Ok(mut watcher) = self.watcher.lock() {
+            if let Some(handle) = watcher.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut accept_task) = self.accept_task.lock() {
+            if let Some(handle) = accept_task.take() {
+                handle.abort();
+            }
+        }
+        self.endpoint.close().await;
+        Ok(())
+    }
+}
+
+fn map_connect_error(error: ::iroh::endpoint::ConnectError) -> TransportError {
+    use ::iroh::endpoint::ConnectError;
+    match error {
+        ConnectError::Connect { source, .. } => map_connect_with_opts_error(source),
+        ConnectError::Connecting { source, .. } => map_connecting_error(source),
+        ConnectError::Connection { source, .. } => map_connection_error(source),
+        _ => TransportError::Unavailable(error.to_string()),
+    }
+}
+
+fn map_connect_with_opts_error(error: ::iroh::endpoint::ConnectWithOptsError) -> TransportError {
+    use ::iroh::endpoint::ConnectWithOptsError;
+    match error {
+        ConnectWithOptsError::EndpointClosed { .. } => TransportError::Closed,
+        ConnectWithOptsError::NoAddress { .. } => {
+            TransportError::Unavailable("no addressing information for peer".into())
+        }
+        ConnectWithOptsError::InvalidAlpn { .. } => TransportError::Rejected("invalid ALPN".into()),
+        ConnectWithOptsError::SelfConnect { .. } => {
+            TransportError::Rejected("cannot connect to self".into())
+        }
+        ConnectWithOptsError::LocallyRejected { .. } => {
+            TransportError::Rejected("connection rejected locally".into())
+        }
+        other => TransportError::Unavailable(other.to_string()),
+    }
+}
+
+fn map_connecting_error(error: ::iroh::endpoint::ConnectingError) -> TransportError {
+    use ::iroh::endpoint::ConnectingError;
+    match error {
+        ConnectingError::LocallyRejected { .. } => {
+            TransportError::Rejected("connection rejected locally".into())
+        }
+        ConnectingError::ConnectionError { source, .. } => map_connection_error(source),
+        other => TransportError::Unavailable(other.to_string()),
+    }
+}
+
+fn map_connection_error(error: IrohConnectionError) -> TransportError {
+    use ::iroh::endpoint::ConnectionError;
+    match error {
+        ConnectionError::TimedOut => TransportError::Timeout,
+        ConnectionError::LocallyClosed | ConnectionError::ApplicationClosed(_) => {
+            TransportError::Closed
+        }
+        ConnectionError::ConnectionClosed(_) | ConnectionError::Reset => TransportError::Closed,
+        ConnectionError::TransportError(_) | ConnectionError::VersionMismatch => {
+            TransportError::Io(error.to_string())
+        }
+        other => TransportError::Unavailable(other.to_string()),
+    }
+}
+
+struct IrohConnectionInner {
+    connection: IrohConnectionHandle,
+    stream_slots: Arc<Semaphore>,
+    max_streams: u32,
+    closed: AtomicBool,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl IrohConnectionInner {
+    fn new(
+        connection: IrohConnectionHandle,
+        max_streams: u32,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
+            connection,
+            stream_slots: Arc::new(Semaphore::new(max_streams as usize)),
+            max_streams,
+            closed: AtomicBool::new(false),
+            permit: Mutex::new(permit),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.connection.close_reason().is_some()
+    }
+
+    fn close_sync(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.connection
+            .close(VarInt::from_u32(0), b"nod transport closed");
+        if let Ok(mut permit) = self.permit.lock() {
+            permit.take();
+        }
+    }
+
+    fn acquire_stream_slot(&self) -> Result<OwnedSemaphorePermit, TransportError> {
+        self.stream_slots.clone().try_acquire_owned().map_err(|_| {
+            TransportError::Rejected(format!("stream limit reached (max {})", self.max_streams))
+        })
+    }
+}
+
+impl Drop for IrohConnectionInner {
+    fn drop(&mut self) {
+        self.close_sync();
+    }
+}
+
+struct IrohConnection {
+    inner: Arc<IrohConnectionInner>,
+}
+
+#[async_trait]
+impl ConnectionPort for IrohConnection {
+    async fn open_stream(&self) -> Result<Box<dyn StreamPort>, TransportError> {
+        if self.inner.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let permit = self.inner.acquire_stream_slot()?;
+        let (mut send, recv) = tokio::time::timeout(
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            self.inner.connection.open_bi(),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(map_connection_error)?;
+
+        send.write_all(STREAM_PREFACE)
+            .await
+            .map_err(map_write_error)?;
+
+        let stream = start_stream(self.inner.clone(), send, recv, Some(permit));
+        Ok(Box::new(stream))
+    }
+
+    async fn accept_stream(&self) -> Result<Box<dyn StreamPort>, TransportError> {
+        if self.inner.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let (send, mut recv) = tokio::time::timeout(
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            self.inner.connection.accept_bi(),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(map_connection_error)?;
+
+        let mut preface = [0u8; STREAM_PREFACE.len()];
+        match tokio::time::timeout(
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            recv.read_exact(&mut preface),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(TransportError::Closed);
+            }
+            Err(_) => return Err(TransportError::Timeout),
+        }
+        if preface.as_slice() != STREAM_PREFACE {
+            let _ = recv.stop(VarInt::from_u32(1));
+            return Err(TransportError::Rejected("invalid stream preface".into()));
+        }
+        let permit = self.inner.acquire_stream_slot()?;
+        Ok(Box::new(start_stream(
+            self.inner.clone(),
+            send,
+            recv,
+            Some(permit),
+        )))
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.inner.close_sync();
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn peer_identity(&self) -> Option<NodeId> {
+        node_id_from_endpoint_id(&self.inner.connection.remote_id()).ok()
+    }
+}
+
+enum StreamCommand {
+    Frame(Vec<u8>),
+    Close(oneshot::Sender<()>),
+}
+
+struct IrohStream {
+    outbound: Option<mpsc::Sender<StreamCommand>>,
+    incoming: mpsc::Receiver<Result<Vec<u8>, TransportError>>,
+    writer: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<()>>,
+    permit: Option<OwnedSemaphorePermit>,
+    closed: bool,
+}
+
+fn start_stream(
+    _connection: Arc<IrohConnectionInner>,
+    send: IrohSendStream,
+    recv: IrohRecvStream,
+    permit: Option<OwnedSemaphorePermit>,
+) -> IrohStream {
+    let (outbound_tx, outbound_rx) = mpsc::channel(DEFAULT_STREAM_BUFFER);
+    let (incoming_tx, incoming_rx) = mpsc::channel(DEFAULT_STREAM_BUFFER);
+    let writer = tokio::spawn(stream_writer(send, outbound_rx));
+    let reader = tokio::spawn(stream_reader(recv, incoming_tx));
+    IrohStream {
+        outbound: Some(outbound_tx),
+        incoming: incoming_rx,
+        writer: Some(writer),
+        reader: Some(reader),
+        permit,
+        closed: false,
+    }
+}
+
+async fn stream_writer(mut send: IrohSendStream, mut receiver: mpsc::Receiver<StreamCommand>) {
+    while let Some(command) = receiver.recv().await {
+        match command {
+            StreamCommand::Frame(payload) => {
+                let len = (payload.len() as u32).to_be_bytes();
+                if send.write_all(&len).await.is_err() {
+                    break;
+                }
+                if send.write_all(&payload).await.is_err() {
+                    break;
+                }
+            }
+            StreamCommand::Close(ack) => {
+                let _ = send.finish();
+                let _ = ack.send(());
+                return;
+            }
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn stream_reader(
+    mut recv: IrohRecvStream,
+    sender: mpsc::Sender<Result<Vec<u8>, TransportError>>,
+) {
+    loop {
+        let mut header = [0u8; 4];
+        match recv.read_exact(&mut header).await {
+            Ok(()) => {}
+            Err(IrohReadExactError::FinishedEarly(0)) => break,
+            Err(IrohReadExactError::FinishedEarly(_)) => {
+                let _ = sender
+                    .send(Err(TransportError::Io("truncated frame header".into())))
+                    .await;
+                break;
+            }
+            Err(IrohReadExactError::ReadError(IrohReadError::ConnectionLost(_))) => break,
+            Err(IrohReadExactError::ReadError(IrohReadError::ClosedStream)) => break,
+            Err(IrohReadExactError::ReadError(IrohReadError::Reset(_))) => break,
+            Err(error) => {
+                let _ = sender
+                    .send(Err(TransportError::Io(error.to_string())))
+                    .await;
+                break;
+            }
+        }
+        let len = u32::from_be_bytes(header) as usize;
+        if len > MAX_TRANSPORT_FRAME_BYTES {
+            let _ = sender
+                .send(Err(TransportError::FrameTooLarge {
+                    limit: MAX_TRANSPORT_FRAME_BYTES,
+                }))
+                .await;
+            let _ = recv.stop(VarInt::from_u32(1));
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            match recv.read_exact(&mut payload).await {
+                Ok(()) => {}
+                Err(IrohReadExactError::FinishedEarly(0)) => break,
+                Err(IrohReadExactError::FinishedEarly(_)) => {
+                    let _ = sender
+                        .send(Err(TransportError::Io("truncated frame payload".into())))
+                        .await;
+                    break;
+                }
+                Err(IrohReadExactError::ReadError(IrohReadError::ConnectionLost(_))) => break,
+                Err(IrohReadExactError::ReadError(IrohReadError::ClosedStream)) => break,
+                Err(IrohReadExactError::ReadError(IrohReadError::Reset(_))) => break,
+                Err(error) => {
+                    let _ = sender
+                        .send(Err(TransportError::Io(error.to_string())))
+                        .await;
+                    break;
+                }
+            }
+        }
+        if sender.send(Ok(payload)).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn map_write_error(error: ::iroh::endpoint::WriteError) -> TransportError {
+    use ::iroh::endpoint::WriteError;
+    match error {
+        WriteError::ConnectionLost(source) => map_connection_error(source),
+        WriteError::ClosedStream | WriteError::Stopped(_) | WriteError::ZeroRttRejected => {
+            TransportError::Closed
+        }
+    }
+}
+
+impl Drop for IrohStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.writer.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.reader.take() {
+            handle.abort();
+        }
+        self.permit.take();
+    }
+}
+
+impl Drop for IrohTransport {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut watcher) = self.watcher.lock() {
+            if let Some(handle) = watcher.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut accept_task) = self.accept_task.lock() {
+            if let Some(handle) = accept_task.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl StreamPort for IrohStream {
+    async fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::Closed);
+        }
+        if frame.len() > MAX_TRANSPORT_FRAME_BYTES {
+            return Err(TransportError::FrameTooLarge {
+                limit: MAX_TRANSPORT_FRAME_BYTES,
+            });
+        }
+        let Some(sender) = &self.outbound else {
+            return Err(TransportError::Closed);
+        };
+        sender
+            .send(StreamCommand::Frame(frame.to_vec()))
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        if self.closed {
+            return Ok(None);
+        }
+        match self.incoming.recv().await {
+            Some(Ok(frame)) => Ok(Some(frame)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if let Some(sender) = self.outbound.take() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if sender.send(StreamCommand::Close(ack_tx)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+            }
+        }
+        if let Some(handle) = self.reader.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.writer.take() {
+            handle.abort();
+        }
+        self.permit.take();
+        Ok(())
+    }
+}
+
+fn relay_states_from_endpoint(endpoint: &Endpoint) -> Vec<IrohRelayState> {
+    let mut watcher = endpoint.home_relay_status();
+    watcher
+        .get()
+        .into_iter()
+        .map(|status| IrohRelayState {
+            url: status.url().to_string(),
+            connected: status.is_connected(),
+            error: status.last_error().map(|error| error.to_string()),
+        })
+        .collect()
+}
+
+fn spawn_relay_watcher(
+    endpoint: Endpoint,
+    relay_mode: IrohRelayMode,
+    relay_map: Option<RelayMap>,
+    states: Arc<RwLock<Vec<IrohRelayState>>>,
+    events: broadcast::Sender<IrohTransportEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if matches!(
+            relay_mode,
+            IrohRelayMode::Disabled | IrohRelayMode::DirectOnly
+        ) {
+            return;
+        }
+        let configured_relay_count = relay_map.as_ref().map(RelayMap::len).unwrap_or(0);
+        let mut watcher = endpoint.home_relay_status();
+        let mut previous: HashMap<String, bool> = HashMap::new();
+        let mut fallback_suggested = false;
+        let mut pending_reinsert: Option<(tokio::time::Instant, RelayUrl, Arc<RelayConfig>)> = None;
+        loop {
+            let statuses = watcher.get();
+            let current: Vec<IrohRelayState> = statuses
+                .into_iter()
+                .map(|status| IrohRelayState {
+                    url: status.url().to_string(),
+                    connected: status.is_connected(),
+                    error: status.last_error().map(|error| error.to_string()),
+                })
+                .collect();
+            if let Ok(mut guard) = states.write() {
+                *guard = current.clone();
+            }
+            for state in &current {
+                let was = previous.get(&state.url).copied();
+                match (was, state.connected) {
+                    (Some(true), false) => {
+                        let _ = events.send(IrohTransportEvent::RelayDegraded {
+                            url: state.url.clone(),
+                            error: state
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "relay connection lost".into()),
+                        });
+                    }
+                    (Some(false), true) => {
+                        let _ = events.send(IrohTransportEvent::RelayRecovered {
+                            url: state.url.clone(),
+                        });
+                    }
+                    (None, true) => {
+                        let _ = events.send(IrohTransportEvent::RelayConnected {
+                            url: state.url.clone(),
+                        });
+                    }
+                    (None, false) => {
+                        if let Some(error) = &state.error {
+                            let _ = events.send(IrohTransportEvent::RelayDegraded {
+                                url: state.url.clone(),
+                                error: error.clone(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                previous.insert(state.url.clone(), state.connected);
+            }
+            let any_connected = current.iter().any(|state| state.connected);
+            let all_failed = !current.is_empty()
+                && !any_connected
+                && current.iter().any(|state| state.error.is_some());
+            if all_failed && !fallback_suggested {
+                fallback_suggested = true;
+                let _ = events.send(IrohTransportEvent::FallbackSuggested {
+                    reason:
+                        "all configured Iroh relays are unavailable; direct paths may still work"
+                            .into(),
+                });
+            } else if any_connected {
+                fallback_suggested = false;
+            }
+
+            // If the current home relay failed and another configured relay is
+            // available, temporarily remove the failed relay from the endpoint
+            // relay map. Iroh reacts to the map change with a fresh report and
+            // moves its home relay to the surviving server.
+            if let Some(map) = &relay_map {
+                if configured_relay_count > 1 && pending_reinsert.is_none() {
+                    if let Some(state) = current
+                        .iter()
+                        .find(|state| !state.connected && state.error.is_some())
+                    {
+                        if let Ok(url) = state.url.parse::<RelayUrl>() {
+                            if let Some(config) = map.get(&url) {
+                                if endpoint.remove_relay(&url).await.is_some() {
+                                    let backoff = Duration::from_secs(5);
+                                    pending_reinsert =
+                                        Some((tokio::time::Instant::now() + backoff, url, config));
+                                    let _ = events.send(IrohTransportEvent::FallbackSuggested {
+                                        reason: "failed relay removed from active map; failing over to configured relay".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let continue_loop = if let Some((deadline, url, config)) = pending_reinsert.take() {
+                tokio::select! {
+                    result = watcher.updated() => {
+                        pending_reinsert = Some((deadline, url, config));
+                        result.is_ok()
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        endpoint.insert_relay(url, config).await;
+                        true
+                    }
+                }
+            } else {
+                watcher.updated().await.is_ok()
+            };
+            if !continue_loop {
+                break;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_keypair_maps_to_same_iroh_endpoint_id() {
+        let keypair = NodeKeypair::from_secret_bytes([7; 32]);
+        let endpoint_id = endpoint_id_from_node_keypair(&keypair).unwrap();
+        assert_eq!(endpoint_id.as_bytes(), keypair.node_id().as_bytes());
+        assert_eq!(
+            node_id_from_endpoint_id(&endpoint_id).unwrap(),
+            keypair.node_id()
+        );
+        assert_eq!(endpoint_id.to_string(), keypair.node_id().to_hex());
+    }
+
+    #[test]
+    fn ticket_roundtrips_and_rejects_invalid_payloads() {
+        let keypair = NodeKeypair::from_secret_bytes([8; 32]);
+        let endpoint_id = endpoint_id_from_node_keypair(&keypair).unwrap();
+        let address = EndpointAddr::new(endpoint_id)
+            .with_ip_addr("127.0.0.1:4000".parse().unwrap())
+            .with_relay_url("https://relay.example.org".parse().unwrap());
+        let ticket = IrohEndpointTicket::new(address.clone());
+        let encoded = ticket.encode().unwrap();
+        let parsed = IrohEndpointTicket::parse(&encoded).unwrap();
+        assert_eq!(parsed.endpoint_addr(), &address);
+        assert_eq!(parsed.node_id().unwrap(), keypair.node_id());
+        assert_eq!(encoded.parse::<IrohEndpointTicket>().unwrap(), ticket);
+        assert!(IrohEndpointTicket::parse("").is_err());
+        assert!(IrohEndpointTicket::parse("nod-iroh:v1:not-base64!").is_err());
+        assert!(IrohEndpointTicket::parse("{}").is_err());
+    }
+
+    #[test]
+    fn bare_node_id_ticket_is_supported() {
+        let keypair = NodeKeypair::from_secret_bytes([9; 32]);
+        let ticket = IrohEndpointTicket::parse(&keypair.node_id().to_hex()).unwrap();
+        assert_eq!(ticket.node_id().unwrap(), keypair.node_id());
+        assert!(ticket.endpoint_addr().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_loopback_connects_and_reports_peer_identity() {
+        let server_key = NodeKeypair::from_secret_bytes([21; 32]);
+        let client_key = NodeKeypair::from_secret_bytes([22; 32]);
+        let config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let server = IrohTransport::bind(&config, &server_key).await.unwrap();
+        let client = IrohTransport::bind(&config, &client_key).await.unwrap();
+        let endpoint = server.transport_endpoint().unwrap();
+        let server_accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let client_conn = tokio::time::timeout(Duration::from_secs(5), client.connect(&endpoint))
+            .await
+            .expect("connect timeout")
+            .expect("connect failed");
+        let server_conn = tokio::time::timeout(Duration::from_secs(5), server_accept)
+            .await
+            .expect("accept timeout")
+            .unwrap()
+            .expect("accept failed");
+        assert_eq!(client_conn.peer_identity(), Some(server_key.node_id()));
+        assert_eq!(server_conn.peer_identity(), Some(client_key.node_id()));
+        client_conn.close().await.unwrap();
+        server_conn.close().await.unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_mode_validation_rejects_invalid_configuration() {
+        let keypair = NodeKeypair::from_secret_bytes([10; 32]);
+        let mut config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::Configured,
+            relay_urls: vec!["http://relay.example.org".into()],
+            ..Default::default()
+        };
+        assert!(IrohTransport::bind(&config, &keypair).await.is_err());
+        config.relay_urls = vec!["https://relay.example.org".into()];
+        config.enabled = false;
+        assert!(matches!(
+            IrohTransport::bind(&config, &keypair).await,
+            Err(TransportError::Unavailable(_))
+        ));
+    }
+}

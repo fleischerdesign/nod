@@ -535,7 +535,7 @@
     },
     "TlsFallbackConfig": {
       "additionalProperties": false,
-      "description": "Optional TLS gateway fallback transport (same node protocol; validated\nhere and unused until I3).",
+      "description": "Optional outbound mTLS/HTTP2 TLS gateway fallback transport (same node\nprotocol; off by default; never opens an inbound listener).",
       "properties": {
         "enabled": {
           "default": false,
@@ -570,7 +570,7 @@
         },
         "trust_anchor": {
           "default": null,
-          "description": "Pinned trust anchor.",
+          "description": "Pinned trust anchor: path to a CA certificate file (PEM or DER) when\nset; unset uses the compiled-in public root set.",
           "type": [
             "string",
             "null"
@@ -603,7 +603,7 @@
             "relay_mode": "direct_only",
             "relay_urls": []
           },
-          "description": "Iroh transport settings (inactive until I3, schema fixed here)."
+          "description": "Iroh QUIC transport settings."
         },
         "tls_fallback": {
           "anyOf": [

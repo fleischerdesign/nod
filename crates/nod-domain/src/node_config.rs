@@ -182,6 +182,7 @@ impl NodeConfig {
                 max_connections: self.transport.iroh.max_connections,
                 max_streams: self.transport.iroh.max_streams,
             },
+            transports: Vec::new(),
         }
     }
 
@@ -344,7 +345,7 @@ impl CapabilitiesConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransportConfig {
-    /// Iroh transport settings (inactive until I3, schema fixed here).
+    /// Iroh QUIC transport settings.
     #[serde(default)]
     pub iroh: IrohTransportConfig,
     /// Optional TLS gateway fallback transport.
@@ -466,7 +467,8 @@ impl Default for IrohTransportConfig {
 }
 
 impl IrohTransportConfig {
-    fn validate(&self) -> Result<(), NodError> {
+    /// Validates transport configuration constraints.
+    pub fn validate(&self) -> Result<(), NodError> {
         if self.relay_mode == IrohRelayMode::Configured {
             if self.relay_urls.is_empty() {
                 return Err(NodError::config(
@@ -486,11 +488,21 @@ impl IrohTransportConfig {
             ));
         }
         if let Some(bind_addr) = &self.bind_addr {
-            bind_addr.parse::<IpAddr>().map_err(|_| {
+            let ip = bind_addr.parse::<IpAddr>().map_err(|_| {
                 NodError::config(format!(
                     "transport.iroh.bind_addr `{bind_addr}` is not a valid IP address"
                 ))
             })?;
+            if ip.is_ipv4() && !self.ipv4 {
+                return Err(NodError::config(
+                    "transport.iroh.bind_addr is IPv4 but ipv4 is disabled",
+                ));
+            }
+            if ip.is_ipv6() && !self.ipv6 {
+                return Err(NodError::config(
+                    "transport.iroh.bind_addr is IPv6 but ipv6 is disabled",
+                ));
+            }
         }
         if let Some(max) = self.max_connections {
             if max == 0 {
@@ -527,8 +539,8 @@ impl IrohTransportConfig {
     }
 }
 
-/// Optional TLS gateway fallback transport (same node protocol; validated
-/// here and unused until I3).
+/// Optional outbound mTLS/HTTP2 TLS gateway fallback transport (same node
+/// protocol; off by default; never opens an inbound listener).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsFallbackConfig {
@@ -541,7 +553,8 @@ pub struct TlsFallbackConfig {
     /// Expected server name/SNI.
     #[serde(default)]
     pub server_name: Option<String>,
-    /// Pinned trust anchor.
+    /// Pinned trust anchor: path to a CA certificate file (PEM or DER) when
+    /// set; unset uses the compiled-in public root set.
     #[serde(default)]
     pub trust_anchor: Option<String>,
     /// Connect/operation timeout in seconds.
@@ -550,7 +563,8 @@ pub struct TlsFallbackConfig {
 }
 
 impl TlsFallbackConfig {
-    fn validate(&self) -> Result<(), NodError> {
+    /// Validates TLS fallback transport configuration constraints.
+    pub fn validate(&self) -> Result<(), NodError> {
         if self.enabled {
             let endpoint = self.endpoint.as_deref().ok_or_else(|| {
                 NodError::config(
@@ -1258,6 +1272,21 @@ timeout_secs = 30
             &env(),
         );
         assert!(descriptor.has_capability(&NodeCapabilityId::parse("transport.iroh").unwrap()));
+    }
+
+    #[test]
+    fn tls_fallback_is_off_by_default_and_strict_iroh_only_config_is_valid() {
+        let config = NodeConfig::parse("[transport.iroh]\nenabled = true\n").unwrap();
+        assert!(config.transport.tls_fallback.is_none());
+        assert_eq!(config.transport.iroh.relay_mode, IrohRelayMode::DirectOnly);
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nenabled = true\nbind_addr = \"127.0.0.1\"\nipv4 = false\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nenabled = true\nbind_addr = \"::1\"\nipv6 = false\n"
+        )
+        .is_err());
     }
 
     #[test]

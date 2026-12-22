@@ -1,10 +1,22 @@
 //! Transport adapters implementing the transport-neutral ports.
 //!
-//! I2 provides the in-process and Unix-domain-socket adapters; I3 adds Iroh
-//! and the optional TLS gateway fallback behind the same ports.
+//! Provides the in-process and Unix-domain-socket adapters plus the Iroh QUIC
+//! adapter and the optional outbound mTLS/HTTP2 TLS gateway fallback behind
+//! the same ports.
 
+pub mod iroh;
 pub mod memory;
+pub mod tls;
 pub mod uds;
 
+pub use iroh::{
+    endpoint_id_from_node_id, endpoint_id_from_node_keypair, node_id_from_endpoint_id,
+    IrohBindOptions, IrohEndpointTicket, IrohRelayState, IrohTransport, IrohTransportEvent,
+    IrohTransportStatus, DEFAULT_ALPN,
+};
 pub use memory::{InProcessNetwork, InProcessTransport};
+pub use tls::{
+    H2Stream, TlsFallbackOptions, TlsFallbackStatus, TlsFallbackTransport, DEFAULT_TLS_MAX_STREAMS,
+    DEFAULT_TLS_TIMEOUT_SECS,
+};
 pub use uds::UdsTransport;

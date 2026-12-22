@@ -545,6 +545,35 @@ pub struct NodeLimits {
     pub max_streams: Option<u32>,
 }
 
+/// Secret-free descriptor of one configured transport's runtime readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTransportDescriptor {
+    /// Transport identifier (`iroh`, `tls_fallback`).
+    pub transport: String,
+    /// Whether the transport is enabled in configuration.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether the adapter is bound/usable.
+    #[serde(default)]
+    pub ready: bool,
+    /// Public address/ticket/endpoint, when the transport exposes one.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// Relay mode for relay-capable transports.
+    #[serde(default)]
+    pub relay_mode: Option<String>,
+    /// Configured relay URLs.
+    #[serde(default)]
+    pub relay_urls: Vec<String>,
+    /// Relay URLs with an established connection.
+    #[serde(default)]
+    pub connected_relays: Vec<String>,
+    /// Optional safe status/error detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// Secret-free descriptor advertised by a node runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -579,6 +608,9 @@ pub struct NodeDescriptor {
     /// Node runtime limits.
     #[serde(default)]
     pub limits: NodeLimits,
+    /// Configured transport readiness and public addresses.
+    #[serde(default)]
+    pub transports: Vec<NodeTransportDescriptor>,
 }
 
 impl NodeDescriptor {
@@ -1469,6 +1501,7 @@ mod tests {
                 max_connections: Some(16),
                 max_streams: Some(64),
             },
+            transports: Vec::new(),
         };
         assert!(descriptor.has_capability(&NodeCapabilityId::parse("exec.status").unwrap()));
         let json = serde_json::to_value(&descriptor).unwrap();
