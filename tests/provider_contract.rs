@@ -15,6 +15,7 @@ use nod::domain::errors::NodError;
 use nod::domain::ownership::{NoopSink, OwnedId, Ownership, OwnershipSink};
 use nod::domain::policy::Policy;
 use nod::domain::provider::{Change, ChangeKind, DesiredResource, InverseChange, RollbackPlan};
+use nod::infrastructure::provider::process::ProcessProviderFactory;
 
 /// These tests write an executable and spawn it. Run in parallel, one test's
 /// `fork` can inherit another's still-open write descriptor and make the
@@ -73,6 +74,7 @@ async fn a_half_applied_plan_records_only_what_happened() {
     let (_dir, path) = script(HALF_FAILING);
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&["a", "b"]),
@@ -128,6 +130,7 @@ done
     );
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&["a"]),
@@ -191,6 +194,7 @@ done
     };
 
     let report = rollback(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &plan,
@@ -245,6 +249,7 @@ done
     }];
 
     let dry = adopt(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired,
@@ -263,6 +268,7 @@ done
     );
 
     let applied = adopt(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired,
@@ -314,6 +320,7 @@ done
     }];
 
     let plain = adopt(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired,
@@ -332,6 +339,7 @@ done
     assert!(!marker_path.exists());
 
     let forced = adopt(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired,
@@ -365,6 +373,7 @@ done
     );
 
     let error = adopt(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &[],
@@ -396,6 +405,7 @@ done
     );
 
     let error = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&["a"]),
@@ -431,6 +441,7 @@ done
     );
 
     let error = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&["a"]),
@@ -496,6 +507,7 @@ done
     };
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &declaration,
@@ -590,6 +602,7 @@ done
     );
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &declaration,
@@ -653,6 +666,7 @@ done
     );
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &declaration,
@@ -728,6 +742,7 @@ done
     };
 
     let first = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &declaration,
@@ -747,6 +762,7 @@ done
     );
 
     let second = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &declaration,
@@ -824,6 +840,7 @@ async fn a_create_is_recorded_before_the_provider_performs_it() {
 
     let sink = RecordingSink::default();
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&["a"]),
@@ -874,6 +891,7 @@ async fn an_interrupted_intent_is_settled_by_the_next_observation() {
 
     let sink = RecordingSink::default();
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &desired(&[]),
@@ -931,6 +949,7 @@ async fn provider_settings_are_validated_against_the_handshake_schema() {
     let (_dir, path) = script(SCHEMA_CHECKING.replace("@OBSERVED@", observed.to_str().unwrap()));
 
     let invalid = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({ "state": 42 }),
         &desired(&["a"]),
@@ -953,6 +972,7 @@ async fn provider_settings_are_validated_against_the_handshake_schema() {
     );
 
     let range_error = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({ "state": "ok", "retries": 0 }),
         &desired(&["a"]),
@@ -969,6 +989,7 @@ async fn provider_settings_are_validated_against_the_handshake_schema() {
     assert!(message.contains("settings/retries"), "{message}");
 
     let report = execute(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({ "state": "ok", "retries": 2 }),
         &desired(&["a"]),
@@ -997,6 +1018,7 @@ async fn rollback_validates_settings_before_observing() {
         changes: Vec::new(),
     };
     let error = rollback(
+        &ProcessProviderFactory::new(),
         Path::new(&path),
         &serde_json::json!({}),
         &plan,

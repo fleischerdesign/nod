@@ -7,10 +7,10 @@ use std::sync::Arc;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
-use crate::application::use_cases::inspect_info::InspectInfoUseCase;
 use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
+use crate::node::local::inspect_info::InspectInfoUseCase;
 
 pub async fn execute(
     ctx: AppContext,

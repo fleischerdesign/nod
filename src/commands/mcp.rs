@@ -21,8 +21,9 @@ use crate::application::catalog::{
 };
 use crate::application::contract::{ApiError, Envelope};
 use crate::application::operations::dispatch::execute_capability;
-use crate::application::operations::{default_state_dir, OperationsContext};
+use crate::application::operations::OperationsContext;
 use crate::commands::wiring;
+use crate::commands::wiring::default_state_dir;
 use crate::domain::actor::Actor;
 use crate::domain::config::CliOverrides;
 use crate::domain::control::ResolvedDaemonTarget;

@@ -11,10 +11,10 @@ use std::sync::Arc;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
-use crate::application::use_cases::exec_fleet::{ExecFleetUseCase, ExecResult};
 use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::domain::errors::NodError;
+use crate::node::local::exec_fleet::{ExecFleetUseCase, ExecResult};
 
 /// One row of the `--json` result array (`docs/spec/exec-command.spec.md`).
 #[derive(Debug, Serialize)]

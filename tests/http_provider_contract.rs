@@ -13,6 +13,7 @@ use nod::domain::errors::NodError;
 use nod::domain::ownership::{NoopSink, Ownership};
 use nod::domain::policy::Policy;
 use nod::domain::provider::{DesiredResource, RollbackPlan};
+use nod::infrastructure::provider::process::ProcessProviderFactory;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::AsyncBufReadExt;
@@ -259,6 +260,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
 
     // Empty observe -> create plan, no write.
     let preview = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -283,6 +285,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
 
     // Apply create, then observe it as owned without any ownership record.
     let created = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -305,6 +308,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
     );
 
     let observed = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -324,6 +328,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
 
     // Update, then roll the update back with the recorded inverse.
     let updated = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v2"),
@@ -351,6 +356,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
         changes: updated.inverse.clone(),
     };
     let restored = rollback(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &rollback_plan,
@@ -365,6 +371,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
     assert!(restored.failed.is_empty(), "{:?}", restored.failed);
 
     let back_to_v1 = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -385,6 +392,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
 
     // Delete through reconcile, then roll the delete back to recreate it.
     let deleted = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &empty_desired(),
@@ -413,6 +421,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
         changes: deleted.inverse.clone(),
     };
     let recreated = rollback(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &delete_rollback,
@@ -425,6 +434,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
     assert_eq!(recreated.restored, 1);
 
     let after_delete_rollback = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -466,6 +476,7 @@ async fn http_provider_supports_array_lists_custom_ids_and_optional_id_in_body()
 
     let desired = desired("custom", "v1");
     let report = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired,
@@ -485,6 +496,7 @@ async fn http_provider_supports_array_lists_custom_ids_and_optional_id_in_body()
     // proves includeIdInBody=false omitted it while the marker was still set.
     assert_eq!(report.applied, 1, "{:?}", report.failed);
     let observed = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired,
@@ -524,6 +536,7 @@ async fn http_provider_maps_auth_headers_and_rate_limits() {
     settings["tokenEnv"] = json!(token_env);
     settings["headers"] = json!({"X-Fleet": "prod"});
     let report = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -541,6 +554,7 @@ async fn http_provider_maps_auth_headers_and_rate_limits() {
     // 401/403 during observe is an auth error.
     server.set_mode(json!({"fail": {"GET": 401}}));
     let error = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -558,6 +572,7 @@ async fn http_provider_maps_auth_headers_and_rate_limits() {
     // 429 during observe is a rate limit carrying Retry-After.
     server.set_mode(json!({"fail": {"GET": 429}, "retry_after": 7}));
     let error = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -580,6 +595,7 @@ async fn http_provider_maps_auth_headers_and_rate_limits() {
     // 429 during apply is a per-change rate-limited error and condition.
     server.set_mode(json!({"fail": {"POST": 429}, "retry_after": 3}));
     let report = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),
@@ -614,6 +630,7 @@ async fn http_provider_maps_auth_headers_and_rate_limits() {
     // 401 during apply is a per-change auth error and condition.
     server.set_mode(json!({"fail": {"POST": 401}}));
     let report = execute(
+        &ProcessProviderFactory::new(),
         &provider,
         &settings,
         &desired("one", "v1"),

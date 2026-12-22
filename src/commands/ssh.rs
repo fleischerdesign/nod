@@ -11,10 +11,10 @@ use std::path::Path;
 
 use crate::application::context::AppContext;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement};
-use crate::application::spawn::{run_inherited, split_program_args};
 use crate::commands::targets;
 use crate::domain::errors::NodError;
 use crate::domain::ssh_args::build_ssh_args;
+use crate::infrastructure::spawn::{run_inherited, split_program_args};
 
 /// Runs `nod ssh`: discovers hosts, resolves a single target via
 /// [`TargetSelection::select_exact_one`], resolves its connection profile via

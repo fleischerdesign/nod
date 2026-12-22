@@ -1,0 +1,541 @@
+//! Daemon runtime snapshot and control-plane value objects.
+//!
+//! These types are the public observation contract served by `daemon_status`
+//! and `daemon_events`. They are pure domain values: no socket, runtime or
+//! scheduling implementation lives here.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::deployment::DeploymentState;
+use crate::event::{CycleId, EventRecord};
+use crate::host::SshProfile;
+use crate::provider::ProviderOrder;
+use crate::sync::SyncReport;
+use crate::time::Timestamp;
+
+/// Default local daemon socket path.
+pub const DEFAULT_DAEMON_SOCKET: &str = "/run/nod/daemon.sock";
+
+/// Schema version of the runtime snapshot document.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/// Which daemon instance an operation targets.
+///
+/// An empty target means the local default socket. `host` selects a remote
+/// fleet host; `socket` overrides the socket path on that host (or locally).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonTarget {
+    /// Remote fleet host name; `None`/`local` means this machine.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Socket path override.
+    #[serde(default)]
+    pub socket: Option<String>,
+}
+
+impl DaemonTarget {
+    /// Whether this target addresses the local machine.
+    pub fn is_local(&self) -> bool {
+        matches!(self.host.as_deref(), None | Some("local"))
+    }
+
+    /// The socket path to use, defaulting to [`DEFAULT_DAEMON_SOCKET`].
+    pub fn socket_path(&self) -> String {
+        self.socket
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DAEMON_SOCKET.to_string())
+    }
+}
+
+/// A daemon target resolved to a concrete local socket or SSH transport.
+///
+/// Internal transport value; the public machine contract uses [`DaemonTarget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDaemonTarget {
+    /// Local Unix domain socket.
+    Local {
+        /// Socket path on this machine.
+        socket: String,
+    },
+    /// Remote daemon reached through the SSH bridge.
+    Ssh {
+        /// Fleet host name / SSH destination.
+        host: String,
+        /// Resolved SSH connection profile.
+        profile: SshProfile,
+        /// Socket path on the remote host.
+        socket: String,
+    },
+}
+
+impl ResolvedDaemonTarget {
+    /// The socket path this target addresses.
+    pub fn socket(&self) -> &str {
+        match self {
+            ResolvedDaemonTarget::Local { socket } => socket,
+            ResolvedDaemonTarget::Ssh { socket, .. } => socket,
+        }
+    }
+
+    /// Whether this target is local.
+    pub fn is_local(&self) -> bool {
+        matches!(self, ResolvedDaemonTarget::Local { .. })
+    }
+}
+
+/// Daemon lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    /// Starting up: validating options, binding, self-checking.
+    Starting,
+    /// Serving normally.
+    Running,
+    /// Draining: finishing the active activity before exit.
+    Draining,
+}
+
+/// What triggered a cycle or pending sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// The periodic sweep cadence.
+    Schedule,
+    /// A remote-head change observed by the gate.
+    Gate,
+    /// An explicit control trigger.
+    Manual,
+}
+
+/// Result of a manual trigger request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerOutcome {
+    /// A sweep started immediately.
+    Started,
+    /// A sweep was queued until the current activity finishes.
+    Queued,
+}
+
+/// Outcome of one provider run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRunOutcome {
+    /// No changes were planned.
+    Unchanged,
+    /// A plan was produced without applying it.
+    Planned,
+    /// Changes were applied.
+    Applied,
+    /// The policy refused the plan.
+    Refused,
+    /// The provider or a change failed.
+    Failed,
+    /// The run was deferred (for example lock contention).
+    Deferred,
+}
+
+/// Per-host progress during a sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostProgress {
+    /// Host name.
+    pub host: String,
+    /// Current lifecycle state.
+    pub state: DeploymentState,
+    /// Optional detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// The single activity a runtime may be executing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Activity {
+    /// Nothing is running.
+    #[default]
+    Idle,
+    /// A reconciliation sweep is running.
+    Sweep {
+        /// When the sweep started.
+        started_at: Timestamp,
+        /// What triggered it.
+        trigger: TriggerKind,
+        /// Cycle identifier, once assigned.
+        #[serde(default)]
+        cycle_id: Option<CycleId>,
+        /// Per-host progress.
+        #[serde(default)]
+        hosts: Vec<HostProgress>,
+    },
+    /// A provider run is in progress.
+    Provider {
+        /// Provider name.
+        provider: String,
+        /// Provider ordering group.
+        order: ProviderOrder,
+        /// When the run started.
+        started_at: Timestamp,
+    },
+    /// A remote-head gate check is running.
+    Gate {
+        /// When the check started.
+        started_at: Timestamp,
+    },
+    /// A configuration reload is running.
+    Reload {
+        /// When the reload started.
+        started_at: Timestamp,
+    },
+}
+
+/// Snapshot of the last completed cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CycleSnapshot {
+    /// Cycle identifier.
+    pub cycle_id: CycleId,
+    /// What triggered the cycle.
+    pub trigger: TriggerKind,
+    /// When the cycle started.
+    pub started_at: Timestamp,
+    /// When the cycle finished.
+    pub finished_at: Timestamp,
+    /// Cycle report.
+    pub report: SyncReport,
+}
+
+/// Schedule deadlines and cadence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleSnapshot {
+    /// Next sweep deadline, when scheduled.
+    #[serde(default)]
+    pub next_sweep_at: Option<Timestamp>,
+    /// Next gate deadline, when the gate is enabled.
+    #[serde(default)]
+    pub next_gate_at: Option<Timestamp>,
+    /// Configured sweep interval in seconds.
+    pub interval_secs: u64,
+    /// Configured gate interval in seconds (0 disables the gate).
+    pub gate_interval_secs: u64,
+    /// Backoff deadline after a failed cycle.
+    #[serde(default)]
+    pub backoff_until: Option<Timestamp>,
+    /// Revision the backoff belongs to.
+    #[serde(default)]
+    pub backoff_rev: Option<String>,
+}
+
+/// Runtime view of one declared provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderRuntimeSnapshot {
+    /// Provider name.
+    pub name: String,
+    /// Ordering group.
+    pub order: ProviderOrder,
+    /// Whether the daemon applies this provider.
+    pub apply: bool,
+    /// Cadence in seconds.
+    pub interval_secs: u64,
+    /// Next scheduled run.
+    pub next_run_at: Timestamp,
+    /// Consecutive failures.
+    pub failures: u32,
+    /// Current failure condition, when any.
+    #[serde(default)]
+    pub condition: Option<String>,
+    /// When the provider last ran.
+    #[serde(default)]
+    pub last_run_at: Option<Timestamp>,
+    /// Outcome of the last run.
+    #[serde(default)]
+    pub last_outcome: Option<ProviderRunOutcome>,
+}
+
+/// The scope a daemon owns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScopeSummary {
+    /// Explicit target names/globs.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Whether every discovered host is targeted.
+    pub all: bool,
+    /// Tag filter, when any.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Role filter, when any.
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// Last gate observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GateSnapshot {
+    /// When the head was observed.
+    pub observed_at: Timestamp,
+    /// Observed remote head.
+    pub head: String,
+}
+
+/// Runtime counters updated from daemon events and activities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeMetrics {
+    /// Reconciliation cycles started.
+    #[serde(default)]
+    pub cycles_started: u64,
+    /// Reconciliation cycles finished (successfully or not).
+    #[serde(default)]
+    pub cycles_finished: u64,
+    /// Reconciliation cycles that finished with an error or failed host.
+    #[serde(default)]
+    pub cycles_failed: u64,
+    /// Hosts deployed by reconciliation cycles.
+    #[serde(default)]
+    pub hosts_deployed: u64,
+    /// Hosts rolled back during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_rolled_back: u64,
+    /// Hosts that failed during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_failed: u64,
+    /// Hosts that were unreachable during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_unreachable: u64,
+    /// Provider runs finished.
+    #[serde(default)]
+    pub provider_runs: u64,
+    /// Provider runs that failed.
+    #[serde(default)]
+    pub provider_failures: u64,
+    /// Gate checks completed.
+    #[serde(default)]
+    pub gate_checks: u64,
+    /// Gate checks that failed.
+    #[serde(default)]
+    pub gate_failures: u64,
+    /// Events emitted by this daemon instance.
+    #[serde(default)]
+    pub events_emitted: u64,
+    /// Duration of the last completed reconciliation cycle, when measured.
+    #[serde(default)]
+    pub last_cycle_duration_ms: Option<u64>,
+    /// Daemon uptime in seconds, computed when the snapshot is read.
+    #[serde(default)]
+    pub uptime_secs: u64,
+}
+
+/// Complete runtime snapshot served by `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeSnapshot {
+    /// Snapshot schema version.
+    pub schema_version: u32,
+    /// Daemon instance id (UUID v4).
+    pub instance_id: String,
+    /// Daemon process id.
+    pub pid: u32,
+    /// nod version.
+    pub version: String,
+    /// When the daemon started.
+    pub started_at: Timestamp,
+    /// Lifecycle phase.
+    pub lifecycle: Lifecycle,
+    /// Whether sweeps and provider runs are paused.
+    pub paused: bool,
+    /// Current activity.
+    pub activity: Activity,
+    /// Schedule deadlines and cadence.
+    pub schedule: ScheduleSnapshot,
+    /// Declared providers.
+    #[serde(default)]
+    pub providers: Vec<ProviderRuntimeSnapshot>,
+    /// Last completed cycle.
+    #[serde(default)]
+    pub last_cycle: Option<CycleSnapshot>,
+    /// Pending trigger kind, when a trigger is queued.
+    #[serde(default)]
+    pub pending_trigger: Option<TriggerKind>,
+    /// Last gate observation.
+    #[serde(default)]
+    pub last_gate: Option<GateSnapshot>,
+    /// Runtime counters updated from events and activities.
+    #[serde(default)]
+    pub metrics: RuntimeMetrics,
+    /// Scope this daemon owns.
+    pub scope: ScopeSummary,
+    /// Repository identity (`remote/branch`).
+    pub repo: String,
+    /// Branch being reconciled.
+    pub branch: String,
+    /// Flake root path.
+    pub flake_path: String,
+    /// State directory path.
+    pub state_dir: String,
+}
+
+/// Domain-shaped error carried inside per-host daemon status results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonErrorBody {
+    /// Error kind label.
+    pub kind: String,
+    /// Stable error code.
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+    /// Whether retrying may succeed.
+    pub retryable: bool,
+    /// Optional remediation hint.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// Optional structured details.
+    #[serde(default)]
+    pub details: Option<serde_json::Value>,
+}
+
+/// One endpoint's daemon status result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStatusResult {
+    /// Snapshot on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<RuntimeSnapshot>,
+    /// Error on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DaemonErrorBody>,
+}
+
+impl DaemonStatusResult {
+    /// Builds a successful result.
+    pub fn ok(snapshot: RuntimeSnapshot) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            error: None,
+        }
+    }
+
+    /// Builds a failed result.
+    pub fn err(error: DaemonErrorBody) -> Self {
+        Self {
+            snapshot: None,
+            error: Some(error),
+        }
+    }
+
+    /// Whether the endpoint answered with a snapshot.
+    pub fn is_ok(&self) -> bool {
+        self.snapshot.is_some()
+    }
+}
+
+/// One queried daemon endpoint in `daemon_fleet_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonEndpointStatus {
+    /// Host name (or `local`).
+    pub host: String,
+    /// Socket path queried.
+    pub socket: String,
+    /// Per-endpoint result.
+    pub result: DaemonStatusResult,
+}
+
+/// Why a follow subscription closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowCloseReason {
+    /// The subscriber fell behind the broadcast buffer.
+    Lagged,
+    /// The daemon shut down.
+    Shutdown,
+}
+
+/// One item delivered to a follow subscriber.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum FollowItem {
+    /// A sequenced event record.
+    Event(EventRecord),
+    /// The subscription ended and will deliver no more items.
+    Closed(FollowCloseReason),
+}
+
+/// A live event subscription returned by the runtime or a control client.
+pub struct EventSubscription {
+    /// Stable subscription identifier for transport notifications.
+    pub subscription_id: String,
+    /// Receiver of replay records followed by live records, ending in one
+    /// [`FollowItem::Closed`] item when the subscription ends.
+    pub receiver: mpsc::Receiver<FollowItem>,
+}
+
+impl EventSubscription {
+    /// Receives the next item, or `None` if the subscription task ended.
+    pub async fn recv(&mut self) -> Option<FollowItem> {
+        self.receiver.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::from_unix_secs;
+
+    #[test]
+    fn activity_serializes_with_a_kind_tag() {
+        let idle = serde_json::to_value(Activity::Idle).unwrap();
+        assert_eq!(idle, serde_json::json!({ "kind": "idle" }));
+
+        let gate = serde_json::to_value(Activity::Gate {
+            started_at: from_unix_secs(10),
+        })
+        .unwrap();
+        assert_eq!(gate["kind"], "gate");
+        assert!(gate["started_at"].as_str().unwrap().contains('T'));
+    }
+
+    #[test]
+    fn provider_run_outcome_is_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ProviderRunOutcome::Deferred).unwrap(),
+            "\"deferred\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TriggerOutcome::Queued).unwrap(),
+            "\"queued\""
+        );
+    }
+
+    #[test]
+    fn daemon_target_defaults_to_local_socket() {
+        let target = DaemonTarget::default();
+        assert!(target.is_local());
+        assert_eq!(target.socket_path(), DEFAULT_DAEMON_SOCKET);
+    }
+
+    #[test]
+    fn runtime_metrics_default_when_absent_from_snapshot_json() {
+        let snapshot: RuntimeSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "instance_id": "i",
+            "pid": 1,
+            "version": "3.0.0",
+            "started_at": "2023-11-14T22:13:20Z",
+            "lifecycle": "running",
+            "paused": false,
+            "activity": { "kind": "idle" },
+            "schedule": {
+                "next_sweep_at": null,
+                "next_gate_at": null,
+                "interval_secs": 60,
+                "gate_interval_secs": 0,
+                "backoff_until": null,
+                "backoff_rev": null
+            },
+            "scope": { "targets": [], "all": false, "tag": null, "role": null },
+            "repo": "origin/main",
+            "branch": "main",
+            "flake_path": "/flake",
+            "state_dir": "/var/lib/nod"
+        }))
+        .unwrap();
+        assert_eq!(snapshot.metrics, RuntimeMetrics::default());
+    }
+}

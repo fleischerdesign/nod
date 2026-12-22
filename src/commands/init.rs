@@ -3,9 +3,9 @@
 use colored::Colorize;
 use std::path::PathBuf;
 
-use crate::application::use_cases::scaffold_flake::ScaffoldFlakeUseCase;
 use crate::domain::errors::NodError;
 use crate::domain::provision::{InitOptions, InitTemplate};
+use crate::node::local::scaffold_flake::ScaffoldFlakeUseCase;
 
 pub fn execute(
     dir: Option<PathBuf>,

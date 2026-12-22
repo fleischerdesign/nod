@@ -1115,6 +1115,14 @@ dependencies = [
  "jsonschema",
  "libc",
  "mockall",
+ "nod-application",
+ "nod-coordinator",
+ "nod-domain",
+ "nod-engine",
+ "nod-infrastructure",
+ "nod-node",
+ "nod-protocol",
+ "nod-testkit",
  "ratatui",
  "rmcp",
  "schemars",
@@ -1128,6 +1136,146 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "nod-application"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "jsonschema",
+ "mockall",
+ "nod-domain",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nod-coordinator"
+version = "3.0.0"
+dependencies = [
+ "nod-application",
+ "nod-domain",
+ "nod-engine",
+ "nod-infrastructure",
+ "nod-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nod-domain"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "chrono",
+ "chrono-tz",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "nod-engine"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "nod-application",
+ "nod-domain",
+ "nod-infrastructure",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nod-infrastructure"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "chrono",
+ "chrono-tz",
+ "colored",
+ "ed25519-dalek",
+ "getrandom",
+ "hostname",
+ "indicatif",
+ "libc",
+ "mockall",
+ "nod-application",
+ "nod-domain",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nod-node"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hostname",
+ "mockall",
+ "nod-application",
+ "nod-domain",
+ "nod-infrastructure",
+ "nod-protocol",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nod-protocol"
+version = "3.0.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "nod-testkit"
+version = "3.0.0"
+dependencies = [
+ "nod-application",
+ "nod-domain",
+ "nod-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -6,7 +6,39 @@ authors = ["Philipp <philipp@ancoris.ovh>"]
 description = "Universal Nix Orchestration & Deployment Engine"
 license = "MIT OR Apache-2.0"
 
+[workspace]
+members = [
+    "crates/nod-domain",
+    "crates/nod-application",
+    "crates/nod-protocol",
+    "crates/nod-infrastructure",
+    "crates/nod-engine",
+    "crates/nod-node",
+    "crates/nod-coordinator",
+    "crates/nod-testkit",
+]
+default-members = [
+    ".",
+    "crates/nod-domain",
+    "crates/nod-application",
+    "crates/nod-protocol",
+    "crates/nod-infrastructure",
+    "crates/nod-engine",
+    "crates/nod-node",
+    "crates/nod-coordinator",
+    "crates/nod-testkit",
+]
+resolver = "2"
+
 [dependencies]
+nod-application = { path = "crates/nod-application" }
+nod-coordinator = { path = "crates/nod-coordinator" }
+nod-domain = { path = "crates/nod-domain" }
+nod-engine = { path = "crates/nod-engine" }
+nod-infrastructure = { path = "crates/nod-infrastructure" }
+nod-node = { path = "crates/nod-node" }
+nod-protocol = { path = "crates/nod-protocol" }
+nod-testkit = { path = "crates/nod-testkit" }
 base64 = "0.23"
 getrandom = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }

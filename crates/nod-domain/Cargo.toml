@@ -1,0 +1,24 @@
+[package]
+name = "nod-domain"
+version = "3.0.0"
+edition = "2021"
+description = "nod domain core: pure entities, value objects and port traits"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono-tz = "0.10"
+schemars = { version = "1", features = ["derive", "chrono04", "uuid1"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+toml = "0.8"
+tokio = { version = "1.38", default-features = false, features = ["sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.10"
+tokio = { version = "1.38", features = ["macros", "rt", "test-util"] }

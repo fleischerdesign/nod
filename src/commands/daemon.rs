@@ -17,7 +17,6 @@ use crate::application::approval::ApprovalService;
 use crate::application::audit::AuditService;
 use crate::application::context::AppContext;
 use crate::application::contract::Envelope;
-use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
 use crate::application::operations::daemon::{
     daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_metrics,
     daemon_ownership, daemon_pause, daemon_reload, daemon_resume, daemon_status, daemon_trigger,
@@ -37,12 +36,14 @@ use crate::domain::governance::PolicySet;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
-use crate::infrastructure::control::{DaemonClient, DaemonServer};
+use crate::infrastructure::control::DaemonClient;
 use crate::infrastructure::state::shared::{ensure_state_layout, migrate_legacy_shared_state};
 use crate::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
     TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
 };
+use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
+use crate::node::local_api::DaemonServer;
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
 #[allow(clippy::too_many_arguments)]

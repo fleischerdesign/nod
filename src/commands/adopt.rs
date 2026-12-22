@@ -14,6 +14,7 @@ use crate::commands::output::OutputOptions;
 use crate::domain::config::CliOverrides;
 use crate::domain::errors::NodError;
 use crate::infrastructure::config::toml_config::TomlConfigStore;
+use crate::infrastructure::provider::process::ProcessProviderFactory;
 use crate::infrastructure::state::provider_lock::ProviderLock;
 use crate::infrastructure::storage::provider_ownership::ProviderOwnershipStore;
 
@@ -115,7 +116,9 @@ pub async fn execute(
         None => None,
     };
 
+    let provider_factory = ProcessProviderFactory::new();
     let report = adopt::execute(
+        &provider_factory,
         command_path,
         &settings,
         &desired.resources,

@@ -27,7 +27,13 @@ pub async fn list(dir: &Path) -> Result<(), NodError> {
     for entry in entries.flatten() {
         let path = entry.path().join("provider.json");
         if path.is_file() {
-            manifests.push((path.clone(), Manifest::read(&path)?));
+            let raw = std::fs::read_to_string(&path).map_err(|error| {
+                NodError::config(format!("cannot read manifest {}: {error}", path.display()))
+            })?;
+            let manifest = Manifest::parse(&raw).map_err(|error| {
+                NodError::config(format!("invalid manifest {}: {error}", path.display()))
+            })?;
+            manifests.push((path.clone(), manifest));
         }
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
@@ -60,7 +66,9 @@ fn manifest_for(command: &Path) -> Option<Manifest> {
     if !path.is_file() {
         return None;
     }
-    Manifest::read(&path).ok()
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| Manifest::parse(&raw).ok())
 }
 
 /// Prints the provider's handshake.

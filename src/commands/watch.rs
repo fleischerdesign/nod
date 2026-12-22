@@ -8,11 +8,11 @@ use tokio::time::sleep;
 
 use crate::application::context::AppContext;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
-use crate::application::use_cases::watch_flake::WatchFlakeUseCase;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
 use crate::domain::errors::NodError;
 use crate::domain::watch::WatchOptions;
+use crate::node::local::watch_flake::WatchFlakeUseCase;
 
 pub async fn execute(
     ctx: AppContext,

@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use crate::application::catalog::CapabilityId;
 use crate::application::contract::ApiError;
-use crate::application::operations::default_state_dir;
 use crate::commands::output::OutputOptions;
+use crate::commands::wiring::default_state_dir;
 use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::{

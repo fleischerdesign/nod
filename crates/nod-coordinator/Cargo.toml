@@ -1,0 +1,15 @@
+[package]
+name = "nod-coordinator"
+version = "3.0.0"
+edition = "2021"
+description = "nod coordinator worker library (I1 skeleton)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+nod-domain = { path = "../nod-domain" }
+nod-application = { path = "../nod-application" }
+nod-infrastructure = { path = "../nod-infrastructure" }
+nod-engine = { path = "../nod-engine" }
+nod-protocol = { path = "../nod-protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,615 @@
+//! Reconciliation operations: status, plan and apply.
+
+use std::time::Instant;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::ScopeRequirement;
+use crate::contract::ApiError;
+use crate::governance::policy_hosts;
+use crate::operations::{discover_hosts, validate_scope, OperationsContext};
+use crate::use_cases::sync_cycle::{self, SyncAuthorization};
+use crate::use_cases::sync_status::SyncStatusUseCase;
+use nod_domain::control::TriggerKind;
+use nod_domain::errors::NodError;
+use nod_domain::sync::{SyncReport, SyncStatus};
+use nod_domain::time::now;
+
+pub use crate::use_cases::sync_cycle::{record_sync_audit, select_hosts, validate_options};
+use nod_domain::watch::SyncOptions;
+
+use super::inputs::{SyncRunInput, TargetScope};
+
+/// Input for `sync_status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncStatusInput {
+    /// Optional host scope (used when `drift` is true).
+    #[serde(default)]
+    pub scope: Option<TargetScope>,
+    /// Compare every selected host's closure (builds them).
+    #[serde(default)]
+    pub drift: bool,
+    /// Skip the remote-head check (`remote_revision` and `behind` become `None`).
+    #[serde(default)]
+    pub offline: bool,
+}
+
+/// Reads the reconciler's view, optionally inspecting host drift.
+pub async fn sync_status(
+    ctx: &OperationsContext,
+    input: SyncStatusInput,
+) -> Result<SyncStatus, ApiError> {
+    let app = ctx.app()?;
+    let mut options = ctx.sync_defaults().clone();
+    options.json = false;
+    options.verbose = ctx.verbose();
+    if let Some(scope) = &input.scope {
+        apply_scope_to_options(&mut options, scope);
+    }
+
+    let hosts = if input.drift {
+        let hosts = discover_hosts(ctx).await?;
+        let hostname = ctx.local_hostname();
+        let selected = select_hosts(hosts, &options, &hostname).map_err(map_selection_error)?;
+        ctx.authorize("sync_status", &policy_hosts(&selected), now())?;
+        Some(selected)
+    } else {
+        ctx.authorize("sync_status", &[], now())?;
+        None
+    };
+
+    let status = SyncStatusUseCase::new(app)
+        .execute_with(ctx.flake_path(), &options, hosts, input.offline)
+        .await?;
+    Ok(status)
+}
+
+/// Runs one preview cycle (`dry_run` true).
+pub async fn sync_plan(
+    ctx: &OperationsContext,
+    input: SyncRunInput,
+) -> Result<SyncReport, ApiError> {
+    let (report, error) = sync_run_inner(ctx, input, true, true).await?;
+    finish_sync(report, error)
+}
+
+/// Runs one real reconciliation cycle.
+pub async fn sync_apply(
+    ctx: &OperationsContext,
+    input: SyncRunInput,
+) -> Result<SyncReport, ApiError> {
+    let (report, error) = sync_run_inner(ctx, input, false, false).await?;
+    finish_sync(report, error)
+}
+
+/// Runs one cycle and returns the report plus an optional failure error so a
+/// human renderer can still display the report.
+pub async fn sync_run_inner(
+    ctx: &OperationsContext,
+    input: SyncRunInput,
+    dry_run: bool,
+    plan: bool,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    validate_scope(ScopeRequirement::Required, &input.scope)?;
+    let mut options = input.to_sync_options(ctx.sync_defaults())?;
+    options.verbose = ctx.verbose();
+    run_options_inner_with(
+        ctx,
+        options,
+        dry_run,
+        plan,
+        input.plan_hash.clone(),
+        input.approval_id.clone(),
+    )
+    .await
+}
+
+/// Runs one cycle from already-built reconciler options (used by the CLI so
+/// multi-target options survive unchanged).
+pub async fn run_options_inner(
+    ctx: &OperationsContext,
+    options: SyncOptions,
+    dry_run: bool,
+    plan: bool,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    run_options_inner_with(ctx, options, dry_run, plan, None, None).await
+}
+
+/// Runs one cycle with optional plan-hash and approval inputs.
+pub async fn run_options_inner_with(
+    ctx: &OperationsContext,
+    mut options: SyncOptions,
+    dry_run: bool,
+    plan: bool,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    let app = ctx.app()?;
+    options.json = false;
+    options.verbose = ctx.verbose();
+    options.once = true;
+    options.dry_run = dry_run;
+    options.plan = plan;
+    validate_options(&options)?;
+
+    // A preview never mutates the fleet or state, so it does not wait for the
+    // running reconciler's lock. A live writer is noted instead.
+    let _lock = if options.dry_run {
+        if let Ok(lock) = app.sync_lock() {
+            if lock.is_held(&options.state_dir) {
+                tracing::warn!(
+                    state_dir = %options.state_dir.display(),
+                    "a reconciler is running; the preview reflects the current checkout"
+                );
+            }
+        }
+        None
+    } else {
+        Some(app.sync_lock()?.acquire(&options.state_dir)?)
+    };
+
+    let started = Instant::now();
+    let authorization = SyncAuthorization {
+        actor: ctx.actor(),
+        policy: ctx.policy(),
+        approvals: ctx.approvals(),
+        state_dir: ctx.state_dir().to_path_buf(),
+        plan_hash,
+        approval_id,
+    };
+    let report = sync_cycle::cycle_with_authorization(
+        &app,
+        ctx.flake_path(),
+        &options,
+        TriggerKind::Manual,
+        None,
+        Some(authorization),
+    )
+    .await
+    .map_err(map_selection_error)?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_result = record_sync_audit(&app, &report, Some(duration_ms)).await;
+    let audit_error = if dry_run || plan {
+        if let Err(error) = audit_result {
+            tracing::warn!(%error, "failed to record preview audit entry");
+        }
+        None
+    } else {
+        audit_result.err().map(ApiError::from)
+    };
+
+    let error = if let Some(reason) = &report.refused {
+        Some(ApiError::from(NodError::refused(reason.clone())))
+    } else {
+        let failed = report
+            .hosts
+            .iter()
+            .filter(|host| host.result.is_failure())
+            .count();
+        if failed > 0 || report.error.is_some() {
+            let detail = report
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("{failed} host(s) failed"));
+            Some(ApiError::from(NodError::deployment(format!(
+                "{detail} at revision {}",
+                report.revision
+            ))))
+        } else {
+            None
+        }
+    };
+    let error = super::audit::merge_completion_error(error, audit_error);
+    Ok((report, error))
+}
+
+fn finish_sync(report: SyncReport, error: Option<ApiError>) -> Result<SyncReport, ApiError> {
+    match error {
+        Some(error) => {
+            Err(error
+                .with_details(serde_json::to_value(&report).unwrap_or(serde_json::Value::Null)))
+        }
+        None => Ok(report),
+    }
+}
+
+fn apply_scope_to_options(options: &mut SyncOptions, scope: &TargetScope) {
+    if scope.all || scope.target.as_deref() == Some("all") {
+        options.all = true;
+        options.targets.clear();
+    } else {
+        options.all = false;
+        options.targets = scope.target.iter().cloned().collect();
+    }
+    options.tag = scope.tag.clone();
+    options.role = scope.role.clone();
+}
+
+fn map_selection_error(error: NodError) -> ApiError {
+    match error {
+        NodError::Config { detail } if detail.contains("no target scope") => {
+            ApiError::scope_required(detail)
+        }
+        NodError::Config { detail } if detail.contains("no host") => {
+            ApiError::scope_unknown_host(detail)
+        }
+        other => ApiError::from(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_domain::host::{HostEntity, TargetKind};
+
+    fn options() -> SyncOptions {
+        SyncOptions {
+            interval_secs: 60,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_missing_scope_is_a_configuration_error() {
+        let hosts = vec![HostEntity::new("atlas", "10.0.0.8", false)];
+        let error = select_hosts(hosts, &options(), "atlas").unwrap_err();
+        assert!(
+            error.to_string().contains("no target scope"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn several_targets_are_unioned_without_duplicates() {
+        let hosts = vec![
+            HostEntity::new("atlas", "10.0.0.8", false),
+            HostEntity::new("boreas", "10.0.0.9", false),
+        ];
+        let mut options = options();
+        options.targets = vec!["atlas".into(), "a*".into()];
+        let selected = select_hosts(hosts, &options, "atlas").unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "atlas");
+    }
+
+    #[test]
+    fn an_unknown_target_is_named_in_the_error() {
+        let hosts = vec![HostEntity::new("atlas", "10.0.0.8", false)];
+        let mut options = options();
+        options.targets = vec!["missing".into()];
+        let error = select_hosts(hosts, &options, "atlas").unwrap_err();
+        assert!(error.to_string().contains("missing"), "got: {error}");
+    }
+
+    #[test]
+    fn options_are_validated_before_any_work() {
+        let mut too_fast = options();
+        too_fast.interval_secs = 5;
+        assert!(validate_options(&too_fast).is_err());
+
+        let mut too_jittery = options();
+        too_jittery.jitter_percent = 80;
+        assert!(validate_options(&too_jittery).is_err());
+    }
+
+    #[test]
+    fn agentless_targets_are_not_part_of_the_sync_scope() {
+        let mut agentless = HostEntity::new("cloudflare", "api.cloudflare.com", false);
+        agentless.target_kind = TargetKind::Agentless;
+        let nixos = HostEntity::new("atlas", "10.0.0.8", false);
+
+        let mut everything = options();
+        everything.all = true;
+        let selected = select_hosts(vec![agentless.clone(), nixos], &everything, "atlas").unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "atlas");
+
+        let mut explicit = options();
+        explicit.targets = vec!["cloudflare".to_string()];
+        let error = select_hosts(vec![agentless], &explicit, "atlas").unwrap_err();
+        assert!(error.to_string().contains("cloudflare"), "got: {error}");
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    use super::*;
+    use crate::context::AppContext;
+    use async_trait::async_trait;
+    use mockall::mock;
+    use nod_domain::audit::{AuditEntry, AuditOperation};
+    use nod_domain::health::HealthVerdict;
+    use nod_domain::host::HostEntity;
+    use nod_domain::host::SshProfile;
+    use nod_domain::ports::audit_store::AuditStorePort;
+    use nod_domain::ports::deployer::DeployerPort;
+    use nod_domain::ports::evaluator::EvaluatorPort;
+    use nod_domain::ports::git::GitPort;
+    use nod_domain::ports::sync_state::SyncStatePort;
+    use nod_domain::sync::{HostCondition, HostMemory, SyncHostReport, SyncHostResult, SyncState};
+    use nod_domain::time::from_unix_secs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    mock! {
+        Git {}
+        #[async_trait]
+        impl GitPort for Git {
+            async fn is_dirty(&self, repo: &Path) -> Result<bool, NodError>;
+            async fn local_head(&self, repo: &Path) -> Result<String, NodError>;
+            async fn remote_head(&self, repo: &Path, remote: &str, branch: &str) -> Result<String, NodError>;
+            async fn fetch(&self, repo: &Path, remote: &str, branch: &str) -> Result<(), NodError>;
+            async fn fast_forward(&self, repo: &Path, remote: &str, branch: &str) -> Result<String, NodError>;
+            async fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, NodError>;
+            async fn verify_signature(&self, repo: &Path, rev: &str) -> Result<bool, NodError>;
+        }
+    }
+
+    mock! {
+        State {}
+        #[async_trait]
+        impl SyncStatePort for State {
+            async fn load(&self) -> Result<Option<SyncState>, NodError>;
+            async fn save(&self, state: &SyncState) -> Result<(), NodError>;
+        }
+    }
+
+    mock! {
+        Evaluator {}
+        #[async_trait]
+        impl EvaluatorPort for Evaluator {
+            async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
+            async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, _closure_attr: Option<String>, builder: Option<&'a nod_domain::host::BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
+        }
+    }
+
+    mock! {
+        Deployer {}
+        #[async_trait]
+        impl DeployerPort for Deployer {
+            async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
+            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<nod_domain::health::DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+        }
+    }
+
+    struct RecordingAudit {
+        entries: Mutex<Vec<AuditEntry>>,
+    }
+
+    #[async_trait]
+    impl AuditStorePort for RecordingAudit {
+        async fn record(&self, entry: AuditEntry) -> Result<(), NodError> {
+            self.entries.lock().unwrap().push(entry);
+            Ok(())
+        }
+
+        async fn entries(
+            &self,
+            _host: Option<String>,
+            _limit: Option<usize>,
+        ) -> Result<Vec<AuditEntry>, NodError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn state_with_history() -> SyncState {
+        let mut state = SyncState::new("origin/main", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        state.last_verified_rev = Some("abc".to_string());
+        state.verified_at = Some(1_700_000_000);
+        state.saved_at = Some(1_700_000_100);
+        state.hosts.insert(
+            "atlas".to_string(),
+            HostMemory {
+                condition: HostCondition::Offline {
+                    since: 1_700_000_000,
+                    attempts: 2,
+                    next_probe_at: 1_700_000_060,
+                },
+                last_seen: 0,
+                health: Some(HealthVerdict::Healthy),
+                health_at: Some(1_700_000_050),
+            },
+        );
+        state
+    }
+
+    fn sync_ctx(git: MockGit, state: MockState) -> OperationsContext {
+        let app = AppContext::new(
+            Arc::new(MockEvaluator::new()),
+            Arc::new(MockDeployer::new()),
+            Arc::new(MockDeployer::new()),
+        )
+        .with_git_port(Arc::new(git))
+        .with_sync_state(Arc::new(state));
+        OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+            remote: "origin".to_string(),
+            branch: "main".to_string(),
+            state_dir: PathBuf::from("/tmp/nod-test-state"),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn sync_status_offline_skips_remote_head_and_uses_timestamps() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head().times(0);
+
+        let state = state_with_history();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+
+        let ctx = sync_ctx(git, store);
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: None,
+                drift: false,
+                offline: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status.remote_revision, None);
+        assert_eq!(status.behind, None);
+        assert_eq!(status.verified_at, Some(from_unix_secs(1_700_000_000)));
+        assert_eq!(status.observed_at, Some(from_unix_secs(1_700_000_100)));
+        assert_eq!(
+            status.conditions[0].since,
+            Some(from_unix_secs(1_700_000_000))
+        );
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            json.contains("\"verified_at\":\"2023-11-14T22:13:20"),
+            "got: {json}"
+        );
+        assert!(
+            json.contains("\"observed_at\":\"2023-11-14T22:15:00"),
+            "got: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_status_online_compares_remote_head() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("def".to_string()));
+
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+
+        let ctx = sync_ctx(git, store);
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: None,
+                drift: false,
+                offline: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.remote_revision.as_deref(), Some("def"));
+        assert_eq!(status.behind, Some(true));
+    }
+
+    #[tokio::test]
+    async fn sync_plan_requires_a_scope() {
+        let error = sync_run_inner(
+            &OperationsContext::bare("/repo"),
+            SyncRunInput::default(),
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "scope.required");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_audit_records_rich_entries() {
+        let audit = Arc::new(RecordingAudit {
+            entries: Mutex::new(Vec::new()),
+        });
+        let app = AppContext::new(
+            Arc::new(MockEvaluator::new()),
+            Arc::new(MockDeployer::new()),
+            Arc::new(MockDeployer::new()),
+        )
+        .with_audit_store(audit.clone());
+        let report = SyncReport {
+            revision: "abc".to_string(),
+            previous_revision: None,
+            applied: true,
+            verified: true,
+            hosts: vec![
+                SyncHostReport::new("atlas", SyncHostResult::Deployed).with_detail("activated"),
+                SyncHostReport::new("boreas", SyncHostResult::Unchanged),
+            ],
+            refused: None,
+            error: None,
+            backoff_secs: 0,
+            plan: Vec::new(),
+            plan_hash: None,
+            fetch_ms: None,
+            evaluate_ms: None,
+            deploy_ms: None,
+            total_ms: None,
+        };
+        record_sync_audit(&app, &report, Some(42)).await.unwrap();
+        let entries = audit.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].host, "atlas");
+        assert_eq!(entries[0].operation, AuditOperation::Sync);
+        assert_eq!(entries[0].outcome, "deployed");
+        assert_eq!(entries[0].revision.as_deref(), Some("abc"));
+        assert_eq!(entries[0].duration_ms, Some(42));
+        assert_eq!(entries[0].detail.as_deref(), Some("activated"));
+        assert_eq!(entries[1].outcome, "unchanged");
+    }
+
+    #[tokio::test]
+    async fn sync_status_drift_converts_health_at_to_timestamp() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head().times(0);
+
+        let state = state_with_history();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+
+        let mut eval = MockEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("atlas", "10.0.0.8", false)]));
+        eval.expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+        let mut ssh = MockDeployer::new();
+        ssh.expect_check_reachability().returning(|_| Ok(true));
+        ssh.expect_current_closure()
+            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+
+        let app = AppContext::new(Arc::new(eval), Arc::new(MockDeployer::new()), Arc::new(ssh))
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store));
+        let ctx = OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+            state_dir: PathBuf::from("/tmp/nod-test-state"),
+            ..Default::default()
+        });
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: Some(TargetScope {
+                    all: true,
+                    ..Default::default()
+                }),
+                drift: true,
+                offline: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.hosts.len(), 1);
+        assert_eq!(
+            status.hosts[0].health_at,
+            Some(from_unix_secs(1_700_000_050))
+        );
+        assert_eq!(status.hosts[0].health, Some(HealthVerdict::Healthy));
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            json.contains("\"health_at\":\"2023-11-14T22:14:10Z\""),
+            "got: {json}"
+        );
+    }
+}

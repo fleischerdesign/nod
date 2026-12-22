@@ -1,0 +1,400 @@
+//! Typed application operations: the single implementation behind CLI, MCP
+//! and daemon control adapters.
+//!
+//! Each catalog capability has one typed input, one typed output and one async
+//! function. Operations compose existing use cases and ports; they never
+//! import concrete infrastructure adapters.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::context::AppContext;
+use crate::contract::ApiError;
+use crate::governance::{evaluate_policy, PolicyPermit};
+use crate::selection::{
+    resolve_targets, DefaultScope, TargetAxes, TargetRequirement, TargetSelection,
+};
+use nod_domain::actor::Actor;
+use nod_domain::errors::NodError;
+use nod_domain::governance::{PolicyHost, PolicySet};
+use nod_domain::host::HostEntity;
+use nod_domain::ports::approval_store::ApprovalStorePort;
+use nod_domain::ports::daemon_control::DaemonControlPort;
+use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
+use nod_domain::time::Timestamp;
+use nod_domain::watch::SyncOptions;
+
+pub mod approval;
+pub mod audit;
+pub mod capabilities;
+pub mod daemon;
+pub mod dispatch;
+pub mod fleet;
+pub mod inputs;
+pub mod provider;
+pub mod sync;
+
+pub use crate::catalog::validate_scope;
+pub use inputs::{DaemonTarget, FleetAction, SyncRunInput, TargetScope};
+
+/// Shared context passed to every operation.
+#[derive(Clone)]
+pub struct OperationsContext {
+    app: Option<Arc<AppContext>>,
+    flake_path: PathBuf,
+    verbose: bool,
+    daemon: Option<Arc<dyn DaemonControlPort>>,
+    sync_defaults: SyncOptions,
+    provider_config: Option<PathBuf>,
+    provider_state_dir: PathBuf,
+    actor: Option<Actor>,
+    policy: Option<Arc<PolicySet>>,
+    approvals: Option<Arc<dyn ApprovalStorePort>>,
+    state_dir: PathBuf,
+    system: Option<Arc<dyn SystemPort>>,
+}
+
+/// Default shared governance state directory (`/var/lib/nod`).
+///
+/// Environment resolution happens in the infrastructure adapter bound as
+/// [`SystemPort`]; this constant is the pure fallback for contexts without a
+/// system adapter.
+pub fn default_state_dir() -> PathBuf {
+    PathBuf::from("/var/lib/nod")
+}
+
+/// Resolves `NOD_STATE_DIR` from an explicit environment value; empty means
+/// unset. Kept pure so tests can check the fallback without mutating the
+/// process environment.
+pub fn state_dir_from_env(value: Option<std::ffi::OsString>) -> PathBuf {
+    value
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/nod"))
+}
+
+fn sync_defaults_for(state_dir: &Path) -> SyncOptions {
+    SyncOptions {
+        state_dir: state_dir.to_path_buf(),
+        ..Default::default()
+    }
+}
+
+impl OperationsContext {
+    /// Builds a context over a seeded application context and flake root.
+    pub fn new(app: Arc<AppContext>, flake_path: impl Into<PathBuf>) -> Self {
+        let system = app.system();
+        let state_dir = app.state_dir().unwrap_or_else(|| system.state_dir());
+        Self {
+            actor: app.actor(),
+            policy: app.policy(),
+            approvals: app.approvals(),
+            state_dir: state_dir.clone(),
+            app: Some(app),
+            flake_path: flake_path.into(),
+            verbose: false,
+            daemon: None,
+            sync_defaults: sync_defaults_for(&state_dir),
+            provider_config: None,
+            provider_state_dir: state_dir,
+            system: Some(system),
+        }
+    }
+
+    /// Builds a context with no application bindings (for catalog-only calls).
+    pub fn bare(flake_path: impl Into<PathBuf>) -> Self {
+        let state_dir = default_state_dir();
+        Self {
+            app: None,
+            flake_path: flake_path.into(),
+            verbose: false,
+            daemon: None,
+            sync_defaults: sync_defaults_for(&state_dir),
+            provider_config: None,
+            provider_state_dir: state_dir.clone(),
+            actor: None,
+            policy: None,
+            approvals: None,
+            state_dir,
+            system: None,
+        }
+    }
+
+    /// Resolves the application context or reports it is unbound.
+    pub fn app(&self) -> Result<Arc<AppContext>, ApiError> {
+        self.app
+            .clone()
+            .ok_or_else(|| ApiError::config("no application context is bound"))
+    }
+
+    /// The application context when bound.
+    pub fn app_opt(&self) -> Option<Arc<AppContext>> {
+        self.app.clone()
+    }
+
+    /// Flake root this operation works on.
+    pub fn flake_path(&self) -> &Path {
+        &self.flake_path
+    }
+
+    /// Whether verbose diagnostics are requested.
+    pub fn verbose(&self) -> bool {
+        self.verbose
+    }
+
+    /// Sets verbose mode.
+    pub fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    /// Binds a daemon control client.
+    pub fn with_daemon(mut self, daemon: Arc<dyn DaemonControlPort>) -> Self {
+        self.daemon = Some(daemon);
+        self
+    }
+
+    /// Resolves the daemon control client or reports it is unavailable.
+    pub fn daemon(&self) -> Result<Arc<dyn DaemonControlPort>, ApiError> {
+        self.daemon
+            .clone()
+            .ok_or_else(|| ApiError::daemon_unavailable("no daemon control client is bound"))
+    }
+
+    /// Sets the default sync options used by sync operations.
+    pub fn with_sync_defaults(mut self, defaults: SyncOptions) -> Self {
+        self.sync_defaults = defaults;
+        self
+    }
+
+    /// The default sync options.
+    pub fn sync_defaults(&self) -> &SyncOptions {
+        &self.sync_defaults
+    }
+
+    /// Overrides the provider configuration file path.
+    pub fn with_provider_config(mut self, config: Option<PathBuf>) -> Self {
+        self.provider_config = config;
+        self
+    }
+
+    /// The provider configuration file path, when one was given.
+    pub fn provider_config(&self) -> Option<&Path> {
+        self.provider_config.as_deref()
+    }
+
+    /// Sets the provider state directory.
+    pub fn with_provider_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.provider_state_dir = state_dir;
+        self
+    }
+
+    /// The provider state directory.
+    pub fn provider_state_dir(&self) -> &Path {
+        &self.provider_state_dir
+    }
+
+    /// Sets the authenticated actor for policy, approvals and audit.
+    pub fn with_actor(mut self, actor: Actor) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// The effective actor for this operation.
+    pub fn actor(&self) -> Actor {
+        self.actor
+            .clone()
+            .or_else(|| self.app.as_ref().and_then(|app| app.actor()))
+            .unwrap_or_default()
+    }
+
+    /// Sets the governance policy document.
+    pub fn with_policy(mut self, policy: Option<Arc<PolicySet>>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The active policy document, when loaded.
+    pub fn policy(&self) -> Option<Arc<PolicySet>> {
+        self.policy.clone()
+    }
+
+    /// Sets the approval store used by destructive operations.
+    pub fn with_approvals(mut self, approvals: Option<Arc<dyn ApprovalStorePort>>) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The approval store, when bound.
+    pub fn approvals(&self) -> Option<Arc<dyn ApprovalStorePort>> {
+        self.approvals.clone()
+    }
+
+    /// Sets the shared governance state directory.
+    ///
+    /// Also points the sync defaults and provider state at the same directory
+    /// so operations cannot accidentally read/write a different state root.
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = state_dir.clone();
+        self.provider_state_dir = state_dir.clone();
+        self.sync_defaults.state_dir = state_dir;
+        self
+    }
+
+    /// The shared governance state directory.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Binds the host system identity/defaults adapter.
+    pub fn with_system(mut self, system: Arc<dyn SystemPort>) -> Self {
+        self.system = Some(system);
+        self
+    }
+
+    /// Resolves the host system identity/defaults adapter.
+    pub fn system(&self) -> Arc<dyn SystemPort> {
+        self.system
+            .clone()
+            .or_else(|| self.app.as_ref().map(|app| app.system()))
+            .unwrap_or_else(|| Arc::new(DefaultSystemPort))
+    }
+
+    /// This machine's hostname from the bound system adapter.
+    pub fn local_hostname(&self) -> String {
+        self.system().hostname()
+    }
+
+    /// Local daemon socket path from the bound system adapter.
+    pub fn local_daemon_socket(&self) -> String {
+        self.system().daemon_socket()
+    }
+
+    /// The policy's approver patterns (empty when no policy is loaded).
+    pub fn approvers(&self) -> Vec<String> {
+        self.policy
+            .as_ref()
+            .map(|policy| policy.approvers().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Authorizes one operation against the bound policy.
+    ///
+    /// Returns a permit carrying the actor and constraints; policy denials map
+    /// to the stable `policy.*` API errors.
+    pub fn authorize(
+        &self,
+        capability: &str,
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> Result<PolicyPermit, ApiError> {
+        evaluate_policy(
+            &self.actor(),
+            self.policy.as_deref(),
+            capability,
+            hosts,
+            now,
+        )
+        .map_err(ApiError::from)
+    }
+
+    /// Checks daemon-backed audit availability before a destructive mutation.
+    pub async fn preflight_audit(&self) -> Result<(), ApiError> {
+        let app = self.app()?;
+        app.preflight_audit().await.map_err(ApiError::from)
+    }
+}
+
+/// Discovers hosts from the operation context's flake.
+pub(crate) async fn discover_hosts(ctx: &OperationsContext) -> Result<Vec<HostEntity>, ApiError> {
+    let app = ctx.app()?;
+    let hosts = app
+        .evaluator()
+        .discover_hosts_degraded(ctx.flake_path(), ctx.verbose())
+        .await?;
+    Ok(hosts)
+}
+
+/// Selects hosts using the shared selector semantics.
+pub(crate) fn select_hosts(
+    ctx: &OperationsContext,
+    hosts: Vec<HostEntity>,
+    scope: &TargetScope,
+    default_scope: DefaultScope,
+    requirement: TargetRequirement,
+) -> Vec<HostEntity> {
+    let hostname = ctx.local_hostname();
+    resolve_targets(
+        hosts,
+        &hostname,
+        TargetAxes {
+            target: scope.target.as_deref(),
+            tag: scope.tag.as_deref(),
+            role: scope.role.as_deref(),
+            all: scope.all,
+            scope: default_scope,
+        },
+        requirement,
+    )
+}
+
+/// Builds the typed unmatched-selection error for a scope.
+pub(crate) fn unmatched_scope_error(scope: &TargetScope) -> ApiError {
+    let target = scope.target.as_deref().unwrap_or("local");
+    match TargetSelection::unmatched(target, scope.tag.as_deref(), scope.role.as_deref()) {
+        NodError::Config { detail } => ApiError::scope_unknown_host(detail),
+        other => ApiError::scope_unknown_host(other.to_string()),
+    }
+}
+
+/// Requires a non-empty selection.
+pub(crate) fn require_selected(
+    selected: Vec<HostEntity>,
+    scope: &TargetScope,
+) -> Result<Vec<HostEntity>, ApiError> {
+    if selected.is_empty() {
+        Err(unmatched_scope_error(scope))
+    } else {
+        Ok(selected)
+    }
+}
+
+/// Applies the config store's merged overrides to each host.
+pub(crate) async fn apply_config_to_hosts(
+    ctx: &OperationsContext,
+    hosts: Vec<HostEntity>,
+) -> Result<Vec<HostEntity>, ApiError> {
+    let store = ctx.app()?.config_store()?;
+    let mut staged = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        staged.push(store.apply_to(host).await?);
+    }
+    Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_from_env_handles_value_empty_and_unset() {
+        assert_eq!(
+            state_dir_from_env(Some("/srv/nod-state".into())),
+            PathBuf::from("/srv/nod-state")
+        );
+        assert_eq!(
+            state_dir_from_env(Some("".into())),
+            PathBuf::from("/var/lib/nod")
+        );
+        assert_eq!(state_dir_from_env(None), PathBuf::from("/var/lib/nod"));
+    }
+
+    #[test]
+    fn with_state_dir_aligns_governance_sync_and_provider_state() {
+        let shared = PathBuf::from("/srv/shared-nod-state");
+        let ctx = OperationsContext::bare("/flake").with_state_dir(shared.clone());
+        assert_eq!(ctx.state_dir(), shared.as_path());
+        assert_eq!(ctx.provider_state_dir(), shared.as_path());
+        assert_eq!(ctx.sync_defaults().state_dir, shared);
+    }
+}

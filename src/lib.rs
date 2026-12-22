@@ -1,18 +1,21 @@
 //! `nod` — Universal Nix Orchestration & Deployment Engine.
 //!
-//! This library crate exposes the modules that back the `nod` CLI. The
-//! executable entry point lives in [`main.rs`](../src/main.rs) and consumes
-//! this API.
-//!
-//! A number of `pub` items exist as API stubs for future commands and are not
-//! yet exercised end-to-end; this is intentionally left permissive.
+//! The root crate is the single user-facing package: it exposes the thin CLI
+//! and MCP presentation layer and re-exports the workspace crates at their
+//! historical module paths so existing callers keep one stable import surface.
 
 #![allow(dead_code)]
 
-pub mod application;
+pub use nod_application as application;
+pub use nod_coordinator as coordinator;
+pub use nod_domain as domain;
+pub use nod_engine as engine;
+pub use nod_infrastructure as infrastructure;
+pub use nod_node as node;
+pub use nod_protocol as protocol;
+pub use nod_testkit as testkit;
+
 pub mod commands;
 pub mod config;
-pub mod domain;
-pub mod infrastructure;
 pub mod telemetry;
 pub mod ui;

@@ -17,9 +17,6 @@ use nod::application::agent::AgentService;
 use nod::application::approval::ApprovalService;
 use nod::application::audit::AuditService;
 use nod::application::context::AppContext;
-use nod::application::daemon::{
-    DaemonConfig, DaemonRuntime, FollowCloseReason, FollowItem, RuntimeHandle,
-};
 use nod::application::use_cases::sync_cycle;
 use nod::domain::control::{Activity, Lifecycle, ResolvedDaemonTarget};
 use nod::domain::errors::NodError;
@@ -39,11 +36,15 @@ use nod::domain::ports::sync_state::SyncStatePort;
 use nod::domain::sync::SyncState;
 use nod::domain::watch::SyncOptions;
 use nod::infrastructure::control::protocol::{read_frame, write_frame, RequestId, MAX_FRAME_BYTES};
-use nod::infrastructure::control::{DaemonClient, DaemonServer};
+use nod::infrastructure::control::DaemonClient;
 use nod::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
     TokioEventBroadcast,
 };
+use nod::node::daemon::{
+    DaemonConfig, DaemonRuntime, FollowCloseReason, FollowItem, RuntimeHandle,
+};
+use nod::node::local_api::DaemonServer;
 
 struct TestEvaluator {
     hosts: Vec<HostEntity>,
