@@ -23,8 +23,8 @@ use crate::application::operations::fleet::{
 };
 use crate::application::operations::inputs::SyncRunInput;
 use crate::application::operations::provider::{
-    provider_apply, provider_plan, provider_status, ProviderApplyInput, ProviderPlanInput,
-    ProviderStatusInput,
+    provider_apply, provider_plan, provider_rollback, provider_status, ProviderApplyInput,
+    ProviderPlanInput, ProviderRollbackInput, ProviderStatusInput,
 };
 use crate::application::operations::sync::{sync_apply, sync_plan, sync_status, SyncStatusInput};
 use crate::application::operations::OperationsContext;
@@ -130,6 +130,10 @@ pub async fn execute_capability(
             let input: ProviderApplyInput = parse_input(id, args)?;
             serialize_output(id, provider_apply(ctx, input).await?)
         }
+        CapabilityId::ProviderRollback => {
+            let input: ProviderRollbackInput = parse_input(id, args)?;
+            serialize_output(id, provider_rollback(ctx, input).await?)
+        }
         CapabilityId::AuditList => {
             let input: AuditListInput = parse_input(id, args)?;
             serialize_output(id, audit_list(ctx, input).await?)
@@ -178,7 +182,7 @@ mod tests {
         let value = execute_capability(CapabilityId::CapabilitiesList, &ctx, json!({}))
             .await
             .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 25);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 26);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
     }
 

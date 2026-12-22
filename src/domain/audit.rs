@@ -35,6 +35,8 @@ pub enum AuditOperation {
     Agent,
     /// Approval creation, request or consumption.
     Approval,
+    /// CLI-only utility command.
+    Cli,
 }
 
 impl AuditOperation {
@@ -48,6 +50,7 @@ impl AuditOperation {
             AuditOperation::Reconcile => "reconcile",
             AuditOperation::Agent => "agent",
             AuditOperation::Approval => "approval",
+            AuditOperation::Cli => "cli",
         }
     }
 }
@@ -253,6 +256,7 @@ mod tests {
             (AuditOperation::Reconcile, "reconcile"),
             (AuditOperation::Agent, "agent"),
             (AuditOperation::Approval, "approval"),
+            (AuditOperation::Cli, "cli"),
         ] {
             assert_eq!(operation.as_str(), expected);
             assert_eq!(

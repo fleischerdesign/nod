@@ -7,8 +7,8 @@ use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::operations::provider::{
-    reconcile_provider, ProviderCommandOutput, ProviderReconcileOutput, ProviderRollbackOutput,
-    ReconcileRequest,
+    provider_rollback, reconcile_provider, ProviderCommandOutput, ProviderReconcileOutput,
+    ProviderRollbackInput, ProviderRollbackOutput, ReconcileRequest,
 };
 use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
@@ -36,13 +36,36 @@ pub async fn execute(
     let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path)
         .with_provider_config(config.map(PathBuf::from))
         .with_provider_state_dir(state_dir.to_path_buf());
+    if rollback {
+        if plan_hash.is_some() {
+            return Err(ApiError::plan_unsupported(
+                "provider rollback cannot be bound to a plan hash",
+            ));
+        }
+        let provider = provider
+            .ok_or_else(|| ApiError::config("--rollback needs a provider name to find its plan"))?;
+        let report = provider_rollback(
+            &op_ctx,
+            ProviderRollbackInput {
+                provider: provider.to_string(),
+                approval_id: approval_id.map(str::to_string),
+            },
+        )
+        .await?;
+        if output.is_machine() {
+            output.emit_success(CapabilityId::ProviderRollback.as_str(), &report)?;
+            return Ok(());
+        }
+        render_rollback(&report);
+        return Ok(());
+    }
     let request = ReconcileRequest {
         provider: provider.map(str::to_string),
         command: command.map(Path::to_path_buf),
         settings: settings_path.map(Path::to_path_buf),
         desired: desired_path.map(Path::to_path_buf),
         apply,
-        rollback,
+        rollback: false,
         state_dir: state_dir.to_path_buf(),
         config: config.map(Path::to_path_buf),
         protect: protect.to_vec(),
@@ -68,8 +91,10 @@ pub async fn execute(
                 };
                 output.emit_success(operation, report)?;
             }
-            ProviderCommandOutput::Rollback(report) => {
-                output.emit_success("reconcile", report)?;
+            ProviderCommandOutput::Rollback(_) => {
+                return Err(ApiError::internal(
+                    "reconcile produced a rollback output without --rollback",
+                ));
             }
         }
         return Ok(());
@@ -79,7 +104,7 @@ pub async fn execute(
         ProviderCommandOutput::Reconcile(report) => {
             render_reconcile(report, apply);
         }
-        ProviderCommandOutput::Rollback(report) => render_rollback(report),
+        ProviderCommandOutput::Rollback(_) => {}
     }
     if let Some(error) = error {
         return Err(error);

@@ -160,6 +160,7 @@
         "provider_status",
         "provider_plan",
         "provider_apply",
+        "provider_rollback",
         "audit_list",
         "approval_request"
       ],

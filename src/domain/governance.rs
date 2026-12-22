@@ -476,13 +476,13 @@ impl PolicyDocument {
                 )));
             }
             if rule.require_plan
-                && rule
-                    .capabilities
-                    .iter()
-                    .any(|pattern| glob_match(pattern, "rollback_apply"))
+                && rule.capabilities.iter().any(|pattern| {
+                    glob_match(pattern, "rollback_apply")
+                        || glob_match(pattern, "provider_rollback")
+                })
             {
                 return Err(NodError::config(format!(
-                    "policy rule '{}' sets require_plan but matches 'rollback_apply', which cannot be bound to a plan hash",
+                    "policy rule '{}' sets require_plan but matches 'rollback_apply' or 'provider_rollback', which cannot be bound to a plan hash",
                     rule.id
                 )));
             }
@@ -1526,6 +1526,11 @@ effect = "deny"
             "[[rules]]\nid = \"rollback-approval\"\nactors = [\"*\"]\ncapabilities = [\"rollback_apply\"]\neffect = \"require_approval\"\n"
         )
         .is_ok());
+        let error = PolicyDocument::from_toml_str(
+            "[[rules]]\nid = \"provider-rollback-plan\"\nactors = [\"*\"]\ncapabilities = [\"provider_rollback\"]\neffect = \"allow\"\nrequire_plan = true\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("provider_rollback"), "{error}");
     }
 
     #[test]

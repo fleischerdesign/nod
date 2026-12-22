@@ -24,8 +24,8 @@ use crate::application::operations::fleet::{
 };
 use crate::application::operations::inputs::{DaemonTarget, SyncRunInput, TargetScope};
 use crate::application::operations::provider::{
-    ProviderApplyInput, ProviderPlanInput, ProviderReconcileOutput, ProviderStatusInput,
-    ProviderStatusOutput,
+    ProviderApplyInput, ProviderPlanInput, ProviderReconcileOutput, ProviderRollbackInput,
+    ProviderRollbackOutput, ProviderStatusInput, ProviderStatusOutput,
 };
 use crate::application::operations::sync::SyncStatusInput;
 use crate::domain::errors::NodError;
@@ -60,13 +60,14 @@ pub enum CapabilityId {
     ProviderStatus,
     ProviderPlan,
     ProviderApply,
+    ProviderRollback,
     AuditList,
     ApprovalRequest,
 }
 
 impl CapabilityId {
     /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 25] = [
+    pub const ALL: [CapabilityId; 26] = [
         CapabilityId::CapabilitiesList,
         CapabilityId::FleetStatus,
         CapabilityId::FleetPlan,
@@ -90,6 +91,7 @@ impl CapabilityId {
         CapabilityId::ProviderStatus,
         CapabilityId::ProviderPlan,
         CapabilityId::ProviderApply,
+        CapabilityId::ProviderRollback,
         CapabilityId::AuditList,
         CapabilityId::ApprovalRequest,
     ];
@@ -120,6 +122,7 @@ impl CapabilityId {
             CapabilityId::ProviderStatus => "provider_status",
             CapabilityId::ProviderPlan => "provider_plan",
             CapabilityId::ProviderApply => "provider_apply",
+            CapabilityId::ProviderRollback => "provider_rollback",
             CapabilityId::AuditList => "audit_list",
             CapabilityId::ApprovalRequest => "approval_request",
         }
@@ -312,7 +315,7 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 25] = [
+static CATALOG: [CapabilitySpec; 26] = [
     CapabilitySpec {
         id: CapabilityId::CapabilitiesList,
         title: "List capabilities",
@@ -662,6 +665,21 @@ static CATALOG: [CapabilitySpec; 25] = [
         output_schema: || envelope_schema::<ProviderReconcileOutput>(),
     },
     CapabilitySpec {
+        id: CapabilityId::ProviderRollback,
+        title: "Provider rollback",
+        description: "Undo the last recorded plan for one declared provider.",
+        group: CapabilityGroup::Provider,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        input_schema: || schema_of::<ProviderRollbackInput>(),
+        output_schema: || envelope_schema::<ProviderRollbackOutput>(),
+    },
+    CapabilitySpec {
         id: CapabilityId::AuditList,
         title: "Audit list",
         description: "Read recorded operational audit entries, newest first.",
@@ -750,11 +768,11 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 25);
+        assert_eq!(entries.len(), 26);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, CapabilityId::ALL.to_vec());
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 25);
+        assert_eq!(unique.len(), 26);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -790,7 +808,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            24
+            25
         );
     }
 

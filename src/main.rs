@@ -95,9 +95,33 @@ async fn main() -> std::process::ExitCode {
 
     tracing::debug!(operation, "running nod command");
 
-    match run(cli, &output, &governance, mcp_flake).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    let cli_policy = match nod::commands::cli_policy::authorize_command(&governance, &cli.command) {
+        Ok(class) => class,
         Err(error) => {
+            let _ = output.emit_error(operation, &error);
+            return std::process::ExitCode::from(error.exit_code());
+        }
+    };
+    let result = run(cli, &output, &governance, mcp_flake).await;
+    let outcome = if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    };
+    let audit_result =
+        nod::commands::cli_policy::audit_cli_command(&governance, cli_policy, outcome).await;
+    match (result, audit_result) {
+        (Ok(()), Ok(())) => std::process::ExitCode::SUCCESS,
+        (Ok(()), Err(error)) => {
+            let _ = output.emit_error(operation, &error);
+            std::process::ExitCode::from(error.exit_code())
+        }
+        (Err(error), Ok(())) => {
+            let _ = output.emit_error(operation, &error);
+            std::process::ExitCode::from(error.exit_code())
+        }
+        (Err(error), Err(audit_error)) => {
+            tracing::warn!(%audit_error, "failed to record CLI audit entry");
             let _ = output.emit_error(operation, &error);
             std::process::ExitCode::from(error.exit_code())
         }
@@ -218,7 +242,7 @@ fn operation_id(command: &Commands) -> &'static str {
             apply, rollback, ..
         } => {
             if *rollback {
-                "reconcile"
+                CapabilityId::ProviderRollback.as_str()
             } else if *apply {
                 CapabilityId::ProviderApply.as_str()
             } else {

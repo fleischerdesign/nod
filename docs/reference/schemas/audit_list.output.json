@@ -213,6 +213,11 @@
           "const": "approval",
           "description": "Approval creation, request or consumption.",
           "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "CLI-only utility command.",
+          "type": "string"
         }
       ]
     },

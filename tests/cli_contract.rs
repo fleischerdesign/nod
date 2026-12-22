@@ -41,19 +41,25 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 25);
+    assert_eq!(operations.len(), 26);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[23]["id"], "audit_list");
-    assert_eq!(operations[24]["id"], "approval_request");
-    assert_eq!(operations[24]["effect"], "state_changing");
-    assert_eq!(operations[24]["scope"], "none");
-    assert_eq!(operations[24]["idempotency"], "non_idempotent");
-    assert_eq!(operations[24]["open_world"], false);
-    assert_eq!(operations[24]["mcp_exposed"], true);
+    assert_eq!(operations[23]["id"], "provider_rollback");
+    assert_eq!(operations[23]["effect"], "destructive");
+    assert_eq!(operations[23]["scope"], "none");
+    assert_eq!(operations[23]["idempotency"], "non_idempotent");
+    assert_eq!(operations[23]["open_world"], true);
+    assert_eq!(operations[23]["mcp_exposed"], true);
+    assert_eq!(operations[24]["id"], "audit_list");
+    assert_eq!(operations[25]["id"], "approval_request");
+    assert_eq!(operations[25]["effect"], "state_changing");
+    assert_eq!(operations[25]["scope"], "none");
+    assert_eq!(operations[25]["idempotency"], "non_idempotent");
+    assert_eq!(operations[25]["open_world"], false);
+    assert_eq!(operations[25]["mcp_exposed"], true);
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
-    assert_eq!(operations[23]["open_world"], false);
+    assert_eq!(operations[24]["open_world"], false);
     let ownership = operations
         .iter()
         .find(|operation| operation["id"] == "daemon_ownership")
@@ -367,6 +373,66 @@ fn policy_flag_and_env_enforce_cli_governance() {
         .unwrap();
     assert_eq!(env_output.status.code(), Some(3));
     let value = stdout_json(&env_output);
+    assert_eq!(value["error"]["code"], "policy.denied");
+}
+
+#[test]
+fn cli_provider_rollback_uses_the_provider_rollback_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.toml");
+    std::fs::write(
+        &policy_path,
+        r#"version = 1
+default = "deny"
+
+[[rules]]
+id = "allow-provider-rollback"
+actors = ["*"]
+capabilities = ["provider_rollback"]
+effect = "allow"
+"#,
+    )
+    .unwrap();
+    let output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "reconcile",
+            "--rollback",
+            "example",
+            "--flake",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let value = stdout_json(&output);
+    assert_eq!(value["operation"], "provider_rollback");
+    assert_ne!(
+        value["error"]["code"], "policy.denied",
+        "provider_rollback must be authorized by the provider_rollback capability: {value}"
+    );
+}
+
+#[test]
+fn cli_only_command_is_authorized_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("deny.toml");
+    std::fs::write(&policy_path, "version = 1\ndefault = \"deny\"\n").unwrap();
+    let output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "config",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "config");
+    assert_eq!(value["error"]["kind"], "refused");
     assert_eq!(value["error"]["code"], "policy.denied");
 }
 

@@ -255,6 +255,17 @@ pub struct ProviderApplyInput {
     pub approval_id: Option<String>,
 }
 
+/// Input for `provider_rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRollbackInput {
+    /// Provider name declared in the fleet.
+    pub provider: String,
+    /// Approval id for a policy that requires approval.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
 /// One derived resource in a reconcile report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DerivedResourceDto {
@@ -444,6 +455,43 @@ pub async fn provider_apply(
     }
 }
 
+/// Undoes the last recorded plan for one declared provider.
+pub async fn provider_rollback(
+    ctx: &OperationsContext,
+    input: ProviderRollbackInput,
+) -> Result<ProviderRollbackOutput, ApiError> {
+    if input.provider.trim().is_empty() {
+        return Err(ApiError::invalid_input("provider must not be empty"));
+    }
+    let request = ReconcileRequest {
+        provider: Some(input.provider),
+        command: None,
+        settings: None,
+        desired: None,
+        apply: false,
+        rollback: true,
+        state_dir: ctx.provider_state_dir().to_path_buf(),
+        config: ctx.provider_config().map(PathBuf::from),
+        protect: Vec::new(),
+        max_deletions: None,
+        env: Vec::new(),
+        plan_hash: None,
+        approval_id: input.approval_id,
+        run_id: None,
+    };
+    let (output, error) = reconcile_provider(ctx, request).await?;
+    match (output, error) {
+        (ProviderCommandOutput::Rollback(output), None) => Ok(output),
+        (ProviderCommandOutput::Rollback(output), Some(error)) => {
+            Err(error
+                .with_details(serde_json::to_value(&output).unwrap_or(serde_json::Value::Null)))
+        }
+        (ProviderCommandOutput::Reconcile(_), _) => Err(ApiError::internal(
+            "provider_rollback produced a reconcile output",
+        )),
+    }
+}
+
 struct PortOwnershipSink<'a> {
     state: &'a dyn ProviderStatePort,
     state_dir: &'a Path,
@@ -498,7 +546,9 @@ async fn reconcile_provider_inner(
     request: ReconcileRequest,
     events: Option<&OperationEvents>,
 ) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
-    let capability = if request.apply || request.rollback {
+    let capability = if request.rollback {
+        "provider_rollback"
+    } else if request.apply {
         "provider_apply"
     } else {
         "provider_plan"
@@ -580,7 +630,7 @@ async fn reconcile_provider_inner(
         ctx.preflight_audit().await?;
         crate::application::governance::enforce_destructive(
             crate::application::governance::DestructiveCheck {
-                capability: "provider_apply".to_string(),
+                capability: "provider_rollback".to_string(),
                 permit,
                 approvers: ctx.approvers(),
                 computed_plan_hash: None,
@@ -1038,7 +1088,7 @@ default = "allow"
 [[rules]]
 id = "approve-provider"
 actors = ["*"]
-capabilities = ["provider_apply"]
+capabilities = ["provider_rollback"]
 effect = "require_approval"
 "#,
             )
@@ -1053,28 +1103,35 @@ effect = "require_approval"
                 agent: None,
             })
             .with_policy(Some(policy));
-        let error = reconcile_provider(
+        let error = provider_rollback(
             &ctx,
-            ReconcileRequest {
-                provider: Some("example".to_string()),
-                command: None,
-                settings: None,
-                desired: None,
-                apply: false,
-                rollback: true,
-                state_dir: PathBuf::from("/tmp/nod-provider-test"),
-                config: None,
-                protect: Vec::new(),
-                max_deletions: None,
-                env: Vec::new(),
-                plan_hash: None,
+            ProviderRollbackInput {
+                provider: "example".to_string(),
                 approval_id: None,
-                run_id: None,
             },
         )
         .await
         .unwrap_err();
         assert_eq!(error.body.code, "policy.approval_required");
         assert_eq!(error.exit_code(), 3);
+    }
+
+    #[tokio::test]
+    async fn provider_rollback_requires_a_recorded_plan_after_authorization() {
+        let ctx = ctx_with(vec![declaration("example", None)]);
+        let error = provider_rollback(
+            &ctx,
+            ProviderRollbackInput {
+                provider: "example".to_string(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.body.kind,
+            crate::application::contract::ErrorKind::Config
+        );
+        assert!(error.to_string().contains("no recorded plan"), "{error}");
     }
 }

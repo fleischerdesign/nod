@@ -41,9 +41,10 @@ mod tests {
         let output = capabilities_list(&OperationsContext::bare("."), CapabilitiesListInput {})
             .await
             .unwrap();
-        assert_eq!(output.operations.len(), 25);
+        assert_eq!(output.operations.len(), 26);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);
-        assert_eq!(output.operations[23].id, CapabilityId::AuditList);
-        assert_eq!(output.operations[24].id, CapabilityId::ApprovalRequest);
+        assert_eq!(output.operations[23].id, CapabilityId::ProviderRollback);
+        assert_eq!(output.operations[24].id, CapabilityId::AuditList);
+        assert_eq!(output.operations[25].id, CapabilityId::ApprovalRequest);
     }
 }

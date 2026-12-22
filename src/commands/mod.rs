@@ -8,6 +8,7 @@ pub mod build;
 pub mod cache;
 pub mod capabilities;
 pub mod check;
+pub mod cli_policy;
 pub mod config;
 pub mod copy;
 pub mod daemon;

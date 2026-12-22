@@ -178,11 +178,15 @@ async fn execute_approve_legacy(
             "not_approver",
         ));
     }
-    let plan_hash = if capability_id == CapabilityId::RollbackApply {
+    let plan_hash = if matches!(
+        capability_id,
+        CapabilityId::RollbackApply | CapabilityId::ProviderRollback
+    ) {
         if plan_hash.is_some() {
-            return Err(ApiError::plan_unsupported(
-                "rollback_apply approvals must not carry a plan hash",
-            ));
+            return Err(ApiError::plan_unsupported(format!(
+                "{} approvals must not carry a plan hash",
+                capability_id.as_str()
+            )));
         }
         None
     } else {

@@ -52,6 +52,12 @@ let
     effect = "allow"
 
     [[rules]]
+    id = "operator-cli-init"
+    actors = ["user:operator"]
+    capabilities = ["cli_init"]
+    effect = "allow"
+
+    [[rules]]
     id = "ci-trigger"
     actors = ["agent:ci"]
     capabilities = ["daemon_trigger"]
@@ -498,6 +504,23 @@ in
     assert verified["operation"] == "audit_verify", verified
     assert verified["data"]["valid"] is True, verified
     assert verified["data"]["entries"] >= 1, verified
+
+    # Mutating CLI-only commands are authorized by CLI capability and audited
+    # through the daemon when it is active.
+    machine.succeed(
+        f"{runuser} -u operator -- {nod} init /tmp/nod-cli-init "
+        "--template minimal --name vm-cli"
+    )
+    audit = run_json(
+        f"{runuser} -u operator -- {nod} --json audit "
+        "--flake /tmp/nod-provider"
+    )
+    assert any(
+        entry.get("operation") == "cli"
+        and "cli_init" in (entry.get("detail") or "")
+        and entry.get("actor", {}).get("user") == "operator"
+        for entry in audit["data"]["entries"]
+    ), audit["data"]["entries"]
 
     drain = run_json(f"{nod} --json daemon drain")
     assert drain["data"]["draining"] is True
