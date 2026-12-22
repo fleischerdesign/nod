@@ -30,9 +30,17 @@ pub enum NodError {
     /// Secrets verification or rekeying failures.
     #[error("secret error: {detail}")]
     Secret { detail: String },
-    /// The reconciler refused to act before touching the fleet (ADR-028).
-    #[error("sync refused: {detail}")]
-    Refused { detail: String },
+    /// The operation refused to act before touching the fleet (ADR-028,
+    /// daemon ownership preflight).
+    #[error("refused: {detail}")]
+    Refused {
+        /// Human-readable detail.
+        detail: String,
+        /// Stable machine code (`refused` for generic refusals).
+        code: String,
+        /// Conflicting hosts, for ownership refusals.
+        hosts: Vec<String>,
+    },
     /// Invariant / programming errors that should never surface in practice.
     #[error("internal error: {detail}")]
     Internal { detail: String },
@@ -165,6 +173,21 @@ impl NodError {
     pub fn refused(detail: impl Into<String>) -> Self {
         NodError::Refused {
             detail: detail.into(),
+            code: "refused".to_string(),
+            hosts: Vec::new(),
+        }
+    }
+
+    /// Raises a daemon ownership refusal with its stable code and hosts.
+    pub fn ownership(
+        code: impl Into<String>,
+        detail: impl Into<String>,
+        hosts: Vec<String>,
+    ) -> Self {
+        NodError::Refused {
+            detail: detail.into(),
+            code: code.into(),
+            hosts,
         }
     }
     /// Raised when Nix host discovery evaluation fails.

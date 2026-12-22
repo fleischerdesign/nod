@@ -41,13 +41,22 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 22);
+    assert_eq!(operations.len(), 23);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[21]["id"], "audit_list");
+    assert_eq!(operations[22]["id"], "audit_list");
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
-    assert_eq!(operations[21]["open_world"], false);
+    assert_eq!(operations[22]["open_world"], false);
+    let ownership = operations
+        .iter()
+        .find(|operation| operation["id"] == "daemon_ownership")
+        .expect("daemon_ownership is in the catalog");
+    assert_eq!(ownership["effect"], "read_only");
+    assert_eq!(ownership["scope"], "none");
+    assert_eq!(ownership["idempotency"], "pure");
+    assert_eq!(ownership["open_world"], true);
+    assert_eq!(ownership["mcp_exposed"], true);
 }
 
 #[test]

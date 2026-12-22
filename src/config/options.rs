@@ -1013,6 +1013,11 @@ pub enum DaemonCommands {
         #[arg(long)]
         all: bool,
     },
+    /// Report declared daemon ownership scopes and conflicts
+    Ownership {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
     /// Read or follow the daemon event stream
     Events {
         #[command(flatten)]
@@ -1073,6 +1078,7 @@ impl DaemonCommands {
     pub fn flake(&self) -> Option<&str> {
         match self {
             DaemonCommands::Status { endpoint, .. }
+            | DaemonCommands::Ownership { endpoint }
             | DaemonCommands::Events { endpoint, .. }
             | DaemonCommands::Trigger { endpoint }
             | DaemonCommands::Pause { endpoint }

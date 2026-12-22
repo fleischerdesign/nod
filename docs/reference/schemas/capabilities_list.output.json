@@ -148,6 +148,7 @@
         "sync_apply",
         "daemon_status",
         "daemon_fleet_status",
+        "daemon_ownership",
         "daemon_events",
         "daemon_trigger",
         "daemon_pause",

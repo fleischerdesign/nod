@@ -9,6 +9,7 @@ pub mod audit;
 pub mod cache;
 pub mod config;
 pub mod control;
+pub mod daemon_ownership;
 pub mod deployment;
 pub mod desired;
 pub mod errors;

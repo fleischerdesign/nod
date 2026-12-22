@@ -226,6 +226,7 @@ fn operation_id(command: &Commands) -> &'static str {
                 CapabilityId::DaemonFleetStatus.as_str()
             }
             Some(DaemonCommands::Status { .. }) => CapabilityId::DaemonStatus.as_str(),
+            Some(DaemonCommands::Ownership { .. }) => CapabilityId::DaemonOwnership.as_str(),
             Some(DaemonCommands::Events { .. }) => CapabilityId::DaemonEvents.as_str(),
             Some(DaemonCommands::Trigger { .. }) => CapabilityId::DaemonTrigger.as_str(),
             Some(DaemonCommands::Pause { .. }) => CapabilityId::DaemonPause.as_str(),

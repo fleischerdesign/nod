@@ -398,17 +398,28 @@ impl DaemonRuntime {
             let reconcile_providers = config.reconcile_providers;
             let config_path = config.config_path.clone();
             tokio::spawn(async move {
-                match self_check::execute(&startup_ctx, &flake_path, options.gone_after_secs).await
-                {
-                    Ok(Some(verdict)) => tracing::info!(?verdict, "local self-check recorded"),
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(%error, "local self-check failed"),
+                let result = async {
+                    crate::application::daemon::ownership::preflight(
+                        &startup_ctx,
+                        &flake_path,
+                        &options,
+                    )
+                    .await?;
+                    match self_check::execute(&startup_ctx, &flake_path, options.gone_after_secs)
+                        .await
+                    {
+                        Ok(Some(verdict)) => tracing::info!(?verdict, "local self-check recorded"),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(%error, "local self-check failed"),
+                    }
+                    if reconcile_providers {
+                        load_provider_entries(&startup_ctx, &flake_path, config_path.as_deref())
+                            .await
+                    } else {
+                        Ok(Vec::new())
+                    }
                 }
-                let result = if reconcile_providers {
-                    load_provider_entries(&startup_ctx, &flake_path, config_path.as_deref()).await
-                } else {
-                    Ok(Vec::new())
-                };
+                .await;
                 let _ = startup_tx.send(result);
             });
         }
@@ -455,6 +466,11 @@ impl DaemonRuntime {
             }
         }
         if let Some(error) = startup_error {
+            event_bus.emit(Event::DaemonStopped {});
+            if let Err(flush_error) = event_bus.flush() {
+                tracing::warn!(%flush_error, "cannot flush daemon journal after startup refusal");
+            }
+            event_bus.shutdown();
             return Err(error);
         }
         if draining {
@@ -2021,6 +2037,7 @@ mod tests {
     struct TestEvaluator {
         hosts: Vec<HostEntity>,
         block_discover: AtomicBool,
+        fail_discover: AtomicBool,
         discover_entered: Notify,
         discover_release: Notify,
         discover_calls: AtomicUsize,
@@ -2031,6 +2048,7 @@ mod tests {
             Self {
                 hosts,
                 block_discover: AtomicBool::new(false),
+                fail_discover: AtomicBool::new(false),
                 discover_entered: Notify::new(),
                 discover_release: Notify::new(),
                 discover_calls: AtomicUsize::new(0),
@@ -2046,6 +2064,9 @@ mod tests {
             _verbose: bool,
         ) -> Result<Vec<HostEntity>, NodError> {
             self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_discover.load(Ordering::SeqCst) {
+                return Err(NodError::evaluation("eval boom"));
+            }
             if self.block_discover.swap(false, Ordering::SeqCst) {
                 self.discover_entered.notify_one();
                 self.discover_release.notified().await;
@@ -2387,6 +2408,86 @@ mod tests {
         task.await.unwrap().unwrap();
         let kinds = ports.log.kinds();
         assert!(kinds.contains(&"daemon_draining"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    fn declared_daemon_host(
+        name: &str,
+        is_self: bool,
+        enable: bool,
+        targets: &[&str],
+    ) -> HostEntity {
+        let mut host = HostEntity::new(name, "127.0.0.1", is_self);
+        host.nod_config.daemon.enable = enable;
+        host.nod_config.daemon.targets = targets.iter().map(|value| value.to_string()).collect();
+        host
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_scope_mismatch_and_emits_daemon_stopped() {
+        let mut ports = ports();
+        ports.evaluator = Arc::new(TestEvaluator::new(vec![declared_daemon_host(
+            "self",
+            true,
+            true,
+            &["declared"],
+        )]));
+        let mut opts = options();
+        opts.targets = vec!["runtime".to_string()];
+        let (runtime, _handle) = runtime_for(&ports, opts, false);
+        let error = runtime.run().await.unwrap_err();
+        match error {
+            NodError::Refused { code, hosts, .. } => {
+                assert_eq!(code, "ownership.scope_mismatch");
+                assert!(hosts.is_empty());
+            }
+            other => panic!("expected ownership refusal, got {other:?}"),
+        }
+        let kinds = ports.log.kinds();
+        assert!(!kinds.contains(&"daemon_started"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_overlapping_declared_scope_and_emits_daemon_stopped() {
+        let mut ports = ports();
+        ports.evaluator = Arc::new(TestEvaluator::new(vec![declared_daemon_host(
+            "other",
+            false,
+            true,
+            &["web-01"],
+        )]));
+        let mut opts = options();
+        opts.targets = vec!["web-01".to_string()];
+        let (runtime, _handle) = runtime_for(&ports, opts, false);
+        let error = runtime.run().await.unwrap_err();
+        match error {
+            NodError::Refused { code, hosts, .. } => {
+                assert_eq!(code, "ownership.overlap");
+                assert_eq!(hosts, vec!["other"]);
+            }
+            other => panic!("expected ownership refusal, got {other:?}"),
+        }
+        let kinds = ports.log.kinds();
+        assert!(!kinds.contains(&"daemon_started"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn startup_fails_closed_on_discovery_failure_and_emits_daemon_stopped() {
+        let ports = ports();
+        ports.evaluator.fail_discover.store(true, Ordering::SeqCst);
+        let (runtime, _handle) = runtime_for(&ports, options(), false);
+        let error = runtime.run().await.unwrap_err();
+        match error {
+            NodError::Config { detail } => {
+                assert!(detail.contains("ownership preflight failed"), "{detail}");
+                assert!(detail.contains("eval boom"), "{detail}");
+            }
+            other => panic!("expected config error, got {other:?}"),
+        }
+        let kinds = ports.log.kinds();
+        assert!(!kinds.contains(&"daemon_started"));
         assert!(kinds.contains(&"daemon_stopped"));
     }
 

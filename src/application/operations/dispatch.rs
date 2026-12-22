@@ -11,8 +11,9 @@ use crate::application::contract::ApiError;
 use crate::application::operations::audit::{audit_list, AuditListInput};
 use crate::application::operations::capabilities::{capabilities_list, CapabilitiesListInput};
 use crate::application::operations::daemon::{
-    daemon_drain, daemon_events, daemon_fleet_status, daemon_pause, daemon_reload, daemon_resume,
-    daemon_status, daemon_trigger, DaemonEventsInput, DaemonFleetStatusInput,
+    daemon_drain, daemon_events, daemon_fleet_status, daemon_ownership, daemon_pause,
+    daemon_reload, daemon_resume, daemon_status, daemon_trigger, DaemonEventsInput,
+    DaemonFleetStatusInput, DaemonOwnershipInput,
 };
 use crate::application::operations::fleet::{
     deploy_apply, fleet_diff, fleet_drift, fleet_plan, fleet_status, rollback_apply,
@@ -83,6 +84,10 @@ pub async fn execute_capability(
         CapabilityId::DaemonFleetStatus => {
             let input: DaemonFleetStatusInput = parse_input(id, args)?;
             serialize_output(id, daemon_fleet_status(ctx, input).await?)
+        }
+        CapabilityId::DaemonOwnership => {
+            let input: DaemonOwnershipInput = parse_input(id, args)?;
+            serialize_output(id, daemon_ownership(ctx, input).await?)
         }
         CapabilityId::DaemonEvents => {
             let input: DaemonEventsInput = parse_input(id, args)?;
@@ -164,7 +169,7 @@ mod tests {
         let value = execute_capability(CapabilityId::CapabilitiesList, &ctx, json!({}))
             .await
             .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 22);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 23);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
     }
 

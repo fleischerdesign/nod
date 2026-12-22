@@ -464,7 +464,17 @@ impl From<NodError> for ApiError {
             }
             NodError::Auth { .. } => Self::new(ErrorKind::Auth, "auth", message, false),
             NodError::Secret { .. } => Self::new(ErrorKind::Secret, "secret", message, false),
-            NodError::Refused { .. } => Self::new(ErrorKind::Refused, "refused", message, false),
+            NodError::Refused {
+                detail,
+                code,
+                hosts,
+            } => {
+                let mut api = Self::new(ErrorKind::Refused, code, detail, false);
+                if !hosts.is_empty() {
+                    api = api.with_details(serde_json::json!({ "hosts": hosts }));
+                }
+                api
+            }
             NodError::Internal { .. } => Self::new(ErrorKind::Internal, "internal", message, false),
             NodError::Provider { .. } => Self::new(ErrorKind::Provider, "provider", message, false),
             NodError::RateLimited {

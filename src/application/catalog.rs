@@ -13,8 +13,8 @@ use crate::application::operations::audit::{AuditListInput, AuditListOutput};
 use crate::application::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::application::operations::daemon::{
     DaemonDrainOutput, DaemonEventsInput, DaemonFleetStatusInput, DaemonFleetStatusOutput,
-    DaemonPauseOutput, DaemonReloadOutput, DaemonResumeOutput, DaemonStatusOutput,
-    DaemonTriggerOutput,
+    DaemonOwnershipInput, DaemonOwnershipOutput, DaemonPauseOutput, DaemonReloadOutput,
+    DaemonResumeOutput, DaemonStatusOutput, DaemonTriggerOutput,
 };
 use crate::application::operations::fleet::{
     DeployApplyInput, DeploymentOutput, FleetDiffInput, FleetDiffOutput, FleetDriftInput,
@@ -47,6 +47,7 @@ pub enum CapabilityId {
     SyncApply,
     DaemonStatus,
     DaemonFleetStatus,
+    DaemonOwnership,
     DaemonEvents,
     DaemonTrigger,
     DaemonPause,
@@ -61,7 +62,7 @@ pub enum CapabilityId {
 
 impl CapabilityId {
     /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 22] = [
+    pub const ALL: [CapabilityId; 23] = [
         CapabilityId::CapabilitiesList,
         CapabilityId::FleetStatus,
         CapabilityId::FleetPlan,
@@ -74,6 +75,7 @@ impl CapabilityId {
         CapabilityId::SyncApply,
         CapabilityId::DaemonStatus,
         CapabilityId::DaemonFleetStatus,
+        CapabilityId::DaemonOwnership,
         CapabilityId::DaemonEvents,
         CapabilityId::DaemonTrigger,
         CapabilityId::DaemonPause,
@@ -101,6 +103,7 @@ impl CapabilityId {
             CapabilityId::SyncApply => "sync_apply",
             CapabilityId::DaemonStatus => "daemon_status",
             CapabilityId::DaemonFleetStatus => "daemon_fleet_status",
+            CapabilityId::DaemonOwnership => "daemon_ownership",
             CapabilityId::DaemonEvents => "daemon_events",
             CapabilityId::DaemonTrigger => "daemon_trigger",
             CapabilityId::DaemonPause => "daemon_pause",
@@ -300,7 +303,7 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 22] = [
+static CATALOG: [CapabilitySpec; 23] = [
     CapabilitySpec {
         id: CapabilityId::CapabilitiesList,
         title: "List capabilities",
@@ -483,6 +486,21 @@ static CATALOG: [CapabilitySpec; 22] = [
         mcp_exposed: true,
         input_schema: || schema_of::<DaemonFleetStatusInput>(),
         output_schema: || envelope_schema::<DaemonFleetStatusOutput>(),
+    },
+    CapabilitySpec {
+        id: CapabilityId::DaemonOwnership,
+        title: "Daemon ownership",
+        description: "Report declared daemon ownership scopes and conservative overlap conflicts.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        input_schema: || schema_of::<DaemonOwnershipInput>(),
+        output_schema: || envelope_schema::<DaemonOwnershipOutput>(),
     },
     CapabilitySpec {
         id: CapabilityId::DaemonEvents,
@@ -692,11 +710,11 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 22);
+        assert_eq!(entries.len(), 23);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, CapabilityId::ALL.to_vec());
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 22);
+        assert_eq!(unique.len(), 23);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -732,7 +750,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            21
+            22
         );
     }
 
@@ -899,15 +917,25 @@ mod tests {
 
     #[test]
     fn capabilities_descriptor_has_expected_metadata_and_schemas() {
-        let descriptor = descriptor(CapabilityId::FleetStatus);
-        assert_eq!(descriptor.id.as_str(), "fleet_status");
-        assert_eq!(descriptor.group, CapabilityGroup::Fleet);
-        assert_eq!(descriptor.effect, Effect::ReadOnly);
-        assert_eq!(descriptor.scope, ScopeRequirement::Optional);
-        assert_eq!(descriptor.idempotency, Idempotency::Pure);
-        assert!(descriptor.input_schema.is_object());
-        assert!(descriptor.output_schema.is_object());
-        let json = serde_json::to_string(&descriptor).unwrap();
+        let fleet_status = descriptor(CapabilityId::FleetStatus);
+        assert_eq!(fleet_status.id.as_str(), "fleet_status");
+        assert_eq!(fleet_status.group, CapabilityGroup::Fleet);
+        assert_eq!(fleet_status.effect, Effect::ReadOnly);
+        assert_eq!(fleet_status.scope, ScopeRequirement::Optional);
+        assert_eq!(fleet_status.idempotency, Idempotency::Pure);
+        assert!(fleet_status.input_schema.is_object());
+        assert!(fleet_status.output_schema.is_object());
+        let json = serde_json::to_string(&fleet_status).unwrap();
         assert!(json.contains("\"read_only_hint\":true"));
+
+        let ownership = descriptor(CapabilityId::DaemonOwnership);
+        assert_eq!(ownership.id.as_str(), "daemon_ownership");
+        assert_eq!(ownership.group, CapabilityGroup::Daemon);
+        assert_eq!(ownership.effect, Effect::ReadOnly);
+        assert_eq!(ownership.scope, ScopeRequirement::None);
+        assert_eq!(ownership.idempotency, Idempotency::Pure);
+        assert!(ownership.open_world);
+        assert!(ownership.mcp_exposed);
+        assert!(!ownership.streaming_events);
     }
 }

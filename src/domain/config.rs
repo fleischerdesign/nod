@@ -159,9 +159,9 @@ pub struct HooksConfig {
     pub post_switch_hook: Option<String>,
 }
 
-/// Daemon endpoint metadata carried by the host `config.nod.daemon`
-/// (ADR-050). It tells clients where the host's daemon listens; it is not the
-/// daemon's process configuration.
+/// Daemon endpoint metadata and declared ownership scope carried by the host
+/// `config.nod.daemon` (ADR-050). It tells clients where the host's daemon
+/// listens and declares which hosts that daemon is responsible for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonEndpointConfig {
@@ -171,6 +171,30 @@ pub struct DaemonEndpointConfig {
     /// Socket the daemon binds and clients connect to.
     #[serde(default = "default_daemon_socket")]
     pub socket: String,
+    /// Explicit target names/globs declared for this host's daemon.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Whether every discovered host is declared as the daemon scope.
+    #[serde(default)]
+    pub all: bool,
+    /// Tag filter declared for this host's daemon.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Role filter declared for this host's daemon.
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+impl DaemonEndpointConfig {
+    /// The declared ownership scope as the shared runtime value.
+    pub fn scope(&self) -> crate::domain::control::ScopeSummary {
+        crate::domain::control::ScopeSummary {
+            targets: self.targets.clone(),
+            all: self.all,
+            tag: self.tag.clone(),
+            role: self.role.clone(),
+        }
+    }
 }
 
 fn default_daemon_socket() -> String {
@@ -182,6 +206,10 @@ impl Default for DaemonEndpointConfig {
         Self {
             enable: false,
             socket: default_daemon_socket(),
+            targets: Vec::new(),
+            all: false,
+            tag: None,
+            role: None,
         }
     }
 }
@@ -344,7 +372,11 @@ mod tests {
       },
       "daemon": {
         "enable": true,
-        "socket": "/run/nod/custom.sock"
+        "socket": "/run/nod/custom.sock",
+        "targets": ["web-*", "db-01"],
+        "all": false,
+        "tag": "prod",
+        "role": "server"
       }
     }"#;
 
@@ -430,9 +462,22 @@ mod tests {
         assert_eq!(nod.hooks.pre_switch_hook, Some("echo pre".to_string()));
         assert_eq!(nod.hooks.post_switch_hook, Some("echo post".to_string()));
 
-        // Daemon endpoint metadata.
+        // Daemon endpoint metadata and ownership scope.
         assert!(nod.daemon.enable);
         assert_eq!(nod.daemon.socket, "/run/nod/custom.sock");
+        assert_eq!(nod.daemon.targets, vec!["web-*", "db-01"]);
+        assert!(!nod.daemon.all);
+        assert_eq!(nod.daemon.tag.as_deref(), Some("prod"));
+        assert_eq!(nod.daemon.role.as_deref(), Some("server"));
+        assert_eq!(
+            nod.daemon.scope(),
+            crate::domain::control::ScopeSummary {
+                targets: vec!["web-*".to_string(), "db-01".to_string()],
+                all: false,
+                tag: Some("prod".to_string()),
+                role: Some("server".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -443,6 +488,10 @@ mod tests {
         .unwrap();
         assert!(!nod.daemon.enable);
         assert_eq!(nod.daemon.socket, "/run/nod/daemon.sock");
+        assert!(nod.daemon.targets.is_empty());
+        assert!(!nod.daemon.all);
+        assert!(nod.daemon.tag.is_none());
+        assert!(nod.daemon.role.is_none());
 
         let empty_daemon = serde_json::from_str::<NodConfig>(
             r#"{"ssh":{},"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"daemon":{}}"#,
@@ -450,6 +499,10 @@ mod tests {
         .unwrap();
         assert!(!empty_daemon.daemon.enable);
         assert_eq!(empty_daemon.daemon.socket, "/run/nod/daemon.sock");
+        assert!(empty_daemon.daemon.targets.is_empty());
+        assert!(!empty_daemon.daemon.all);
+        assert!(empty_daemon.daemon.tag.is_none());
+        assert!(empty_daemon.daemon.role.is_none());
         assert_eq!(NodConfig::default().daemon, DaemonEndpointConfig::default());
     }
 

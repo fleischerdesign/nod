@@ -778,3 +778,223 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
         "argv: {args}"
     );
 }
+
+#[tokio::test]
+async fn cli_daemon_ownership_reports_declarations_and_conflicts() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let nod_config = |enable: bool, targets: &[&str]| {
+        serde_json::json!({
+            "enable": true,
+            "targetHost": "10.0.0.5",
+            "role": "server",
+            "tags": [],
+            "ssh": {},
+            "build": {},
+            "rollout": {},
+            "healthChecks": {"systemd": {}},
+            "hooks": {},
+            "daemon": {
+                "enable": enable,
+                "socket": "/run/nod/daemon.sock",
+                "targets": targets
+            }
+        })
+    };
+    let fleet = serde_json::json!({
+        "alpha": {
+            "targetHost": "10.0.0.5",
+            "role": "server",
+            "tags": [],
+            "closureAttr": "#nixosConfigurations.alpha.config.system.build.toplevel",
+            "nod": nod_config(true, &["web-01"])
+        },
+        "beta": {
+            "targetHost": "10.0.0.6",
+            "role": "server",
+            "tags": [],
+            "closureAttr": "#nixosConfigurations.beta.config.system.build.toplevel",
+            "nod": nod_config(true, &["web-*"])
+        },
+        "gamma": {
+            "targetHost": "10.0.0.7",
+            "role": "server",
+            "tags": [],
+            "closureAttr": "#nixosConfigurations.gamma.config.system.build.toplevel",
+            "nod": nod_config(false, &["web-01"])
+        }
+    })
+    .to_string();
+    let fake_nix = bin.join("nix");
+    std::fs::write(
+        &fake_nix,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *builtins.attrNames*) echo '[]' ;;\n  *'#nodTargets'*) echo '{{}}' ;;\n  *) printf '%s' '{}' ;;\nesac\nexit 0\n",
+            fleet.replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args([
+            "--json",
+            "daemon",
+            "ownership",
+            "--flake",
+            flake.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = parse_stdout(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["operation"], "daemon_ownership");
+    let daemons = lines[0]["data"]["daemons"].as_array().unwrap();
+    assert_eq!(daemons.len(), 3);
+    assert_eq!(daemons[0]["host"], "alpha");
+    assert_eq!(daemons[0]["enable"], true);
+    assert_eq!(daemons[0]["scope"]["targets"], json!(["web-01"]));
+    assert_eq!(daemons[2]["host"], "gamma");
+    assert_eq!(daemons[2]["enable"], false);
+    let conflicts = lines[0]["data"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["hosts"], json!(["alpha", "beta"]));
+    assert!(conflicts[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("may overlap"));
+
+    let human = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args(["daemon", "ownership", "--flake", flake.to_str().unwrap()])
+        .env("PATH", path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("alpha"), "stdout: {text}");
+    assert!(text.contains("alpha <-> beta"), "stdout: {text}");
+}
+
+#[tokio::test]
+async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("run.sock");
+    let state_dir = dir.path().join("state");
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&flake).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let local = hostname::get().unwrap().to_string_lossy().to_string();
+    let nod = serde_json::json!({
+        "enable": true,
+        "targetHost": "127.0.0.1",
+        "role": "server",
+        "tags": [],
+        "ssh": {},
+        "build": {},
+        "rollout": {},
+        "healthChecks": {"systemd": {}},
+        "hooks": {},
+        "daemon": {
+            "enable": true,
+            "socket": "/run/nod/daemon.sock",
+            "targets": ["declared"]
+        }
+    });
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        local,
+        serde_json::json!({
+            "targetHost": "127.0.0.1",
+            "role": "server",
+            "tags": [],
+            "closureAttr": "#nixosConfigurations.local.config.system.build.toplevel",
+            "nod": nod
+        }),
+    );
+    let fleet = serde_json::Value::Object(hosts).to_string();
+    let fake_nix = bin.join("nix");
+    std::fs::write(
+        &fake_nix,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *builtins.attrNames*) echo '[]' ;;\n  *'#nodTargets'*) echo '{{}}' ;;\n  *) printf '%s' '{}' ;;\nesac\nexit 0\n",
+            fleet.replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args([
+            "daemon",
+            "--flake",
+            flake.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--interval",
+            "60",
+            "--gate-interval",
+            "0",
+            "--target",
+            "runtime",
+        ])
+        .env("PATH", path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("declared daemon scope"), "stderr: {stderr}");
+    assert!(!socket.exists(), "socket must be removed after refusal");
+    let journal = std::fs::read_to_string(state_dir.join("events.jsonl")).unwrap();
+    assert!(journal.contains("\"daemon_stopped\""), "journal: {journal}");
+    assert!(
+        !journal.contains("\"daemon_started\""),
+        "journal: {journal}"
+    );
+}

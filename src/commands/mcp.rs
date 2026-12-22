@@ -296,14 +296,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tool_list_is_deterministic_and_read_only_filters_to_twelve() {
+    fn tool_list_is_deterministic_and_read_only_filters_to_thirteen() {
         let server = NodMcpServer::new("/tmp/flake", false);
         let tools: Vec<Tool> = catalog()
             .iter()
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = CapabilityId::ALL
@@ -320,13 +320,16 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(read_only_tools.len(), 12);
+        assert_eq!(read_only_tools.len(), 13);
         assert!(!read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_trigger"));
         assert!(read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_status"));
+        assert!(read_only_tools
+            .iter()
+            .any(|tool| tool.name == "daemon_ownership"));
         let _ = (server, read_only);
     }
 
@@ -359,6 +362,14 @@ mod tests {
             output,
             spec(CapabilityId::DeployApply).descriptor().output_schema
         );
+
+        let ownership = tool_for(spec(CapabilityId::DaemonOwnership));
+        assert_eq!(ownership.name, "daemon_ownership");
+        let annotations = ownership.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.idempotent_hint, Some(true));
+        assert_eq!(annotations.open_world_hint, Some(true));
     }
 
     #[test]

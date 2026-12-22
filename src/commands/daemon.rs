@@ -15,9 +15,9 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::application::context::AppContext;
 use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
 use crate::application::operations::daemon::{
-    daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_pause,
-    daemon_reload, daemon_resume, daemon_status, daemon_trigger, DaemonEventsInput,
-    DaemonFleetStatusInput,
+    daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_ownership,
+    daemon_pause, daemon_reload, daemon_resume, daemon_status, daemon_trigger, DaemonEventsInput,
+    DaemonFleetStatusInput, DaemonOwnershipInput, DaemonOwnershipOutput,
 };
 use crate::application::operations::OperationsContext;
 use crate::application::use_cases::sync_cycle;
@@ -173,6 +173,15 @@ pub async fn execute_subcommand(
                 output.emit_success("daemon_status", &result)?;
             } else {
                 render_status(&result.snapshot);
+            }
+            Ok(())
+        }
+        DaemonCommands::Ownership { endpoint: _ } => {
+            let result = daemon_ownership(&op_ctx, DaemonOwnershipInput {}).await?;
+            if output.is_machine() {
+                output.emit_success("daemon_ownership", &result)?;
+            } else {
+                render_ownership(&result);
             }
             Ok(())
         }
@@ -480,5 +489,60 @@ fn render_fleet_status(output: &crate::application::operations::daemon::DaemonFl
     }
     for warning in &output.warnings {
         println!("{} {}", "!".yellow(), warning);
+    }
+}
+
+fn render_ownership(output: &DaemonOwnershipOutput) {
+    if output.daemons.is_empty() {
+        println!("No declared daemons.");
+    }
+    for daemon in &output.daemons {
+        let self_marker = if daemon.is_self { " (self)" } else { "" };
+        let state = if daemon.enable {
+            "enabled".green().to_string()
+        } else {
+            "disabled".to_string()
+        };
+        println!(
+            "{} {}{} socket={} scope={}",
+            state,
+            daemon.host,
+            self_marker,
+            daemon.socket,
+            render_scope(&daemon.scope)
+        );
+    }
+    if output.conflicts.is_empty() {
+        println!("{} No ownership conflicts.", "✓".green());
+    } else {
+        for conflict in &output.conflicts {
+            println!(
+                "{} {}: {}",
+                "!".yellow(),
+                conflict.hosts.join(" <-> "),
+                conflict.reason
+            );
+        }
+    }
+}
+
+fn render_scope(scope: &crate::domain::control::ScopeSummary) -> String {
+    let mut parts = Vec::new();
+    if scope.all {
+        parts.push("all".to_string());
+    }
+    if !scope.targets.is_empty() {
+        parts.push(format!("targets=[{}]", scope.targets.join(", ")));
+    }
+    if let Some(tag) = &scope.tag {
+        parts.push(format!("tag={tag}"));
+    }
+    if let Some(role) = &scope.role {
+        parts.push(format!("role={role}"));
+    }
+    if parts.is_empty() {
+        "any".to_string()
+    } else {
+        parts.join(" ")
     }
 }

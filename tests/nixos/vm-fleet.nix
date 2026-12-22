@@ -62,7 +62,11 @@ let
           rollout = { dependsOn = []; };
           healthChecks = { systemd = {}; };
           hooks = {};
-          daemon = { enable = true; socket = "/run/nod/daemon.sock"; };
+          daemon = {
+            enable = true;
+            socket = "/run/nod/daemon.sock";
+            targets = [ "${hostName}" ];
+          };
         };
         system.build.toplevel = builtins.derivation {
           name = "nod-test-closure-${closureVersion}";

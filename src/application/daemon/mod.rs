@@ -5,6 +5,7 @@
 //! broadcast and transport adapters are supplied by the composition root.
 
 pub mod event_bus;
+pub mod ownership;
 pub mod runtime;
 
 pub use crate::domain::control::{EventSubscription, FollowCloseReason, FollowItem};

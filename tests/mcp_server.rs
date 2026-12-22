@@ -205,7 +205,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     assert!(info.capabilities.resources.is_some());
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 21);
+    assert_eq!(tools.tools.len(), 22);
     assert!(!tools
         .tools
         .iter()
@@ -232,6 +232,14 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         audit.annotations.as_ref().unwrap().open_world_hint,
         Some(false)
     );
+    let ownership = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "daemon_ownership")
+        .unwrap();
+    let ownership_annotations = ownership.annotations.as_ref().unwrap();
+    assert_eq!(ownership_annotations.read_only_hint, Some(true));
+    assert_eq!(ownership_annotations.open_world_hint, Some(true));
 
     let result = client
         .call_tool(
@@ -359,7 +367,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 22);
+    assert_eq!(catalog.as_array().unwrap().len(), 23);
     assert_eq!(catalog[0]["id"], "capabilities_list");
 
     let error = client
@@ -385,7 +393,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
     let client = spawn_client(&flake, true).await;
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 12);
+    assert_eq!(tools.tools.len(), 13);
     assert!(tools
         .tools
         .iter()
@@ -415,6 +423,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
         "sync_plan",
         "daemon_status",
         "daemon_fleet_status",
+        "daemon_ownership",
         "daemon_events",
         "provider_status",
         "provider_plan",
@@ -528,7 +537,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 22);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));
@@ -635,7 +644,7 @@ async fn mcp_supports_2026_discover_lifecycle() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 21);
+    assert_eq!(tools.tools.len(), 22);
     let result = client
         .call_tool(
             CallToolRequestParams::new("daemon_status").with_arguments(args_map(&[(

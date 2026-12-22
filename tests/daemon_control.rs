@@ -798,6 +798,53 @@ async fn trigger_queue_reload_busy_and_draining_over_uds() {
 }
 
 #[tokio::test]
+async fn startup_refusal_emits_daemon_stopped_and_removes_socket() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let mut host = HostEntity::new("other", "10.0.0.1", false);
+    host.nod_config.daemon.enable = true;
+    host.nod_config.daemon.targets = vec!["web-01".to_string()];
+    let evaluator = Arc::new(TestEvaluator::new(vec![host]));
+    let lock_port = Arc::new(TestLock::new());
+    let ctx = AppContext::new(evaluator, Arc::new(NoDeployer), Arc::new(NoDeployer))
+        .with_git_port(Arc::new(TestGit::new()))
+        .with_sync_state(Arc::new(TestSyncState))
+        .with_sync_lock(lock_port);
+    let lock = ctx.sync_lock().unwrap().acquire(dir.path()).unwrap();
+    let mut options = test_options(dir.path());
+    options.targets = vec!["web-01".to_string()];
+    sync_cycle::validate_options(&options).unwrap();
+    let runtime = DaemonRuntime::new(
+        ctx,
+        DaemonConfig::new("/flake", options),
+        Arc::new(JsonlEventLog::new(dir.path())),
+        Arc::new(TokioEventBroadcast::new(64)),
+    );
+    let handle = runtime.handle();
+    let server = DaemonServer::bind(&socket, handle).await.unwrap();
+    let task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    match result {
+        Err(NodError::Refused { code, hosts, .. }) => {
+            assert_eq!(code, "ownership.overlap");
+            assert_eq!(hosts, vec!["other"]);
+        }
+        other => panic!("expected ownership refusal, got {other:?}"),
+    }
+    server.shutdown().await;
+    assert!(!socket.exists(), "socket must be removed after refusal");
+    let journal = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    assert!(journal.contains("\"daemon_stopped\""), "journal: {journal}");
+    assert!(
+        !journal.contains("\"daemon_started\""),
+        "journal: {journal}"
+    );
+}
+
+#[tokio::test]
 async fn bridge_relays_bytes_and_reports_missing_socket() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("echo.sock");

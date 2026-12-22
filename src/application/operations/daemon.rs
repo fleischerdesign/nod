@@ -10,6 +10,9 @@ use crate::domain::control::{
     DaemonEndpointStatus, DaemonErrorBody, DaemonStatusResult, DaemonTarget, EventSubscription,
     ResolvedDaemonTarget, RuntimeSnapshot, ScopeSummary, TriggerOutcome, DEFAULT_DAEMON_SOCKET,
 };
+use crate::domain::daemon_ownership::{
+    declared_conflicts, scopes_overlap, DeclaredDaemon, OwnershipConflict,
+};
 use crate::domain::event::{EventCursor, EventsPage};
 use crate::domain::governance::PolicyHost;
 use crate::domain::time::now;
@@ -26,6 +29,36 @@ pub struct DaemonFleetStatusOutput {
     pub daemons: Vec<DaemonEndpointStatus>,
     /// Overlap or configuration warnings.
     pub warnings: Vec<String>,
+}
+
+/// Input for `daemon_ownership` (empty object).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonOwnershipInput {}
+
+/// One declared daemon in the fleet ownership report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeclaredDaemonInfo {
+    /// Host name in the fleet inventory.
+    pub host: String,
+    /// Whether the host declares its daemon enabled.
+    pub enable: bool,
+    /// Socket the declared daemon binds.
+    pub socket: String,
+    /// Declared ownership scope.
+    pub scope: ScopeSummary,
+    /// Whether this declaration is the local machine.
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+/// Output for `daemon_ownership`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonOwnershipOutput {
+    /// Every declared daemon endpoint in deterministic host order.
+    pub daemons: Vec<DeclaredDaemonInfo>,
+    /// Conservative overlap conflicts among enabled declarations.
+    pub conflicts: Vec<OwnershipConflict>,
 }
 
 /// Output for `daemon_status`.
@@ -279,6 +312,40 @@ pub async fn daemon_fleet_status(
     Ok(DaemonFleetStatusOutput { daemons, warnings })
 }
 
+/// Reports declared daemon ownership scopes and conservative conflicts.
+pub async fn daemon_ownership(
+    ctx: &OperationsContext,
+    _input: DaemonOwnershipInput,
+) -> Result<DaemonOwnershipOutput, ApiError> {
+    let hosts = discover_hosts(ctx).await?;
+    let policy_hosts: Vec<PolicyHost> = hosts.iter().map(PolicyHost::from_host).collect();
+    ctx.authorize("daemon_ownership", &policy_hosts, now())?;
+
+    let local = local_hostname();
+    let mut entries: Vec<(DeclaredDaemon, bool)> = hosts
+        .iter()
+        .map(|host| {
+            let is_self = host.is_self || host.name == local;
+            (DeclaredDaemon::from_host(host), is_self)
+        })
+        .collect();
+    entries.sort_by(|left, right| left.0.host.cmp(&right.0.host));
+
+    let declared: Vec<DeclaredDaemon> = entries.iter().map(|(daemon, _)| daemon.clone()).collect();
+    let daemons = entries
+        .into_iter()
+        .map(|(daemon, is_self)| DeclaredDaemonInfo {
+            host: daemon.host,
+            enable: daemon.enable,
+            socket: daemon.socket,
+            scope: daemon.scope,
+            is_self,
+        })
+        .collect();
+    let conflicts = declared_conflicts(&declared);
+    Ok(DaemonOwnershipOutput { daemons, conflicts })
+}
+
 fn daemon_error_body(api: ApiError) -> DaemonErrorBody {
     DaemonErrorBody {
         kind: api.body.kind.as_str().to_string(),
@@ -288,31 +355,6 @@ fn daemon_error_body(api: ApiError) -> DaemonErrorBody {
         hint: api.body.hint,
         details: api.body.details,
     }
-}
-
-fn scopes_overlap(left: &ScopeSummary, right: &ScopeSummary) -> bool {
-    if left.all || right.all {
-        return true;
-    }
-    if left
-        .targets
-        .iter()
-        .any(|target| right.targets.iter().any(|other| target == other))
-    {
-        return true;
-    }
-    if left.tag.is_some() && left.tag == right.tag {
-        return true;
-    }
-    if left.role.is_some() && left.role == right.role {
-        return true;
-    }
-    left.targets.is_empty()
-        && right.targets.is_empty()
-        && left.tag.is_none()
-        && right.tag.is_none()
-        && left.role.is_none()
-        && right.role.is_none()
 }
 
 /// Reads a page of event records from a daemon.
@@ -407,37 +449,6 @@ pub async fn daemon_drain(
     ctx.authorize("daemon_drain", &[target_policy_host(&target)], now())?;
     ctx.daemon()?.drain(&target).await?;
     Ok(DaemonDrainOutput { draining: true })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlapping_scopes_are_detected() {
-        let all = ScopeSummary {
-            all: true,
-            ..Default::default()
-        };
-        let prod = ScopeSummary {
-            targets: vec!["web-01".into()],
-            tag: Some("prod".into()),
-            ..Default::default()
-        };
-        let same_tag = ScopeSummary {
-            targets: vec!["db-01".into()],
-            tag: Some("prod".into()),
-            ..Default::default()
-        };
-        let other = ScopeSummary {
-            targets: vec!["db-01".into()],
-            tag: Some("staging".into()),
-            ..Default::default()
-        };
-        assert!(scopes_overlap(&all, &prod));
-        assert!(scopes_overlap(&prod, &same_tag));
-        assert!(!scopes_overlap(&prod, &other));
-    }
 }
 
 #[cfg(test)]
@@ -865,6 +876,54 @@ mod operation_tests {
         .await
         .unwrap();
         assert_eq!(*daemon.status_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_ownership_reports_declarations_and_conservative_conflicts() {
+        let mut alpha = daemon_host("alpha", "10.0.0.8", "/run/nod/alpha.sock");
+        alpha.nod_config.daemon.targets = vec!["web-01".to_string()];
+        let mut beta = daemon_host("beta", "10.0.0.9", "/run/nod/beta.sock");
+        beta.nod_config.daemon.targets = vec!["web-*".to_string()];
+        let mut gamma = daemon_host("gamma", "10.0.0.10", "/run/nod/gamma.sock");
+        gamma.nod_config.daemon.enable = false;
+        gamma.nod_config.daemon.targets = vec!["web-01".to_string()];
+        let app = AppContext::new(
+            Arc::new(FakeEvaluator {
+                hosts: vec![beta, gamma, alpha],
+            }),
+            Arc::new(NoDeployer),
+            Arc::new(NoDeployer),
+        );
+        let ctx = OperationsContext::new(Arc::new(app), "/flake");
+        let output = daemon_ownership(&ctx, DaemonOwnershipInput {})
+            .await
+            .unwrap();
+        let names: Vec<&str> = output.daemons.iter().map(|d| d.host.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+        assert!(output.daemons[0].enable);
+        assert_eq!(output.daemons[0].scope.targets, vec!["web-01".to_string()]);
+        assert!(!output.daemons[2].enable);
+        assert_eq!(output.conflicts.len(), 1);
+        assert_eq!(output.conflicts[0].hosts, vec!["alpha", "beta"]);
+        assert!(output.conflicts[0].reason.contains("may overlap"));
+
+        // Disjoint exact target literals produce no conflict.
+        let mut left = daemon_host("left", "10.0.0.11", "/run/nod/left.sock");
+        left.nod_config.daemon.targets = vec!["db-01".to_string()];
+        let mut right = daemon_host("right", "10.0.0.12", "/run/nod/right.sock");
+        right.nod_config.daemon.targets = vec!["web-01".to_string()];
+        let app = AppContext::new(
+            Arc::new(FakeEvaluator {
+                hosts: vec![left, right],
+            }),
+            Arc::new(NoDeployer),
+            Arc::new(NoDeployer),
+        );
+        let ctx = OperationsContext::new(Arc::new(app), "/flake");
+        let output = daemon_ownership(&ctx, DaemonOwnershipInput {})
+            .await
+            .unwrap();
+        assert!(output.conflicts.is_empty());
     }
 
     #[tokio::test]
