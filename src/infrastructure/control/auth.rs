@@ -21,7 +21,7 @@ pub fn authorize_method(
         return Ok(());
     }
     if let Some(uid) = peer_uid {
-        if uid != daemon_uid {
+        if uid != 0 && uid != daemon_uid {
             return Err(DaemonControlError::Unauthorized(format!(
                 "uid {uid} is not authorized to call mutating method '{method}'"
             )));
@@ -81,10 +81,12 @@ mod tests {
     }
 
     #[test]
-    fn mutating_methods_require_the_daemon_uid() {
+    fn mutating_methods_require_root_or_the_daemon_uid() {
         for method in ["trigger", "pause", "resume", "reload", "drain"] {
             assert!(authorize_method(method, Some(0), 0).is_ok());
-            let error = authorize_method(method, Some(1000), 0).unwrap_err();
+            assert!(authorize_method(method, Some(0), 1000).is_ok());
+            assert!(authorize_method(method, Some(1000), 1000).is_ok());
+            let error = authorize_method(method, Some(1001), 1000).unwrap_err();
             assert!(matches!(error, DaemonControlError::Unauthorized(_)));
             let api: ApiError = error.into();
             assert_eq!(api.body.kind, crate::application::contract::ErrorKind::Auth);

@@ -43,7 +43,6 @@ in
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
     nix.settings.sandbox = false;
 
-    users.groups.nod = { };
     users.groups.reader = { };
     users.users.reader = {
       isNormalUser = true;
@@ -65,7 +64,6 @@ in
         interval = 60;
         gateInterval = 0;
         all = true;
-        group = "nod";
         timeoutStopSec = 30;
       };
     };
@@ -116,7 +114,13 @@ in
     mode = machine.succeed("stat -c '%a' /run/nod/daemon.sock").strip()
     assert mode == "660", f"socket mode is {mode}, expected 660"
     owner_group = machine.succeed("stat -c '%U:%G' /run/nod/daemon.sock").strip()
-    assert owner_group == "root:nod", f"socket owner is {owner_group}, expected root:nod"
+    assert owner_group == "nod:nod", f"socket owner is {owner_group}, expected nod:nod"
+    service_user = machine.succeed("systemctl show -p User --value nod-daemon.service").strip()
+    assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
+    state_mode = machine.succeed("stat -c '%a' /var/lib/nod").strip()
+    state_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod").strip()
+    assert state_mode == "770", f"state dir mode is {state_mode}, expected 770"
+    assert state_owner == "nod:nod", f"state dir owner is {state_owner}, expected nod:nod"
 
     status = wait_for_json(
         f"{nod} --json daemon status",

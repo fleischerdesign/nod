@@ -771,16 +771,21 @@ in
           };
           user = lib.mkOption {
             type = lib.types.str;
-            default = "root";
+            default = "nod";
             description = ''
-              Systemd service user.
+              Systemd service user. When set to the default `nod`, the module
+              creates a system user `nod` (no login shell, home = stateDir,
+              createHome = false); overriding it to another name makes that
+              account operator-managed.
             '';
           };
           group = lib.mkOption {
             type = lib.types.str;
-            default = "root";
+            default = "nod";
             description = ''
-              Systemd service group.
+              Systemd service group. When set to the default `nod`, the module
+              creates a system group `nod`; overriding it to another name makes
+              that group operator-managed.
             '';
           };
           timeoutStopSec = lib.mkOption {
@@ -810,6 +815,22 @@ in
   };
 
   config = {
+    # One service user + one service group by default. Operators that override
+    # `daemon.user` / `daemon.group` manage those accounts themselves.
+    users.groups = lib.mkIf (cfg.enable && cfg.group == "nod") {
+      nod = { };
+    };
+    users.users = lib.mkIf (cfg.enable && cfg.user == "nod") {
+      nod = {
+        isSystemUser = true;
+        group = cfg.group;
+        home = cfg.stateDir;
+        createHome = false;
+        shell = pkgs.shadow;
+        description = "nod GitOps reconciler service user";
+      };
+    };
+
     assertions = [
       {
         assertion = !cfg.enable || cfg.package != null;
@@ -830,11 +851,15 @@ in
         ExecStart = "${packageBin} daemon ${lib.concatStringsSep " " flags}";
         RuntimeDirectory = "nod";
         RuntimeDirectoryMode = "0750";
+        StateDirectoryMode = "0770";
+        UMask = "0007";
         Restart = "on-failure";
         KillSignal = "SIGTERM";
         TimeoutStopSec = cfg.timeoutStopSec;
         User = cfg.user;
         Group = cfg.group;
+        SupplementaryGroups = [ cfg.group ];
+        Environment = [ "HOME=${cfg.stateDir}" ];
       }
       // lib.optionalAttrs (cfg.flakePath != null) {
         WorkingDirectory = cfg.flakePath;

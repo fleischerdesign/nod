@@ -66,11 +66,19 @@
           extraArgs = [ "--verbose" ];
         };
       });
+      moduleDefault = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+        };
+      });
       moduleDisabled = mkModuleConfig ({ ... }: { });
       moduleMissing = mkModuleConfig ({ ... }: {
         nod.daemon.enable = true;
       });
       enabledService = moduleEnabled.config.systemd.services.nod-daemon;
+      defaultService = moduleDefault.config.systemd.services.nod-daemon;
       moduleExecStart = pkgs.writeText "nod-module-execstart"
         enabledService.serviceConfig.ExecStart;
       moduleCheck =
@@ -80,12 +88,31 @@
         assert enabledService.serviceConfig.RuntimeDirectory == "nod";
         assert enabledService.serviceConfig.RuntimeDirectoryMode == "0750";
         assert enabledService.serviceConfig.StateDirectory == "nod";
+        assert enabledService.serviceConfig.StateDirectoryMode == "0770";
+        assert enabledService.serviceConfig.UMask == "0007";
         assert enabledService.serviceConfig.User == "nodsvc";
         assert enabledService.serviceConfig.Group == "nodsvc";
+        assert enabledService.serviceConfig.SupplementaryGroups == [ "nodsvc" ];
+        assert enabledService.serviceConfig.Environment == [ "HOME=/var/lib/nod" ];
         assert enabledService.serviceConfig.Restart == "on-failure";
         assert enabledService.serviceConfig.KillSignal == "SIGTERM";
         assert enabledService.serviceConfig.TimeoutStopSec == 45;
         assert builtins.length enabledService.path >= 6;
+        assert moduleDefault.config.nod.daemon.user == "nod";
+        assert moduleDefault.config.nod.daemon.group == "nod";
+        assert moduleDefault.config.users.users ? nod;
+        assert moduleDefault.config.users.groups ? nod;
+        assert moduleDefault.config.users.users.nod.isSystemUser;
+        assert !moduleDefault.config.users.users.nod.createHome;
+        assert moduleDefault.config.users.users.nod.home == "/var/lib/nod";
+        assert defaultService.serviceConfig.User == "nod";
+        assert defaultService.serviceConfig.Group == "nod";
+        assert defaultService.serviceConfig.SupplementaryGroups == [ "nod" ];
+        assert defaultService.serviceConfig.StateDirectoryMode == "0770";
+        assert defaultService.serviceConfig.UMask == "0007";
+        assert defaultService.serviceConfig.Environment == [ "HOME=/var/lib/nod" ];
+        assert !(moduleEnabled.config.users.users ? nod);
+        assert !(moduleEnabled.config.users.groups ? nod);
         assert !(moduleDisabled.config.systemd.services ? nod-daemon);
         assert
           builtins.length

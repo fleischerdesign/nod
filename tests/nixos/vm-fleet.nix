@@ -150,7 +150,6 @@ in
     nix.settings.sandbox = false;
     nix.settings.substituters = lib.mkForce [ ];
 
-    users.groups.nod = { };
     users.groups.reader = { };
     users.users.reader = {
       isNormalUser = true;
@@ -172,7 +171,6 @@ in
         interval = 60;
         gateInterval = 0;
         targets = [ "target" ];
-        group = "nod";
         timeoutStopSec = 30;
       };
     };
@@ -249,6 +247,10 @@ in
     target.wait_for_unit("sshd.service")
     target.wait_for_unit("nod-daemon.service")
     target.wait_until_succeeds("test -S /run/nod/daemon.sock")
+    socket_owner = target.succeed("stat -c '%U:%G' /run/nod/daemon.sock").strip()
+    assert socket_owner == "nod:nod", f"socket owner is {socket_owner}, expected nod:nod"
+    service_user = target.succeed("systemctl show -p User --value nod-daemon.service").strip()
+    assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
 
     control.succeed("mkdir -p /root/.ssh && chmod 700 /root/.ssh")
     control.succeed(
