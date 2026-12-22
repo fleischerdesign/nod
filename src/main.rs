@@ -226,6 +226,7 @@ fn operation_id(command: &Commands) -> &'static str {
                 CapabilityId::DaemonFleetStatus.as_str()
             }
             Some(DaemonCommands::Status { .. }) => CapabilityId::DaemonStatus.as_str(),
+            Some(DaemonCommands::Metrics { .. }) => CapabilityId::DaemonMetrics.as_str(),
             Some(DaemonCommands::Ownership { .. }) => CapabilityId::DaemonOwnership.as_str(),
             Some(DaemonCommands::Events { .. }) => CapabilityId::DaemonEvents.as_str(),
             Some(DaemonCommands::Trigger { .. }) => CapabilityId::DaemonTrigger.as_str(),
@@ -486,6 +487,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::diff::execute(
                 ctx,
                 target.as_deref(),
@@ -512,6 +514,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::plan::execute(
                 ctx,
                 target.as_deref(),
@@ -570,6 +573,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path, CliOverrides::default())?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::drift::execute(
                 ctx,
                 &flake_path,
@@ -837,6 +841,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path, CliOverrides::default())?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::reconcile::execute(
                 ctx,
                 &flake_path,
@@ -1094,6 +1099,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             reconcile_providers,
             config,
             socket,
+            event_notify,
         } => match command {
             Some(DaemonCommands::Bridge { socket }) => {
                 nod::commands::daemon::bridge(&socket).await?;
@@ -1117,6 +1123,7 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
                     reconcile_providers,
                     config.as_deref(),
                     &socket,
+                    event_notify,
                     governance.policy.clone(),
                 )
                 .await?;

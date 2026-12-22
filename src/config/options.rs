@@ -982,6 +982,10 @@ pub enum Commands {
         /// Path to the local daemon control socket
         #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
         socket: String,
+
+        /// Command invoked asynchronously with each event record JSON line on stdin
+        #[arg(long, value_name = "COMMAND")]
+        event_notify: Option<String>,
     },
 }
 
@@ -1001,6 +1005,15 @@ pub struct DaemonEndpointArgs {
     pub flake: String,
 }
 
+/// Output format for `nod daemon metrics`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonMetricsFormat {
+    /// Prometheus text exposition format.
+    Prometheus,
+    /// JSON success envelope.
+    Json,
+}
+
 /// Daemon control subcommands.
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommands {
@@ -1012,6 +1025,15 @@ pub enum DaemonCommands {
         /// Query every discovered fleet host concurrently
         #[arg(long)]
         all: bool,
+    },
+    /// Show daemon runtime counters and gauges
+    Metrics {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+
+        /// Output format: prometheus or json
+        #[arg(long, value_enum, default_value = "prometheus")]
+        format: DaemonMetricsFormat,
     },
     /// Report declared daemon ownership scopes and conflicts
     Ownership {
@@ -1078,6 +1100,7 @@ impl DaemonCommands {
     pub fn flake(&self) -> Option<&str> {
         match self {
             DaemonCommands::Status { endpoint, .. }
+            | DaemonCommands::Metrics { endpoint, .. }
             | DaemonCommands::Ownership { endpoint }
             | DaemonCommands::Events { endpoint, .. }
             | DaemonCommands::Trigger { endpoint }

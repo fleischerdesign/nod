@@ -473,6 +473,184 @@
           "type": "object"
         },
         {
+          "description": "A gate evaluation completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "detail": {
+                  "description": "Optional detail.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "gate": {
+                  "description": "Gate name.",
+                  "type": "string"
+                },
+                "passed": {
+                  "description": "Whether the gate passed.",
+                  "type": "boolean"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                }
+              },
+              "required": [
+                "run_id",
+                "gate",
+                "passed"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "gate_evaluated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A long-running operation started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "hosts": {
+                  "description": "Hosts targeted by the operation.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "operation": {
+                  "description": "Operation name.",
+                  "type": "string"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                }
+              },
+              "required": [
+                "run_id",
+                "operation",
+                "hosts"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "operation_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A long-running operation reported progress.",
+          "properties": {
+            "data": {
+              "properties": {
+                "host": {
+                  "default": null,
+                  "description": "Host the step applies to, when host-scoped.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "message": {
+                  "default": null,
+                  "description": "Optional detail.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "operation": {
+                  "description": "Operation name.",
+                  "type": "string"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                },
+                "step": {
+                  "description": "Step label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "run_id",
+                "operation",
+                "step"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "operation_progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A long-running operation finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "error": {
+                  "default": null,
+                  "description": "Error detail, when it failed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ok": {
+                  "description": "Whether the operation completed successfully.",
+                  "type": "boolean"
+                },
+                "operation": {
+                  "description": "Operation name.",
+                  "type": "string"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                }
+              },
+              "required": [
+                "run_id",
+                "operation",
+                "ok"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "operation_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Reconciliation cycle started.",
           "properties": {
             "data": {

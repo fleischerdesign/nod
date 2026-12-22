@@ -11,7 +11,7 @@ pub mod views;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -22,8 +22,12 @@ use crate::application::context::AppContext;
 use crate::application::use_cases::deploy_fleet::DeployFleetUseCase;
 use crate::application::use_cases::detect_drift::DetectDriftUseCase;
 use crate::application::use_cases::rollback::RollbackUseCase;
+use crate::domain::control::{ResolvedDaemonTarget, DEFAULT_DAEMON_SOCKET};
 use crate::domain::errors::NodError;
+use crate::domain::host::HostEntity;
 use crate::domain::plan::{DeploymentAction, DeploymentOptions};
+use crate::domain::ports::daemon_control::DaemonControlPort;
+use crate::infrastructure::control::DaemonClient;
 use crate::ui::app::{DashboardAction, DashboardApp};
 use crate::ui::event::{poll as poll_event, UiEvent};
 
@@ -60,7 +64,11 @@ pub async fn run_dashboard(ctx: Arc<AppContext>, flake: Option<PathBuf>) -> Resu
         online.push(up);
     }
 
+    let daemon_target = local_daemon_target(&hosts);
+    let daemon_client = DaemonClient::new();
     let mut app = DashboardApp::new(hosts);
+    refresh_daemon(&daemon_client, &daemon_target, &mut app).await;
+    let mut last_daemon_refresh = Instant::now();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppUpdate>();
 
     // Restore a sane terminal even when a panic interrupts the loop.
@@ -88,10 +96,56 @@ pub async fn run_dashboard(ctx: Arc<AppContext>, flake: Option<PathBuf>) -> Resu
             break;
         }
         drive_events(&mut app, &mut terminal, flake_path, &ctx, &tx).await?;
+        if last_daemon_refresh.elapsed() >= Duration::from_secs(1) {
+            refresh_daemon(&daemon_client, &daemon_target, &mut app).await;
+            last_daemon_refresh = Instant::now();
+        }
     }
 
     reset_terminal().map_err(io_err)?;
     Ok(())
+}
+
+/// Resolves the local daemon socket, preferring a self host's configured
+/// `config.nod.daemon.socket` and falling back to the default socket.
+fn local_daemon_target(hosts: &[HostEntity]) -> ResolvedDaemonTarget {
+    let socket = hosts
+        .iter()
+        .find(|host| host.is_self)
+        .map(|host| host.nod_config.daemon.socket.clone())
+        .filter(|socket| !socket.is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_SOCKET.to_string());
+    ResolvedDaemonTarget::Local { socket }
+}
+
+/// Refreshes the daemon panel from the local control socket.
+async fn refresh_daemon(
+    client: &DaemonClient,
+    target: &ResolvedDaemonTarget,
+    app: &mut DashboardApp,
+) {
+    let status = match tokio::time::timeout(Duration::from_millis(500), client.status(target)).await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(error)) => {
+            app.set_daemon_unavailable(error.to_string());
+            return;
+        }
+        Err(_) => {
+            app.set_daemon_unavailable("timed out reading daemon status");
+            return;
+        }
+    };
+    let events = match tokio::time::timeout(
+        Duration::from_millis(500),
+        client.events_read(target, None, Some(8), Some(8)),
+    )
+    .await
+    {
+        Ok(Ok(page)) => page.records,
+        _ => Vec::new(),
+    };
+    app.set_daemon_snapshot(status, events);
 }
 
 /// Handles one input batch for the current loop iteration.

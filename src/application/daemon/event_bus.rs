@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 
 use crate::application::contract::ApiError;
+use crate::application::daemon::event_notify::EventNotifier;
 use crate::application::daemon::{EventSubscription, FollowCloseReason, FollowItem};
 use crate::domain::control::{
     Activity, CycleSnapshot, GateSnapshot, HostProgress, RuntimeSnapshot,
@@ -33,6 +34,7 @@ pub struct EventBus {
     broadcast: Arc<dyn EventBroadcastPort>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     shutdown: watch::Sender<bool>,
+    notify: Option<Arc<EventNotifier>>,
 }
 
 impl EventBus {
@@ -51,7 +53,14 @@ impl EventBus {
             broadcast,
             snapshot,
             shutdown,
+            notify: None,
         }
+    }
+
+    /// Binds the optional asynchronous event notification hook.
+    pub fn with_notify(mut self, notifier: Arc<EventNotifier>) -> Self {
+        self.notify = Some(notifier);
+        self
     }
 
     /// Flushes the journal.
@@ -62,6 +71,13 @@ impl EventBus {
     /// Closes all active follow subscriptions with reason `shutdown`.
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(true);
+    }
+
+    /// Drains and stops the optional asynchronous event notify hook.
+    pub async fn shutdown_notifications(&self) {
+        if let Some(notify) = &self.notify {
+            notify.shutdown().await;
+        }
     }
 
     /// Reads a page from the journal, mapping cursor expiry to the control
@@ -159,9 +175,11 @@ impl EventBus {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        snapshot.metrics.events_emitted = snapshot.metrics.events_emitted.saturating_add(1);
         let activity = snapshot.activity.clone();
         match &record.event {
             Event::CycleStarted { cycle_id, trigger } => {
+                snapshot.metrics.cycles_started = snapshot.metrics.cycles_started.saturating_add(1);
                 if let Activity::Sweep {
                     started_at, hosts, ..
                 } = activity
@@ -283,6 +301,35 @@ impl EventBus {
                 }
             }
             Event::CycleFinished { cycle_id, report } => {
+                snapshot.metrics.cycles_finished =
+                    snapshot.metrics.cycles_finished.saturating_add(1);
+                let failed = report.error.is_some()
+                    || report.hosts.iter().any(|host| host.result.is_failure());
+                if failed {
+                    snapshot.metrics.cycles_failed =
+                        snapshot.metrics.cycles_failed.saturating_add(1);
+                }
+                for host in &report.hosts {
+                    match host.result {
+                        SyncHostResult::Deployed => {
+                            snapshot.metrics.hosts_deployed =
+                                snapshot.metrics.hosts_deployed.saturating_add(1);
+                        }
+                        SyncHostResult::RolledBack => {
+                            snapshot.metrics.hosts_rolled_back =
+                                snapshot.metrics.hosts_rolled_back.saturating_add(1);
+                        }
+                        SyncHostResult::Failed => {
+                            snapshot.metrics.hosts_failed =
+                                snapshot.metrics.hosts_failed.saturating_add(1);
+                        }
+                        SyncHostResult::Unreachable => {
+                            snapshot.metrics.hosts_unreachable =
+                                snapshot.metrics.hosts_unreachable.saturating_add(1);
+                        }
+                        SyncHostResult::Unchanged | SyncHostResult::Skipped => {}
+                    }
+                }
                 if let Activity::Sweep {
                     started_at,
                     trigger,
@@ -340,6 +387,13 @@ impl EventBus {
                     head: head.clone(),
                 });
             }
+            Event::ProviderFinished { outcome, .. } => {
+                snapshot.metrics.provider_runs = snapshot.metrics.provider_runs.saturating_add(1);
+                if *outcome == crate::domain::control::ProviderRunOutcome::Failed {
+                    snapshot.metrics.provider_failures =
+                        snapshot.metrics.provider_failures.saturating_add(1);
+                }
+            }
             _ => {}
         }
     }
@@ -360,6 +414,9 @@ impl EventSink for EventBus {
         };
         if let Err(error) = self.log.append(record.clone()) {
             tracing::warn!(%error, seq = record.seq, "failed to append event to journal");
+        }
+        if let Some(notify) = &self.notify {
+            notify.enqueue(record.clone());
         }
         self.apply_to_snapshot(&record);
         self.broadcast.publish(record);
@@ -596,6 +653,7 @@ mod tests {
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
+            metrics: crate::domain::control::RuntimeMetrics::default(),
             scope: ScopeSummary::default(),
             repo: "origin/main".to_string(),
             branch: "main".to_string(),
@@ -728,6 +786,61 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn event_bus_updates_runtime_metrics_from_events() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot.clone());
+        let report = SyncReport {
+            revision: "abc".to_string(),
+            previous_revision: None,
+            applied: false,
+            verified: false,
+            hosts: vec![
+                SyncHostReport::new("a", SyncHostResult::Deployed),
+                SyncHostReport::new("b", SyncHostResult::RolledBack),
+                SyncHostReport::new("c", SyncHostResult::Failed),
+                SyncHostReport::new("d", SyncHostResult::Unreachable),
+            ],
+            refused: None,
+            error: Some("one host failed".to_string()),
+            backoff_secs: 60,
+            plan: Vec::new(),
+            plan_hash: None,
+        };
+        bus.emit(Event::CycleStarted {
+            cycle_id: CycleId("cycle-1".to_string()),
+            trigger: TriggerKind::Schedule,
+        });
+        bus.emit(Event::CycleFinished {
+            cycle_id: CycleId("cycle-1".to_string()),
+            report,
+        });
+        bus.emit(Event::ProviderFinished {
+            provider: "fake".to_string(),
+            outcome: crate::domain::control::ProviderRunOutcome::Failed,
+            detail: Some("failed".to_string()),
+        });
+        bus.emit(Event::ProviderFinished {
+            provider: "fake".to_string(),
+            outcome: crate::domain::control::ProviderRunOutcome::Applied,
+            detail: None,
+        });
+        let current = snapshot.read().unwrap();
+        let metrics = &current.metrics;
+        assert_eq!(metrics.events_emitted, 4);
+        assert_eq!(metrics.cycles_started, 1);
+        assert_eq!(metrics.cycles_finished, 1);
+        assert_eq!(metrics.cycles_failed, 1);
+        assert_eq!(metrics.hosts_deployed, 1);
+        assert_eq!(metrics.hosts_rolled_back, 1);
+        assert_eq!(metrics.hosts_failed, 1);
+        assert_eq!(metrics.hosts_unreachable, 1);
+        assert_eq!(metrics.provider_runs, 2);
+        assert_eq!(metrics.provider_failures, 1);
     }
 
     #[tokio::test]

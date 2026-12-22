@@ -278,6 +278,53 @@ pub struct GateSnapshot {
     pub head: String,
 }
 
+/// Runtime counters updated from daemon events and activities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeMetrics {
+    /// Reconciliation cycles started.
+    #[serde(default)]
+    pub cycles_started: u64,
+    /// Reconciliation cycles finished (successfully or not).
+    #[serde(default)]
+    pub cycles_finished: u64,
+    /// Reconciliation cycles that finished with an error or failed host.
+    #[serde(default)]
+    pub cycles_failed: u64,
+    /// Hosts deployed by reconciliation cycles.
+    #[serde(default)]
+    pub hosts_deployed: u64,
+    /// Hosts rolled back during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_rolled_back: u64,
+    /// Hosts that failed during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_failed: u64,
+    /// Hosts that were unreachable during reconciliation cycles.
+    #[serde(default)]
+    pub hosts_unreachable: u64,
+    /// Provider runs finished.
+    #[serde(default)]
+    pub provider_runs: u64,
+    /// Provider runs that failed.
+    #[serde(default)]
+    pub provider_failures: u64,
+    /// Gate checks completed.
+    #[serde(default)]
+    pub gate_checks: u64,
+    /// Gate checks that failed.
+    #[serde(default)]
+    pub gate_failures: u64,
+    /// Events emitted by this daemon instance.
+    #[serde(default)]
+    pub events_emitted: u64,
+    /// Duration of the last completed reconciliation cycle, when measured.
+    #[serde(default)]
+    pub last_cycle_duration_ms: Option<u64>,
+    /// Daemon uptime in seconds, computed when the snapshot is read.
+    #[serde(default)]
+    pub uptime_secs: u64,
+}
+
 /// Complete runtime snapshot served by `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeSnapshot {
@@ -311,6 +358,9 @@ pub struct RuntimeSnapshot {
     /// Last gate observation.
     #[serde(default)]
     pub last_gate: Option<GateSnapshot>,
+    /// Runtime counters updated from events and activities.
+    #[serde(default)]
+    pub metrics: RuntimeMetrics,
     /// Scope this daemon owns.
     pub scope: ScopeSummary,
     /// Repository identity (`remote/branch`).
@@ -458,5 +508,34 @@ mod tests {
         let target = DaemonTarget::default();
         assert!(target.is_local());
         assert_eq!(target.socket_path(), DEFAULT_DAEMON_SOCKET);
+    }
+
+    #[test]
+    fn runtime_metrics_default_when_absent_from_snapshot_json() {
+        let snapshot: RuntimeSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "instance_id": "i",
+            "pid": 1,
+            "version": "3.0.0",
+            "started_at": "2023-11-14T22:13:20Z",
+            "lifecycle": "running",
+            "paused": false,
+            "activity": { "kind": "idle" },
+            "schedule": {
+                "next_sweep_at": null,
+                "next_gate_at": null,
+                "interval_secs": 60,
+                "gate_interval_secs": 0,
+                "backoff_until": null,
+                "backoff_rev": null
+            },
+            "scope": { "targets": [], "all": false, "tag": null, "role": null },
+            "repo": "origin/main",
+            "branch": "main",
+            "flake_path": "/flake",
+            "state_dir": "/var/lib/nod"
+        }))
+        .unwrap();
+        assert_eq!(snapshot.metrics, RuntimeMetrics::default());
     }
 }

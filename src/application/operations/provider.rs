@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::application::contract::ApiError;
+use crate::application::observability::OperationEvents;
 use crate::application::operations::OperationsContext;
 use crate::application::use_cases::reconcile::{self, ReconcileGuard, ReconcileOptions};
 use crate::domain::audit::{AuditEntry, AuditOperation};
@@ -365,6 +366,8 @@ pub struct ReconcileRequest {
     pub plan_hash: Option<String>,
     /// Approval id supplied by a destructive caller.
     pub approval_id: Option<String>,
+    /// Optional run identifier shared with operation events and audit.
+    pub run_id: Option<RunId>,
 }
 
 /// Runs `provider_plan` (observe + plan, no apply).
@@ -389,6 +392,7 @@ pub async fn provider_plan(
         env: Vec::new(),
         plan_hash: None,
         approval_id: None,
+        run_id: None,
     };
     let (output, error) = reconcile_provider(ctx, request).await?;
     match (output, error) {
@@ -425,6 +429,7 @@ pub async fn provider_apply(
         env: Vec::new(),
         plan_hash: input.plan_hash,
         approval_id: input.approval_id,
+        run_id: None,
     };
     let (output, error) = reconcile_provider(ctx, request).await?;
     match (output, error) {
@@ -452,9 +457,46 @@ impl OwnershipSink for PortOwnershipSink<'_> {
 
 /// Runs one reconcile or rollback command and returns the output plus an
 /// optional post-run failure (failed changes during apply).
+///
+/// Provider plan/apply runs emit operation events with the same run id as the
+/// audit entry. Rollback keeps its existing reconcile audit behavior.
 pub async fn reconcile_provider(
     ctx: &OperationsContext,
+    mut request: ReconcileRequest,
+) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
+    let run_id = request.run_id.clone().unwrap_or_else(RunId::generate);
+    request.run_id = Some(run_id.clone());
+    let operation = if request.rollback {
+        None
+    } else if request.apply {
+        Some("provider_apply")
+    } else {
+        Some("provider_plan")
+    };
+    let events = match (operation, ctx.app_opt()) {
+        (Some(operation), Some(app)) => Some(OperationEvents::start_with_run_id(
+            &app,
+            run_id,
+            operation,
+            Vec::new(),
+        )),
+        _ => None,
+    };
+    let result = reconcile_provider_inner(ctx, request, events.as_ref()).await;
+    if let Some(events) = &events {
+        match &result {
+            Ok((_, Some(error))) => events.finish(false, Some(error.to_string())),
+            Ok((_, None)) => events.finish(true, None),
+            Err(error) => events.finish(false, Some(error.to_string())),
+        }
+    }
+    result
+}
+
+async fn reconcile_provider_inner(
+    ctx: &OperationsContext,
     request: ReconcileRequest,
+    events: Option<&OperationEvents>,
 ) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
     let capability = if request.apply || request.rollback {
         "provider_apply"
@@ -463,7 +505,7 @@ pub async fn reconcile_provider(
     };
     let now = now();
     let permit = ctx.authorize(capability, &[], now)?;
-    let run_id = RunId::generate();
+    let run_id = request.run_id.clone().unwrap_or_else(RunId::generate);
     let app = ctx.app()?;
     let declarations_port = app.provider_declarations()?;
     let state_port = app.provider_state()?;
@@ -648,7 +690,12 @@ pub async fn reconcile_provider(
     } else {
         None
     };
-    let report = reconcile::execute_guarded(
+    let observer = |step: &str, message: Option<&str>| {
+        if let Some(events) = events {
+            events.progress(None, step, message);
+        }
+    };
+    let report = reconcile::execute_guarded_with_observer(
         &command_path,
         &settings,
         &desired,
@@ -661,6 +708,7 @@ pub async fn reconcile_provider(
         &environment,
         timeout,
         guard.as_ref(),
+        Some(&observer),
     )
     .await?;
 
@@ -1008,6 +1056,7 @@ effect = "require_approval"
                 env: Vec::new(),
                 plan_hash: None,
                 approval_id: None,
+                run_id: None,
             },
         )
         .await

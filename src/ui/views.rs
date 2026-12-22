@@ -9,6 +9,7 @@ use ratatui::prelude::*;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table};
 
+use crate::domain::control::Activity;
 use crate::domain::host::HostEntity;
 use crate::ui::app::{DashboardApp, Tab};
 
@@ -74,6 +75,7 @@ fn draw_body(f: &mut Frame, area: Rect, app: &DashboardApp, online: &[bool]) {
         Tab::Matrix => render_matrix(f, area, app, online),
         Tab::Details => render_details(f, area, app),
         Tab::Logs => render_logs(f, area, app),
+        Tab::Daemon => render_daemon(f, area, app),
     }
 }
 
@@ -175,6 +177,134 @@ fn render_details(f: &mut Frame, area: Rect, app: &DashboardApp) {
         .style(Style::new().fg(Color::Gray));
 
     f.render_widget(paragraph, area);
+}
+
+/// Local daemon runtime, metrics and recent event panel.
+fn render_daemon(f: &mut Frame, area: Rect, app: &DashboardApp) {
+    let mut lines = Vec::new();
+    if let Some(snapshot) = &app.daemon.snapshot {
+        lines.push(Line::from(format!(
+            "  lifecycle: {}  paused: {}  activity: {}",
+            format!("{:?}", snapshot.lifecycle).to_lowercase(),
+            snapshot.paused,
+            activity_text(&snapshot.activity)
+        )));
+        lines.push(Line::from(format!(
+            "  schedule: next sweep {}  next gate {}",
+            snapshot
+                .schedule
+                .next_sweep_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string()),
+            snapshot
+                .schedule
+                .next_gate_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string())
+        )));
+        let metrics = &snapshot.metrics;
+        lines.push(Line::from(format!(
+            "  cycles: started {}  finished {}  failed {}",
+            metrics.cycles_started, metrics.cycles_finished, metrics.cycles_failed
+        )));
+        lines.push(Line::from(format!(
+            "  hosts: deployed {}  rolled_back {}  failed {}  unreachable {}",
+            metrics.hosts_deployed,
+            metrics.hosts_rolled_back,
+            metrics.hosts_failed,
+            metrics.hosts_unreachable
+        )));
+        lines.push(Line::from(format!(
+            "  providers: runs {}  failures {}  gates: checks {}  failures {}",
+            metrics.provider_runs,
+            metrics.provider_failures,
+            metrics.gate_checks,
+            metrics.gate_failures
+        )));
+        lines.push(Line::from(format!(
+            "  events: {}  last_cycle_ms: {}  uptime_s: {}",
+            metrics.events_emitted,
+            metrics
+                .last_cycle_duration_ms
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            metrics.uptime_secs
+        )));
+        if snapshot.providers.is_empty() {
+            lines.push(Line::from("  providers: none"));
+        } else {
+            for provider in &snapshot.providers {
+                lines.push(Line::from(format!(
+                    "  provider {} apply={} interval={}s failures={} outcome={}",
+                    provider.name,
+                    provider.apply,
+                    provider.interval_secs,
+                    provider.failures,
+                    provider
+                        .last_outcome
+                        .map(|outcome| format!("{outcome:?}").to_lowercase())
+                        .unwrap_or_else(|| "-".to_string())
+                )));
+            }
+        }
+        if let Some(cycle) = &snapshot.last_cycle {
+            lines.push(Line::from(format!(
+                "  last cycle: {} trigger={:?} finished={} applied={} hosts={}",
+                cycle.cycle_id,
+                cycle.trigger,
+                cycle.finished_at.to_rfc3339(),
+                cycle.report.applied,
+                cycle.report.hosts.len()
+            )));
+        } else {
+            lines.push(Line::from("  last cycle: none"));
+        }
+        lines.push(Line::styled(
+            "  Recent Events",
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        if app.daemon.events.is_empty() {
+            lines.push(Line::from("  no events yet"));
+        } else {
+            for record in app.daemon.events.iter().rev().take(6) {
+                lines.push(Line::from(format!(
+                    "  #{} {} {}",
+                    record.seq,
+                    record.at.to_rfc3339(),
+                    record.event.kind()
+                )));
+            }
+        }
+    } else {
+        lines.push(Line::styled(
+            "  Daemon not running",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        if let Some(error) = &app.daemon.error {
+            lines.push(Line::from(format!("  {error}")));
+        } else {
+            lines.push(Line::from("  waiting for the local daemon socket"));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(" Daemon Runtime "),
+        )
+        .style(Style::new().fg(Color::Gray));
+    f.render_widget(paragraph, area);
+}
+
+fn activity_text(activity: &Activity) -> String {
+    match activity {
+        Activity::Idle => "idle".to_string(),
+        Activity::Sweep { trigger, .. } => format!("sweep ({trigger:?})"),
+        Activity::Provider { provider, .. } => format!("provider {provider}"),
+        Activity::Gate { .. } => "gate".to_string(),
+        Activity::Reload { .. } => "reload".to_string(),
+    }
 }
 
 /// Operation log stream, newest entries first.
@@ -361,5 +491,87 @@ mod tests {
         let online = vec![true, false, true];
         let board = board_text(&render(&app, &online));
         assert!(contains_text(&board, "switch jello"));
+    }
+    #[test]
+    fn daemon_panel_shows_unavailable_state() {
+        let mut app = DashboardApp::new(fleet());
+        app.toggle_tab();
+        app.toggle_tab();
+        app.toggle_tab();
+        app.set_daemon_unavailable("connection refused");
+        let board = board_text(&render(&app, &[true, false, true]));
+        assert!(contains_text(&board, "Daemon Runtime"));
+        assert!(contains_text(&board, "Daemon not running"));
+        assert!(contains_text(&board, "connection refused"));
+    }
+
+    #[test]
+    fn daemon_panel_renders_runtime_metrics_providers_and_events() {
+        use crate::domain::control::{
+            Activity, Lifecycle, RuntimeMetrics, RuntimeSnapshot, ScheduleSnapshot, ScopeSummary,
+        };
+        use crate::domain::event::{Event, EventRecord};
+        use crate::domain::time::from_unix_secs;
+
+        let mut app = DashboardApp::new(fleet());
+        app.toggle_tab();
+        app.toggle_tab();
+        app.toggle_tab();
+        let snapshot = RuntimeSnapshot {
+            schema_version: 1,
+            instance_id: "daemon-1".to_string(),
+            pid: 42,
+            version: "3.0.0".to_string(),
+            started_at: from_unix_secs(1_700_000_000),
+            lifecycle: Lifecycle::Running,
+            paused: false,
+            activity: Activity::Idle,
+            schedule: ScheduleSnapshot {
+                next_sweep_at: Some(from_unix_secs(1_700_000_060)),
+                next_gate_at: None,
+                interval_secs: 60,
+                gate_interval_secs: 0,
+                backoff_until: None,
+                backoff_rev: None,
+            },
+            providers: Vec::new(),
+            last_cycle: None,
+            pending_trigger: None,
+            last_gate: None,
+            metrics: RuntimeMetrics {
+                cycles_started: 3,
+                cycles_finished: 2,
+                cycles_failed: 1,
+                events_emitted: 9,
+                last_cycle_duration_ms: Some(120),
+                uptime_secs: 15,
+                ..Default::default()
+            },
+            scope: ScopeSummary {
+                all: true,
+                ..Default::default()
+            },
+            repo: "origin/main".to_string(),
+            branch: "main".to_string(),
+            flake_path: "/flake".to_string(),
+            state_dir: "/var/lib/nod".to_string(),
+        };
+        let events = vec![EventRecord {
+            instance_id: "daemon-1".to_string(),
+            seq: 9,
+            at: from_unix_secs(1_700_000_015),
+            event: Event::DaemonStarted {
+                pid: 42,
+                version: "3.0.0".to_string(),
+            },
+        }];
+        app.set_daemon_snapshot(snapshot, events);
+        let board = board_text(&render(&app, &[true, false, true]));
+        assert!(contains_text(&board, "Daemon Runtime"));
+        assert!(contains_text(&board, "lifecycle: running"));
+        assert!(contains_text(&board, "cycles: started 3"));
+        assert!(contains_text(&board, "events: 9"));
+        assert!(contains_text(&board, "Recent Events"));
+        assert!(contains_text(&board, "daemon_started"));
     }
 }

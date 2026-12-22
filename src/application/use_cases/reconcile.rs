@@ -22,6 +22,9 @@ use crate::domain::provider::{
 use crate::domain::time::Timestamp;
 use crate::infrastructure::provider::process::ProcessProvider;
 
+/// Observer callback for provider reconcile progress steps.
+pub type ReconcileObserver<'a> = &'a (dyn Fn(&str, Option<&str>) + Sync);
+
 /// What a reconcile run should do.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReconcileOptions {
@@ -319,8 +322,33 @@ pub async fn execute_guarded(
     timeout: Duration,
     guard: Option<&ReconcileGuard>,
 ) -> Result<ReconcileReport, NodError> {
-    let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
+    execute_guarded_with_observer(
+        command, settings, desired, record, sink, options, policy, env, timeout, guard, None,
+    )
+    .await
+}
 
+/// Runs one reconcile cycle and reports its provider-level steps to an
+/// optional observer (used for operation progress events).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_guarded_with_observer(
+    command: &Path,
+    settings: &serde_json::Value,
+    desired: &Desired,
+    record: &crate::domain::ownership::Ownership,
+    sink: &dyn crate::domain::ownership::OwnershipSink,
+    options: ReconcileOptions,
+    policy: &Policy,
+    env: &[String],
+    timeout: Duration,
+    guard: Option<&ReconcileGuard>,
+    observer: Option<ReconcileObserver<'_>>,
+) -> Result<ReconcileReport, NodError> {
+    let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
+    let handshake_detail = format!("provider {}", handshake.provider);
+    notify_reconcile_observer(observer, "handshake", Some(handshake_detail.as_str()));
+
+    notify_reconcile_observer(observer, "observe", None);
     let mut observed = provider.observe(settings).await?;
     check_capabilities(&handshake, &observed.resources, &[])?;
 
@@ -356,6 +384,7 @@ pub async fn execute_guarded(
     let mut effective = desired.resources.clone();
     effective.extend(derived.iter().map(|entry| entry.resource.clone()));
 
+    notify_reconcile_observer(observer, "plan", None);
     let plan = provider
         .plan(settings, &effective, &observed.resources)
         .await?;
@@ -395,6 +424,10 @@ pub async fn execute_guarded(
     let mut failed = Vec::new();
     let mut failed_resources: Vec<(String, String)> = Vec::new();
     let mut succeeded: Vec<Change> = Vec::new();
+    if options.apply {
+        let apply_detail = format!("{} change(s)", approved.len());
+        notify_reconcile_observer(observer, "apply", Some(apply_detail.as_str()));
+    }
     if options.apply && !approved.is_empty() {
         // Write-ahead: the intent reaches the disk before the provider performs
         // it, so a crash in between leaves evidence instead of a resource nobody
@@ -541,6 +574,7 @@ pub async fn execute_guarded(
     // Verification is the provider's own plan against the post-activation
     // observation, not an attribute comparison in the core: a seed's profile is
     // history, and only the provider knows what its declaration enforces.
+    notify_reconcile_observer(observer, "verify", None);
     let after_plan = provider
         .plan(settings, &effective, &after.resources)
         .await?;
@@ -593,6 +627,17 @@ pub async fn execute_guarded(
         planned_changes: plan.changes.clone(),
         plan_hash,
     })
+}
+
+/// Reports one provider step to an optional observer.
+fn notify_reconcile_observer(
+    observer: Option<ReconcileObserver<'_>>,
+    step: &str,
+    message: Option<&str>,
+) {
+    if let Some(observer) = observer {
+        observer(step, message);
+    }
 }
 
 /// Rejects a provider that reports outside its declared capabilities.

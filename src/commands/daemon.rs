@@ -13,19 +13,20 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::application::context::AppContext;
+use crate::application::contract::Envelope;
 use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
 use crate::application::operations::daemon::{
-    daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_ownership,
-    daemon_pause, daemon_reload, daemon_resume, daemon_status, daemon_trigger, DaemonEventsInput,
-    DaemonFleetStatusInput, DaemonOwnershipInput, DaemonOwnershipOutput,
+    daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_metrics,
+    daemon_ownership, daemon_pause, daemon_reload, daemon_resume, daemon_status, daemon_trigger,
+    DaemonEventsInput, DaemonFleetStatusInput, DaemonOwnershipInput, DaemonOwnershipOutput,
 };
 use crate::application::operations::OperationsContext;
 use crate::application::use_cases::sync_cycle;
-use crate::commands::output::OutputOptions;
+use crate::commands::output::{write_json_line, OutputOptions};
 use crate::commands::wiring;
-use crate::config::options::{DaemonCommands, DaemonEndpointArgs};
+use crate::config::options::{DaemonCommands, DaemonEndpointArgs, DaemonMetricsFormat};
 use crate::domain::control::{
-    DaemonTarget, FollowCloseReason as DomainCloseReason, RuntimeSnapshot,
+    DaemonTarget, FollowCloseReason as DomainCloseReason, RuntimeMetrics, RuntimeSnapshot,
 };
 use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
@@ -38,6 +39,7 @@ use crate::infrastructure::state::{
 };
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
@@ -45,6 +47,7 @@ pub async fn execute(
     reconcile_providers: bool,
     config: Option<&Path>,
     socket: &str,
+    event_notify: Option<String>,
     policy: Option<Arc<PolicyDocument>>,
 ) -> Result<(), NodError> {
     // ADR-048 startup order: validate options, acquire the sync lock, bind
@@ -56,6 +59,7 @@ pub async fn execute(
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
+        .with_event_notify(event_notify)
         .with_policy(policy);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
@@ -173,6 +177,17 @@ pub async fn execute_subcommand(
                 output.emit_success("daemon_status", &result)?;
             } else {
                 render_status(&result.snapshot);
+            }
+            Ok(())
+        }
+        DaemonCommands::Metrics { endpoint, format } => {
+            let result = daemon_metrics(&op_ctx, endpoint_target(&endpoint)).await?;
+            if output.is_machine() {
+                output.emit_success("daemon_metrics", &result)?;
+            } else if matches!(format, DaemonMetricsFormat::Json) {
+                write_json_line(&Envelope::success("daemon_metrics", &result))?;
+            } else {
+                print!("{}", metrics_prometheus(&result.metrics));
             }
             Ok(())
         }
@@ -545,4 +560,87 @@ fn render_scope(scope: &crate::domain::control::ScopeSummary) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
+    let mut out = String::new();
+    let counters = [
+        (
+            "nod_cycles_started_total",
+            "Reconciliation cycles started.",
+            metrics.cycles_started,
+        ),
+        (
+            "nod_cycles_finished_total",
+            "Reconciliation cycles finished.",
+            metrics.cycles_finished,
+        ),
+        (
+            "nod_cycles_failed_total",
+            "Reconciliation cycles that failed.",
+            metrics.cycles_failed,
+        ),
+        (
+            "nod_hosts_deployed_total",
+            "Hosts deployed by reconciliation cycles.",
+            metrics.hosts_deployed,
+        ),
+        (
+            "nod_hosts_rolled_back_total",
+            "Hosts rolled back during reconciliation cycles.",
+            metrics.hosts_rolled_back,
+        ),
+        (
+            "nod_hosts_failed_total",
+            "Hosts that failed during reconciliation cycles.",
+            metrics.hosts_failed,
+        ),
+        (
+            "nod_hosts_unreachable_total",
+            "Hosts that were unreachable during reconciliation cycles.",
+            metrics.hosts_unreachable,
+        ),
+        (
+            "nod_provider_runs_total",
+            "Provider runs finished.",
+            metrics.provider_runs,
+        ),
+        (
+            "nod_provider_failures_total",
+            "Provider runs that failed.",
+            metrics.provider_failures,
+        ),
+        (
+            "nod_gate_checks_total",
+            "Gate checks completed.",
+            metrics.gate_checks,
+        ),
+        (
+            "nod_gate_failures_total",
+            "Gate checks that failed.",
+            metrics.gate_failures,
+        ),
+        (
+            "nod_events_emitted_total",
+            "Events emitted by this daemon instance.",
+            metrics.events_emitted,
+        ),
+    ];
+    for (name, help, value) in counters {
+        out.push_str(&format!("# HELP {name} {help}\n"));
+        out.push_str(&format!("# TYPE {name} counter\n"));
+        out.push_str(&format!("{name} {value}\n"));
+    }
+    out.push_str(
+        "# HELP nod_last_cycle_duration_ms Duration of the last completed cycle in milliseconds.\n",
+    );
+    out.push_str("# TYPE nod_last_cycle_duration_ms gauge\n");
+    out.push_str(&format!(
+        "nod_last_cycle_duration_ms {}\n",
+        metrics.last_cycle_duration_ms.unwrap_or(0)
+    ));
+    out.push_str("# HELP nod_uptime_seconds Daemon uptime in seconds.\n");
+    out.push_str("# TYPE nod_uptime_seconds gauge\n");
+    out.push_str(&format!("nod_uptime_seconds {}\n", metrics.uptime_secs));
+    out
 }

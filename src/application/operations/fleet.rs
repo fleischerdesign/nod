@@ -11,6 +11,7 @@ use crate::application::catalog::ScopeRequirement;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::governance::{enforce_destructive, policy_hosts, DestructiveCheck};
+use crate::application::observability::OperationEvents;
 use crate::application::operations::{
     apply_config_to_hosts, discover_hosts, require_selected, select_hosts, validate_scope,
     OperationsContext,
@@ -221,29 +222,45 @@ pub async fn fleet_plan(
         builder: None,
         run_id: None,
     };
-    let use_case = GeneratePlanUseCase::new(app);
-    let plan = use_case.plan(staged, options, ctx.flake_path()).await?;
-    let diffs: HashMap<String, bool> = use_case
-        .diffs(plan.clone())
-        .into_iter()
-        .map(|diff| (diff.host_name, diff.changed))
-        .collect();
-    let plan_hash = deploy_plan_hash(&plan);
-    let hosts = plan
-        .targets
-        .into_iter()
-        .map(|target| HostPlanDto {
-            changed: diffs.get(&target.host_name).copied().unwrap_or(true),
-            host: target.host_name,
-            action: target.action,
-            current_closure: target
-                .current_closure
-                .map(|path| path.display().to_string()),
-            new_closure: target.new_closure.map(|path| path.display().to_string()),
-            depends_on: target.depends_on,
-        })
-        .collect();
-    Ok(FleetPlanOutput { hosts, plan_hash })
+    let events = OperationEvents::start(
+        &app,
+        "fleet_plan",
+        staged.iter().map(|host| host.name.clone()).collect(),
+    );
+    let result: Result<FleetPlanOutput, ApiError> = async {
+        let use_case = GeneratePlanUseCase::new(app);
+        let progress = |host: &str, step: &str| events.progress(Some(host), step, None);
+        let plan = use_case
+            .plan_with_progress(staged, options, ctx.flake_path(), &progress)
+            .await?;
+        let diffs: HashMap<String, bool> = use_case
+            .diffs(plan.clone())
+            .into_iter()
+            .map(|diff| (diff.host_name, diff.changed))
+            .collect();
+        let plan_hash = deploy_plan_hash(&plan);
+        let hosts = plan
+            .targets
+            .into_iter()
+            .map(|target| HostPlanDto {
+                changed: diffs.get(&target.host_name).copied().unwrap_or(true),
+                host: target.host_name,
+                action: target.action,
+                current_closure: target
+                    .current_closure
+                    .map(|path| path.display().to_string()),
+                new_closure: target.new_closure.map(|path| path.display().to_string()),
+                depends_on: target.depends_on,
+            })
+            .collect();
+        Ok(FleetPlanOutput { hosts, plan_hash })
+    }
+    .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result
 }
 
 /// Input for `fleet_diff`.
@@ -312,73 +329,91 @@ pub async fn fleet_diff(
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
     ctx.authorize("fleet_diff", &policy_hosts(&staged), now())?;
-    let diff_port = app.closure_diff()?;
-    let evaluator = app.evaluator();
+    let events = OperationEvents::start(
+        &app,
+        "fleet_diff",
+        staged.iter().map(|host| host.name.clone()).collect(),
+    );
+    let result: Result<FleetDiffOutput, ApiError> = async {
+        let diff_port = app.closure_diff()?;
+        let evaluator = app.evaluator();
 
-    let mut results = Vec::with_capacity(staged.len());
-    for host in staged {
-        let new_closure = evaluator
-            .build_toplevel(
-                ctx.flake_path(),
-                &host.name,
-                host.closure_attr.clone(),
-                None,
-                ctx.verbose(),
-            )
-            .await?;
-        let deployer = app.deployer_for(&host);
-        let profile = app.resolved_profile(&host).await?;
-        let current_closure = deployer.current_closure(&host, &profile).await?;
+        let mut results = Vec::with_capacity(staged.len());
+        for host in staged {
+            events.progress(Some(&host.name), "build", None);
+            let new_closure = evaluator
+                .build_toplevel(
+                    ctx.flake_path(),
+                    &host.name,
+                    host.closure_attr.clone(),
+                    None,
+                    ctx.verbose(),
+                )
+                .await?;
+            events.progress(Some(&host.name), "compare", None);
+            let deployer = app.deployer_for(&host);
+            let profile = app.resolved_profile(&host).await?;
+            let current_closure = deployer.current_closure(&host, &profile).await?;
 
-        let dto = match current_closure {
-            Some(current) if current == new_closure => HostDiffDto {
-                host: host.name.clone(),
-                current_closure: Some(current.display().to_string()),
-                new_closure: new_closure.display().to_string(),
-                status: HostDiffStatus::InSync,
-                diff: None,
-                message: Some(
-                    "System is already in sync with target closure (no package changes)."
-                        .to_string(),
-                ),
-            },
-            Some(current) => {
-                let comparison = diff_port.diff(&current, &new_closure).await?;
-                let (diff, message) = if let Some(text) = comparison.text {
-                    (Some(text), None)
-                } else if let Some(error) = comparison.tool_error {
-                    (None, Some(error))
-                } else {
-                    (
-                        None,
-                        Some("No package version changes detected between closures.".to_string()),
-                    )
-                };
-                HostDiffDto {
+            let dto = match current_closure {
+                Some(current) if current == new_closure => HostDiffDto {
                     host: host.name.clone(),
                     current_closure: Some(current.display().to_string()),
                     new_closure: new_closure.display().to_string(),
-                    status: HostDiffStatus::Changed,
-                    diff,
-                    message,
+                    status: HostDiffStatus::InSync,
+                    diff: None,
+                    message: Some(
+                        "System is already in sync with target closure (no package changes)."
+                            .to_string(),
+                    ),
+                },
+                Some(current) => {
+                    let comparison = diff_port.diff(&current, &new_closure).await?;
+                    let (diff, message) = if let Some(text) = comparison.text {
+                        (Some(text), None)
+                    } else if let Some(error) = comparison.tool_error {
+                        (None, Some(error))
+                    } else {
+                        (
+                            None,
+                            Some(
+                                "No package version changes detected between closures.".to_string(),
+                            ),
+                        )
+                    };
+                    HostDiffDto {
+                        host: host.name.clone(),
+                        current_closure: Some(current.display().to_string()),
+                        new_closure: new_closure.display().to_string(),
+                        status: HostDiffStatus::Changed,
+                        diff,
+                        message,
+                    }
                 }
-            }
-            None => HostDiffDto {
-                host: host.name.clone(),
-                current_closure: None,
-                new_closure: new_closure.display().to_string(),
-                status: HostDiffStatus::NoActiveClosure,
-                diff: None,
-                message: Some(format!(
-                    "No active closure detected on {} (initial deployment). Target: {}",
-                    host.name,
-                    new_closure.display()
-                )),
-            },
-        };
-        results.push(dto);
+                None => HostDiffDto {
+                    host: host.name.clone(),
+                    current_closure: None,
+                    new_closure: new_closure.display().to_string(),
+                    status: HostDiffStatus::NoActiveClosure,
+                    diff: None,
+                    message: Some(format!(
+                        "No active closure detected on {} (initial deployment). Target: {}",
+                        host.name,
+                        new_closure.display()
+                    )),
+                },
+            };
+            events.progress(Some(&host.name), "done", None);
+            results.push(dto);
+        }
+        Ok(FleetDiffOutput { hosts: results })
     }
-    Ok(FleetDiffOutput { hosts: results })
+    .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result
 }
 
 /// Input for `fleet_drift`.
@@ -433,30 +468,45 @@ pub async fn fleet_drift(
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
     ctx.authorize("fleet_drift", &policy_hosts(&staged), now())?;
-    let use_case = DetectDriftUseCase::new(app);
-    let mut rows = Vec::with_capacity(staged.len());
-    for host in staged {
-        match use_case
-            .execute(&host, ctx.flake_path(), ctx.verbose())
-            .await
-        {
-            Ok(report) => rows.push(DriftRow {
-                host: host.name,
-                active: report.active_closure.map(|path| path.display().to_string()),
-                flake: report.flake_closure.map(|path| path.display().to_string()),
-                drifted: report.drifted,
-                error: None,
-            }),
-            Err(error) => rows.push(DriftRow {
-                host: host.name,
-                active: None,
-                flake: None,
-                drifted: true,
-                error: Some(error.to_string()),
-            }),
+    let events = OperationEvents::start(
+        &app,
+        "fleet_drift",
+        staged.iter().map(|host| host.name.clone()).collect(),
+    );
+    let result: Result<FleetDriftOutput, ApiError> = async {
+        let use_case = DetectDriftUseCase::new(app);
+        let mut rows = Vec::with_capacity(staged.len());
+        for host in staged {
+            events.progress(Some(&host.name), "check", None);
+            match use_case
+                .execute(&host, ctx.flake_path(), ctx.verbose())
+                .await
+            {
+                Ok(report) => rows.push(DriftRow {
+                    host: host.name.clone(),
+                    active: report.active_closure.map(|path| path.display().to_string()),
+                    flake: report.flake_closure.map(|path| path.display().to_string()),
+                    drifted: report.drifted,
+                    error: None,
+                }),
+                Err(error) => rows.push(DriftRow {
+                    host: host.name.clone(),
+                    active: None,
+                    flake: None,
+                    drifted: true,
+                    error: Some(error.to_string()),
+                }),
+            }
+            events.progress(Some(&host.name), "done", None);
         }
+        Ok(FleetDriftOutput { rows })
     }
-    Ok(FleetDriftOutput { rows })
+    .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result
 }
 
 /// Input for `deploy_apply`.

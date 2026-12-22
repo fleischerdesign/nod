@@ -1,0 +1,322 @@
+{
+  "$defs": {
+    "DaemonMetricsOutput": {
+      "description": "Output for `daemon_metrics`.",
+      "properties": {
+        "metrics": {
+          "$ref": "#/$defs/RuntimeMetrics",
+          "description": "Runtime counters from the daemon snapshot."
+        }
+      },
+      "required": [
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "RuntimeMetrics": {
+      "description": "Runtime counters updated from daemon events and activities.",
+      "properties": {
+        "cycles_failed": {
+          "default": 0,
+          "description": "Reconciliation cycles that finished with an error or failed host.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cycles_finished": {
+          "default": 0,
+          "description": "Reconciliation cycles finished (successfully or not).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cycles_started": {
+          "default": 0,
+          "description": "Reconciliation cycles started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "events_emitted": {
+          "default": 0,
+          "description": "Events emitted by this daemon instance.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gate_checks": {
+          "default": 0,
+          "description": "Gate checks completed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gate_failures": {
+          "default": 0,
+          "description": "Gate checks that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_deployed": {
+          "default": 0,
+          "description": "Hosts deployed by reconciliation cycles.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_failed": {
+          "default": 0,
+          "description": "Hosts that failed during reconciliation cycles.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_rolled_back": {
+          "default": 0,
+          "description": "Hosts rolled back during reconciliation cycles.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_unreachable": {
+          "default": 0,
+          "description": "Hosts that were unreachable during reconciliation cycles.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_cycle_duration_ms": {
+          "default": null,
+          "description": "Duration of the last completed reconciliation cycle, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider_failures": {
+          "default": 0,
+          "description": "Provider runs that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provider_runs": {
+          "default": 0,
+          "description": "Provider runs finished.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uptime_secs": {
+          "default": 0,
+          "description": "Daemon uptime in seconds, computed when the snapshot is read.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/DaemonMetricsOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

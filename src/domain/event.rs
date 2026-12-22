@@ -137,6 +137,53 @@ pub enum Event {
         /// New head.
         head: String,
     },
+    /// A gate evaluation completed.
+    GateEvaluated {
+        /// Run identifier.
+        run_id: RunId,
+        /// Gate name.
+        gate: String,
+        /// Whether the gate passed.
+        passed: bool,
+        /// Optional detail.
+        detail: Option<String>,
+    },
+    /// A long-running operation started.
+    OperationStarted {
+        /// Run identifier.
+        run_id: RunId,
+        /// Operation name.
+        operation: String,
+        /// Hosts targeted by the operation.
+        hosts: Vec<String>,
+    },
+    /// A long-running operation reported progress.
+    OperationProgress {
+        /// Run identifier.
+        run_id: RunId,
+        /// Operation name.
+        operation: String,
+        /// Host the step applies to, when host-scoped.
+        #[serde(default)]
+        host: Option<String>,
+        /// Step label.
+        step: String,
+        /// Optional detail.
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// A long-running operation finished.
+    OperationFinished {
+        /// Run identifier.
+        run_id: RunId,
+        /// Operation name.
+        operation: String,
+        /// Whether the operation completed successfully.
+        ok: bool,
+        /// Error detail, when it failed.
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// Reconciliation cycle started.
     CycleStarted {
         /// Cycle identifier.
@@ -209,6 +256,10 @@ impl Event {
             Event::DaemonStopped {} => "daemon_stopped",
             Event::CycleDeferred { .. } => "cycle_deferred",
             Event::GateHeadChanged { .. } => "gate_head_changed",
+            Event::GateEvaluated { .. } => "gate_evaluated",
+            Event::OperationStarted { .. } => "operation_started",
+            Event::OperationProgress { .. } => "operation_progress",
+            Event::OperationFinished { .. } => "operation_finished",
             Event::CycleStarted { .. } => "cycle_started",
             Event::CycleFinished { .. } => "cycle_finished",
             Event::DeploymentStarted { .. } => "deployment_started",
@@ -382,6 +433,59 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("2023-11-14T22:13:20"));
+    }
+
+    #[test]
+    fn operation_and_gate_events_serialize_with_expected_fields() {
+        let run_id = RunId("run-1".to_string());
+        let started = serde_json::to_value(record(Event::OperationStarted {
+            run_id: run_id.clone(),
+            operation: "fleet_plan".to_string(),
+            hosts: vec!["atlas".to_string(), "boreas".to_string()],
+        }))
+        .unwrap();
+        assert_eq!(started["event"]["type"], "operation_started");
+        assert_eq!(started["event"]["data"]["run_id"], "run-1");
+        assert_eq!(started["event"]["data"]["operation"], "fleet_plan");
+        assert_eq!(
+            started["event"]["data"]["hosts"],
+            serde_json::json!(["atlas", "boreas"])
+        );
+
+        let progress = serde_json::to_value(record(Event::OperationProgress {
+            run_id: run_id.clone(),
+            operation: "fleet_plan".to_string(),
+            host: Some("atlas".to_string()),
+            step: "build".to_string(),
+            message: Some("building".to_string()),
+        }))
+        .unwrap();
+        assert_eq!(progress["event"]["type"], "operation_progress");
+        assert_eq!(progress["event"]["data"]["host"], "atlas");
+        assert_eq!(progress["event"]["data"]["step"], "build");
+        assert_eq!(progress["event"]["data"]["message"], "building");
+
+        let finished = serde_json::to_value(record(Event::OperationFinished {
+            run_id: run_id.clone(),
+            operation: "fleet_plan".to_string(),
+            ok: false,
+            error: Some("failed".to_string()),
+        }))
+        .unwrap();
+        assert_eq!(finished["event"]["type"], "operation_finished");
+        assert_eq!(finished["event"]["data"]["ok"], false);
+        assert_eq!(finished["event"]["data"]["error"], "failed");
+
+        let gate = serde_json::to_value(record(Event::GateEvaluated {
+            run_id,
+            gate: "canary".to_string(),
+            passed: true,
+            detail: None,
+        }))
+        .unwrap();
+        assert_eq!(gate["event"]["type"], "gate_evaluated");
+        assert_eq!(gate["event"]["data"]["gate"], "canary");
+        assert_eq!(gate["event"]["data"]["passed"], true);
     }
 
     #[test]

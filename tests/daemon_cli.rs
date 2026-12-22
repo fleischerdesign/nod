@@ -194,6 +194,22 @@ fn snapshot_json() -> Value {
         "last_cycle": null,
         "pending_trigger": null,
         "last_gate": null,
+        "metrics": {
+            "cycles_started": 3,
+            "cycles_finished": 2,
+            "cycles_failed": 1,
+            "hosts_deployed": 2,
+            "hosts_rolled_back": 1,
+            "hosts_failed": 1,
+            "hosts_unreachable": 1,
+            "provider_runs": 4,
+            "provider_failures": 2,
+            "gate_checks": 5,
+            "gate_failures": 1,
+            "events_emitted": 42,
+            "last_cycle_duration_ms": 250,
+            "uptime_secs": 99
+        },
         "scope": { "targets": [], "all": false, "tag": null, "role": null },
         "repo": "origin/main",
         "branch": "main",
@@ -306,6 +322,76 @@ async fn cli_status_success_unavailable_and_unknown_host() {
     assert_eq!(lines[0]["ok"], false);
     assert_eq!(lines[0]["error"]["code"], "scope.unknown_host");
     assert_eq!(lines[0]["error"]["kind"], "not_found");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn cli_metrics_renders_json_and_prometheus() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let server = spawn_fake_server(socket.clone(), FakeFollow::Shutdown).await;
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let socket_str = socket.to_str().unwrap();
+    let flake_str = flake.to_str().unwrap();
+
+    let output = run_nod(&[
+        "--json", "daemon", "metrics", "--socket", socket_str, "--flake", flake_str,
+    ])
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = parse_stdout(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["operation"], "daemon_metrics");
+    assert_eq!(lines[0]["data"]["metrics"]["cycles_started"], 3);
+    assert_eq!(lines[0]["data"]["metrics"]["events_emitted"], 42);
+    assert_eq!(lines[0]["data"]["metrics"]["last_cycle_duration_ms"], 250);
+
+    let output = run_nod(&[
+        "daemon",
+        "metrics",
+        "--format",
+        "prometheus",
+        "--socket",
+        socket_str,
+        "--flake",
+        flake_str,
+    ])
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("nod_cycles_started_total 3"), "{text}");
+    assert!(text.contains("nod_hosts_deployed_total 2"), "{text}");
+    assert!(text.contains("nod_provider_failures_total 2"), "{text}");
+    assert!(text.contains("nod_gate_checks_total 5"), "{text}");
+    assert!(text.contains("nod_events_emitted_total 42"), "{text}");
+    assert!(text.contains("nod_last_cycle_duration_ms 250"), "{text}");
+    assert!(text.contains("nod_uptime_seconds 99"), "{text}");
+
+    let output = run_nod(&[
+        "daemon", "metrics", "--format", "json", "--socket", socket_str, "--flake", flake_str,
+    ])
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = parse_stdout(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["operation"], "daemon_metrics");
+    assert_eq!(lines[0]["data"]["metrics"]["cycles_started"], 3);
 
     server.abort();
 }
@@ -483,6 +569,128 @@ async fn cli_run_mode_serves_control_and_removes_socket_on_drain() {
         .unwrap();
     assert!(status.success(), "daemon exited with {status:?}");
     assert!(!socket.exists(), "socket must be removed on clean exit");
+}
+
+#[tokio::test]
+async fn cli_run_mode_event_notify_captures_event_records() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("run.sock");
+    let state_dir = dir.path().join("state");
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&flake).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake_nix = bin.join("nix");
+    std::fs::write(
+        &fake_nix,
+        "#!/bin/sh\ncase \"$*\" in\n  *builtins.attrNames*) echo '[]' ;;\n  *) echo '{}' ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let capture = dir.path().join("events.jsonl");
+    let hook = dir.path().join("capture.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ncat >> '{}'\n", capture.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args([
+            "daemon",
+            "--flake",
+            flake.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--interval",
+            "60",
+            "--gate-interval",
+            "0",
+            "--event-notify",
+            hook.to_str().unwrap(),
+        ])
+        .env("PATH", path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_run_daemon_ready(&socket, &flake).await;
+
+    let output = run_nod(&[
+        "--json",
+        "daemon",
+        "pause",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+    ])
+    .await;
+    assert!(output.status.success());
+    let output = run_nod(&[
+        "--json",
+        "daemon",
+        "resume",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+    ])
+    .await;
+    assert!(output.status.success());
+
+    let mut captured = String::new();
+    for _ in 0..200 {
+        captured = std::fs::read_to_string(&capture).unwrap_or_default();
+        if captured.contains("\"daemon_paused\"") && captured.contains("\"daemon_resumed\"") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let records: Vec<Value> = captured
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|record| record["event"]["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"daemon_started"), "{kinds:?}");
+    assert!(kinds.contains(&"daemon_paused"), "{kinds:?}");
+    assert!(kinds.contains(&"daemon_resumed"), "{kinds:?}");
+
+    let output = run_nod(&[
+        "--json",
+        "daemon",
+        "drain",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+    ])
+    .await;
+    assert!(output.status.success());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .expect("daemon did not exit after drain")
+        .unwrap();
+    assert!(status.success(), "daemon exited with {status:?}");
+    let captured = std::fs::read_to_string(&capture).unwrap_or_default();
+    assert!(
+        captured.contains("\"daemon_stopped\""),
+        "event notify must receive daemon_stopped: {captured}"
+    );
 }
 
 #[tokio::test]

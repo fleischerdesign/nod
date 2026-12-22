@@ -32,6 +32,7 @@ let
   flakePathArg = if cfg.flakePath == null then "" else escapeArg cfg.flakePath;
   configFileArg = if cfg.configFile == null then null else escapeArg cfg.configFile;
   policyFileArg = if cfg.policyFile == null then null else escapeArg cfg.policyFile;
+  eventNotifyArg = if cfg.eventNotify == null then null else escapeArg cfg.eventNotify;
   tagArg = if cfg.tag == null then null else escapeArg cfg.tag;
   roleArg = if cfg.role == null then null else escapeArg cfg.role;
 
@@ -59,6 +60,7 @@ let
   ]
   ++ lib.optionals (configFileArg != null) [ "--config" configFileArg ]
   ++ lib.optionals (policyFileArg != null) [ "--policy" policyFileArg ]
+  ++ lib.optionals (eventNotifyArg != null) [ "--event-notify" eventNotifyArg ]
   ++ lib.concatMap (target: [ "--target" (escapeArg target) ]) cfg.targets
   ++ lib.optional cfg.all "--all"
   ++ lib.optionals (tagArg != null) [ "--tag" tagArg ]
@@ -602,6 +604,14 @@ in
             default = null;
             description = ''
               Governance policy file passed as `--policy`.
+            '';
+          };
+          eventNotify = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Command invoked asynchronously with each event record JSON line
+              on stdin; passed as `--event-notify`.
             '';
           };
           stateDir = lib.mkOption {

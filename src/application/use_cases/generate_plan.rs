@@ -29,9 +29,22 @@ impl GeneratePlanUseCase {
         options: DeploymentOptions,
         flake_path: &Path,
     ) -> Result<DeploymentPlan, NodError> {
+        self.plan_with_progress(hosts, options, flake_path, &|_, _| {})
+            .await
+    }
+
+    /// Builds the plan while reporting each host's build and plan steps.
+    pub async fn plan_with_progress(
+        &self,
+        hosts: Vec<HostEntity>,
+        options: DeploymentOptions,
+        flake_path: &Path,
+        progress: &(dyn Fn(&str, &str) + Sync),
+    ) -> Result<DeploymentPlan, NodError> {
         let evaluator = self.ctx.evaluator();
         let mut targets = Vec::<TargetPlan>::with_capacity(hosts.len());
         for host in hosts {
+            progress(&host.name, "build");
             let closure = evaluator
                 .build_toplevel(
                     flake_path,
@@ -51,6 +64,7 @@ impl GeneratePlanUseCase {
             } else {
                 host.nod_config.depends_on.clone()
             };
+            progress(&host.name, "plan");
             targets.push(TargetPlan {
                 host_name: host.name,
                 action: options.action.clone(),

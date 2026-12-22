@@ -147,6 +147,7 @@
         "sync_plan",
         "sync_apply",
         "daemon_status",
+        "daemon_metrics",
         "daemon_fleet_status",
         "daemon_ownership",
         "daemon_events",

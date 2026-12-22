@@ -2,14 +2,18 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, JsonObject, ProtocolVersion, ReadResourceRequestParams,
-    ResourceContents,
+    CallToolRequestParams, CallToolResult, JsonObject, NumberOrString, ProgressNotificationParam,
+    ProgressToken, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject, ResourceContents,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, ServiceError};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, NotificationContext, RoleClient, ServiceError,
+};
 use rmcp::transport::child_process::TokioChildProcess;
+use rmcp::ClientHandler;
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -45,6 +49,22 @@ fn snapshot_json() -> Value {
         "last_cycle": null,
         "pending_trigger": null,
         "last_gate": null,
+        "metrics": {
+            "cycles_started": 3,
+            "cycles_finished": 2,
+            "cycles_failed": 1,
+            "hosts_deployed": 2,
+            "hosts_rolled_back": 1,
+            "hosts_failed": 1,
+            "hosts_unreachable": 1,
+            "provider_runs": 4,
+            "provider_failures": 2,
+            "gate_checks": 5,
+            "gate_failures": 1,
+            "events_emitted": 42,
+            "last_cycle_duration_ms": 250,
+            "uptime_secs": 99
+        },
         "scope": { "targets": [], "all": false, "tag": null, "role": null },
         "repo": "origin/main",
         "branch": "main",
@@ -205,7 +225,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     assert!(info.capabilities.resources.is_some());
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 22);
+    assert_eq!(tools.tools.len(), 23);
     assert!(!tools
         .tools
         .iter()
@@ -256,6 +276,19 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     let text = result.content[0].as_text().unwrap();
     let parsed: Value = serde_json::from_str(&text.text).unwrap();
     assert_eq!(&parsed, envelope);
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("daemon_metrics")
+                .with_arguments(args_map(&[("socket", json!(socket.to_str().unwrap()))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+    let envelope = structured(&result);
+    assert_eq!(envelope["operation"], "daemon_metrics");
+    assert_eq!(envelope["data"]["metrics"]["cycles_started"], 3);
+    assert_eq!(envelope["data"]["metrics"]["events_emitted"], 42);
 
     let missing_socket = dir.path().join("missing.sock");
     let result = client
@@ -367,7 +400,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 23);
+    assert_eq!(catalog.as_array().unwrap().len(), 24);
     assert_eq!(catalog[0]["id"], "capabilities_list");
 
     let error = client
@@ -383,6 +416,145 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     daemon.abort();
 }
 
+#[derive(Clone, Default)]
+struct ProgressRecorder {
+    notifications: Arc<Mutex<Vec<ProgressNotificationParam>>>,
+}
+
+impl ClientHandler for ProgressRecorder {
+    fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        self.notifications.lock().unwrap().push(params);
+        std::future::ready(())
+    }
+}
+
+#[tokio::test]
+async fn mcp_emits_progress_notifications_for_operation_events() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let provider = flake.join("fake-provider.sh");
+    std::fs::write(
+        &provider,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      ;;
+    *'"op":"observe"'*)
+      echo '{"resources":[],"conditions":[]}'
+      ;;
+    *'"op":"plan"'*)
+      echo '{"changes":[],"conditions":[]}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&provider).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&provider, permissions).unwrap();
+    std::fs::write(
+        flake.join("desired.json"),
+        json!({"resources": []}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        flake.join(".nod.toml"),
+        "[providers.fake]\ncommand = \"fake-provider.sh\"\ndesired = \"desired.json\"\n",
+    )
+    .unwrap();
+
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"));
+    command
+        .args(["mcp", "--flake", flake.to_str().unwrap()])
+        .env("NOD_STATE_DIR", &state_dir);
+    let (transport, _stderr) = TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let recorder = ProgressRecorder::default();
+    let notifications = recorder.notifications.clone();
+    let client = recorder
+        .serve(transport)
+        .await
+        .expect("MCP client connects");
+
+    let token = ProgressToken(NumberOrString::String("progress-1".into()));
+    let mut params = CallToolRequestParams::new("provider_plan")
+        .with_arguments(args_map(&[("provider", json!("fake"))]));
+    params.meta = Some(RequestMetaObject::with_progress_token(token.clone()));
+    let result = client.call_tool(params).await.unwrap();
+    let envelope = structured(&result);
+    assert_eq!(result.is_error, Some(false), "envelope: {envelope}");
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["operation"], "provider_plan");
+    assert_eq!(envelope["data"]["provider"], "fake");
+
+    let mut received = Vec::new();
+    for _ in 0..200 {
+        received = notifications.lock().unwrap().clone();
+        if received.iter().any(|item| {
+            item.message
+                .as_deref()
+                .is_some_and(|m| m.contains("operation_finished"))
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!received.is_empty(), "expected progress notifications");
+    let progress_token = received[0].progress_token.clone();
+    assert!(
+        received
+            .iter()
+            .all(|item| item.progress_token == progress_token),
+        "received: {received:?} expected token: {progress_token:?}"
+    );
+    let mut last_progress = 0.0;
+    for item in &received {
+        assert!(
+            item.progress.is_finite() && item.progress > last_progress,
+            "progress must strictly increase: {received:?}"
+        );
+        last_progress = item.progress;
+    }
+    let messages: Vec<String> = received
+        .iter()
+        .filter_map(|item| item.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("operation_started provider_plan")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("operation_progress provider_plan")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("operation_finished provider_plan ok=true")),
+        "{messages:?}"
+    );
+
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn mcp_read_only_filters_tools_and_rejects_mutations() {
     let dir = tempdir().unwrap();
@@ -393,7 +565,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
     let client = spawn_client(&flake, true).await;
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 13);
+    assert_eq!(tools.tools.len(), 14);
     assert!(tools
         .tools
         .iter()
@@ -422,6 +594,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
         "sync_status",
         "sync_plan",
         "daemon_status",
+        "daemon_metrics",
         "daemon_fleet_status",
         "daemon_ownership",
         "daemon_events",
@@ -537,7 +710,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 23);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));
@@ -644,7 +817,7 @@ async fn mcp_supports_2026_discover_lifecycle() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 22);
+    assert_eq!(tools.tools.len(), 23);
     let result = client
         .call_tool(
             CallToolRequestParams::new("daemon_status").with_arguments(args_map(&[(

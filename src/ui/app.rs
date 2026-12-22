@@ -5,6 +5,8 @@
 //! into Ratatui widgets, and the unit tests exercise the transitions here
 //! without any terminal.
 
+use crate::domain::control::RuntimeSnapshot;
+use crate::domain::event::EventRecord;
 use crate::domain::host::HostEntity;
 
 /// The active pane rendered in the dashboard body.
@@ -16,6 +18,19 @@ pub enum Tab {
     Details,
     /// Operation log / event stream.
     Logs,
+    /// Local daemon runtime, metrics and recent events.
+    Daemon,
+}
+
+/// Last known local daemon state for the dashboard panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonPanel {
+    /// Runtime snapshot when the daemon answered.
+    pub snapshot: Option<RuntimeSnapshot>,
+    /// Most recent journal records.
+    pub events: Vec<EventRecord>,
+    /// Error from the last refresh when the daemon was unavailable.
+    pub error: Option<String>,
 }
 
 /// Normalized key events the model understands.
@@ -57,6 +72,8 @@ pub struct DashboardApp {
     pub logs: Vec<String>,
     /// Transient operator-facing status line.
     pub status_message: Option<String>,
+    /// Local daemon runtime/event panel state.
+    pub daemon: DaemonPanel,
     /// Requests the event loop to terminate after this frame.
     pub should_quit: bool,
 }
@@ -70,6 +87,7 @@ impl DashboardApp {
             active_tab: Tab::Matrix,
             logs: Vec::new(),
             status_message: None,
+            daemon: DaemonPanel::default(),
             should_quit: false,
         }
     }
@@ -107,18 +125,33 @@ impl DashboardApp {
         }
     }
 
-    /// Cycles the active pane Matrix → Details → Logs → Matrix.
+    /// Cycles the active pane Matrix → Details → Logs → Daemon → Matrix.
     pub fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             Tab::Matrix => Tab::Details,
             Tab::Details => Tab::Logs,
-            Tab::Logs => Tab::Matrix,
+            Tab::Logs => Tab::Daemon,
+            Tab::Daemon => Tab::Matrix,
         };
     }
 
     /// Appends an operation log entry.
     pub fn append_log(&mut self, entry: &str) {
         self.logs.push(entry.to_string());
+    }
+
+    /// Updates the daemon panel with a fresh snapshot and recent events.
+    pub fn set_daemon_snapshot(&mut self, snapshot: RuntimeSnapshot, events: Vec<EventRecord>) {
+        self.daemon.snapshot = Some(snapshot);
+        self.daemon.events = events;
+        self.daemon.error = None;
+    }
+
+    /// Marks the daemon panel unavailable with a diagnostic.
+    pub fn set_daemon_unavailable(&mut self, detail: impl Into<String>) {
+        self.daemon.snapshot = None;
+        self.daemon.events.clear();
+        self.daemon.error = Some(detail.into());
     }
 
     /// Applies a normalized keypress.
@@ -234,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_matrix_details_logs() {
+    fn tab_cycles_matrix_details_logs_and_daemon() {
         let mut app = DashboardApp::new(fleet());
         assert_eq!(app.active_tab, Tab::Matrix);
 
@@ -243,6 +276,9 @@ mod tests {
 
         app.toggle_tab();
         assert_eq!(app.active_tab, Tab::Logs);
+
+        app.toggle_tab();
+        assert_eq!(app.active_tab, Tab::Daemon);
 
         app.toggle_tab();
         assert_eq!(app.active_tab, Tab::Matrix);

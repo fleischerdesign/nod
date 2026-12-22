@@ -8,7 +8,8 @@ use crate::application::contract::ApiError;
 use crate::application::operations::{discover_hosts, local_hostname, OperationsContext};
 use crate::domain::control::{
     DaemonEndpointStatus, DaemonErrorBody, DaemonStatusResult, DaemonTarget, EventSubscription,
-    ResolvedDaemonTarget, RuntimeSnapshot, ScopeSummary, TriggerOutcome, DEFAULT_DAEMON_SOCKET,
+    ResolvedDaemonTarget, RuntimeMetrics, RuntimeSnapshot, ScopeSummary, TriggerOutcome,
+    DEFAULT_DAEMON_SOCKET,
 };
 use crate::domain::daemon_ownership::{
     declared_conflicts, scopes_overlap, DeclaredDaemon, OwnershipConflict,
@@ -66,6 +67,13 @@ pub struct DaemonOwnershipOutput {
 pub struct DaemonStatusOutput {
     /// Current runtime snapshot.
     pub snapshot: RuntimeSnapshot,
+}
+
+/// Output for `daemon_metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonMetricsOutput {
+    /// Runtime counters from the daemon snapshot.
+    pub metrics: RuntimeMetrics,
 }
 
 /// Input for `daemon_events`.
@@ -195,6 +203,19 @@ pub async fn daemon_status(
     ctx.authorize("daemon_status", &[target_policy_host(&target)], now())?;
     let snapshot = ctx.daemon()?.status(&target).await?;
     Ok(DaemonStatusOutput { snapshot })
+}
+
+/// Reads a daemon's runtime metrics.
+pub async fn daemon_metrics(
+    ctx: &OperationsContext,
+    input: DaemonTarget,
+) -> Result<DaemonMetricsOutput, ApiError> {
+    let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_metrics", &[target_policy_host(&target)], now())?;
+    let snapshot = ctx.daemon()?.status(&target).await?;
+    Ok(DaemonMetricsOutput {
+        metrics: snapshot.metrics,
+    })
 }
 
 /// Queries every discovered host's daemon concurrently.
@@ -608,6 +629,7 @@ mod operation_tests {
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
+            metrics: crate::domain::control::RuntimeMetrics::default(),
             scope: ScopeSummary {
                 all: true,
                 ..Default::default()
@@ -685,6 +707,24 @@ mod operation_tests {
             .await
             .unwrap();
         assert_eq!(output.snapshot.pid, 42);
+        assert_eq!(*daemon.status_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_metrics_returns_snapshot_counters() {
+        let mut current = snapshot();
+        current.metrics.cycles_started = 3;
+        current.metrics.cycles_finished = 2;
+        current.metrics.events_emitted = 17;
+        current.metrics.last_cycle_duration_ms = Some(250);
+        let daemon = Arc::new(FakeDaemon::new(current));
+        let output = daemon_metrics(&daemon_ctx(daemon.clone()), DaemonTarget::default())
+            .await
+            .unwrap();
+        assert_eq!(output.metrics.cycles_started, 3);
+        assert_eq!(output.metrics.cycles_finished, 2);
+        assert_eq!(output.metrics.events_emitted, 17);
+        assert_eq!(output.metrics.last_cycle_duration_ms, Some(250));
         assert_eq!(*daemon.status_calls.lock().unwrap(), 1);
     }
 

@@ -13,8 +13,8 @@ use crate::application::operations::audit::{AuditListInput, AuditListOutput};
 use crate::application::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::application::operations::daemon::{
     DaemonDrainOutput, DaemonEventsInput, DaemonFleetStatusInput, DaemonFleetStatusOutput,
-    DaemonOwnershipInput, DaemonOwnershipOutput, DaemonPauseOutput, DaemonReloadOutput,
-    DaemonResumeOutput, DaemonStatusOutput, DaemonTriggerOutput,
+    DaemonMetricsOutput, DaemonOwnershipInput, DaemonOwnershipOutput, DaemonPauseOutput,
+    DaemonReloadOutput, DaemonResumeOutput, DaemonStatusOutput, DaemonTriggerOutput,
 };
 use crate::application::operations::fleet::{
     DeployApplyInput, DeploymentOutput, FleetDiffInput, FleetDiffOutput, FleetDriftInput,
@@ -46,6 +46,7 @@ pub enum CapabilityId {
     SyncPlan,
     SyncApply,
     DaemonStatus,
+    DaemonMetrics,
     DaemonFleetStatus,
     DaemonOwnership,
     DaemonEvents,
@@ -62,7 +63,7 @@ pub enum CapabilityId {
 
 impl CapabilityId {
     /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 23] = [
+    pub const ALL: [CapabilityId; 24] = [
         CapabilityId::CapabilitiesList,
         CapabilityId::FleetStatus,
         CapabilityId::FleetPlan,
@@ -74,6 +75,7 @@ impl CapabilityId {
         CapabilityId::SyncPlan,
         CapabilityId::SyncApply,
         CapabilityId::DaemonStatus,
+        CapabilityId::DaemonMetrics,
         CapabilityId::DaemonFleetStatus,
         CapabilityId::DaemonOwnership,
         CapabilityId::DaemonEvents,
@@ -102,6 +104,7 @@ impl CapabilityId {
             CapabilityId::SyncPlan => "sync_plan",
             CapabilityId::SyncApply => "sync_apply",
             CapabilityId::DaemonStatus => "daemon_status",
+            CapabilityId::DaemonMetrics => "daemon_metrics",
             CapabilityId::DaemonFleetStatus => "daemon_fleet_status",
             CapabilityId::DaemonOwnership => "daemon_ownership",
             CapabilityId::DaemonEvents => "daemon_events",
@@ -303,7 +306,7 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 23] = [
+static CATALOG: [CapabilitySpec; 24] = [
     CapabilitySpec {
         id: CapabilityId::CapabilitiesList,
         title: "List capabilities",
@@ -346,7 +349,7 @@ static CATALOG: [CapabilitySpec; 23] = [
         idempotency: Idempotency::Pure,
         open_world: true,
         long_running: true,
-        streaming_events: false,
+        streaming_events: true,
         mcp_exposed: true,
         input_schema: || schema_of::<FleetPlanInput>(),
         output_schema: || envelope_schema::<FleetPlanOutput>(),
@@ -361,7 +364,7 @@ static CATALOG: [CapabilitySpec; 23] = [
         idempotency: Idempotency::Pure,
         open_world: true,
         long_running: true,
-        streaming_events: false,
+        streaming_events: true,
         mcp_exposed: true,
         input_schema: || schema_of::<FleetDiffInput>(),
         output_schema: || envelope_schema::<FleetDiffOutput>(),
@@ -376,7 +379,7 @@ static CATALOG: [CapabilitySpec; 23] = [
         idempotency: Idempotency::Pure,
         open_world: true,
         long_running: true,
-        streaming_events: false,
+        streaming_events: true,
         mcp_exposed: true,
         input_schema: || schema_of::<FleetDriftInput>(),
         output_schema: || envelope_schema::<FleetDriftOutput>(),
@@ -470,6 +473,21 @@ static CATALOG: [CapabilitySpec; 23] = [
         mcp_exposed: true,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonStatusOutput>(),
+    },
+    CapabilitySpec {
+        id: CapabilityId::DaemonMetrics,
+        title: "Daemon metrics",
+        description: "Read a daemon's runtime counters and gauges.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonMetricsOutput>(),
     },
     CapabilitySpec {
         id: CapabilityId::DaemonFleetStatus,
@@ -617,7 +635,7 @@ static CATALOG: [CapabilitySpec; 23] = [
         idempotency: Idempotency::Pure,
         open_world: true,
         long_running: true,
-        streaming_events: false,
+        streaming_events: true,
         mcp_exposed: true,
         input_schema: || schema_of::<ProviderPlanInput>(),
         output_schema: || envelope_schema::<ProviderReconcileOutput>(),
@@ -632,7 +650,7 @@ static CATALOG: [CapabilitySpec; 23] = [
         idempotency: Idempotency::Idempotent,
         open_world: true,
         long_running: true,
-        streaming_events: false,
+        streaming_events: true,
         mcp_exposed: true,
         input_schema: || schema_of::<ProviderApplyInput>(),
         output_schema: || envelope_schema::<ProviderReconcileOutput>(),
@@ -710,11 +728,11 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 23);
+        assert_eq!(entries.len(), 24);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, CapabilityId::ALL.to_vec());
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 23);
+        assert_eq!(unique.len(), 24);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -750,7 +768,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            22
+            23
         );
     }
 
@@ -805,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_events_only_on_deploy_rollback_and_sync() {
+    fn streaming_events_cover_long_running_operations() {
         let streaming: HashSet<CapabilityId> = catalog()
             .iter()
             .filter(|entry| entry.streaming_events)
@@ -814,15 +832,22 @@ mod tests {
         assert_eq!(
             streaming,
             [
+                CapabilityId::FleetPlan,
+                CapabilityId::FleetDiff,
+                CapabilityId::FleetDrift,
                 CapabilityId::DeployApply,
                 CapabilityId::RollbackApply,
                 CapabilityId::SyncPlan,
-                CapabilityId::SyncApply
+                CapabilityId::SyncApply,
+                CapabilityId::ProviderPlan,
+                CapabilityId::ProviderApply,
             ]
             .into_iter()
             .collect()
         );
         assert!(!spec(CapabilityId::DaemonEvents).streaming_events);
+        assert!(!spec(CapabilityId::FleetStatus).streaming_events);
+        assert!(!spec(CapabilityId::ProviderStatus).streaming_events);
     }
 
     #[test]

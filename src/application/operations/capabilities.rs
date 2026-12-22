@@ -41,8 +41,8 @@ mod tests {
         let output = capabilities_list(&OperationsContext::bare("."), CapabilitiesListInput {})
             .await
             .unwrap();
-        assert_eq!(output.operations.len(), 23);
+        assert_eq!(output.operations.len(), 24);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);
-        assert_eq!(output.operations[22].id, CapabilityId::AuditList);
+        assert_eq!(output.operations[23].id, CapabilityId::AuditList);
     }
 }

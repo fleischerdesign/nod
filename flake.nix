@@ -38,6 +38,7 @@
           flakePath = "/srv/nod";
           configFile = "/etc/nod/config.toml";
           policyFile = "/etc/nod/policy.toml";
+          eventNotify = "/run/current-system/sw/bin/true";
           stateDir = "/var/lib/nod";
           socket = "/run/nod/test.sock";
           remote = "upstream";
@@ -96,6 +97,7 @@
           grep -qF -- '--flake /srv/nod' ${moduleExecStart}
           grep -qF -- '--config /etc/nod/config.toml' ${moduleExecStart}
           grep -qF -- '--policy /etc/nod/policy.toml' ${moduleExecStart}
+          grep -qF -- '--event-notify /run/current-system/sw/bin/true' ${moduleExecStart}
           grep -qF -- '--state-dir /var/lib/nod' ${moduleExecStart}
           grep -qF -- '--remote upstream' ${moduleExecStart}
           grep -qF -- '--branch prod' ${moduleExecStart}

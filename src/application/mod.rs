@@ -7,6 +7,7 @@ pub mod context;
 pub mod contract;
 pub mod daemon;
 pub mod governance;
+pub mod observability;
 pub mod operations;
 pub mod pipeline;
 pub mod selection;

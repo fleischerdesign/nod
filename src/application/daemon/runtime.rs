@@ -54,6 +54,8 @@ pub struct DaemonConfig {
     pub config_path: Option<PathBuf>,
     /// Governance policy loaded for unattended sweeps and provider runs.
     pub policy: Option<Arc<PolicyDocument>>,
+    /// Optional command invoked with each event record JSON line on stdin.
+    pub event_notify: Option<String>,
     /// Binary version reported in the snapshot and `daemon_started`.
     pub version: String,
 }
@@ -67,6 +69,7 @@ impl DaemonConfig {
             reconcile_providers: false,
             config_path: None,
             policy: None,
+            event_notify: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -86,6 +89,12 @@ impl DaemonConfig {
     /// Binds the governance policy used for unattended daemon activities.
     pub fn with_policy(mut self, policy: impl Into<Option<Arc<PolicyDocument>>>) -> Self {
         self.policy = policy.into();
+        self
+    }
+
+    /// Sets the optional asynchronous event notification command.
+    pub fn with_event_notify(mut self, command: Option<String>) -> Self {
+        self.event_notify = command;
         self
     }
 }
@@ -186,10 +195,13 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     /// Reads the current snapshot without blocking activities.
     pub fn snapshot(&self) -> RuntimeSnapshot {
-        match self.snapshot.read() {
+        let mut snapshot = match self.snapshot.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        };
+        let elapsed = now().signed_duration_since(snapshot.started_at);
+        snapshot.metrics.uptime_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+        snapshot
     }
 
     /// Reads a page of journal events with the control validation rules.
@@ -326,6 +338,7 @@ impl DaemonRuntime {
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
+            metrics: crate::domain::control::RuntimeMetrics::default(),
             scope: ScopeSummary {
                 targets: config.options.targets.clone(),
                 all: config.options.all,
@@ -337,12 +350,14 @@ impl DaemonRuntime {
             flake_path: config.flake_path.display().to_string(),
             state_dir: config.options.state_dir.display().to_string(),
         }));
-        let event_bus = Arc::new(EventBus::new(
-            instance_id,
-            event_log,
-            event_broadcast,
-            snapshot.clone(),
-        ));
+        let event_bus = EventBus::new(instance_id, event_log, event_broadcast, snapshot.clone());
+        let event_bus = match config.event_notify.as_deref() {
+            Some(command) if !command.trim().is_empty() => event_bus.with_notify(Arc::new(
+                crate::application::daemon::EventNotifier::spawn(command.to_string()),
+            )),
+            _ => event_bus,
+        };
+        let event_bus = Arc::new(event_bus);
         let ctx = Arc::new(ctx.with_event_sink(event_bus.clone()));
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let handle = RuntimeHandle {
@@ -471,12 +486,14 @@ impl DaemonRuntime {
                 tracing::warn!(%flush_error, "cannot flush daemon journal after startup refusal");
             }
             event_bus.shutdown();
+            drain_event_notifications(&event_bus).await;
             return Err(error);
         }
         if draining {
             event_bus.emit(Event::DaemonStopped {});
             event_bus.flush()?;
             event_bus.shutdown();
+            drain_event_notifications(&event_bus).await;
             return Ok(());
         }
 
@@ -509,6 +526,7 @@ impl DaemonRuntime {
                 event_bus.emit(Event::DaemonStopped {});
                 event_bus.flush()?;
                 event_bus.shutdown();
+                drain_event_notifications(&event_bus).await;
                 return Ok(());
             }
 
@@ -824,6 +842,7 @@ impl DaemonRuntime {
                                             backoff_rev.clone(),
                                         );
                                         current.providers = provider_snapshots(&providers);
+                                        current.metrics.last_cycle_duration_ms = Some(duration_ms);
                                     });
                                 }
                                 Err(error) => {
@@ -846,6 +865,7 @@ impl DaemonRuntime {
                                             backoff_until_wall,
                                             backoff_rev.clone(),
                                         );
+                                        current.metrics.last_cycle_duration_ms = Some(duration_ms);
                                     });
                                 }
                             }
@@ -915,6 +935,15 @@ impl DaemonRuntime {
                         }
                         ActivityResult::Gate { result } => {
                             let observed_at = now();
+                            let gate_failed = result.is_err();
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.metrics.gate_checks =
+                                    current.metrics.gate_checks.saturating_add(1);
+                                if gate_failed {
+                                    current.metrics.gate_failures =
+                                        current.metrics.gate_failures.saturating_add(1);
+                                }
+                            });
                             match result {
                                 Ok(head) => {
                                     let previous = observed_head.clone();
@@ -1633,6 +1662,17 @@ async fn record_audit(ctx: &AppContext, mut entry: AuditEntry) {
     let host = entry.host.clone();
     if let Err(error) = store.record(entry).await {
         tracing::warn!(%error, %host, "failed to record audit entry");
+    }
+}
+
+/// Gives an event notify hook a short moment to deliver queued records on
+/// shutdown without holding the daemon open behind a stuck command.
+async fn drain_event_notifications(event_bus: &EventBus) {
+    if tokio::time::timeout(Duration::from_secs(2), event_bus.shutdown_notifications())
+        .await
+        .is_err()
+    {
+        tracing::warn!("event notify hook did not drain before daemon shutdown");
     }
 }
 
@@ -2512,6 +2552,18 @@ mod tests {
             })
             .collect();
         assert_eq!(started, vec![TriggerKind::Schedule, TriggerKind::Manual]);
+        wait_until(
+            || {
+                let metrics = &handle.snapshot().metrics;
+                metrics.cycles_finished >= 2 && metrics.last_cycle_duration_ms.is_some()
+            },
+            "cycle metrics recorded",
+        )
+        .await;
+        let metrics = handle.snapshot().metrics;
+        assert_eq!(metrics.cycles_started, 2);
+        assert_eq!(metrics.cycles_finished, 2);
+        assert!(metrics.events_emitted >= 4);
 
         handle.drain().await.unwrap();
         task.await.unwrap().unwrap();
@@ -2616,8 +2668,16 @@ mod tests {
             "second gate check",
         )
         .await;
+        wait_until(
+            || handle.snapshot().metrics.gate_checks >= 2,
+            "gate metrics recorded",
+        )
+        .await;
         assert_eq!(ports.log.count("cycle_started"), 0);
         assert_eq!(ports.log.count("gate_head_changed"), 1);
+        let metrics = handle.snapshot().metrics;
+        assert!(metrics.gate_checks >= 2);
+        assert_eq!(metrics.gate_failures, 0);
 
         handle.drain().await.unwrap();
         task.await.unwrap().unwrap();

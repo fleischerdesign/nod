@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+    ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
@@ -22,7 +24,9 @@ use crate::application::operations::dispatch::execute_capability;
 use crate::application::operations::OperationsContext;
 use crate::commands::wiring;
 use crate::domain::config::CliOverrides;
+use crate::domain::event::Event;
 use crate::domain::ports::daemon_control::DaemonControlPort;
+use crate::domain::ports::events::EventSink;
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::DaemonClient;
 
@@ -61,7 +65,12 @@ impl NodMcpServer {
         self
     }
 
-    fn build_context(&self, id: CapabilityId, args: &Value) -> Result<OperationsContext, ApiError> {
+    fn build_context(
+        &self,
+        id: CapabilityId,
+        args: &Value,
+        event_sink: Option<Arc<dyn EventSink>>,
+    ) -> Result<OperationsContext, ApiError> {
         let default_state_dir = SyncOptions::default().state_dir;
         let state_dir = if matches!(id, CapabilityId::SyncPlan | CapabilityId::SyncApply) {
             args.get("state_dir")
@@ -79,11 +88,24 @@ impl NodMcpServer {
                 .map_err(ApiError::from)?,
         };
         let app = wiring::with_sync(app, &state_dir).map_err(ApiError::from)?;
+        let app = match event_sink {
+            Some(sink) => app.with_event_sink(sink),
+            None => app,
+        };
         Ok(OperationsContext::new(Arc::new(app), &self.flake_path)
             .with_daemon(Arc::new(DaemonClient::new()) as Arc<dyn DaemonControlPort>))
     }
 
     async fn invoke(&self, id: CapabilityId, args: Value) -> CallToolResult {
+        self.invoke_with_sink(id, args, None).await
+    }
+
+    async fn invoke_with_sink(
+        &self,
+        id: CapabilityId,
+        args: Value,
+        event_sink: Option<Arc<dyn EventSink>>,
+    ) -> CallToolResult {
         let envelope: Envelope<Value> = if self.read_only && spec(id).effect != Effect::ReadOnly {
             Envelope::error(
                 id.as_str(),
@@ -93,7 +115,7 @@ impl NodMcpServer {
                 )),
             )
         } else {
-            match self.build_context(id, &args) {
+            match self.build_context(id, &args, event_sink) {
                 Ok(ctx) => match execute_capability(id, &ctx, args).await {
                     Ok(data) => Envelope::success(id.as_str(), data),
                     Err(error) => Envelope::error(id.as_str(), error),
@@ -111,6 +133,80 @@ impl NodMcpServer {
             })
         });
         tool_result(value, is_error)
+    }
+}
+
+struct ProgressSink {
+    sender: tokio::sync::mpsc::UnboundedSender<Event>,
+}
+
+impl EventSink for ProgressSink {
+    fn emit(&self, event: Event) {
+        let _ = self.sender.send(event);
+    }
+}
+
+fn start_progress_forwarder(
+    context: &RequestContext<RoleServer>,
+    token: ProgressToken,
+) -> (Arc<ProgressSink>, tokio::task::JoinHandle<()>) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let sink = Arc::new(ProgressSink { sender });
+    let peer = context.peer.clone();
+    let worker = tokio::spawn(async move {
+        let mut count: u64 = 0;
+        while let Some(event) = receiver.recv().await {
+            count = count.saturating_add(1);
+            let param = ProgressNotificationParam::new(token.clone(), count as f64)
+                .with_message(progress_message(&event));
+            if let Err(error) = peer.notify_progress(param).await {
+                tracing::debug!(%error, "MCP progress notification failed");
+            }
+        }
+    });
+    (sink, worker)
+}
+
+fn progress_message(event: &Event) -> String {
+    match event {
+        Event::OperationStarted {
+            operation, hosts, ..
+        } => {
+            if hosts.is_empty() {
+                format!("operation_started {operation}")
+            } else {
+                format!("operation_started {operation} [{}]", hosts.join(", "))
+            }
+        }
+        Event::OperationProgress {
+            operation,
+            host,
+            step,
+            message,
+            ..
+        } => {
+            let mut text = format!("operation_progress {operation} step={step}");
+            if let Some(host) = host {
+                text.push_str(&format!(" host={host}"));
+            }
+            if let Some(message) = message {
+                text.push_str(&format!(": {message}"));
+            }
+            text
+        }
+        Event::OperationFinished {
+            operation,
+            ok,
+            error,
+            ..
+        } => {
+            let mut text = format!("operation_finished {operation} ok={ok}");
+            if let Some(error) = error {
+                text.push_str(&format!(": {error}"));
+            }
+            text
+        }
+        other => other.kind().to_string(),
     }
 }
 
@@ -198,7 +294,7 @@ impl ServerHandler for NodMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let name = request.name.as_ref();
         let id = name
@@ -210,11 +306,25 @@ impl ServerHandler for NodMcpServer {
                 None,
             ));
         }
+        let progress_token = context.meta.get_progress_token().or_else(|| {
+            request
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get_progress_token())
+        });
         let args = match request.arguments {
             Some(map) => Value::Object(map),
             None => Value::Object(JsonObject::new()),
         };
-        let result = self.invoke(id, args).await;
+        let result = match progress_token {
+            Some(token) => {
+                let (sink, worker) = start_progress_forwarder(&context, token);
+                let result = self.invoke_with_sink(id, args, Some(sink)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), worker).await;
+                result
+            }
+            None => self.invoke(id, args).await,
+        };
         Ok(result.into())
     }
 
@@ -296,14 +406,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tool_list_is_deterministic_and_read_only_filters_to_thirteen() {
+    fn tool_list_is_deterministic_and_read_only_filters_to_fourteen() {
         let server = NodMcpServer::new("/tmp/flake", false);
         let tools: Vec<Tool> = catalog()
             .iter()
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = CapabilityId::ALL
@@ -320,7 +430,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(read_only_tools.len(), 13);
+        assert_eq!(read_only_tools.len(), 14);
         assert!(!read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_trigger"));
@@ -330,6 +440,9 @@ mod tests {
         assert!(read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_ownership"));
+        assert!(read_only_tools
+            .iter()
+            .any(|tool| tool.name == "daemon_metrics"));
         let _ = (server, read_only);
     }
 
