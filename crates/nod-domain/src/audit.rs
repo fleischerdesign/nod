@@ -35,6 +35,8 @@ pub enum AuditOperation {
     Agent,
     /// Approval creation, request or consumption.
     Approval,
+    /// Artifact/store transfer, export, import or cache serving.
+    Store,
     /// CLI-only utility command.
     Cli,
 }
@@ -50,6 +52,7 @@ impl AuditOperation {
             AuditOperation::Reconcile => "reconcile",
             AuditOperation::Agent => "agent",
             AuditOperation::Approval => "approval",
+            AuditOperation::Store => "store",
             AuditOperation::Cli => "cli",
         }
     }

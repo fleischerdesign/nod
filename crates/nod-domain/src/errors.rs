@@ -91,6 +91,14 @@ pub enum NodError {
         /// Next allowed time for window closures.
         next_open: Option<crate::time::Timestamp>,
     },
+    /// Artifact/store transfer, manifest, trust or import failure.
+    #[error("artifact error: {detail}")]
+    Artifact {
+        /// Stable machine code (`artifact.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+    },
 }
 
 impl NodError {
@@ -119,6 +127,14 @@ impl NodError {
     /// Raised when a required service or endpoint is temporarily unavailable.
     pub fn unavailable(detail: impl Into<String>) -> Self {
         NodError::Unavailable {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises an artifact/store error with a stable machine code.
+    pub fn artifact(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::Artifact {
+            code: code.into(),
             detail: detail.into(),
         }
     }

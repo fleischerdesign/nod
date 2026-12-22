@@ -6,6 +6,7 @@
 pub mod actor;
 pub mod adoption;
 pub mod agent;
+pub mod artifact;
 pub mod audit;
 pub mod cache;
 pub mod canonical;

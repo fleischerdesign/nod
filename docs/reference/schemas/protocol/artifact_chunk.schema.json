@@ -1,10 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "One chunk descriptor in an artifact manifest.",
+  "description": "One contiguous chunk descriptor in an artifact manifest.",
   "properties": {
     "hash": {
-      "description": "Chunk content hash.",
+      "description": "BLAKE3-256 hash of the chunk bytes.",
+      "pattern": "^[0-9a-f]{64}$",
       "type": "string"
     },
     "index": {
@@ -14,13 +15,13 @@
       "type": "integer"
     },
     "length": {
-      "description": "Byte length.",
+      "description": "Byte length of the chunk.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
     },
     "offset": {
-      "description": "Byte offset.",
+      "description": "Byte offset in the payload.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"

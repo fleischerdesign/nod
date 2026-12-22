@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use nod_domain::artifact::{ArtifactChunk, ArtifactManifest};
 use nod_domain::canonical::canonical_json_without_fields;
 use nod_domain::capability::{CapabilityDescriptor, NodeCapabilityId};
 use nod_domain::identity::{
@@ -191,7 +192,9 @@ impl Message {
             Message::EventUnsubscribe(value) => value.validate(),
             Message::SubscriptionAccepted(value) => value.validate(),
             Message::SubscriptionClosed(value) => value.validate(),
-            Message::ArtifactManifest(value) => value.validate(),
+            Message::ArtifactManifest(value) => value
+                .validate()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
             Message::ArtifactPull(value) => value.validate(),
             Message::ArtifactChunk(value) => value.validate(),
             Message::ArtifactVerify(value) => value.validate(),
@@ -949,77 +952,6 @@ impl SubscriptionClosed {
     }
 }
 
-/// Artifact manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactManifest {
-    /// Artifact id.
-    pub artifact_id: String,
-    /// Manifest version.
-    pub version: u32,
-    /// Content hash (64 lowercase hex for BLAKE3-256 in I4).
-    pub content_hash: String,
-    /// Total size in bytes.
-    pub size_bytes: u64,
-    /// Chunk list.
-    pub chunks: Vec<ArtifactChunk>,
-    /// Optional Nix store path.
-    #[serde(default)]
-    pub nix_store_path: Option<String>,
-    /// Creation time.
-    pub created_at: Timestamp,
-    /// Opaque metadata.
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
-}
-
-impl ArtifactManifest {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
-        if self.version == 0 {
-            return Err(ProtocolFailure::InvalidMessage(
-                "artifact manifest version must be greater than zero".into(),
-            ));
-        }
-        validate_hash("content_hash", &self.content_hash)?;
-        validate_collection("chunks", self.chunks.len(), 100_000)?;
-        let mut offset = 0u64;
-        for (index, chunk) in self.chunks.iter().enumerate() {
-            if chunk.index as usize != index || chunk.offset != offset || chunk.length == 0 {
-                return Err(ProtocolFailure::InvalidMessage(
-                    "artifact chunks must be contiguous and indexed in order".into(),
-                ));
-            }
-            validate_hash("chunk.hash", &chunk.hash)?;
-            offset = offset
-                .checked_add(chunk.length)
-                .ok_or_else(|| ProtocolFailure::InvalidMessage("chunk size overflow".into()))?;
-        }
-        if offset != self.size_bytes {
-            return Err(ProtocolFailure::InvalidMessage(
-                "artifact chunk lengths must sum to size_bytes".into(),
-            ));
-        }
-        validate_optional_text("nix_store_path", &self.nix_store_path, MAX_TEXT_LEN, false)?;
-        Ok(())
-    }
-}
-
-/// One chunk descriptor in an artifact manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactChunk {
-    /// Chunk index.
-    pub index: u32,
-    /// Byte offset.
-    pub offset: u64,
-    /// Byte length.
-    pub length: u64,
-    /// Chunk content hash.
-    pub hash: String,
-}
-
 /// Artifact pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1611,6 +1543,7 @@ pub fn default_limits() -> &'static nod_domain::canonical::JsonLimits {
 mod tests {
     use super::*;
     use crate::error::ProtocolErrorKind;
+    use nod_domain::artifact::{ArtifactHash, ArtifactKind};
     use nod_domain::capability::{NodeCapabilitySet, NodeLimits};
     use nod_domain::time::from_unix_secs;
 
@@ -1810,23 +1743,27 @@ mod tests {
         let manifest = ArtifactManifest {
             artifact_id: "a-1".into(),
             version: 1,
-            content_hash: "a".repeat(64),
+            kind: ArtifactKind::Generic,
+            content_hash: ArtifactHash::parse_hex(&"a".repeat(64)).unwrap(),
             size_bytes: 10,
             chunks: vec![
                 ArtifactChunk {
                     index: 0,
                     offset: 0,
                     length: 4,
-                    hash: "b".repeat(64),
+                    hash: ArtifactHash::parse_hex(&"b".repeat(64)).unwrap(),
                 },
                 ArtifactChunk {
                     index: 1,
                     offset: 4,
                     length: 6,
-                    hash: "c".repeat(64),
+                    hash: ArtifactHash::parse_hex(&"c".repeat(64)).unwrap(),
                 },
             ],
             nix_store_path: None,
+            nix: None,
+            serving_node_id: NodeKeypair::from_secret_bytes([3; 32]).node_id(),
+            manifest_signature: None,
             created_at: now(),
             metadata: BTreeMap::new(),
         };

@@ -13,6 +13,11 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artifact::{
+    parse_nix_public_key, validate_nix_store_path, ArtifactLimits, ArtifactTrustPolicy,
+    DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS, DEFAULT_MAX_CLOSURE_PATHS,
+    DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
+};
 use crate::capability::{
     builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
@@ -71,6 +76,9 @@ pub struct NodeConfig {
     /// Optional command execution capability (disabled by default).
     #[serde(default)]
     pub exec: ExecConfig,
+    /// Artifact/store transfer, cache and Nix import configuration.
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
 }
 
 impl NodeConfig {
@@ -113,6 +121,7 @@ impl NodeConfig {
             lease.validate()?;
         }
         self.exec.validate()?;
+        self.artifacts.validate()?;
 
         let enabled: Vec<&str> = self
             .capabilities
@@ -124,6 +133,25 @@ impl NodeConfig {
             return Err(NodError::config(
                 "capability `exec.command` requires [exec.command] enabled = true",
             ));
+        }
+        for capability in [
+            builtin::STORE_PULL,
+            builtin::STORE_PUSH,
+            builtin::STORE_SERVE,
+            builtin::CACHE_SERVE,
+        ] {
+            if enabled.contains(&capability) && !self.artifacts.enabled {
+                return Err(NodError::config(format!(
+                    "capability `{capability}` requires [artifacts] enabled = true"
+                )));
+            }
+        }
+        for capability in [builtin::STORE_SERVE, builtin::CACHE_SERVE] {
+            if enabled.contains(&capability) && !self.transport.iroh.enabled {
+                return Err(NodError::config(format!(
+                    "capability `{capability}` requires [transport.iroh] enabled = true"
+                )));
+            }
         }
         if enabled.contains(&builtin::TRANSPORT_IROH) && !self.transport.iroh.enabled {
             return Err(NodError::config(
@@ -167,6 +195,17 @@ impl NodeConfig {
             .is_some_and(|tls| tls.enabled)
         {
             configured.retain(|id| id.as_str() != builtin::TRANSPORT_TLS);
+        }
+        if !self.artifacts.enabled {
+            configured.retain(|id| {
+                !matches!(
+                    id.as_str(),
+                    builtin::STORE_PULL
+                        | builtin::STORE_PUSH
+                        | builtin::STORE_SERVE
+                        | builtin::CACHE_SERVE
+                )
+            });
         }
         NodeDescriptor {
             node_id: self.identity.node_id.clone().unwrap_or_default(),
@@ -585,6 +624,236 @@ impl TlsFallbackConfig {
             if secs == 0 {
                 return Err(NodError::config(
                     "transport.tls_fallback.timeout_secs must be greater than zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Artifact/store transfer and local cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// Whether the artifact/blob service and artifact capabilities are enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Content-addressed cache root (defaults to `<state.root>/shared/artifacts`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Optional local Nix store root passed as `--store` (defaults to the
+    /// system Nix store).
+    #[serde(default)]
+    pub nix_store_root: Option<PathBuf>,
+    /// Maximum artifact payload size in bytes.
+    #[serde(default = "default_max_artifact_bytes")]
+    pub max_blob_bytes: u64,
+    /// Maximum bytes per chunk (at most 1 MiB).
+    #[serde(default = "default_max_artifact_chunk_bytes")]
+    pub max_chunk_bytes: u64,
+    /// Maximum chunks per manifest.
+    #[serde(default = "default_max_artifact_chunks")]
+    pub max_chunks: u32,
+    /// Maximum Nix closure paths per manifest.
+    #[serde(default = "default_max_closure_paths")]
+    pub max_closure_paths: u32,
+    /// Maximum parallel chunk pulls.
+    #[serde(default = "default_max_parallel_pulls")]
+    pub max_parallel_pulls: u32,
+    /// Maximum canonical manifest size in bytes.
+    #[serde(default = "default_max_manifest_bytes")]
+    pub max_manifest_bytes: u32,
+    /// Require a valid manifest signature by a trusted serving node.
+    #[serde(default = "default_true")]
+    pub require_manifest_signature: bool,
+    /// Require every non-content-addressed Nix path to carry a trusted Nix signature.
+    #[serde(default = "default_true")]
+    pub require_nix_signatures: bool,
+    /// Trusted serving node ids allowed to serve artifacts to this node.
+    #[serde(default)]
+    pub trusted_nodes: Vec<String>,
+    /// Trusted Nix public keys (`<name>:<base64>`).
+    #[serde(default)]
+    pub trusted_nix_public_keys: Vec<String>,
+    /// Explicit Nix store paths that may be exported and served at startup.
+    #[serde(default)]
+    pub serve_store_paths: Vec<String>,
+    /// Optional read-only HTTP content-addressed cache source.
+    #[serde(default)]
+    pub http_cache: Option<HttpCacheConfig>,
+}
+
+fn default_max_artifact_bytes() -> u64 {
+    DEFAULT_MAX_ARTIFACT_BYTES
+}
+
+fn default_max_artifact_chunk_bytes() -> u64 {
+    MAX_ARTIFACT_CHUNK_BYTES
+}
+
+fn default_max_artifact_chunks() -> u32 {
+    DEFAULT_MAX_ARTIFACT_CHUNKS as u32
+}
+
+fn default_max_closure_paths() -> u32 {
+    DEFAULT_MAX_CLOSURE_PATHS as u32
+}
+
+fn default_max_parallel_pulls() -> u32 {
+    4
+}
+
+fn default_max_manifest_bytes() -> u32 {
+    DEFAULT_MAX_MANIFEST_BYTES as u32
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cache_dir: None,
+            nix_store_root: None,
+            max_blob_bytes: default_max_artifact_bytes(),
+            max_chunk_bytes: default_max_artifact_chunk_bytes(),
+            max_chunks: default_max_artifact_chunks(),
+            max_closure_paths: default_max_closure_paths(),
+            max_parallel_pulls: default_max_parallel_pulls(),
+            max_manifest_bytes: default_max_manifest_bytes(),
+            require_manifest_signature: true,
+            require_nix_signatures: true,
+            trusted_nodes: Vec::new(),
+            trusted_nix_public_keys: Vec::new(),
+            serve_store_paths: Vec::new(),
+            http_cache: None,
+        }
+    }
+}
+
+impl ArtifactsConfig {
+    /// Validates artifact configuration bounds and trust material.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if let Some(path) = &self.cache_dir {
+            validate_absolute_path("artifacts.cache_dir", path)?;
+        }
+        if let Some(path) = &self.nix_store_root {
+            validate_absolute_path("artifacts.nix_store_root", path)?;
+        }
+        if self.max_blob_bytes == 0 {
+            return Err(NodError::config(
+                "artifacts.max_blob_bytes must be greater than zero",
+            ));
+        }
+        if self.max_chunk_bytes == 0 || self.max_chunk_bytes > MAX_ARTIFACT_CHUNK_BYTES {
+            return Err(NodError::config(format!(
+                "artifacts.max_chunk_bytes must be between 1 and {MAX_ARTIFACT_CHUNK_BYTES}"
+            )));
+        }
+        if self.max_chunks == 0 {
+            return Err(NodError::config(
+                "artifacts.max_chunks must be greater than zero",
+            ));
+        }
+        if self.max_closure_paths == 0 {
+            return Err(NodError::config(
+                "artifacts.max_closure_paths must be greater than zero",
+            ));
+        }
+        if self.max_parallel_pulls == 0 || self.max_parallel_pulls > 64 {
+            return Err(NodError::config(
+                "artifacts.max_parallel_pulls must be between 1 and 64",
+            ));
+        }
+        if self.max_manifest_bytes == 0 {
+            return Err(NodError::config(
+                "artifacts.max_manifest_bytes must be greater than zero",
+            ));
+        }
+        validate_node_ids("artifacts.trusted_nodes", &self.trusted_nodes)?;
+        let mut key_names = std::collections::BTreeSet::new();
+        for key in &self.trusted_nix_public_keys {
+            let (name, _) = parse_nix_public_key(key).map_err(|error| {
+                NodError::config(format!("artifacts.trusted_nix_public_keys: {error}"))
+            })?;
+            if !key_names.insert(name.clone()) {
+                return Err(NodError::config(format!(
+                    "artifacts.trusted_nix_public_keys contains duplicate key `{name}`"
+                )));
+            }
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for path in &self.serve_store_paths {
+            validate_nix_store_path(path).map_err(|error| {
+                NodError::config(format!("artifacts.serve_store_paths: {error}"))
+            })?;
+            if !paths.insert(path.as_str()) {
+                return Err(NodError::config(format!(
+                    "artifacts.serve_store_paths contains duplicate path `{path}`"
+                )));
+            }
+        }
+        if let Some(http) = &self.http_cache {
+            http.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Effective artifact bounds.
+    pub fn limits(&self) -> ArtifactLimits {
+        ArtifactLimits {
+            max_blob_bytes: self.max_blob_bytes,
+            max_chunk_bytes: self.max_chunk_bytes,
+            max_chunks: self.max_chunks as usize,
+            max_closure_paths: self.max_closure_paths as usize,
+            max_manifest_bytes: self.max_manifest_bytes as usize,
+            max_parallel_pulls: self.max_parallel_pulls as usize,
+        }
+    }
+
+    /// Effective trust policy.
+    pub fn trust_policy(&self) -> Result<ArtifactTrustPolicy, NodError> {
+        let trusted_nodes = self
+            .trusted_nodes
+            .iter()
+            .map(|value| {
+                NodeId::parse_hex(value)
+                    .map_err(|error| NodError::config(format!("artifacts.trusted_nodes: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ArtifactTrustPolicy {
+            trusted_nodes,
+            trusted_nix_public_keys: self.trusted_nix_public_keys.clone(),
+            require_manifest_signature: self.require_manifest_signature,
+            require_nix_signatures: self.require_nix_signatures,
+        })
+    }
+
+    /// Resolved cache directory for a state configuration.
+    pub fn resolved_cache_dir(&self, state: &StateConfig) -> PathBuf {
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(|| state.root.join("shared").join("artifacts"))
+    }
+}
+
+/// Optional read-only HTTP content-addressed cache source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCacheConfig {
+    /// Base URL of the HTTP cache (`http://` or `https://`).
+    pub base_url: String,
+    /// Request timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl HttpCacheConfig {
+    /// Validates the HTTP cache URL and timeout.
+    pub fn validate(&self) -> Result<(), NodError> {
+        validate_http_url("artifacts.http_cache.base_url", &self.base_url)?;
+        if let Some(secs) = self.timeout_secs {
+            if secs == 0 {
+                return Err(NodError::config(
+                    "artifacts.http_cache.timeout_secs must be greater than zero",
                 ));
             }
         }
@@ -1225,6 +1494,8 @@ timeout_secs = 30
             "[transport.iroh]\nbogus = 1",
             "[transport.tls_fallback]\nbogus = 1",
             "[exec.command]\nbogus = 1",
+            "[artifacts]\nbogus = 1",
+            "[artifacts.http_cache]\nbogus = 1",
             "[capabilities]\nenabled = [\"exec.eval\"]\nbogus = 1",
         ] {
             assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
@@ -1397,5 +1668,83 @@ max_streams = 64
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, vec!["exec.build", "exec.status"]);
+    }
+
+    #[test]
+    fn artifacts_capabilities_require_artifacts_and_iroh_for_serving() {
+        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"store.pull\"]\n").is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"store.serve\"]\n[artifacts]\nenabled = true\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"cache.serve\"]\n[artifacts]\nenabled = true\n"
+        )
+        .is_err());
+        let config = NodeConfig::parse(
+            r#"
+[capabilities]
+enabled = ["store.pull", "store.serve", "cache.serve"]
+
+[transport.iroh]
+enabled = true
+
+[artifacts]
+enabled = true
+trusted_nodes = ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]
+trusted_nix_public_keys = ["cache.example.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
+"#,
+        )
+        .unwrap();
+        assert!(config.artifacts.enabled);
+        assert_eq!(config.artifacts.limits().max_parallel_pulls, 4);
+        assert_eq!(
+            config.artifacts.resolved_cache_dir(&config.state),
+            PathBuf::from("/var/lib/nod/shared/artifacts")
+        );
+        let policy = config.artifacts.trust_policy().unwrap();
+        assert_eq!(policy.trusted_nodes.len(), 1);
+        assert!(policy.require_manifest_signature);
+        assert!(policy.require_nix_signatures);
+    }
+
+    #[test]
+    fn artifacts_config_bounds_and_trust_material_are_validated() {
+        for raw in [
+            "[artifacts]\nmax_chunk_bytes = 0\n",
+            "[artifacts]\nmax_chunk_bytes = 1048577\n",
+            "[artifacts]\nmax_parallel_pulls = 0\n",
+            "[artifacts]\nmax_parallel_pulls = 65\n",
+            "[artifacts]\nmax_blob_bytes = 0\n",
+            "[artifacts]\nmax_chunks = 0\n",
+            "[artifacts]\nmax_closure_paths = 0\n",
+            "[artifacts]\nmax_manifest_bytes = 0\n",
+            "[artifacts]\ncache_dir = \"relative\"\n",
+            "[artifacts]\ntrusted_nodes = [\"not-a-node-id\"]\n",
+            "[artifacts]\ntrusted_nix_public_keys = [\"missing-colon\"]\n",
+            "[artifacts]\nserve_store_paths = [\"/etc/passwd\"]\n",
+            "[artifacts]\nserve_store_paths = [\"/nix/store/../../etc/passwd\"]\n",
+            "[artifacts.http_cache]\nbase_url = \"ftp://cache\"\n",
+            "[artifacts.http_cache]\nbase_url = \"http://cache\"\ntimeout_secs = 0\n",
+        ] {
+            assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
+        }
+        assert!(NodeConfig::parse(
+            "[artifacts]\nenabled = true\nhttp_cache = { base_url = \"https://cache.example.org\", timeout_secs = 5 }\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn artifacts_capabilities_are_removed_from_descriptor_when_disabled() {
+        let config = NodeConfig::parse("[capabilities]\nenabled = [\"exec.status\"]\n").unwrap();
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &env(),
+        );
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("store.pull").unwrap()));
     }
 }

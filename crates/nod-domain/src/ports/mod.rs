@@ -5,6 +5,7 @@
 
 pub mod agent_store;
 pub mod approval_store;
+pub mod artifact;
 pub mod audit_store;
 pub mod closure_diff;
 pub mod config_store;

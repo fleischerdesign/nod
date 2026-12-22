@@ -144,6 +144,29 @@ let
       private_dir = node.state.privateDir;
       shared_dir = node.state.sharedDir;
     };
+    artifacts = {
+      enabled = node.artifacts.enabled;
+      cache_dir = node.artifacts.cacheDir;
+      nix_store_root = node.artifacts.nixStoreRoot;
+      max_blob_bytes = node.artifacts.maxBlobBytes;
+      max_chunk_bytes = node.artifacts.maxChunkBytes;
+      max_chunks = node.artifacts.maxChunks;
+      max_closure_paths = node.artifacts.maxClosurePaths;
+      max_parallel_pulls = node.artifacts.maxParallelPulls;
+      max_manifest_bytes = node.artifacts.maxManifestBytes;
+      require_manifest_signature = node.artifacts.requireManifestSignature;
+      require_nix_signatures = node.artifacts.requireNixSignatures;
+      trusted_nodes = node.artifacts.trustedNodes;
+      trusted_nix_public_keys = node.artifacts.trustedNixPublicKeys;
+      serve_store_paths = node.artifacts.serveStorePaths;
+      http_cache =
+        if node.artifacts.httpCache == null
+        then null
+        else {
+          base_url = node.artifacts.httpCache.baseUrl;
+          timeout_secs = node.artifacts.httpCache.timeoutSecs;
+        };
+    };
     policy = {
       system_path = node.policy.systemPath;
       local_path = node.policy.localPath;
@@ -1318,6 +1341,155 @@ in
             default = { };
             description = ''
               State directory layout.
+            '';
+          };
+          artifacts = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                enabled = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = ''
+                    Enable the content-addressed artifact cache, Iroh blobs
+                    data plane and Nix store export/import service. Required
+                    by the `store.pull`, `store.push`, `store.serve` and
+                    `cache.serve` capabilities.
+                  '';
+                };
+                cacheDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Absolute cache root (defaults to
+                    `<state.root>/shared/artifacts`). Stores content-addressed
+                    blobs, manifest index, temporary payloads and GC roots.
+                  '';
+                };
+                nixStoreRoot = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Optional local Nix store root passed as `--store` (for
+                    tests or custom stores); unset uses the system store.
+                  '';
+                };
+                maxBlobBytes = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 8589934592;
+                  description = ''
+                    Maximum artifact payload size in bytes.
+                  '';
+                };
+                maxChunkBytes = lib.mkOption {
+                  type = lib.types.ints.between 1 1048576;
+                  default = 1048576;
+                  description = ''
+                    Maximum bytes per artifact chunk (at most 1 MiB).
+                  '';
+                };
+                maxChunks = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 100000;
+                  description = ''
+                    Maximum chunks per manifest.
+                  '';
+                };
+                maxClosurePaths = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 100000;
+                  description = ''
+                    Maximum Nix closure paths per manifest.
+                  '';
+                };
+                maxParallelPulls = lib.mkOption {
+                  type = lib.types.ints.between 1 64;
+                  default = 4;
+                  description = ''
+                    Maximum parallel chunk pulls.
+                  '';
+                };
+                maxManifestBytes = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 67108864;
+                  description = ''
+                    Maximum canonical manifest size in bytes.
+                  '';
+                };
+                requireManifestSignature = lib.mkOption {
+                  type = lib.types.bool;
+                  default = true;
+                  description = ''
+                    Require a valid manifest signature by a trusted serving
+                    node before pulling.
+                  '';
+                };
+                requireNixSignatures = lib.mkOption {
+                  type = lib.types.bool;
+                  default = true;
+                  description = ''
+                    Require every non-content-addressed Nix store path in a
+                    pulled closure to carry a signature by a trusted Nix public
+                    key.
+                  '';
+                };
+                trustedNodes = lib.mkOption {
+                  type = lib.types.listOf nodeIdType;
+                  default = [ ];
+                  description = ''
+                    Trusted serving node ids allowed to serve artifacts to this
+                    node (default-deny when empty).
+                  '';
+                };
+                trustedNixPublicKeys = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Trusted Nix public keys in `<name>:<base64>` form used to
+                    verify Nix store path signatures on import.
+                  '';
+                };
+                serveStorePaths = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Explicit Nix store paths exported and allowed for serving
+                    when the runtime starts (default-deny: only listed paths
+                    and explicitly served artifacts are exposed).
+                  '';
+                };
+                httpCache = lib.mkOption {
+                  type = lib.types.nullOr (
+                    lib.types.submodule {
+                      options = {
+                        baseUrl = lib.mkOption {
+                          type = lib.types.str;
+                          description = ''
+                            Base URL of a read-only HTTP content-addressed
+                            cache (`http://` or `https://`).
+                          '';
+                        };
+                        timeoutSecs = lib.mkOption {
+                          type = lib.types.nullOr lib.types.ints.positive;
+                          default = null;
+                          description = ''
+                            HTTP request timeout in seconds.
+                          '';
+                        };
+                      };
+                    }
+                  );
+                  default = null;
+                  description = ''
+                    Optional read-only HTTP cache source; iroh-blobs remains
+                    the primary data plane.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Artifact/store transfer, cache, trust and Nix import
+              configuration.
             '';
           };
           policy = lib.mkOption {

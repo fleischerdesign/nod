@@ -1,5 +1,121 @@
 {
   "$defs": {
+    "ArtifactsConfig": {
+      "additionalProperties": false,
+      "description": "Artifact/store transfer and local cache configuration.",
+      "properties": {
+        "cache_dir": {
+          "default": null,
+          "description": "Content-addressed cache root (defaults to `<state.root>/shared/artifacts`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the artifact/blob service and artifact capabilities are enabled.",
+          "type": "boolean"
+        },
+        "http_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional read-only HTTP content-addressed cache source."
+        },
+        "max_blob_bytes": {
+          "default": 8589934592,
+          "description": "Maximum artifact payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunk_bytes": {
+          "default": 1048576,
+          "description": "Maximum bytes per chunk (at most 1 MiB).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 100000,
+          "description": "Maximum chunks per manifest.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_closure_paths": {
+          "default": 100000,
+          "description": "Maximum Nix closure paths per manifest.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifest_bytes": {
+          "default": 67108864,
+          "description": "Maximum canonical manifest size in bytes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_pulls": {
+          "default": 4,
+          "description": "Maximum parallel chunk pulls.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nix_store_root": {
+          "default": null,
+          "description": "Optional local Nix store root passed as `--store` (defaults to the\nsystem Nix store).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "require_manifest_signature": {
+          "default": true,
+          "description": "Require a valid manifest signature by a trusted serving node.",
+          "type": "boolean"
+        },
+        "require_nix_signatures": {
+          "default": true,
+          "description": "Require every non-content-addressed Nix path to carry a trusted Nix signature.",
+          "type": "boolean"
+        },
+        "serve_store_paths": {
+          "default": [],
+          "description": "Explicit Nix store paths that may be exported and served at startup.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trusted_nix_public_keys": {
+          "default": [],
+          "description": "Trusted Nix public keys (`<name>:<base64>`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trusted_nodes": {
+          "default": [],
+          "description": "Trusted serving node ids allowed to serve artifacts to this node.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "AuthorityConfig": {
       "additionalProperties": false,
       "description": "Desired-state authority configuration.",
@@ -211,6 +327,30 @@
       "required": [
         "remote",
         "branch"
+      ],
+      "type": "object"
+    },
+    "HttpCacheConfig": {
+      "additionalProperties": false,
+      "description": "Optional read-only HTTP content-addressed cache source.",
+      "properties": {
+        "base_url": {
+          "description": "Base URL of the HTTP cache (`http://` or `https://`).",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": null,
+          "description": "Request timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "base_url"
       ],
       "type": "object"
     },
@@ -664,6 +804,27 @@
   "additionalProperties": false,
   "description": "Complete node configuration document (`node.toml`).",
   "properties": {
+    "artifacts": {
+      "$ref": "#/$defs/ArtifactsConfig",
+      "default": {
+        "cache_dir": null,
+        "enabled": false,
+        "http_cache": null,
+        "max_blob_bytes": 8589934592,
+        "max_chunk_bytes": 1048576,
+        "max_chunks": 100000,
+        "max_closure_paths": 100000,
+        "max_manifest_bytes": 67108864,
+        "max_parallel_pulls": 4,
+        "nix_store_root": null,
+        "require_manifest_signature": true,
+        "require_nix_signatures": true,
+        "serve_store_paths": [],
+        "trusted_nix_public_keys": [],
+        "trusted_nodes": []
+      },
+      "description": "Artifact/store transfer, cache and Nix import configuration."
+    },
     "authority": {
       "anyOf": [
         {

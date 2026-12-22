@@ -215,6 +215,11 @@
           "type": "string"
         },
         {
+          "const": "store",
+          "description": "Artifact/store transfer, export, import or cache serving.",
+          "type": "string"
+        },
+        {
           "const": "cli",
           "description": "CLI-only utility command.",
           "type": "string"
