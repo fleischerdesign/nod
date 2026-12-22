@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::application::provider_settings::validate_settings;
 use crate::application::use_cases::reconcile::{check_capabilities, describe_failure};
 use crate::domain::adoption::{decide, Decision};
 use crate::domain::errors::NodError;
@@ -67,6 +68,7 @@ pub async fn execute(
     }
 
     let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
+    validate_settings(&handshake.settings_schema, settings)?;
 
     if handshake.ownership != OwnershipMode::Marker {
         return Err(NodError::config(format!(

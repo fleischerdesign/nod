@@ -10,6 +10,7 @@ pub mod governance;
 pub mod observability;
 pub mod operations;
 pub mod pipeline;
+pub mod provider_settings;
 pub mod selection;
 pub mod spawn;
 pub mod use_cases;

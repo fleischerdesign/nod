@@ -902,3 +902,158 @@ async fn an_interrupted_intent_is_settled_by_the_next_observation() {
         "the provider reports nothing, so nothing was created"
     );
 }
+
+const SCHEMA_CHECKING: &str = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{"type":"object","required":["state"],"properties":{"state":{"type":"string"},"retries":{"type":"integer","minimum":1}}}}'
+      ;;
+    *'"op":"observe"'*)
+      touch @OBSERVED@
+      echo '{"resources":[],"conditions":[]}'
+      ;;
+    *'"op":"plan"'*)
+      echo '{"changes":[],"conditions":[]}'
+      ;;
+    *'"op":"apply"'*)
+      echo '{"applied":[],"conditions":[]}'
+      ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn provider_settings_are_validated_against_the_handshake_schema() {
+    let _guard = SERIAL.lock().await;
+    let work = tempfile::tempdir().unwrap();
+    let observed = work.path().join("observed");
+    let (_dir, path) = script(SCHEMA_CHECKING.replace("@OBSERVED@", observed.to_str().unwrap()));
+
+    let invalid = execute(
+        Path::new(&path),
+        &serde_json::json!({ "state": 42 }),
+        &desired(&["a"]),
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("settings must satisfy the handshake schema");
+    assert!(matches!(invalid, NodError::Provider { .. }), "{invalid:?}");
+    let message = invalid.to_string();
+    assert!(message.contains("settings/state"), "{message}");
+    assert!(message.contains("string"), "{message}");
+    assert!(
+        !observed.exists(),
+        "invalid settings must fail before observe is called"
+    );
+
+    let range_error = execute(
+        Path::new(&path),
+        &serde_json::json!({ "state": "ok", "retries": 0 }),
+        &desired(&["a"]),
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("schema bounds must be enforced");
+    let message = range_error.to_string();
+    assert!(message.contains("settings/retries"), "{message}");
+
+    let report = execute(
+        Path::new(&path),
+        &serde_json::json!({ "state": "ok", "retries": 2 }),
+        &desired(&["a"]),
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("valid settings pass validation");
+    assert_eq!(report.observed, 0);
+    assert!(observed.exists(), "valid settings reach observe");
+}
+
+#[tokio::test]
+async fn rollback_validates_settings_before_observing() {
+    let _guard = SERIAL.lock().await;
+    let work = tempfile::tempdir().unwrap();
+    let observed = work.path().join("observed");
+    let (_dir, path) = script(SCHEMA_CHECKING.replace("@OBSERVED@", observed.to_str().unwrap()));
+    let plan = RollbackPlan {
+        provider: "fake".to_string(),
+        applied_at: 1,
+        changes: Vec::new(),
+    };
+    let error = rollback(
+        Path::new(&path),
+        &serde_json::json!({}),
+        &plan,
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("rollback must validate settings before observe");
+    assert!(matches!(error, NodError::Provider { .. }), "{error:?}");
+    assert!(error.to_string().contains("settings"), "{error}");
+    assert!(!observed.exists());
+}
+
+#[test]
+fn provider_test_command_rejects_invalid_settings_and_accepts_valid_ones() {
+    let work = tempfile::tempdir().unwrap();
+    let observed = work.path().join("observed");
+    let (_dir, path) = script(SCHEMA_CHECKING.replace("@OBSERVED@", observed.to_str().unwrap()));
+    let invalid = work.path().join("invalid.json");
+    std::fs::write(&invalid, r#"{"state": 7}"#).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args([
+            "provider",
+            "test",
+            path.to_str().unwrap(),
+            "--settings",
+            invalid.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "invalid settings must fail provider test"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("settings/state"), "stderr: {stderr}");
+
+    let valid = work.path().join("valid.json");
+    std::fs::write(&valid, r#"{"state": "ok", "retries": 1}"#).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args([
+            "provider",
+            "test",
+            path.to_str().unwrap(),
+            "--settings",
+            valid.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("settings    ok"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS"), "stdout: {stdout}");
+}

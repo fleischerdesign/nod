@@ -1,0 +1,17 @@
+{
+  "name": "http",
+  "version": "0.1.0",
+  "protocol": 1,
+  "capabilities": [],
+  "ownership": "marker",
+  "description": "A manifest-driven REST CRUD provider over HTTP",
+  "sandbox": {
+    "desired": [
+      {
+        "kind": "http.item",
+        "id": "conformance",
+        "attributes": { "value": "nod-provider-test" }
+      }
+    ]
+  }
+}

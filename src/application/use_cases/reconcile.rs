@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::derive;
 use crate::application::governance::{enforce_destructive, DestructiveCheck, PolicyPermit};
+use crate::application::provider_settings::validate_settings;
 use crate::domain::errors::NodError;
 use crate::domain::governance::ProviderPlanDigest;
 use crate::domain::policy::Policy;
@@ -347,6 +348,7 @@ pub async fn execute_guarded_with_observer(
     let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
     let handshake_detail = format!("provider {}", handshake.provider);
     notify_reconcile_observer(observer, "handshake", Some(handshake_detail.as_str()));
+    validate_settings(&handshake.settings_schema, settings)?;
 
     notify_reconcile_observer(observer, "observe", None);
     let mut observed = provider.observe(settings).await?;
@@ -721,6 +723,7 @@ pub async fn rollback(
     use crate::domain::provider::matches_expected;
 
     let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
+    validate_settings(&handshake.settings_schema, settings)?;
     let observed = provider.observe(settings).await?;
 
     let mut refused = Vec::new();

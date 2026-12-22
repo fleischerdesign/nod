@@ -138,10 +138,11 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [
             pkgs.pkg-config
-            # The adapter tests spawn git and flock; the build sandbox has no
-            # host tools on PATH.
+            # The adapter tests spawn git, flock and python3; the build sandbox
+            # has no host tools on PATH.
             pkgs.git
             pkgs.util-linux
+            pkgs.python3
           ];
           buildInputs = [
             pkgs.openssl
@@ -191,6 +192,16 @@
             exec python3 ${./providers/example/nod-provider-example.py} "$@"
           '';
         };
+
+        nod-provider-http = pkgs.runCommand "nod-provider-http-0.1.0" { } ''
+          mkdir -p $out/bin
+          cat > $out/bin/nod-provider-http <<'EOF'
+          #!${pkgs.runtimeShell}
+          exec ${pkgs.python3}/bin/python3 ${./providers/http/nod-provider-http.py} "$@"
+          EOF
+          chmod +x $out/bin/nod-provider-http
+          install -Dm644 ${./providers/http/provider.json} $out/bin/provider.json
+        '';
       };
 
       # Building the providers is part of the gate: a provider that does not
@@ -202,6 +213,8 @@
           test -x ${self.packages.${system}.nod-provider-authentik}/bin/nod-provider-authentik
           test -f ${self.packages.${system}.nod-provider-authentik}/bin/provider.json
           test -x ${self.packages.${system}.nod-provider-example}/bin/nod-provider-example
+          test -x ${self.packages.${system}.nod-provider-http}/bin/nod-provider-http
+          test -f ${self.packages.${system}.nod-provider-http}/bin/provider.json
           touch $out
         '';
 
@@ -233,6 +246,7 @@
           pkg-config
           openssl
           lix
+          python3
         ];
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
       };
