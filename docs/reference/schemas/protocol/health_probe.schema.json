@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Health probe request.",
+  "properties": {
+    "probe_id": {
+      "description": "Probe id.",
+      "type": "string"
+    },
+    "target": {
+      "description": "Target host/service.",
+      "type": "string"
+    },
+    "timeout_ms": {
+      "description": "Timeout in milliseconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "probe_id",
+    "target",
+    "timeout_ms"
+  ],
+  "title": "HealthProbe",
+  "type": "object"
+}

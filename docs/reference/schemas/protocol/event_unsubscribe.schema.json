@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Event unsubscribe request.",
+  "properties": {
+    "subscription_id": {
+      "description": "Subscription id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subscription_id"
+  ],
+  "title": "EventUnsubscribe",
+  "type": "object"
+}

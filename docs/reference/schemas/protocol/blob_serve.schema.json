@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Blob serve request.",
+  "properties": {
+    "blob_hash": {
+      "description": "Blob content hash.",
+      "type": "string"
+    },
+    "chunks": {
+      "default": null,
+      "description": "Optional chunk index selection.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "blob_hash"
+  ],
+  "title": "BlobServe",
+  "type": "object"
+}

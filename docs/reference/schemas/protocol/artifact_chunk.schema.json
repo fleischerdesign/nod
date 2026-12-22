@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One chunk descriptor in an artifact manifest.",
+  "properties": {
+    "hash": {
+      "description": "Chunk content hash.",
+      "type": "string"
+    },
+    "index": {
+      "description": "Chunk index.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "length": {
+      "description": "Byte length.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "offset": {
+      "description": "Byte offset.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "index",
+    "offset",
+    "length",
+    "hash"
+  ],
+  "title": "ArtifactChunk",
+  "type": "object"
+}

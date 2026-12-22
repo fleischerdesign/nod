@@ -1,0 +1,78 @@
+{
+  "$defs": {
+    "AuditRecord": {
+      "additionalProperties": false,
+      "description": "Audit record message.",
+      "properties": {
+        "entry": {
+          "description": "Signed audit entry payload."
+        },
+        "node_id": {
+          "description": "Originating node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Monotonic audit sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature": {
+          "description": "Node signature over the entry.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "sequence",
+        "entry",
+        "signature"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Audit forwarding batch.",
+  "properties": {
+    "batch_id": {
+      "description": "Batch id.",
+      "type": "string"
+    },
+    "from_sequence": {
+      "description": "First sequence in batch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "node_id": {
+      "description": "Originating node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "records": {
+      "description": "Records in sequence order.",
+      "items": {
+        "$ref": "#/$defs/AuditRecord"
+      },
+      "type": "array"
+    },
+    "to_sequence": {
+      "description": "Last sequence in batch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "batch_id",
+    "node_id",
+    "from_sequence",
+    "to_sequence",
+    "records"
+  ],
+  "title": "AuditForward",
+  "type": "object"
+}

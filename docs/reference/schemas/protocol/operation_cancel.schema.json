@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Safe cancellation request.",
+  "properties": {
+    "operation_id": {
+      "description": "Operation id.",
+      "type": "string"
+    },
+    "reason": {
+      "default": null,
+      "description": "Optional reason.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "requested_at": {
+      "description": "Request time.",
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "operation_id",
+    "requested_at"
+  ],
+  "title": "OperationCancel",
+  "type": "object"
+}

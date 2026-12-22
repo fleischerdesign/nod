@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Build request.",
+  "properties": {
+    "attribute": {
+      "description": "Flake attribute to build.",
+      "type": "string"
+    },
+    "build_id": {
+      "description": "Build id.",
+      "type": "string"
+    },
+    "deadline": {
+      "description": "Build deadline.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "host": {
+      "description": "Target host.",
+      "type": "string"
+    },
+    "options": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Opaque build options.",
+      "type": "object"
+    },
+    "source": {
+      "description": "Source reference (local repo or verified snapshot).",
+      "type": "string"
+    },
+    "system": {
+      "default": null,
+      "description": "Optional target system.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "build_id",
+    "host",
+    "source",
+    "attribute",
+    "deadline"
+  ],
+  "title": "BuildRequest",
+  "type": "object"
+}

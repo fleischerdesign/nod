@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Operation cancelled at a safe point.",
+  "properties": {
+    "cancelled_at": {
+      "description": "Cancellation time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "final_state": {
+      "description": "Final state description.",
+      "type": "string"
+    },
+    "operation_id": {
+      "description": "Operation id.",
+      "type": "string"
+    },
+    "safe_point": {
+      "description": "Whether cancellation occurred at a safe point.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "operation_id",
+    "cancelled_at",
+    "safe_point",
+    "final_state"
+  ],
+  "title": "OperationCancelled",
+  "type": "object"
+}

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed lease renewal.",
+  "properties": {
+    "authority_epoch": {
+      "description": "Authority epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "expires_at": {
+      "description": "Expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "holder": {
+      "description": "Lease holder node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "description": "Lease id.",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Signature over all fields except `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "signer": {
+      "description": "Signer node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ttl_secs": {
+      "description": "Lease TTL in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "lease_id",
+    "authority_epoch",
+    "holder",
+    "ttl_secs",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "signer",
+    "signature"
+  ],
+  "title": "LeaseRenew",
+  "type": "object"
+}

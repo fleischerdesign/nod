@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Node-generated enrollment request signed by the node key.",
+  "properties": {
+    "expires_at": {
+      "description": "Request expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "hostname": {
+      "description": "Hostname claimed by the node.",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Request issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Labels registered for the node.",
+      "type": "object"
+    },
+    "node_id": {
+      "description": "Node public key / NodeId.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Fresh request nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Node signature over the request fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "tenant": {
+      "description": "Tenant binding.",
+      "type": "string"
+    },
+    "token_id": {
+      "description": "Token id being redeemed.",
+      "type": "string"
+    },
+    "trust_domain": {
+      "description": "Trust domain binding.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "token_id",
+    "node_id",
+    "hostname",
+    "tenant",
+    "trust_domain",
+    "nonce",
+    "issued_at",
+    "expires_at",
+    "signature"
+  ],
+  "title": "EnrollmentRequest",
+  "type": "object"
+}

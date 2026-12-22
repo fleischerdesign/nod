@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Session parameters negotiated by the handshake.",
+  "properties": {
+    "heartbeat_interval_secs": {
+      "description": "Heartbeat interval in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "idle_timeout_secs": {
+      "description": "Idle timeout in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_in_flight": {
+      "description": "Maximum in-flight operations per peer.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "heartbeat_interval_secs",
+    "idle_timeout_secs",
+    "max_in_flight"
+  ],
+  "title": "SessionParameters",
+  "type": "object"
+}

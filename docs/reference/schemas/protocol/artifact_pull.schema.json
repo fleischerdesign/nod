@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Artifact pull request.",
+  "properties": {
+    "artifact_id": {
+      "description": "Artifact id.",
+      "type": "string"
+    },
+    "content_hash": {
+      "description": "Expected content hash.",
+      "type": "string"
+    },
+    "resume_from_chunk": {
+      "default": null,
+      "description": "Optional resume chunk index.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "transfer_id": {
+      "description": "Transfer id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "transfer_id",
+    "artifact_id",
+    "content_hash"
+  ],
+  "title": "ArtifactPull",
+  "type": "object"
+}

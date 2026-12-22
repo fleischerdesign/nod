@@ -1,0 +1,138 @@
+{
+  "$defs": {
+    "ProtocolErrorBody": {
+      "additionalProperties": false,
+      "description": "Wire error body carried by `OperationError` and other protocol errors.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured safe details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ProtocolErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message (never contains secrets/tokens).",
+          "type": "string"
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ProtocolErrorKind": {
+      "description": "Stable protocol error kind (matching the catalog contract vocabulary).",
+      "oneOf": [
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "policy",
+          "description": "Local or platform policy refusal.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Plan hash/plan requirement failure.",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "Approval missing/invalid/expired/used.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable or version mismatch.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Transport/framing/version failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Conflict/busy/authority conflict.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Service, peer or dependency unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Deadline/timeout elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or internal failure.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Audit forwarding acknowledgement.",
+  "properties": {
+    "accepted": {
+      "description": "Whether the batch was accepted.",
+      "type": "boolean"
+    },
+    "batch_id": {
+      "description": "Batch id.",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProtocolErrorBody"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional error body."
+    },
+    "through_sequence": {
+      "description": "Highest acknowledged sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "batch_id",
+    "through_sequence",
+    "accepted"
+  ],
+  "title": "AuditAck",
+  "type": "object"
+}

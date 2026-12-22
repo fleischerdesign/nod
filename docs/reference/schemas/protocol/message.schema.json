@@ -1,0 +1,3508 @@
+{
+  "$defs": {
+    "ApprovalAssertion": {
+      "additionalProperties": false,
+      "description": "Signed approval assertion for a capability/plan hash.",
+      "properties": {
+        "approval_id": {
+          "description": "Unique approval id.",
+          "type": "string"
+        },
+        "approver": {
+          "$ref": "#/$defs/Principal",
+          "description": "Approver principal."
+        },
+        "capability": {
+          "description": "Approved capability.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh assertion nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Approved plan hash.",
+          "type": "string"
+        },
+        "requester": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional requester principal for self-approval rejection."
+        },
+        "signature": {
+          "description": "Signature over the assertion fields.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Approver signing node id / anchor.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approval_id",
+        "approver",
+        "capability",
+        "plan_hash",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "ArtifactChunk": {
+      "additionalProperties": false,
+      "description": "One chunk descriptor in an artifact manifest.",
+      "properties": {
+        "hash": {
+          "description": "Chunk content hash.",
+          "type": "string"
+        },
+        "index": {
+          "description": "Chunk index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "length": {
+          "description": "Byte length.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Byte offset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "offset",
+        "length",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "ArtifactChunkData": {
+      "additionalProperties": false,
+      "description": "Artifact chunk data message (base64 payload, bounded).",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact id.",
+          "type": "string"
+        },
+        "data_base64": {
+          "description": "Base64-encoded chunk bytes.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Chunk content hash.",
+          "type": "string"
+        },
+        "index": {
+          "description": "Chunk index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Byte offset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "transfer_id": {
+          "description": "Transfer id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transfer_id",
+        "artifact_id",
+        "index",
+        "offset",
+        "data_base64",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "ArtifactManifest": {
+      "additionalProperties": false,
+      "description": "Artifact manifest.",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact id.",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Chunk list.",
+          "items": {
+            "$ref": "#/$defs/ArtifactChunk"
+          },
+          "type": "array"
+        },
+        "content_hash": {
+          "description": "Content hash (64 lowercase hex for BLAKE3-256 in I4).",
+          "type": "string"
+        },
+        "created_at": {
+          "description": "Creation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Opaque metadata.",
+          "type": "object"
+        },
+        "nix_store_path": {
+          "default": null,
+          "description": "Optional Nix store path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size_bytes": {
+          "description": "Total size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Manifest version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "version",
+        "content_hash",
+        "size_bytes",
+        "chunks",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ArtifactPull": {
+      "additionalProperties": false,
+      "description": "Artifact pull request.",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact id.",
+          "type": "string"
+        },
+        "content_hash": {
+          "description": "Expected content hash.",
+          "type": "string"
+        },
+        "resume_from_chunk": {
+          "default": null,
+          "description": "Optional resume chunk index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "transfer_id": {
+          "description": "Transfer id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transfer_id",
+        "artifact_id",
+        "content_hash"
+      ],
+      "type": "object"
+    },
+    "ArtifactVerify": {
+      "additionalProperties": false,
+      "description": "Artifact verification request.",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact id.",
+          "type": "string"
+        },
+        "expected_hash": {
+          "description": "Expected content hash.",
+          "type": "string"
+        },
+        "transfer_id": {
+          "description": "Transfer id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transfer_id",
+        "artifact_id",
+        "expected_hash"
+      ],
+      "type": "object"
+    },
+    "ArtifactVerifyResult": {
+      "additionalProperties": false,
+      "description": "Artifact verification result.",
+      "properties": {
+        "artifact_id": {
+          "description": "Artifact id.",
+          "type": "string"
+        },
+        "bytes_received": {
+          "description": "Bytes received.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional error body."
+        },
+        "transfer_id": {
+          "description": "Transfer id.",
+          "type": "string"
+        },
+        "verified": {
+          "description": "Verification outcome.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "transfer_id",
+        "artifact_id",
+        "verified",
+        "bytes_received"
+      ],
+      "type": "object"
+    },
+    "AuditAck": {
+      "additionalProperties": false,
+      "description": "Audit forwarding acknowledgement.",
+      "properties": {
+        "accepted": {
+          "description": "Whether the batch was accepted.",
+          "type": "boolean"
+        },
+        "batch_id": {
+          "description": "Batch id.",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional error body."
+        },
+        "through_sequence": {
+          "description": "Highest acknowledged sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "batch_id",
+        "through_sequence",
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "AuditForward": {
+      "additionalProperties": false,
+      "description": "Audit forwarding batch.",
+      "properties": {
+        "batch_id": {
+          "description": "Batch id.",
+          "type": "string"
+        },
+        "from_sequence": {
+          "description": "First sequence in batch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Originating node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "records": {
+          "description": "Records in sequence order.",
+          "items": {
+            "$ref": "#/$defs/AuditRecord"
+          },
+          "type": "array"
+        },
+        "to_sequence": {
+          "description": "Last sequence in batch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "batch_id",
+        "node_id",
+        "from_sequence",
+        "to_sequence",
+        "records"
+      ],
+      "type": "object"
+    },
+    "AuditRecord": {
+      "additionalProperties": false,
+      "description": "Audit record message.",
+      "properties": {
+        "entry": {
+          "description": "Signed audit entry payload."
+        },
+        "node_id": {
+          "description": "Originating node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Monotonic audit sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature": {
+          "description": "Node signature over the entry.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "sequence",
+        "entry",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "BlobServe": {
+      "additionalProperties": false,
+      "description": "Blob serve request.",
+      "properties": {
+        "blob_hash": {
+          "description": "Blob content hash.",
+          "type": "string"
+        },
+        "chunks": {
+          "default": null,
+          "description": "Optional chunk index selection.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "Request id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "blob_hash"
+      ],
+      "type": "object"
+    },
+    "BlobServeChunk": {
+      "additionalProperties": false,
+      "description": "Blob serve chunk.",
+      "properties": {
+        "blob_hash": {
+          "description": "Blob content hash.",
+          "type": "string"
+        },
+        "data_base64": {
+          "description": "Base64-encoded bytes.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Chunk content hash.",
+          "type": "string"
+        },
+        "index": {
+          "description": "Chunk index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "blob_hash",
+        "index",
+        "data_base64",
+        "hash"
+      ],
+      "type": "object"
+    },
+    "BuildRequest": {
+      "additionalProperties": false,
+      "description": "Build request.",
+      "properties": {
+        "attribute": {
+          "description": "Flake attribute to build.",
+          "type": "string"
+        },
+        "build_id": {
+          "description": "Build id.",
+          "type": "string"
+        },
+        "deadline": {
+          "description": "Build deadline.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "host": {
+          "description": "Target host.",
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Opaque build options.",
+          "type": "object"
+        },
+        "source": {
+          "description": "Source reference (local repo or verified snapshot).",
+          "type": "string"
+        },
+        "system": {
+          "default": null,
+          "description": "Optional target system.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "build_id",
+        "host",
+        "source",
+        "attribute",
+        "deadline"
+      ],
+      "type": "object"
+    },
+    "BuildResult": {
+      "additionalProperties": false,
+      "description": "Build result.",
+      "properties": {
+        "build_id": {
+          "description": "Build id.",
+          "type": "string"
+        },
+        "closure_paths": {
+          "default": [],
+          "description": "Closure paths produced.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional error body."
+        },
+        "output_path": {
+          "default": null,
+          "description": "Output path when successful.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "success": {
+          "description": "Whether the build succeeded.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "build_id",
+        "success"
+      ],
+      "type": "object"
+    },
+    "CapabilitiesGet": {
+      "additionalProperties": false,
+      "description": "Request current capability descriptors.",
+      "properties": {
+        "request_id": {
+          "description": "Request id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "CapabilitiesUpdate": {
+      "additionalProperties": false,
+      "description": "Signed capability descriptor update.",
+      "properties": {
+        "capabilities": {
+          "description": "Capability descriptors.",
+          "items": {
+            "$ref": "#/$defs/CapabilityDescriptor"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "Node whose capabilities changed.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "version": {
+          "description": "Monotonic version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node_id",
+        "version",
+        "capabilities",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "CapabilityDescriptor": {
+      "additionalProperties": false,
+      "description": "One declared capability descriptor.",
+      "properties": {
+        "description": {
+          "description": "Human-readable description.",
+          "type": "string"
+        },
+        "events": {
+          "default": [],
+          "description": "Event kinds this capability emits.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Capability identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "input_schema": {
+          "default": null,
+          "description": "Optional schema reference for the input payload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "$ref": "#/$defs/CapabilityLimits",
+          "default": {
+            "idle_timeout_secs": null,
+            "max_blob_bytes": null,
+            "max_concurrency": null,
+            "operation_timeout_secs": null
+          },
+          "description": "Advertised limits."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Opaque descriptor metadata (never secrets).",
+          "type": "object"
+        },
+        "output_schema": {
+          "default": null,
+          "description": "Optional schema reference for the result payload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol_features": {
+          "default": [],
+          "description": "Protocol features offered by this capability.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "requirements": {
+          "$ref": "#/$defs/CapabilityRequirements",
+          "default": {
+            "architectures": [],
+            "network": false,
+            "nix": false,
+            "provider_binary": null,
+            "provider_plugin_version": null,
+            "root": false,
+            "systemd": false,
+            "transports": []
+          },
+          "description": "Runtime preconditions."
+        },
+        "stability": {
+          "$ref": "#/$defs/CapabilityStability",
+          "default": "stable",
+          "description": "Stability classification."
+        },
+        "streams": {
+          "default": [],
+          "description": "Stream names this capability exposes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "Descriptor version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "description"
+      ],
+      "type": "object"
+    },
+    "CapabilityLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits advertised for a capability.",
+      "properties": {
+        "idle_timeout_secs": {
+          "default": null,
+          "description": "Idle timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_blob_bytes": {
+          "default": null,
+          "description": "Maximum blob size accepted, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrency": {
+          "default": null,
+          "description": "Maximum concurrent operations for this capability.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "operation_timeout_secs": {
+          "default": null,
+          "description": "Default operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityRequirements": {
+      "additionalProperties": false,
+      "description": "Runtime preconditions a capability may require.",
+      "properties": {
+        "architectures": {
+          "default": [],
+          "description": "Supported architectures; empty means any architecture.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network": {
+          "default": false,
+          "description": "Requires network access.",
+          "type": "boolean"
+        },
+        "nix": {
+          "default": false,
+          "description": "Requires a local Nix installation.",
+          "type": "boolean"
+        },
+        "provider_binary": {
+          "default": null,
+          "description": "Required provider binary name, when the capability is provider-backed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_plugin_version": {
+          "default": null,
+          "description": "Required provider plugin version, checked against the runtime map.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "default": false,
+          "description": "Requires root privileges.",
+          "type": "boolean"
+        },
+        "systemd": {
+          "default": false,
+          "description": "Requires systemd.",
+          "type": "boolean"
+        },
+        "transports": {
+          "default": [],
+          "description": "Required transport names (for example `iroh` or `tls`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityStability": {
+      "description": "Capability stability classification.",
+      "oneOf": [
+        {
+          "const": "stable",
+          "description": "Stable contract.",
+          "type": "string"
+        },
+        {
+          "const": "experimental",
+          "description": "Experimental, may change.",
+          "type": "string"
+        },
+        {
+          "const": "deprecated",
+          "description": "Deprecated, scheduled for removal.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConfigUpdate": {
+      "additionalProperties": false,
+      "description": "Signed config update.",
+      "properties": {
+        "config_digest": {
+          "description": "Digest of the signed config document.",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Monotonic config version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "config_digest",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "DelegationGrant": {
+      "additionalProperties": false,
+      "description": "Signed delegation grant from a trusted anchor to a subject principal.",
+      "properties": {
+        "authority_epoch": {
+          "default": null,
+          "description": "Optional authority epoch scope.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capability": {
+          "description": "Capability the grant is scoped to.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Grant expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "grant_id": {
+          "description": "Unique grant id (single-use replay key when `single_use`).",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Grant issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issuer": {
+          "$ref": "#/$defs/Principal",
+          "description": "Issuer principal."
+        },
+        "issuer_node_id": {
+          "description": "Issuer node id / trust anchor.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh grant nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "operation": {
+          "default": null,
+          "description": "Optional operation name scope.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Optional plan hash scope.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signature": {
+          "description": "Issuer signature.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "single_use": {
+          "default": false,
+          "description": "Whether the grant may be consumed once.",
+          "type": "boolean"
+        },
+        "subject": {
+          "$ref": "#/$defs/Principal",
+          "description": "Delegate subject principal."
+        },
+        "target": {
+          "description": "Target host/fleet the grant is scoped to.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "grant_id",
+        "issuer",
+        "issuer_node_id",
+        "subject",
+        "capability",
+        "target",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "DesiredStateUpdate": {
+      "additionalProperties": false,
+      "description": "Signed desired-state update.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "desired_state": {
+          "description": "Desired-state document."
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Desired-state revision.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Monotonic version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "authority_epoch",
+        "revision",
+        "desired_state",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "EnrollmentRequest": {
+      "additionalProperties": false,
+      "description": "Node-generated enrollment request signed by the node key.",
+      "properties": {
+        "expires_at": {
+          "description": "Request expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "hostname": {
+          "description": "Hostname claimed by the node.",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Request issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Labels registered for the node.",
+          "type": "object"
+        },
+        "node_id": {
+          "description": "Node public key / NodeId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh request nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Node signature over the request fields.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Token id being redeemed.",
+          "type": "string"
+        },
+        "trust_domain": {
+          "description": "Trust domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token_id",
+        "node_id",
+        "hostname",
+        "tenant",
+        "trust_domain",
+        "nonce",
+        "issued_at",
+        "expires_at",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "EnrollmentResponse": {
+      "additionalProperties": false,
+      "description": "Coordinator-signed enrollment response.",
+      "properties": {
+        "coordinator_node_id": {
+          "description": "Coordinator node id that accepted the enrollment.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "enrolled_at": {
+          "description": "Enrollment time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Response expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "Enrolled node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Request nonce echoed for transcript binding.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Coordinator signature over the response fields.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "trust_domain": {
+          "description": "Trust domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "coordinator_node_id",
+        "tenant",
+        "trust_domain",
+        "enrolled_at",
+        "expires_at",
+        "nonce",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "EventMessage": {
+      "additionalProperties": false,
+      "description": "Sequenced event message.",
+      "properties": {
+        "at": {
+          "description": "Event time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Event kind.",
+          "type": "string"
+        },
+        "payload": {
+          "description": "Event payload."
+        },
+        "sequence": {
+          "description": "Monotonic sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subscription_id": {
+          "description": "Subscription id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "sequence",
+        "kind",
+        "payload",
+        "at"
+      ],
+      "type": "object"
+    },
+    "EventSubscribe": {
+      "additionalProperties": false,
+      "description": "Event subscription request.",
+      "properties": {
+        "after_cursor": {
+          "default": null,
+          "description": "Optional replay cursor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kinds": {
+          "default": [],
+          "description": "Optional event kind filter.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stream": {
+          "description": "Stream name.",
+          "type": "string"
+        },
+        "subscription_id": {
+          "description": "Subscription id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "stream"
+      ],
+      "type": "object"
+    },
+    "EventUnsubscribe": {
+      "additionalProperties": false,
+      "description": "Event unsubscribe request.",
+      "properties": {
+        "subscription_id": {
+          "description": "Subscription id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id"
+      ],
+      "type": "object"
+    },
+    "HandshakeFinish": {
+      "additionalProperties": false,
+      "description": "Initiator final proof over the full transcript.",
+      "properties": {
+        "ack_digest": {
+          "description": "Digest of the canonical ack.",
+          "type": "string"
+        },
+        "initiator_nonce": {
+          "description": "Initiator nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "responder_nonce": {
+          "description": "Responder nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Initiator signature over the finish fields.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "initiator_nonce",
+        "responder_nonce",
+        "ack_digest",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "HealthProbe": {
+      "additionalProperties": false,
+      "description": "Health probe request.",
+      "properties": {
+        "probe_id": {
+          "description": "Probe id.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Target host/service.",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "probe_id",
+        "target",
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "HealthResult": {
+      "additionalProperties": false,
+      "description": "Health probe result.",
+      "properties": {
+        "checked_at": {
+          "description": "Check time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "detail": {
+          "default": null,
+          "description": "Optional detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Optional duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "healthy": {
+          "description": "Health verdict.",
+          "type": "boolean"
+        },
+        "probe_id": {
+          "description": "Probe id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "probe_id",
+        "healthy",
+        "checked_at"
+      ],
+      "type": "object"
+    },
+    "Heartbeat": {
+      "additionalProperties": false,
+      "description": "Heartbeat message.",
+      "properties": {
+        "node_id": {
+          "description": "Sending node.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "sent_at": {
+          "description": "Send time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Monotonic heartbeat sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node_id",
+        "sequence",
+        "sent_at"
+      ],
+      "type": "object"
+    },
+    "LeaseRenew": {
+      "additionalProperties": false,
+      "description": "Signed lease renewal.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "holder": {
+          "description": "Lease holder node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "lease_id": {
+          "description": "Lease id.",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "ttl_secs": {
+          "description": "Lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lease_id",
+        "authority_epoch",
+        "holder",
+        "ttl_secs",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "LeaseRevoke": {
+      "additionalProperties": false,
+      "description": "Signed lease revocation.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "lease_id": {
+          "description": "Lease id.",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Revocation reason.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "authority_epoch",
+        "reason",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "NodeHello": {
+      "additionalProperties": false,
+      "description": "Initiator handshake hello.",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "description": "Advertised capability descriptors.",
+          "items": {
+            "$ref": "#/$defs/CapabilityDescriptor"
+          },
+          "type": "array"
+        },
+        "deadline": {
+          "description": "Handshake deadline.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "features": {
+          "default": [],
+          "description": "Offered protocol features.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Node labels.",
+          "type": "object"
+        },
+        "limits": {
+          "$ref": "#/$defs/NodeLimits",
+          "default": {
+            "max_connections": null,
+            "max_streams": null
+          },
+          "description": "Advertised node limits."
+        },
+        "node_id": {
+          "description": "Initiator node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh initiator nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "protocol_versions": {
+          "description": "Offered protocol versions.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "signature": {
+          "description": "Initiator signature over all hello fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "protocol_versions",
+        "node_id",
+        "nonce",
+        "deadline",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "NodeHelloAck": {
+      "additionalProperties": false,
+      "description": "Responder handshake acknowledgement.",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "description": "Responder capabilities.",
+          "items": {
+            "$ref": "#/$defs/CapabilityDescriptor"
+          },
+          "type": "array"
+        },
+        "features": {
+          "default": [],
+          "description": "Negotiated features.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hello_digest": {
+          "description": "Digest of the canonical initiator hello.",
+          "type": "string"
+        },
+        "initiator_nonce": {
+          "description": "Initiator nonce echoed for binding.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Responder labels.",
+          "type": "object"
+        },
+        "limits": {
+          "$ref": "#/$defs/NodeLimits",
+          "default": {
+            "max_connections": null,
+            "max_streams": null
+          },
+          "description": "Responder limits."
+        },
+        "node_id": {
+          "description": "Responder node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh responder nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "protocol_version": {
+          "description": "Selected protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionParameters",
+          "description": "Negotiated session parameters."
+        },
+        "signature": {
+          "description": "Responder signature over all ack fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "protocol_version",
+        "node_id",
+        "nonce",
+        "initiator_nonce",
+        "hello_digest",
+        "session",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "NodeLimits": {
+      "additionalProperties": false,
+      "description": "Node runtime limits advertised in the node descriptor.",
+      "properties": {
+        "max_connections": {
+          "default": null,
+          "description": "Maximum concurrent peer connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_streams": {
+          "default": null,
+          "description": "Maximum concurrent streams per connection.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OperationAccepted": {
+      "additionalProperties": false,
+      "description": "Operation accepted acknowledgement.",
+      "properties": {
+        "accepted_at": {
+          "description": "Acceptance time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "deadline": {
+          "description": "Effective deadline.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "accepted_at",
+        "deadline"
+      ],
+      "type": "object"
+    },
+    "OperationCancel": {
+      "additionalProperties": false,
+      "description": "Safe cancellation request.",
+      "properties": {
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "reason": {
+          "default": null,
+          "description": "Optional reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested_at": {
+          "description": "Request time.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "requested_at"
+      ],
+      "type": "object"
+    },
+    "OperationCancelled": {
+      "additionalProperties": false,
+      "description": "Operation cancelled at a safe point.",
+      "properties": {
+        "cancelled_at": {
+          "description": "Cancellation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "final_state": {
+          "description": "Final state description.",
+          "type": "string"
+        },
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "safe_point": {
+          "description": "Whether cancellation occurred at a safe point.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "operation_id",
+        "cancelled_at",
+        "safe_point",
+        "final_state"
+      ],
+      "type": "object"
+    },
+    "OperationError": {
+      "additionalProperties": false,
+      "description": "Operation error.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ProtocolErrorBody",
+          "description": "Stable protocol error body."
+        },
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "error"
+      ],
+      "type": "object"
+    },
+    "OperationProgress": {
+      "additionalProperties": false,
+      "description": "Operation progress notification.",
+      "properties": {
+        "host": {
+          "default": null,
+          "description": "Host name, when per-host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "default": null,
+          "description": "Optional detail message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "percent": {
+          "default": null,
+          "description": "Optional percent complete (0..=100).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Monotonic progress sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step": {
+          "description": "Current step label.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "sequence",
+        "step"
+      ],
+      "type": "object"
+    },
+    "OperationRequest": {
+      "additionalProperties": false,
+      "description": "Operation request.",
+      "properties": {
+        "actor_chain": {
+          "description": "Actor chain from authority to requester.",
+          "items": {
+            "$ref": "#/$defs/Principal"
+          },
+          "type": "array"
+        },
+        "approval_assertion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalAssertion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional signed approval assertion."
+        },
+        "arguments": {
+          "description": "Operation arguments (catalog-schema-compatible JSON)."
+        },
+        "authority_epoch": {
+          "default": null,
+          "description": "Optional authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capability": {
+          "description": "Required capability.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "capability_version": {
+          "default": null,
+          "description": "Optional capability descriptor version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deadline": {
+          "description": "Request deadline.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "delegation_grant": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegationGrant"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional delegation grant."
+        },
+        "idempotency_key": {
+          "description": "Caller idempotency key.",
+          "type": "string"
+        },
+        "operation_id": {
+          "description": "Unique operation id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Optional plan hash.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "Target host/fleet.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "idempotency_key",
+        "capability",
+        "target",
+        "arguments",
+        "actor_chain",
+        "deadline"
+      ],
+      "type": "object"
+    },
+    "OperationResult": {
+      "additionalProperties": false,
+      "description": "Operation result.",
+      "properties": {
+        "completed_at": {
+          "description": "Completion time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Optional duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "idempotency_key": {
+          "description": "Caller idempotency key.",
+          "type": "string"
+        },
+        "operation_id": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "result": {
+          "description": "Result payload (catalog-schema-compatible JSON)."
+        }
+      },
+      "required": [
+        "operation_id",
+        "idempotency_key",
+        "completed_at",
+        "result"
+      ],
+      "type": "object"
+    },
+    "PolicyUpdate": {
+      "additionalProperties": false,
+      "description": "Signed policy update.",
+      "properties": {
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "policy_digest": {
+          "description": "Digest of the signed policy document.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Monotonic policy version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "policy_digest",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "Presence": {
+      "additionalProperties": false,
+      "description": "Presence announcement.",
+      "properties": {
+        "node_id": {
+          "description": "Node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "online": {
+          "description": "Whether the node is online.",
+          "type": "boolean"
+        },
+        "sent_at": {
+          "description": "Send time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "node_id",
+        "online",
+        "sent_at"
+      ],
+      "type": "object"
+    },
+    "Principal": {
+      "additionalProperties": false,
+      "description": "Generic actor/principal identity used by signed requests and grants.",
+      "properties": {
+        "groups": {
+          "default": [],
+          "description": "Supplementary OS groups for local users.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Subject identifier (user, agent, platform subject or node id hex).",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PrincipalKind",
+          "description": "Principal kind."
+        },
+        "node_id": {
+          "default": null,
+          "description": "Node id for node principals.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_user": {
+          "default": null,
+          "description": "Owner OS user for local agents.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roles": {
+          "default": [],
+          "description": "Platform roles.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "default": null,
+          "description": "Numeric uid for local users.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "PrincipalKind": {
+      "description": "Principal kind in an actor chain.",
+      "oneOf": [
+        {
+          "const": "local_user",
+          "description": "Local OS user.",
+          "type": "string"
+        },
+        {
+          "const": "local_agent",
+          "description": "Local agent token identity.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Platform tenant principal.",
+          "type": "string"
+        },
+        {
+          "const": "node",
+          "description": "Node peer principal.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProtocolErrorBody": {
+      "additionalProperties": false,
+      "description": "Wire error body carried by `OperationError` and other protocol errors.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured safe details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ProtocolErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message (never contains secrets/tokens).",
+          "type": "string"
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ProtocolErrorKind": {
+      "description": "Stable protocol error kind (matching the catalog contract vocabulary).",
+      "oneOf": [
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "policy",
+          "description": "Local or platform policy refusal.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Plan hash/plan requirement failure.",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "Approval missing/invalid/expired/used.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable or version mismatch.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Transport/framing/version failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Conflict/busy/authority conflict.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Service, peer or dependency unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Deadline/timeout elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "RevocationEntry": {
+      "additionalProperties": false,
+      "description": "Revocation entry for one node key.",
+      "properties": {
+        "grace_until": {
+          "default": null,
+          "description": "Optional grace deadline; the key is rejected at/after this time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node_id": {
+          "description": "Revoked node key.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Human-readable reason.",
+          "type": "string"
+        },
+        "revoked_at": {
+          "description": "When the revocation was issued.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "revoked_at",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RevocationList": {
+      "additionalProperties": false,
+      "description": "Signed revocation list with version, expiry and issuer.",
+      "properties": {
+        "entries": {
+          "description": "Revoked keys.",
+          "items": {
+            "$ref": "#/$defs/RevocationEntry"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "Expiry time; expired lists are rejected.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issuer": {
+          "description": "Issuer node id (must be a configured trust anchor).",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Issuer signature over the list fields.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Optional tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Optional trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Monotonic version; older lists are rejected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "issuer",
+        "issued_at",
+        "expires_at",
+        "entries",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "RotationStatement": {
+      "additionalProperties": false,
+      "description": "Dual-signed key rotation statement with an overlap window.",
+      "properties": {
+        "expires_at": {
+          "description": "Statement expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "hostname": {
+          "description": "Hostname / logical node binding.",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Statement issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "new_node_id": {
+          "description": "New key replacing it.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "new_signature": {
+          "description": "Signature by the new key (proof of possession).",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh statement nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "old_node_id": {
+          "description": "Key being replaced.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "old_signature": {
+          "description": "Signature by the old key.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "overlap_until": {
+          "description": "Old key remains accepted until this time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Monotonic rotation sequence (rejects rollback/replay).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "trust_domain": {
+          "description": "Trust-domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostname",
+        "old_node_id",
+        "new_node_id",
+        "sequence",
+        "tenant",
+        "trust_domain",
+        "issued_at",
+        "expires_at",
+        "overlap_until",
+        "nonce",
+        "old_signature",
+        "new_signature"
+      ],
+      "type": "object"
+    },
+    "SessionParameters": {
+      "additionalProperties": false,
+      "description": "Session parameters negotiated by the handshake.",
+      "properties": {
+        "heartbeat_interval_secs": {
+          "description": "Heartbeat interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idle_timeout_secs": {
+          "description": "Idle timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_in_flight": {
+          "description": "Maximum in-flight operations per peer.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "heartbeat_interval_secs",
+        "idle_timeout_secs",
+        "max_in_flight"
+      ],
+      "type": "object"
+    },
+    "SubscriptionAccepted": {
+      "additionalProperties": false,
+      "description": "Subscription accepted.",
+      "properties": {
+        "stream": {
+          "description": "Stream name.",
+          "type": "string"
+        },
+        "subscription_id": {
+          "description": "Subscription id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "stream"
+      ],
+      "type": "object"
+    },
+    "SubscriptionClosed": {
+      "additionalProperties": false,
+      "description": "Subscription closed.",
+      "properties": {
+        "reason": {
+          "description": "Close reason.",
+          "type": "string"
+        },
+        "subscription_id": {
+          "description": "Subscription id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "TrustUpdate": {
+      "additionalProperties": false,
+      "description": "Signed trust-anchor/revocation update.",
+      "properties": {
+        "expires_at": {
+          "description": "Expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "revocation_digest": {
+          "default": null,
+          "description": "Optional revocation list digest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revocation_list_version": {
+          "default": null,
+          "description": "Optional revocation list version reference.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_anchors": {
+          "default": [],
+          "description": "Trust anchors.",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Monotonic trust version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "All `nod-node/1` messages.",
+  "oneOf": [
+    {
+      "description": "Handshake hello.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/NodeHello"
+        },
+        "type": {
+          "const": "hello",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Handshake acknowledgement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/NodeHelloAck"
+        },
+        "type": {
+          "const": "hello_ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Handshake finish proof.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HandshakeFinish"
+        },
+        "type": {
+          "const": "handshake_finish",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Request capability descriptors.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CapabilitiesGet"
+        },
+        "type": {
+          "const": "capabilities_get",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed capability descriptor update.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CapabilitiesUpdate"
+        },
+        "type": {
+          "const": "capabilities_update",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Heartbeat.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Heartbeat"
+        },
+        "type": {
+          "const": "heartbeat",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Presence announcement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Presence"
+        },
+        "type": {
+          "const": "presence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed node config update.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ConfigUpdate"
+        },
+        "type": {
+          "const": "config_update",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed policy update.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/PolicyUpdate"
+        },
+        "type": {
+          "const": "policy_update",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed trust-anchor/revocation update.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/TrustUpdate"
+        },
+        "type": {
+          "const": "trust_update",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Enrollment request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EnrollmentRequest"
+        },
+        "type": {
+          "const": "enrollment_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Enrollment response.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EnrollmentResponse"
+        },
+        "type": {
+          "const": "enrollment_response",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed key rotation statement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/RotationStatement"
+        },
+        "type": {
+          "const": "key_rotation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed revocation list.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/RevocationList"
+        },
+        "type": {
+          "const": "key_revocation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationRequest"
+        },
+        "type": {
+          "const": "operation_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation accepted.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationAccepted"
+        },
+        "type": {
+          "const": "operation_accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation progress.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationProgress"
+        },
+        "type": {
+          "const": "operation_progress",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation result.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationResult"
+        },
+        "type": {
+          "const": "operation_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation error.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationError"
+        },
+        "type": {
+          "const": "operation_error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Safe cancellation request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationCancel"
+        },
+        "type": {
+          "const": "operation_cancel",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Operation cancelled at a safe point.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/OperationCancelled"
+        },
+        "type": {
+          "const": "operation_cancelled",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Event subscription request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EventSubscribe"
+        },
+        "type": {
+          "const": "event_subscribe",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Sequenced event.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EventMessage"
+        },
+        "type": {
+          "const": "event",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Event unsubscribe request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EventUnsubscribe"
+        },
+        "type": {
+          "const": "event_unsubscribe",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Subscription accepted.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SubscriptionAccepted"
+        },
+        "type": {
+          "const": "subscription_accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Subscription closed.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SubscriptionClosed"
+        },
+        "type": {
+          "const": "subscription_closed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Artifact manifest.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactManifest"
+        },
+        "type": {
+          "const": "artifact_manifest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Artifact pull request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactPull"
+        },
+        "type": {
+          "const": "artifact_pull",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Artifact chunk data.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactChunkData"
+        },
+        "type": {
+          "const": "artifact_chunk",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Artifact verification request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactVerify"
+        },
+        "type": {
+          "const": "artifact_verify",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Artifact verification result.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ArtifactVerifyResult"
+        },
+        "type": {
+          "const": "artifact_verify_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Blob serve request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BlobServe"
+        },
+        "type": {
+          "const": "blob_serve",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Blob serve chunk.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BlobServeChunk"
+        },
+        "type": {
+          "const": "blob_serve_chunk",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Build request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildRequest"
+        },
+        "type": {
+          "const": "build_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Build result.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildResult"
+        },
+        "type": {
+          "const": "build_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Audit record.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AuditRecord"
+        },
+        "type": {
+          "const": "audit_record",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Audit forwarding batch.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AuditForward"
+        },
+        "type": {
+          "const": "audit_forward",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Audit forwarding acknowledgement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/AuditAck"
+        },
+        "type": {
+          "const": "audit_ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Desired-state update.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/DesiredStateUpdate"
+        },
+        "type": {
+          "const": "desired_state_update",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Lease renewal.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/LeaseRenew"
+        },
+        "type": {
+          "const": "lease_renew",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Lease revocation.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/LeaseRevoke"
+        },
+        "type": {
+          "const": "lease_revoke",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Health probe.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HealthProbe"
+        },
+        "type": {
+          "const": "health_probe",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Health result.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/HealthResult"
+        },
+        "type": {
+          "const": "health_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Message"
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Request current capability descriptors.",
+  "properties": {
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id"
+  ],
+  "title": "CapabilitiesGet",
+  "type": "object"
+}

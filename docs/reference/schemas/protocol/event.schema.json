@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Sequenced event message.",
+  "properties": {
+    "at": {
+      "description": "Event time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "kind": {
+      "description": "Event kind.",
+      "type": "string"
+    },
+    "payload": {
+      "description": "Event payload."
+    },
+    "sequence": {
+      "description": "Monotonic sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subscription_id": {
+      "description": "Subscription id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subscription_id",
+    "sequence",
+    "kind",
+    "payload",
+    "at"
+  ],
+  "title": "EventMessage",
+  "type": "object"
+}

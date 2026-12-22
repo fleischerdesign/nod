@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed policy update.",
+  "properties": {
+    "expires_at": {
+      "description": "Expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "policy_digest": {
+      "description": "Digest of the signed policy document.",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Signature over all fields except `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "signer": {
+      "description": "Signer node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "version": {
+      "description": "Monotonic policy version.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "policy_digest",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "signer",
+    "signature"
+  ],
+  "title": "PolicyUpdate",
+  "type": "object"
+}

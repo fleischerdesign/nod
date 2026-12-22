@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed trust-anchor/revocation update.",
+  "properties": {
+    "expires_at": {
+      "description": "Expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "revocation_digest": {
+      "default": null,
+      "description": "Optional revocation list digest.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "revocation_list_version": {
+      "default": null,
+      "description": "Optional revocation list version reference.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "signature": {
+      "description": "Signature over all fields except `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "signer": {
+      "description": "Signer node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_anchors": {
+      "default": [],
+      "description": "Trust anchors.",
+      "items": {
+        "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "version": {
+      "description": "Monotonic trust version.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "signer",
+    "signature"
+  ],
+  "title": "TrustUpdate",
+  "type": "object"
+}

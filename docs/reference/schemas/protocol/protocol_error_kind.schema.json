@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Stable protocol error kind (matching the catalog contract vocabulary).",
+  "oneOf": [
+    {
+      "const": "auth",
+      "description": "Authentication or authorization failure.",
+      "type": "string"
+    },
+    {
+      "const": "policy",
+      "description": "Local or platform policy refusal.",
+      "type": "string"
+    },
+    {
+      "const": "plan",
+      "description": "Plan hash/plan requirement failure.",
+      "type": "string"
+    },
+    {
+      "const": "approval",
+      "description": "Approval missing/invalid/expired/used.",
+      "type": "string"
+    },
+    {
+      "const": "capability",
+      "description": "Capability unavailable or version mismatch.",
+      "type": "string"
+    },
+    {
+      "const": "transport",
+      "description": "Transport/framing/version failure.",
+      "type": "string"
+    },
+    {
+      "const": "conflict",
+      "description": "Conflict/busy/authority conflict.",
+      "type": "string"
+    },
+    {
+      "const": "unavailable",
+      "description": "Service, peer or dependency unavailable.",
+      "type": "string"
+    },
+    {
+      "const": "timeout",
+      "description": "Deadline/timeout elapsed.",
+      "type": "string"
+    },
+    {
+      "const": "internal",
+      "description": "Invariant or internal failure.",
+      "type": "string"
+    }
+  ],
+  "title": "ProtocolErrorKind"
+}

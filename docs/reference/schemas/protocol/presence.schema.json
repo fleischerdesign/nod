@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Presence announcement.",
+  "properties": {
+    "node_id": {
+      "description": "Node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "online": {
+      "description": "Whether the node is online.",
+      "type": "boolean"
+    },
+    "sent_at": {
+      "description": "Send time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "node_id",
+    "online",
+    "sent_at"
+  ],
+  "title": "Presence",
+  "type": "object"
+}

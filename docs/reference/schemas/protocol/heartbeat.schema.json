@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Heartbeat message.",
+  "properties": {
+    "node_id": {
+      "description": "Sending node.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "sent_at": {
+      "description": "Send time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "sequence": {
+      "description": "Monotonic heartbeat sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "node_id",
+    "sequence",
+    "sent_at"
+  ],
+  "title": "Heartbeat",
+  "type": "object"
+}

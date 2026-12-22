@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Artifact chunk data message (base64 payload, bounded).",
+  "properties": {
+    "artifact_id": {
+      "description": "Artifact id.",
+      "type": "string"
+    },
+    "data_base64": {
+      "description": "Base64-encoded chunk bytes.",
+      "type": "string"
+    },
+    "hash": {
+      "description": "Chunk content hash.",
+      "type": "string"
+    },
+    "index": {
+      "description": "Chunk index.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "offset": {
+      "description": "Byte offset.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "transfer_id": {
+      "description": "Transfer id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "transfer_id",
+    "artifact_id",
+    "index",
+    "offset",
+    "data_base64",
+    "hash"
+  ],
+  "title": "ArtifactChunkData",
+  "type": "object"
+}

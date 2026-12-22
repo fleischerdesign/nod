@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Blob serve chunk.",
+  "properties": {
+    "blob_hash": {
+      "description": "Blob content hash.",
+      "type": "string"
+    },
+    "data_base64": {
+      "description": "Base64-encoded bytes.",
+      "type": "string"
+    },
+    "hash": {
+      "description": "Chunk content hash.",
+      "type": "string"
+    },
+    "index": {
+      "description": "Chunk index.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "blob_hash",
+    "index",
+    "data_base64",
+    "hash"
+  ],
+  "title": "BlobServeChunk",
+  "type": "object"
+}

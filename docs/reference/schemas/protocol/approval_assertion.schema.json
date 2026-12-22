@@ -1,0 +1,188 @@
+{
+  "$defs": {
+    "Principal": {
+      "additionalProperties": false,
+      "description": "Generic actor/principal identity used by signed requests and grants.",
+      "properties": {
+        "groups": {
+          "default": [],
+          "description": "Supplementary OS groups for local users.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Subject identifier (user, agent, platform subject or node id hex).",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PrincipalKind",
+          "description": "Principal kind."
+        },
+        "node_id": {
+          "default": null,
+          "description": "Node id for node principals.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_user": {
+          "default": null,
+          "description": "Owner OS user for local agents.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roles": {
+          "default": [],
+          "description": "Platform roles.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "default": null,
+          "description": "Numeric uid for local users.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "PrincipalKind": {
+      "description": "Principal kind in an actor chain.",
+      "oneOf": [
+        {
+          "const": "local_user",
+          "description": "Local OS user.",
+          "type": "string"
+        },
+        {
+          "const": "local_agent",
+          "description": "Local agent token identity.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Platform tenant principal.",
+          "type": "string"
+        },
+        {
+          "const": "node",
+          "description": "Node peer principal.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed approval assertion for a capability/plan hash.",
+  "properties": {
+    "approval_id": {
+      "description": "Unique approval id.",
+      "type": "string"
+    },
+    "approver": {
+      "$ref": "#/$defs/Principal",
+      "description": "Approver principal."
+    },
+    "capability": {
+      "description": "Approved capability.",
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Fresh assertion nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "plan_hash": {
+      "description": "Approved plan hash.",
+      "type": "string"
+    },
+    "requester": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Principal"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional requester principal for self-approval rejection."
+    },
+    "signature": {
+      "description": "Signature over the assertion fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "signer": {
+      "description": "Approver signing node id / anchor.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "approval_id",
+    "approver",
+    "capability",
+    "plan_hash",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "signer",
+    "signature"
+  ],
+  "title": "ApprovalAssertion",
+  "type": "object"
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Event subscription request.",
+  "properties": {
+    "after_cursor": {
+      "default": null,
+      "description": "Optional replay cursor.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kinds": {
+      "default": [],
+      "description": "Optional event kind filter.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "stream": {
+      "description": "Stream name.",
+      "type": "string"
+    },
+    "subscription_id": {
+      "description": "Subscription id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subscription_id",
+    "stream"
+  ],
+  "title": "EventSubscribe",
+  "type": "object"
+}

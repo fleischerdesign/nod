@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Operation progress notification.",
+  "properties": {
+    "host": {
+      "default": null,
+      "description": "Host name, when per-host.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "default": null,
+      "description": "Optional detail message.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "operation_id": {
+      "description": "Operation id.",
+      "type": "string"
+    },
+    "percent": {
+      "default": null,
+      "description": "Optional percent complete (0..=100).",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "sequence": {
+      "description": "Monotonic progress sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "step": {
+      "description": "Current step label.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "operation_id",
+    "sequence",
+    "step"
+  ],
+  "title": "OperationProgress",
+  "type": "object"
+}

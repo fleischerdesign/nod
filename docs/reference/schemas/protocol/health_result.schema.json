@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Health probe result.",
+  "properties": {
+    "checked_at": {
+      "description": "Check time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "detail": {
+      "default": null,
+      "description": "Optional detail.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "duration_ms": {
+      "default": null,
+      "description": "Optional duration.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "healthy": {
+      "description": "Health verdict.",
+      "type": "boolean"
+    },
+    "probe_id": {
+      "description": "Probe id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "probe_id",
+    "healthy",
+    "checked_at"
+  ],
+  "title": "HealthResult",
+  "type": "object"
+}

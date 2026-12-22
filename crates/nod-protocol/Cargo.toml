@@ -6,7 +6,11 @@ description = "nod node protocol: transport-neutral messages, versioning and sch
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+nod-domain = { path = "../nod-domain" }
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde", "clock"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 schemars = { version = "1", features = ["derive", "chrono04", "uuid1"] }
+sha2 = "0.10"
 thiserror = "1.0"

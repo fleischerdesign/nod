@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Dual-signed key rotation statement with an overlap window.",
+  "properties": {
+    "expires_at": {
+      "description": "Statement expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "hostname": {
+      "description": "Hostname / logical node binding.",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Statement issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "new_node_id": {
+      "description": "New key replacing it.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "new_signature": {
+      "description": "Signature by the new key (proof of possession).",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Fresh statement nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "old_node_id": {
+      "description": "Key being replaced.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "old_signature": {
+      "description": "Signature by the old key.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "overlap_until": {
+      "description": "Old key remains accepted until this time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "sequence": {
+      "description": "Monotonic rotation sequence (rejects rollback/replay).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tenant": {
+      "description": "Tenant binding.",
+      "type": "string"
+    },
+    "trust_domain": {
+      "description": "Trust-domain binding.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "hostname",
+    "old_node_id",
+    "new_node_id",
+    "sequence",
+    "tenant",
+    "trust_domain",
+    "issued_at",
+    "expires_at",
+    "overlap_until",
+    "nonce",
+    "old_signature",
+    "new_signature"
+  ],
+  "title": "RotationStatement",
+  "type": "object"
+}

@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "RevocationEntry": {
+      "additionalProperties": false,
+      "description": "Revocation entry for one node key.",
+      "properties": {
+        "grace_until": {
+          "default": null,
+          "description": "Optional grace deadline; the key is rejected at/after this time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node_id": {
+          "description": "Revoked node key.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Human-readable reason.",
+          "type": "string"
+        },
+        "revoked_at": {
+          "description": "When the revocation was issued.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "revoked_at",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed revocation list with version, expiry and issuer.",
+  "properties": {
+    "entries": {
+      "description": "Revoked keys.",
+      "items": {
+        "$ref": "#/$defs/RevocationEntry"
+      },
+      "type": "array"
+    },
+    "expires_at": {
+      "description": "Expiry time; expired lists are rejected.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issuer": {
+      "description": "Issuer node id (must be a configured trust anchor).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Issuer signature over the list fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Optional tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Optional trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "version": {
+      "description": "Monotonic version; older lists are rejected.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "issuer",
+    "issued_at",
+    "expires_at",
+    "entries",
+    "signature"
+  ],
+  "title": "RevocationList",
+  "type": "object"
+}

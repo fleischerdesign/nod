@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Initiator final proof over the full transcript.",
+  "properties": {
+    "ack_digest": {
+      "description": "Digest of the canonical ack.",
+      "type": "string"
+    },
+    "initiator_nonce": {
+      "description": "Initiator nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "responder_nonce": {
+      "description": "Responder nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Initiator signature over the finish fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "initiator_nonce",
+    "responder_nonce",
+    "ack_digest",
+    "signature"
+  ],
+  "title": "HandshakeFinish",
+  "type": "object"
+}

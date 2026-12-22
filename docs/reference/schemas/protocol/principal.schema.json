@@ -1,0 +1,99 @@
+{
+  "$defs": {
+    "PrincipalKind": {
+      "description": "Principal kind in an actor chain.",
+      "oneOf": [
+        {
+          "const": "local_user",
+          "description": "Local OS user.",
+          "type": "string"
+        },
+        {
+          "const": "local_agent",
+          "description": "Local agent token identity.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Platform tenant principal.",
+          "type": "string"
+        },
+        {
+          "const": "node",
+          "description": "Node peer principal.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Generic actor/principal identity used by signed requests and grants.",
+  "properties": {
+    "groups": {
+      "default": [],
+      "description": "Supplementary OS groups for local users.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "Subject identifier (user, agent, platform subject or node id hex).",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/PrincipalKind",
+      "description": "Principal kind."
+    },
+    "node_id": {
+      "default": null,
+      "description": "Node id for node principals.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "owner_user": {
+      "default": null,
+      "description": "Owner OS user for local agents.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "roles": {
+      "default": [],
+      "description": "Platform roles.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding, when applicable.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "uid": {
+      "default": null,
+      "description": "Numeric uid for local users.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "kind",
+    "id"
+  ],
+  "title": "Principal",
+  "type": "object"
+}

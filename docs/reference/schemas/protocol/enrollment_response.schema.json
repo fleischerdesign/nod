@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Coordinator-signed enrollment response.",
+  "properties": {
+    "coordinator_node_id": {
+      "description": "Coordinator node id that accepted the enrollment.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "enrolled_at": {
+      "description": "Enrollment time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Response expiry.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "node_id": {
+      "description": "Enrolled node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Request nonce echoed for transcript binding.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Coordinator signature over the response fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "tenant": {
+      "description": "Tenant binding.",
+      "type": "string"
+    },
+    "trust_domain": {
+      "description": "Trust domain binding.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "node_id",
+    "coordinator_node_id",
+    "tenant",
+    "trust_domain",
+    "enrolled_at",
+    "expires_at",
+    "nonce",
+    "signature"
+  ],
+  "title": "EnrollmentResponse",
+  "type": "object"
+}

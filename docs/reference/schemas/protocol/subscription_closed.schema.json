@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Subscription closed.",
+  "properties": {
+    "reason": {
+      "description": "Close reason.",
+      "type": "string"
+    },
+    "subscription_id": {
+      "description": "Subscription id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subscription_id",
+    "reason"
+  ],
+  "title": "SubscriptionClosed",
+  "type": "object"
+}

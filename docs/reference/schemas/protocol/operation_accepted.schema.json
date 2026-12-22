@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Operation accepted acknowledgement.",
+  "properties": {
+    "accepted_at": {
+      "description": "Acceptance time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "deadline": {
+      "description": "Effective deadline.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "operation_id": {
+      "description": "Operation id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "operation_id",
+    "accepted_at",
+    "deadline"
+  ],
+  "title": "OperationAccepted",
+  "type": "object"
+}

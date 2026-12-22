@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Operation result.",
+  "properties": {
+    "completed_at": {
+      "description": "Completion time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "duration_ms": {
+      "default": null,
+      "description": "Optional duration.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "idempotency_key": {
+      "description": "Caller idempotency key.",
+      "type": "string"
+    },
+    "operation_id": {
+      "description": "Operation id.",
+      "type": "string"
+    },
+    "result": {
+      "description": "Result payload (catalog-schema-compatible JSON)."
+    }
+  },
+  "required": [
+    "operation_id",
+    "idempotency_key",
+    "completed_at",
+    "result"
+  ],
+  "title": "OperationResult",
+  "type": "object"
+}

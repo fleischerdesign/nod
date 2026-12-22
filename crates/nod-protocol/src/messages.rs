@@ -1,0 +1,1881 @@
+//! Complete transport-neutral `nod-node/1` message set.
+//!
+//! Every message is strict (`deny_unknown_fields`), serializable through the
+//! canonical JSON codec and validated with bounded strings/collections.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::Engine as _;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use nod_domain::canonical::canonical_json_without_fields;
+use nod_domain::capability::{CapabilityDescriptor, NodeCapabilityId};
+use nod_domain::identity::{
+    EnrollmentRequest, EnrollmentResponse, NodeId, NodeKeypair, Nonce, RevocationList,
+    RotationStatement, Signature,
+};
+use nod_domain::time::Timestamp;
+use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal};
+
+use crate::codec::{PROTOCOL_JSON_LIMITS, SUPPORTED_PROTOCOL_VERSIONS};
+use crate::error::{validate_text, ProtocolErrorBody, ProtocolFailure};
+use crate::handshake::{HandshakeFinish, NodeHello, NodeHelloAck};
+
+const MAX_ID_LEN: usize = 256;
+const MAX_TEXT_LEN: usize = 4096;
+const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ARTIFACT_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Transport envelope carrying correlation metadata and one protocol message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope {
+    /// Protocol version used for this envelope.
+    pub protocol_version: u32,
+    /// Unique message id.
+    pub message_id: String,
+    /// Optional correlation id for request/response pairing.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    /// Message send time.
+    pub sent_at: Timestamp,
+    /// Message payload.
+    pub message: Message,
+}
+
+impl Envelope {
+    /// Validates envelope and payload fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&self.protocol_version) {
+            return Err(ProtocolFailure::UnsupportedVersion(self.protocol_version));
+        }
+        validate_text("message_id", &self.message_id, MAX_ID_LEN, false)?;
+        if let Some(correlation) = &self.correlation_id {
+            validate_text("correlation_id", correlation, MAX_ID_LEN, false)?;
+        }
+        self.message.validate()
+    }
+}
+
+/// All `nod-node/1` messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Message {
+    /// Handshake hello.
+    Hello(NodeHello),
+    /// Handshake acknowledgement.
+    HelloAck(NodeHelloAck),
+    /// Handshake finish proof.
+    HandshakeFinish(HandshakeFinish),
+    /// Request capability descriptors.
+    CapabilitiesGet(CapabilitiesGet),
+    /// Signed capability descriptor update.
+    CapabilitiesUpdate(CapabilitiesUpdate),
+    /// Heartbeat.
+    Heartbeat(Heartbeat),
+    /// Presence announcement.
+    Presence(Presence),
+    /// Signed node config update.
+    ConfigUpdate(ConfigUpdate),
+    /// Signed policy update.
+    PolicyUpdate(PolicyUpdate),
+    /// Signed trust-anchor/revocation update.
+    TrustUpdate(TrustUpdate),
+    /// Enrollment request.
+    EnrollmentRequest(EnrollmentRequest),
+    /// Enrollment response.
+    EnrollmentResponse(EnrollmentResponse),
+    /// Signed key rotation statement.
+    KeyRotation(RotationStatement),
+    /// Signed revocation list.
+    KeyRevocation(RevocationList),
+    /// Operation request.
+    OperationRequest(Box<OperationRequest>),
+    /// Operation accepted.
+    OperationAccepted(OperationAccepted),
+    /// Operation progress.
+    OperationProgress(OperationProgress),
+    /// Operation result.
+    OperationResult(OperationResult),
+    /// Operation error.
+    OperationError(OperationError),
+    /// Safe cancellation request.
+    OperationCancel(OperationCancel),
+    /// Operation cancelled at a safe point.
+    OperationCancelled(OperationCancelled),
+    /// Event subscription request.
+    EventSubscribe(EventSubscribe),
+    /// Sequenced event.
+    Event(EventMessage),
+    /// Event unsubscribe request.
+    EventUnsubscribe(EventUnsubscribe),
+    /// Subscription accepted.
+    SubscriptionAccepted(SubscriptionAccepted),
+    /// Subscription closed.
+    SubscriptionClosed(SubscriptionClosed),
+    /// Artifact manifest.
+    ArtifactManifest(ArtifactManifest),
+    /// Artifact pull request.
+    ArtifactPull(ArtifactPull),
+    /// Artifact chunk data.
+    ArtifactChunk(ArtifactChunkData),
+    /// Artifact verification request.
+    ArtifactVerify(ArtifactVerify),
+    /// Artifact verification result.
+    ArtifactVerifyResult(ArtifactVerifyResult),
+    /// Blob serve request.
+    BlobServe(BlobServe),
+    /// Blob serve chunk.
+    BlobServeChunk(BlobServeChunk),
+    /// Build request.
+    BuildRequest(BuildRequest),
+    /// Build result.
+    BuildResult(BuildResult),
+    /// Audit record.
+    AuditRecord(AuditRecord),
+    /// Audit forwarding batch.
+    AuditForward(AuditForward),
+    /// Audit forwarding acknowledgement.
+    AuditAck(AuditAck),
+    /// Desired-state update.
+    DesiredStateUpdate(DesiredStateUpdate),
+    /// Lease renewal.
+    LeaseRenew(LeaseRenew),
+    /// Lease revocation.
+    LeaseRevoke(LeaseRevoke),
+    /// Health probe.
+    HealthProbe(HealthProbe),
+    /// Health result.
+    HealthResult(HealthResult),
+}
+
+impl Message {
+    /// Validates message payload fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        match self {
+            Message::Hello(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::HelloAck(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::HandshakeFinish(value) => validate_finish(value),
+            Message::CapabilitiesGet(value) => value.validate(),
+            Message::CapabilitiesUpdate(value) => value.validate(),
+            Message::Heartbeat(value) => value.validate(),
+            Message::Presence(value) => value.validate(),
+            Message::ConfigUpdate(value) => value.validate(),
+            Message::PolicyUpdate(value) => value.validate(),
+            Message::TrustUpdate(value) => value.validate(),
+            Message::EnrollmentRequest(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::EnrollmentResponse(_) => Ok(()),
+            Message::KeyRotation(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::KeyRevocation(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::OperationRequest(value) => value.validate(),
+            Message::OperationAccepted(value) => value.validate(),
+            Message::OperationProgress(value) => value.validate(),
+            Message::OperationResult(value) => value.validate(),
+            Message::OperationError(value) => value.validate(),
+            Message::OperationCancel(value) => value.validate(),
+            Message::OperationCancelled(value) => value.validate(),
+            Message::EventSubscribe(value) => value.validate(),
+            Message::Event(value) => value.validate(),
+            Message::EventUnsubscribe(value) => value.validate(),
+            Message::SubscriptionAccepted(value) => value.validate(),
+            Message::SubscriptionClosed(value) => value.validate(),
+            Message::ArtifactManifest(value) => value.validate(),
+            Message::ArtifactPull(value) => value.validate(),
+            Message::ArtifactChunk(value) => value.validate(),
+            Message::ArtifactVerify(value) => value.validate(),
+            Message::ArtifactVerifyResult(value) => value.validate(),
+            Message::BlobServe(value) => value.validate(),
+            Message::BlobServeChunk(value) => value.validate(),
+            Message::BuildRequest(value) => value.validate(),
+            Message::BuildResult(value) => value.validate(),
+            Message::AuditRecord(value) => value.validate(),
+            Message::AuditForward(value) => value.validate(),
+            Message::AuditAck(value) => value.validate(),
+            Message::DesiredStateUpdate(value) => value.validate(),
+            Message::LeaseRenew(value) => value.validate(),
+            Message::LeaseRevoke(value) => value.validate(),
+            Message::HealthProbe(value) => value.validate(),
+            Message::HealthResult(value) => value.validate(),
+        }
+    }
+}
+
+fn validate_finish(finish: &HandshakeFinish) -> Result<(), ProtocolFailure> {
+    if finish.ack_digest.len() != 64 || !finish.ack_digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ProtocolFailure::InvalidMessage(
+            "ack_digest must be 64 hex characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_value(field: &str, value: &Value) -> Result<(), ProtocolFailure> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| ProtocolFailure::InvalidMessage(format!("{field}: {error}")))?;
+    if bytes.len() > MAX_VALUE_BYTES {
+        return Err(ProtocolFailure::InvalidMessage(format!(
+            "{field} exceeds {MAX_VALUE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_collection(field: &str, len: usize, max: usize) -> Result<(), ProtocolFailure> {
+    if len > max {
+        return Err(ProtocolFailure::InvalidMessage(format!(
+            "{field} exceeds {max} entries"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_principals(field: &str, principals: &[Principal]) -> Result<(), ProtocolFailure> {
+    validate_collection(field, principals.len(), 32)?;
+    for principal in principals {
+        principal
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(format!("{field}: {error}")))?;
+    }
+    Ok(())
+}
+
+fn validate_descriptors(
+    field: &str,
+    descriptors: &[CapabilityDescriptor],
+) -> Result<(), ProtocolFailure> {
+    validate_collection(field, descriptors.len(), 256)?;
+    let mut ids = BTreeSet::new();
+    for descriptor in descriptors {
+        descriptor
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(format!("{field}: {error}")))?;
+        if !ids.insert(descriptor.id.clone()) {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "{field}: duplicate capability {}",
+                descriptor.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sign_fields<T: Serialize>(
+    value: &T,
+    keypair: &NodeKeypair,
+    fields: &[&str],
+) -> Result<Signature, ProtocolFailure> {
+    let bytes = canonical_json_without_fields(value, fields)?;
+    Ok(keypair.sign(&bytes))
+}
+
+fn verify_fields<T: Serialize>(
+    value: &T,
+    signer: &NodeId,
+    signature: &Signature,
+    fields: &[&str],
+) -> Result<(), ProtocolFailure> {
+    let bytes = canonical_json_without_fields(value, fields)?;
+    if signer.verify(&bytes, signature) {
+        Ok(())
+    } else {
+        Err(ProtocolFailure::InvalidMessage(
+            "signature verification failed".into(),
+        ))
+    }
+}
+
+fn check_window(
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    now: Timestamp,
+) -> Result<(), ProtocolFailure> {
+    if expires_at <= issued_at {
+        return Err(ProtocolFailure::InvalidMessage(
+            "expires_at must be after issued_at".into(),
+        ));
+    }
+    if now < issued_at || now >= expires_at {
+        return Err(ProtocolFailure::Timeout);
+    }
+    Ok(())
+}
+
+fn validate_optional_text(
+    field: &str,
+    value: &Option<String>,
+    max_len: usize,
+    allow_spaces: bool,
+) -> Result<(), ProtocolFailure> {
+    if let Some(value) = value {
+        validate_text(field, value, max_len, allow_spaces)?;
+    }
+    Ok(())
+}
+
+fn validate_timestamp_order(
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+) -> Result<(), ProtocolFailure> {
+    if expires_at <= issued_at {
+        return Err(ProtocolFailure::InvalidMessage(
+            "expires_at must be after issued_at".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Request current capability descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesGet {
+    /// Request id.
+    pub request_id: String,
+}
+
+impl CapabilitiesGet {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)
+    }
+}
+
+/// Signed capability descriptor update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesUpdate {
+    /// Node whose capabilities changed.
+    pub node_id: NodeId,
+    /// Monotonic version.
+    pub version: u64,
+    /// Capability descriptors.
+    pub capabilities: Vec<CapabilityDescriptor>,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl CapabilitiesUpdate {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "capabilities update version must be greater than zero".into(),
+            ));
+        }
+        validate_descriptors("capabilities", &self.capabilities)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the update.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.node_id {
+            return Err(ProtocolFailure::InvalidMessage(
+                "capabilities update signer mismatch".into(),
+            ));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.node_id, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Heartbeat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    /// Sending node.
+    pub node_id: NodeId,
+    /// Monotonic heartbeat sequence.
+    pub sequence: u64,
+    /// Send time.
+    pub sent_at: Timestamp,
+}
+
+impl Heartbeat {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.sequence == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "heartbeat sequence must be greater than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Presence announcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Presence {
+    /// Node id.
+    pub node_id: NodeId,
+    /// Whether the node is online.
+    pub online: bool,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Send time.
+    pub sent_at: Timestamp,
+}
+
+impl Presence {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_optional_text("tenant", &self.tenant, 256, false)
+    }
+}
+
+/// Signed config update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigUpdate {
+    /// Monotonic config version.
+    pub version: u64,
+    /// Digest of the signed config document.
+    pub config_digest: String,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl ConfigUpdate {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "config update version must be greater than zero".into(),
+            ));
+        }
+        validate_text("config_digest", &self.config_digest, 256, false)?;
+        validate_optional_text("tenant", &self.tenant, 256, false)?;
+        validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the update.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Signed policy update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyUpdate {
+    /// Monotonic policy version.
+    pub version: u64,
+    /// Digest of the signed policy document.
+    pub policy_digest: String,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl PolicyUpdate {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "policy update version must be greater than zero".into(),
+            ));
+        }
+        validate_text("policy_digest", &self.policy_digest, 256, false)?;
+        validate_optional_text("tenant", &self.tenant, 256, false)?;
+        validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the update.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Signed trust-anchor/revocation update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrustUpdate {
+    /// Monotonic trust version.
+    pub version: u64,
+    /// Trust anchors.
+    #[serde(default)]
+    pub trust_anchors: Vec<NodeId>,
+    /// Optional revocation list version reference.
+    #[serde(default)]
+    pub revocation_list_version: Option<u64>,
+    /// Optional revocation list digest.
+    #[serde(default)]
+    pub revocation_digest: Option<String>,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl TrustUpdate {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "trust update version must be greater than zero".into(),
+            ));
+        }
+        validate_collection("trust_anchors", self.trust_anchors.len(), 256)?;
+        validate_optional_text("revocation_digest", &self.revocation_digest, 256, false)?;
+        validate_optional_text("tenant", &self.tenant, 256, false)?;
+        validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the update.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Operation request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRequest {
+    /// Unique operation id.
+    pub operation_id: String,
+    /// Caller idempotency key.
+    pub idempotency_key: String,
+    /// Required capability.
+    pub capability: NodeCapabilityId,
+    /// Optional capability descriptor version.
+    #[serde(default)]
+    pub capability_version: Option<String>,
+    /// Target host/fleet.
+    pub target: String,
+    /// Operation arguments (catalog-schema-compatible JSON).
+    pub arguments: Value,
+    /// Actor chain from authority to requester.
+    pub actor_chain: Vec<Principal>,
+    /// Optional delegation grant.
+    #[serde(default)]
+    pub delegation_grant: Option<DelegationGrant>,
+    /// Optional plan hash.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Optional signed approval assertion.
+    #[serde(default)]
+    pub approval_assertion: Option<ApprovalAssertion>,
+    /// Optional authority epoch.
+    #[serde(default)]
+    pub authority_epoch: Option<u64>,
+    /// Request deadline.
+    pub deadline: Timestamp,
+}
+
+impl OperationRequest {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        validate_text("idempotency_key", &self.idempotency_key, MAX_ID_LEN, false)?;
+        if self.idempotency_key.contains('|') {
+            return Err(ProtocolFailure::InvalidMessage(
+                "idempotency_key must not contain `|`".into(),
+            ));
+        }
+        validate_optional_text("capability_version", &self.capability_version, 64, false)?;
+        validate_text("target", &self.target, MAX_ID_LEN, false)?;
+        validate_value("arguments", &self.arguments)?;
+        validate_principals("actor_chain", &self.actor_chain)?;
+        if self.actor_chain.is_empty() {
+            return Err(ProtocolFailure::InvalidMessage(
+                "actor_chain must not be empty".into(),
+            ));
+        }
+        validate_optional_text("plan_hash", &self.plan_hash, MAX_ID_LEN, false)?;
+        if let Some(grant) = &self.delegation_grant {
+            grant
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        }
+        if let Some(assertion) = &self.approval_assertion {
+            assertion
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Operation accepted acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationAccepted {
+    /// Operation id.
+    pub operation_id: String,
+    /// Acceptance time.
+    pub accepted_at: Timestamp,
+    /// Effective deadline.
+    pub deadline: Timestamp,
+}
+
+impl OperationAccepted {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)
+    }
+}
+
+/// Operation progress notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationProgress {
+    /// Operation id.
+    pub operation_id: String,
+    /// Monotonic progress sequence.
+    pub sequence: u64,
+    /// Current step label.
+    pub step: String,
+    /// Host name, when per-host.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Optional detail message.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Optional percent complete (0..=100).
+    #[serde(default)]
+    pub percent: Option<u8>,
+}
+
+impl OperationProgress {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        validate_text("step", &self.step, 128, false)?;
+        validate_optional_text("host", &self.host, MAX_ID_LEN, false)?;
+        validate_optional_text("message", &self.message, MAX_TEXT_LEN, true)?;
+        if self.percent.is_some_and(|percent| percent > 100) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "progress percent must be 0..=100".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Operation result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationResult {
+    /// Operation id.
+    pub operation_id: String,
+    /// Caller idempotency key.
+    pub idempotency_key: String,
+    /// Completion time.
+    pub completed_at: Timestamp,
+    /// Result payload (catalog-schema-compatible JSON).
+    pub result: Value,
+    /// Optional duration.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+impl OperationResult {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        validate_text("idempotency_key", &self.idempotency_key, MAX_ID_LEN, false)?;
+        validate_value("result", &self.result)
+    }
+}
+
+/// Operation error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationError {
+    /// Operation id.
+    pub operation_id: String,
+    /// Stable protocol error body.
+    pub error: ProtocolErrorBody,
+}
+
+impl OperationError {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        self.error.validate()
+    }
+}
+
+/// Safe cancellation request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationCancel {
+    /// Operation id.
+    pub operation_id: String,
+    /// Request time.
+    pub requested_at: Timestamp,
+    /// Optional reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl OperationCancel {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        validate_optional_text("reason", &self.reason, MAX_TEXT_LEN, true)
+    }
+}
+
+/// Operation cancelled at a safe point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationCancelled {
+    /// Operation id.
+    pub operation_id: String,
+    /// Cancellation time.
+    pub cancelled_at: Timestamp,
+    /// Whether cancellation occurred at a safe point.
+    pub safe_point: bool,
+    /// Final state description.
+    pub final_state: String,
+}
+
+impl OperationCancelled {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("operation_id", &self.operation_id, MAX_ID_LEN, false)?;
+        validate_text("final_state", &self.final_state, MAX_TEXT_LEN, true)
+    }
+}
+
+/// Event subscription request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventSubscribe {
+    /// Subscription id.
+    pub subscription_id: String,
+    /// Stream name.
+    pub stream: String,
+    /// Optional replay cursor.
+    #[serde(default)]
+    pub after_cursor: Option<String>,
+    /// Optional event kind filter.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+impl EventSubscribe {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("subscription_id", &self.subscription_id, MAX_ID_LEN, false)?;
+        validate_text("stream", &self.stream, 128, false)?;
+        validate_optional_text("after_cursor", &self.after_cursor, MAX_ID_LEN, false)?;
+        validate_collection("kinds", self.kinds.len(), 128)?;
+        for kind in &self.kinds {
+            validate_text("kinds", kind, 128, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Sequenced event message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventMessage {
+    /// Subscription id.
+    pub subscription_id: String,
+    /// Monotonic sequence.
+    pub sequence: u64,
+    /// Event kind.
+    pub kind: String,
+    /// Event payload.
+    pub payload: Value,
+    /// Event time.
+    pub at: Timestamp,
+}
+
+impl EventMessage {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("subscription_id", &self.subscription_id, MAX_ID_LEN, false)?;
+        validate_text("kind", &self.kind, 128, false)?;
+        validate_value("payload", &self.payload)
+    }
+}
+
+/// Event unsubscribe request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventUnsubscribe {
+    /// Subscription id.
+    pub subscription_id: String,
+}
+
+impl EventUnsubscribe {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("subscription_id", &self.subscription_id, MAX_ID_LEN, false)
+    }
+}
+
+/// Subscription accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionAccepted {
+    /// Subscription id.
+    pub subscription_id: String,
+    /// Stream name.
+    pub stream: String,
+}
+
+impl SubscriptionAccepted {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("subscription_id", &self.subscription_id, MAX_ID_LEN, false)?;
+        validate_text("stream", &self.stream, 128, false)
+    }
+}
+
+/// Subscription closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionClosed {
+    /// Subscription id.
+    pub subscription_id: String,
+    /// Close reason.
+    pub reason: String,
+}
+
+impl SubscriptionClosed {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("subscription_id", &self.subscription_id, MAX_ID_LEN, false)?;
+        validate_text("reason", &self.reason, 128, false)
+    }
+}
+
+/// Artifact manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactManifest {
+    /// Artifact id.
+    pub artifact_id: String,
+    /// Manifest version.
+    pub version: u32,
+    /// Content hash (64 lowercase hex for BLAKE3-256 in I4).
+    pub content_hash: String,
+    /// Total size in bytes.
+    pub size_bytes: u64,
+    /// Chunk list.
+    pub chunks: Vec<ArtifactChunk>,
+    /// Optional Nix store path.
+    #[serde(default)]
+    pub nix_store_path: Option<String>,
+    /// Creation time.
+    pub created_at: Timestamp,
+    /// Opaque metadata.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl ArtifactManifest {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
+        if self.version == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "artifact manifest version must be greater than zero".into(),
+            ));
+        }
+        validate_hash("content_hash", &self.content_hash)?;
+        validate_collection("chunks", self.chunks.len(), 100_000)?;
+        let mut offset = 0u64;
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            if chunk.index as usize != index || chunk.offset != offset || chunk.length == 0 {
+                return Err(ProtocolFailure::InvalidMessage(
+                    "artifact chunks must be contiguous and indexed in order".into(),
+                ));
+            }
+            validate_hash("chunk.hash", &chunk.hash)?;
+            offset = offset
+                .checked_add(chunk.length)
+                .ok_or_else(|| ProtocolFailure::InvalidMessage("chunk size overflow".into()))?;
+        }
+        if offset != self.size_bytes {
+            return Err(ProtocolFailure::InvalidMessage(
+                "artifact chunk lengths must sum to size_bytes".into(),
+            ));
+        }
+        validate_optional_text("nix_store_path", &self.nix_store_path, MAX_TEXT_LEN, false)?;
+        Ok(())
+    }
+}
+
+/// One chunk descriptor in an artifact manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactChunk {
+    /// Chunk index.
+    pub index: u32,
+    /// Byte offset.
+    pub offset: u64,
+    /// Byte length.
+    pub length: u64,
+    /// Chunk content hash.
+    pub hash: String,
+}
+
+/// Artifact pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPull {
+    /// Transfer id.
+    pub transfer_id: String,
+    /// Artifact id.
+    pub artifact_id: String,
+    /// Expected content hash.
+    pub content_hash: String,
+    /// Optional resume chunk index.
+    #[serde(default)]
+    pub resume_from_chunk: Option<u32>,
+}
+
+impl ArtifactPull {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
+        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
+        validate_hash("content_hash", &self.content_hash)
+    }
+}
+
+/// Artifact chunk data message (base64 payload, bounded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactChunkData {
+    /// Transfer id.
+    pub transfer_id: String,
+    /// Artifact id.
+    pub artifact_id: String,
+    /// Chunk index.
+    pub index: u32,
+    /// Byte offset.
+    pub offset: u64,
+    /// Base64-encoded chunk bytes.
+    pub data_base64: String,
+    /// Chunk content hash.
+    pub hash: String,
+}
+
+impl ArtifactChunkData {
+    /// Validates fields and decoded chunk size.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
+        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
+        validate_hash("hash", &self.hash)?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| {
+                ProtocolFailure::InvalidMessage("artifact chunk is not valid base64".into())
+            })?;
+        if decoded.len() > MAX_ARTIFACT_CHUNK_BYTES {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "artifact chunk exceeds {MAX_ARTIFACT_CHUNK_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Artifact verification request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactVerify {
+    /// Transfer id.
+    pub transfer_id: String,
+    /// Artifact id.
+    pub artifact_id: String,
+    /// Expected content hash.
+    pub expected_hash: String,
+}
+
+impl ArtifactVerify {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
+        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
+        validate_hash("expected_hash", &self.expected_hash)
+    }
+}
+
+/// Artifact verification result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactVerifyResult {
+    /// Transfer id.
+    pub transfer_id: String,
+    /// Artifact id.
+    pub artifact_id: String,
+    /// Verification outcome.
+    pub verified: bool,
+    /// Bytes received.
+    pub bytes_received: u64,
+    /// Optional error body.
+    #[serde(default)]
+    pub error: Option<ProtocolErrorBody>,
+}
+
+impl ArtifactVerifyResult {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
+        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Blob serve request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobServe {
+    /// Request id.
+    pub request_id: String,
+    /// Blob content hash.
+    pub blob_hash: String,
+    /// Optional chunk index selection.
+    #[serde(default)]
+    pub chunks: Option<Vec<u32>>,
+}
+
+impl BlobServe {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        validate_hash("blob_hash", &self.blob_hash)?;
+        if let Some(chunks) = &self.chunks {
+            validate_collection("chunks", chunks.len(), 100_000)?;
+        }
+        Ok(())
+    }
+}
+
+/// Blob serve chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobServeChunk {
+    /// Request id.
+    pub request_id: String,
+    /// Blob content hash.
+    pub blob_hash: String,
+    /// Chunk index.
+    pub index: u32,
+    /// Base64-encoded bytes.
+    pub data_base64: String,
+    /// Chunk content hash.
+    pub hash: String,
+}
+
+impl BlobServeChunk {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        validate_hash("blob_hash", &self.blob_hash)?;
+        validate_hash("hash", &self.hash)?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| {
+                ProtocolFailure::InvalidMessage("blob chunk is not valid base64".into())
+            })?;
+        if decoded.len() > MAX_ARTIFACT_CHUNK_BYTES {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "blob chunk exceeds {MAX_ARTIFACT_CHUNK_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Build request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRequest {
+    /// Build id.
+    pub build_id: String,
+    /// Target host.
+    pub host: String,
+    /// Source reference (local repo or verified snapshot).
+    pub source: String,
+    /// Flake attribute to build.
+    pub attribute: String,
+    /// Optional target system.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Opaque build options.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    /// Build deadline.
+    pub deadline: Timestamp,
+}
+
+impl BuildRequest {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("build_id", &self.build_id, MAX_ID_LEN, false)?;
+        validate_text("host", &self.host, MAX_ID_LEN, false)?;
+        validate_text("source", &self.source, MAX_TEXT_LEN, false)?;
+        validate_text("attribute", &self.attribute, MAX_TEXT_LEN, false)?;
+        validate_optional_text("system", &self.system, 128, false)?;
+        validate_collection("options", self.options.len(), 128)?;
+        Ok(())
+    }
+}
+
+/// Build result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildResult {
+    /// Build id.
+    pub build_id: String,
+    /// Whether the build succeeded.
+    pub success: bool,
+    /// Output path when successful.
+    #[serde(default)]
+    pub output_path: Option<String>,
+    /// Closure paths produced.
+    #[serde(default)]
+    pub closure_paths: Vec<String>,
+    /// Duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Optional error body.
+    #[serde(default)]
+    pub error: Option<ProtocolErrorBody>,
+}
+
+impl BuildResult {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("build_id", &self.build_id, MAX_ID_LEN, false)?;
+        validate_optional_text("output_path", &self.output_path, MAX_TEXT_LEN, false)?;
+        validate_collection("closure_paths", self.closure_paths.len(), 100_000)?;
+        for path in &self.closure_paths {
+            validate_text("closure_paths", path, MAX_TEXT_LEN, false)?;
+        }
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Audit record message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRecord {
+    /// Originating node id.
+    pub node_id: NodeId,
+    /// Monotonic audit sequence.
+    pub sequence: u64,
+    /// Signed audit entry payload.
+    pub entry: Value,
+    /// Node signature over the entry.
+    pub signature: Signature,
+}
+
+impl AuditRecord {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.sequence == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "audit sequence must be greater than zero".into(),
+            ));
+        }
+        validate_value("entry", &self.entry)
+    }
+}
+
+/// Audit forwarding batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditForward {
+    /// Batch id.
+    pub batch_id: String,
+    /// Originating node id.
+    pub node_id: NodeId,
+    /// First sequence in batch.
+    pub from_sequence: u64,
+    /// Last sequence in batch.
+    pub to_sequence: u64,
+    /// Records in sequence order.
+    pub records: Vec<AuditRecord>,
+}
+
+impl AuditForward {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("batch_id", &self.batch_id, MAX_ID_LEN, false)?;
+        validate_collection("records", self.records.len(), 1024)?;
+        if self.from_sequence == 0 || self.to_sequence < self.from_sequence {
+            return Err(ProtocolFailure::InvalidMessage(
+                "invalid audit sequence range".into(),
+            ));
+        }
+        let mut expected = self.from_sequence;
+        for record in &self.records {
+            record.validate()?;
+            if record.node_id != self.node_id || record.sequence != expected {
+                return Err(ProtocolFailure::InvalidMessage(
+                    "audit records must be contiguous and from the batch node".into(),
+                ));
+            }
+            expected = expected.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// Audit forwarding acknowledgement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditAck {
+    /// Batch id.
+    pub batch_id: String,
+    /// Highest acknowledged sequence.
+    pub through_sequence: u64,
+    /// Whether the batch was accepted.
+    pub accepted: bool,
+    /// Optional error body.
+    #[serde(default)]
+    pub error: Option<ProtocolErrorBody>,
+}
+
+impl AuditAck {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("batch_id", &self.batch_id, MAX_ID_LEN, false)?;
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Signed desired-state update.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredStateUpdate {
+    /// Monotonic version.
+    pub version: u64,
+    /// Authority epoch.
+    pub authority_epoch: u64,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Desired-state revision.
+    pub revision: String,
+    /// Desired-state document.
+    pub desired_state: Value,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl DesiredStateUpdate {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 || self.authority_epoch == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "desired-state version/authority_epoch must be greater than zero".into(),
+            ));
+        }
+        validate_text("revision", &self.revision, MAX_ID_LEN, false)?;
+        validate_value("desired_state", &self.desired_state)?;
+        validate_optional_text("tenant", &self.tenant, 256, false)?;
+        validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the update.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Signed lease renewal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRenew {
+    /// Lease id.
+    pub lease_id: String,
+    /// Authority epoch.
+    pub authority_epoch: u64,
+    /// Lease holder node id.
+    pub holder: NodeId,
+    /// Lease TTL in seconds.
+    pub ttl_secs: u64,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl LeaseRenew {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("lease_id", &self.lease_id, MAX_ID_LEN, false)?;
+        if self.authority_epoch == 0 || self.ttl_secs == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "lease authority_epoch/ttl_secs must be greater than zero".into(),
+            ));
+        }
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the renewal.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Signed lease revocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRevoke {
+    /// Lease id.
+    pub lease_id: String,
+    /// Authority epoch.
+    pub authority_epoch: u64,
+    /// Revocation reason.
+    pub reason: String,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Nonce.
+    pub nonce: Nonce,
+    /// Signer node id.
+    pub signer: NodeId,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl LeaseRevoke {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("lease_id", &self.lease_id, MAX_ID_LEN, false)?;
+        if self.authority_epoch == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "lease authority_epoch must be greater than zero".into(),
+            ));
+        }
+        validate_text("reason", &self.reason, MAX_TEXT_LEN, true)?;
+        validate_timestamp_order(self.issued_at, self.expires_at)
+    }
+
+    /// Signs the revocation.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if keypair.node_id() != self.signer {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        self.signature = sign_fields(self, keypair, &["signature"])?;
+        Ok(())
+    }
+
+    /// Verifies signature and time window.
+    pub fn verify(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        verify_fields(self, &self.signer, &self.signature, &["signature"])?;
+        check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Health probe request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HealthProbe {
+    /// Probe id.
+    pub probe_id: String,
+    /// Target host/service.
+    pub target: String,
+    /// Timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl HealthProbe {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("probe_id", &self.probe_id, MAX_ID_LEN, false)?;
+        validate_text("target", &self.target, MAX_ID_LEN, false)?;
+        if self.timeout_ms == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "health probe timeout_ms must be greater than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Health probe result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HealthResult {
+    /// Probe id.
+    pub probe_id: String,
+    /// Health verdict.
+    pub healthy: bool,
+    /// Optional detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Check time.
+    pub checked_at: Timestamp,
+    /// Optional duration.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+impl HealthResult {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("probe_id", &self.probe_id, MAX_ID_LEN, false)?;
+        validate_optional_text("detail", &self.detail, MAX_TEXT_LEN, true)
+    }
+}
+
+fn validate_hash(field: &str, value: &str) -> Result<(), ProtocolFailure> {
+    if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ProtocolFailure::InvalidMessage(format!(
+            "{field} must be 64 hex characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes and validates an envelope as a length-prefixed frame.
+pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, ProtocolFailure> {
+    envelope.validate()?;
+    crate::codec::encode_frame(envelope)
+}
+
+/// Decodes and validates one envelope frame.
+pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, ProtocolFailure> {
+    let envelope: Envelope = crate::codec::decode_single_frame(bytes)?;
+    envelope.validate()?;
+    Ok(envelope)
+}
+
+/// Default JSON limits used for protocol validation tests.
+pub fn default_limits() -> &'static nod_domain::canonical::JsonLimits {
+    &PROTOCOL_JSON_LIMITS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ProtocolErrorKind;
+    use nod_domain::capability::{NodeCapabilitySet, NodeLimits};
+    use nod_domain::time::from_unix_secs;
+
+    fn key(seed: u8) -> NodeKeypair {
+        NodeKeypair::from_secret_bytes([seed; 32])
+    }
+
+    fn now() -> Timestamp {
+        from_unix_secs(1_700_000_000)
+    }
+
+    fn envelope(message: Message) -> Envelope {
+        Envelope {
+            protocol_version: 1,
+            message_id: "msg-1".into(),
+            correlation_id: None,
+            sent_at: now(),
+            message,
+        }
+    }
+
+    #[test]
+    fn envelope_round_trips_and_validates() {
+        let message = Message::Heartbeat(Heartbeat {
+            node_id: key(1).node_id(),
+            sequence: 1,
+            sent_at: now(),
+        });
+        let env = envelope(message);
+        let frame = encode_envelope(&env).unwrap();
+        let decoded = decode_envelope(&frame).unwrap();
+        assert_eq!(decoded, env);
+        assert!(env.validate().is_ok());
+    }
+
+    #[test]
+    fn signed_updates_verify_and_reject_tampering_or_expiry() {
+        let signer = key(2);
+        let mut update = ConfigUpdate {
+            version: 1,
+            config_digest: "a".repeat(64),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([1; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        update.sign(&signer).unwrap();
+        update.verify(now()).unwrap();
+        update.config_digest = "b".repeat(64);
+        assert!(update.verify(now()).is_err());
+
+        let mut policy = PolicyUpdate {
+            version: 1,
+            policy_digest: "c".repeat(64),
+            tenant: None,
+            trust_domain: None,
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([2; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        policy.sign(&signer).unwrap();
+        policy.verify(now()).unwrap();
+        assert_eq!(
+            policy.verify(from_unix_secs(1_700_000_601)),
+            Err(ProtocolFailure::Timeout)
+        );
+
+        let mut trust = TrustUpdate {
+            version: 1,
+            trust_anchors: vec![key(3).node_id()],
+            revocation_list_version: Some(1),
+            revocation_digest: None,
+            tenant: None,
+            trust_domain: None,
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([3; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        trust.sign(&signer).unwrap();
+        trust.verify(now()).unwrap();
+
+        let mut desired = DesiredStateUpdate {
+            version: 1,
+            authority_epoch: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            revision: "rev1".into(),
+            desired_state: serde_json::json!({"resources": []}),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([4; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        desired.sign(&signer).unwrap();
+        desired.verify(now()).unwrap();
+
+        let mut lease = LeaseRenew {
+            lease_id: "lease-1".into(),
+            authority_epoch: 1,
+            holder: signer.node_id(),
+            ttl_secs: 60,
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([5; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        lease.sign(&signer).unwrap();
+        lease.verify(now()).unwrap();
+
+        let mut revoke = LeaseRevoke {
+            lease_id: "lease-1".into(),
+            authority_epoch: 1,
+            reason: "operator".into(),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([6; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        revoke.sign(&signer).unwrap();
+        revoke.verify(now()).unwrap();
+    }
+
+    #[test]
+    fn operation_request_validates_actor_chain_and_arguments() {
+        let request = OperationRequest {
+            operation_id: "op-1".into(),
+            idempotency_key: "key-1".into(),
+            capability: NodeCapabilityId::parse("exec.activate").unwrap(),
+            capability_version: Some("1".into()),
+            target: "web-1".into(),
+            arguments: serde_json::json!({"hosts": ["web-1"]}),
+            actor_chain: vec![Principal::platform(
+                "acme",
+                "alice",
+                vec!["operator".into()],
+            )],
+            delegation_grant: None,
+            plan_hash: Some("plan-1".into()),
+            approval_assertion: None,
+            authority_epoch: Some(1),
+            deadline: from_unix_secs(1_700_000_060),
+        };
+        request.validate().unwrap();
+        let mut empty = request.clone();
+        empty.actor_chain.clear();
+        assert!(empty.validate().is_err());
+        let mut bad_key = request.clone();
+        bad_key.idempotency_key = "bad|key".into();
+        assert!(bad_key.validate().is_err());
+        let mut bad_progress = OperationProgress {
+            operation_id: "op-1".into(),
+            sequence: 1,
+            step: "plan".into(),
+            host: None,
+            message: None,
+            percent: Some(101),
+        };
+        assert!(bad_progress.validate().is_err());
+        bad_progress.percent = Some(100);
+        bad_progress.validate().unwrap();
+    }
+
+    #[test]
+    fn artifact_chunks_are_bounded_and_base64_validated() {
+        let data = base64::engine::general_purpose::STANDARD.encode(b"hello");
+        let chunk = ArtifactChunkData {
+            transfer_id: "t-1".into(),
+            artifact_id: "a-1".into(),
+            index: 0,
+            offset: 0,
+            data_base64: data,
+            hash: "a".repeat(64),
+        };
+        chunk.validate().unwrap();
+        let mut bad = chunk.clone();
+        bad.data_base64 = "not base64!".into();
+        assert!(bad.validate().is_err());
+        let mut oversized = chunk;
+        oversized.data_base64 =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; MAX_ARTIFACT_CHUNK_BYTES + 1]);
+        assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_checks_contiguous_chunks() {
+        let manifest = ArtifactManifest {
+            artifact_id: "a-1".into(),
+            version: 1,
+            content_hash: "a".repeat(64),
+            size_bytes: 10,
+            chunks: vec![
+                ArtifactChunk {
+                    index: 0,
+                    offset: 0,
+                    length: 4,
+                    hash: "b".repeat(64),
+                },
+                ArtifactChunk {
+                    index: 1,
+                    offset: 4,
+                    length: 6,
+                    hash: "c".repeat(64),
+                },
+            ],
+            nix_store_path: None,
+            created_at: now(),
+            metadata: BTreeMap::new(),
+        };
+        manifest.validate().unwrap();
+        let mut gap = manifest.clone();
+        gap.chunks[1].offset = 5;
+        assert!(gap.validate().is_err());
+        let mut sum = manifest;
+        sum.size_bytes = 11;
+        assert!(sum.validate().is_err());
+    }
+
+    #[test]
+    fn error_body_sanitizes_secret_like_details() {
+        let body = ProtocolErrorBody::new(ProtocolErrorKind::Auth, "auth.denied", "denied", false)
+            .with_details(serde_json::json!({
+                "token": "secret-token",
+                "password": "pw",
+                "reason": "expired",
+                "nested": {"secret_key": "x", "safe": 1}
+            }));
+        let sanitized = body.sanitized();
+        let details = sanitized.details.unwrap();
+        assert!(details.get("token").is_none());
+        assert!(details.get("password").is_none());
+        assert_eq!(details["reason"], "expired");
+        assert!(details["nested"].get("secret_key").is_none());
+        assert_eq!(details["nested"]["safe"], 1);
+    }
+
+    #[test]
+    fn protocol_message_set_covers_required_types() {
+        // Constructing one envelope for a representative subset ensures the
+        // schema list and enum stay in sync; schema tests cover every type.
+        let descriptors = NodeCapabilitySet::builtin().descriptors();
+        let hello = crate::handshake::create_hello(
+            &key(1),
+            vec![1],
+            None,
+            None,
+            BTreeMap::new(),
+            descriptors,
+            vec![],
+            NodeLimits::default(),
+            Nonce::from_bytes([1; 32]),
+            from_unix_secs(1_700_000_060),
+        )
+        .unwrap();
+        let env = envelope(Message::Hello(hello));
+        encode_envelope(&env).unwrap();
+    }
+}

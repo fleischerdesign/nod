@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Artifact verification request.",
+  "properties": {
+    "artifact_id": {
+      "description": "Artifact id.",
+      "type": "string"
+    },
+    "expected_hash": {
+      "description": "Expected content hash.",
+      "type": "string"
+    },
+    "transfer_id": {
+      "description": "Transfer id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "transfer_id",
+    "artifact_id",
+    "expected_hash"
+  ],
+  "title": "ArtifactVerify",
+  "type": "object"
+}

@@ -1,0 +1,351 @@
+{
+  "$defs": {
+    "CapabilityDescriptor": {
+      "additionalProperties": false,
+      "description": "One declared capability descriptor.",
+      "properties": {
+        "description": {
+          "description": "Human-readable description.",
+          "type": "string"
+        },
+        "events": {
+          "default": [],
+          "description": "Event kinds this capability emits.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Capability identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "input_schema": {
+          "default": null,
+          "description": "Optional schema reference for the input payload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "$ref": "#/$defs/CapabilityLimits",
+          "default": {
+            "idle_timeout_secs": null,
+            "max_blob_bytes": null,
+            "max_concurrency": null,
+            "operation_timeout_secs": null
+          },
+          "description": "Advertised limits."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Opaque descriptor metadata (never secrets).",
+          "type": "object"
+        },
+        "output_schema": {
+          "default": null,
+          "description": "Optional schema reference for the result payload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol_features": {
+          "default": [],
+          "description": "Protocol features offered by this capability.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "requirements": {
+          "$ref": "#/$defs/CapabilityRequirements",
+          "default": {
+            "architectures": [],
+            "network": false,
+            "nix": false,
+            "provider_binary": null,
+            "provider_plugin_version": null,
+            "root": false,
+            "systemd": false,
+            "transports": []
+          },
+          "description": "Runtime preconditions."
+        },
+        "stability": {
+          "$ref": "#/$defs/CapabilityStability",
+          "default": "stable",
+          "description": "Stability classification."
+        },
+        "streams": {
+          "default": [],
+          "description": "Stream names this capability exposes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "Descriptor version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "description"
+      ],
+      "type": "object"
+    },
+    "CapabilityLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits advertised for a capability.",
+      "properties": {
+        "idle_timeout_secs": {
+          "default": null,
+          "description": "Idle timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_blob_bytes": {
+          "default": null,
+          "description": "Maximum blob size accepted, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrency": {
+          "default": null,
+          "description": "Maximum concurrent operations for this capability.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "operation_timeout_secs": {
+          "default": null,
+          "description": "Default operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityRequirements": {
+      "additionalProperties": false,
+      "description": "Runtime preconditions a capability may require.",
+      "properties": {
+        "architectures": {
+          "default": [],
+          "description": "Supported architectures; empty means any architecture.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network": {
+          "default": false,
+          "description": "Requires network access.",
+          "type": "boolean"
+        },
+        "nix": {
+          "default": false,
+          "description": "Requires a local Nix installation.",
+          "type": "boolean"
+        },
+        "provider_binary": {
+          "default": null,
+          "description": "Required provider binary name, when the capability is provider-backed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_plugin_version": {
+          "default": null,
+          "description": "Required provider plugin version, checked against the runtime map.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "default": false,
+          "description": "Requires root privileges.",
+          "type": "boolean"
+        },
+        "systemd": {
+          "default": false,
+          "description": "Requires systemd.",
+          "type": "boolean"
+        },
+        "transports": {
+          "default": [],
+          "description": "Required transport names (for example `iroh` or `tls`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityStability": {
+      "description": "Capability stability classification.",
+      "oneOf": [
+        {
+          "const": "stable",
+          "description": "Stable contract.",
+          "type": "string"
+        },
+        {
+          "const": "experimental",
+          "description": "Experimental, may change.",
+          "type": "string"
+        },
+        {
+          "const": "deprecated",
+          "description": "Deprecated, scheduled for removal.",
+          "type": "string"
+        }
+      ]
+    },
+    "NodeLimits": {
+      "additionalProperties": false,
+      "description": "Node runtime limits advertised in the node descriptor.",
+      "properties": {
+        "max_connections": {
+          "default": null,
+          "description": "Maximum concurrent peer connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_streams": {
+          "default": null,
+          "description": "Maximum concurrent streams per connection.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Initiator handshake hello.",
+  "properties": {
+    "capabilities": {
+      "default": [],
+      "description": "Advertised capability descriptors.",
+      "items": {
+        "$ref": "#/$defs/CapabilityDescriptor"
+      },
+      "type": "array"
+    },
+    "deadline": {
+      "description": "Handshake deadline.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "features": {
+      "default": [],
+      "description": "Offered protocol features.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Node labels.",
+      "type": "object"
+    },
+    "limits": {
+      "$ref": "#/$defs/NodeLimits",
+      "default": {
+        "max_connections": null,
+        "max_streams": null
+      },
+      "description": "Advertised node limits."
+    },
+    "node_id": {
+      "description": "Initiator node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Fresh initiator nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "protocol_versions": {
+      "description": "Offered protocol versions.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "signature": {
+      "description": "Initiator signature over all hello fields except `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "protocol_versions",
+    "node_id",
+    "nonce",
+    "deadline",
+    "signature"
+  ],
+  "title": "NodeHello",
+  "type": "object"
+}

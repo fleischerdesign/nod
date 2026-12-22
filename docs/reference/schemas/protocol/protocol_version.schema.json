@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Protocol version advertisement exchanged during a handshake.",
+  "properties": {
+    "name": {
+      "description": "Protocol family name (`nod-node`).",
+      "type": "string"
+    },
+    "version": {
+      "description": "Major protocol version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "name",
+    "version"
+  ],
+  "title": "ProtocolVersion",
+  "type": "object"
+}
