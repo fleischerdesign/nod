@@ -218,6 +218,38 @@ mod tests {
         ) -> Result<Approval, DaemonControlError> {
             Err(self.error.clone())
         }
+
+        async fn audit_record(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _entry: &crate::domain::audit::AuditEntry,
+        ) -> Result<crate::domain::audit::AuditEntry, DaemonControlError> {
+            Err(self.error.clone())
+        }
+
+        async fn audit_list(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _host: Option<&str>,
+            _limit: Option<usize>,
+        ) -> Result<Vec<crate::domain::audit::AuditEntry>, DaemonControlError> {
+            Err(self.error.clone())
+        }
+
+        async fn audit_verify(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::ports::audit_store::AuditVerifyResult, DaemonControlError>
+        {
+            Err(self.error.clone())
+        }
+
+        async fn audit_info(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::ports::audit_store::AuditInfo, DaemonControlError> {
+            Err(self.error.clone())
+        }
     }
 
     fn actor(uid: u32, user: &str) -> Actor {

@@ -103,7 +103,6 @@
         assert enabledService.serviceConfig.SupplementaryGroups == [ "nodsvc" ];
         assert enabledService.serviceConfig.Environment == [
           "HOME=/var/lib/nod"
-          "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json"
         ];
         assert enabledService.serviceConfig.Restart == "on-failure";
         assert enabledService.serviceConfig.KillSignal == "SIGTERM";
@@ -123,7 +122,6 @@
         assert defaultService.serviceConfig.UMask == "0007";
         assert defaultService.serviceConfig.Environment == [
           "HOME=/var/lib/nod"
-          "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json"
         ];
         assert builtins.elem "d /var/lib/nod 0750 nod nod -" moduleDefault.config.systemd.tmpfiles.rules;
         assert builtins.elem "d /var/lib/nod/private 0700 nod nod -" moduleDefault.config.systemd.tmpfiles.rules;

@@ -75,11 +75,16 @@ fn fake_tools(dir: &Path) -> String {
 }
 
 fn run_nod(path: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nod"))
-        .args(args)
-        .env("PATH", path)
-        .output()
-        .unwrap()
+    run_nod_with_env(path, args, &[])
+}
+
+fn run_nod_with_env(path: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nod"));
+    command.args(args).env("PATH", path);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
 }
 
 fn parse_lines(output: &Output) -> Vec<Value> {
@@ -286,10 +291,13 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
     let desired_str = desired.to_str().unwrap();
     let state_str = state.to_str().unwrap();
     let flake_str = flake.to_str().unwrap();
+    let audit_path = dir.path().join("history.json");
+    let audit_str = audit_path.to_str().unwrap();
 
-    let plan = run_nod(
+    let plan = run_nod_with_env(
         &path,
         &provider_args(provider_str, desired_str, state_str, flake_str, false),
+        &[("NOD_AUDIT_PATH", audit_str)],
     );
     assert!(
         plan.status.success(),
@@ -310,9 +318,10 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
     assert!(steps.contains(&"plan"), "{steps:?}");
     assert!(steps.contains(&"verify"), "{steps:?}");
 
-    let apply = run_nod(
+    let apply = run_nod_with_env(
         &path,
         &provider_args(provider_str, desired_str, state_str, flake_str, true),
+        &[("NOD_AUDIT_PATH", audit_str)],
     );
     assert!(
         apply.status.success(),

@@ -11,6 +11,12 @@ use crate::domain::actor::Actor;
 use crate::domain::event::RunId;
 use crate::domain::time::{now, Timestamp};
 
+/// Schema version stamped on signed daemon audit entries.
+pub const AUDIT_ENTRY_VERSION: u32 = 4;
+/// Fixed previous hash for the first (genesis) signed audit entry.
+pub const AUDIT_GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// What kind of operation produced an audit entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +33,8 @@ pub enum AuditOperation {
     Reconcile,
     /// Agent credential administration.
     Agent,
+    /// Approval creation, request or consumption.
+    Approval,
 }
 
 impl AuditOperation {
@@ -39,6 +47,7 @@ impl AuditOperation {
             AuditOperation::Provider => "provider",
             AuditOperation::Reconcile => "reconcile",
             AuditOperation::Agent => "agent",
+            AuditOperation::Approval => "approval",
         }
     }
 }
@@ -69,6 +78,24 @@ pub struct AuditEntry {
     /// Deployment/reconcile run identifier, when known.
     #[serde(default)]
     pub run_id: Option<RunId>,
+    /// Signed audit entry schema version, when signed by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Monotonic sequence number in the signed daemon audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Previous entry hash (the fixed genesis hash for sequence 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    /// SHA-256 of the canonical entry excluding hash and signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Ed25519 signature (hex) over the entry hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Signing key identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl AuditEntry {
@@ -88,6 +115,12 @@ impl AuditEntry {
             detail: None,
             actor: None,
             run_id: None,
+            version: None,
+            seq: None,
+            prev_hash: None,
+            hash: None,
+            signature: None,
+            key_id: None,
         }
     }
 
@@ -108,6 +141,12 @@ impl AuditEntry {
             detail: None,
             actor: None,
             run_id: None,
+            version: None,
+            seq: None,
+            prev_hash: None,
+            hash: None,
+            signature: None,
+            key_id: None,
         }
     }
 
@@ -133,6 +172,11 @@ impl AuditEntry {
     pub fn with_duration_ms(mut self, duration_ms: u64) -> Self {
         self.duration_ms = Some(duration_ms);
         self
+    }
+
+    /// Whether the entry carries signed daemon audit fields.
+    pub fn is_signed(&self) -> bool {
+        self.version.is_some() && self.hash.is_some() && self.signature.is_some()
     }
 
     /// Attaches operator-facing detail.
@@ -208,6 +252,7 @@ mod tests {
             (AuditOperation::Provider, "provider"),
             (AuditOperation::Reconcile, "reconcile"),
             (AuditOperation::Agent, "agent"),
+            (AuditOperation::Approval, "approval"),
         ] {
             assert_eq!(operation.as_str(), expected);
             assert_eq!(

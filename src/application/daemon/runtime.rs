@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::application::agent::AgentService;
 use crate::application::approval::ApprovalService;
+use crate::application::audit::AuditService;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::daemon::event_bus::EventBus;
@@ -40,6 +41,7 @@ use crate::domain::policy::Policy;
 use crate::domain::ports::approval_store::{
     Approval, ApprovalError, ApprovalRequest, ApprovalSnapshot,
 };
+use crate::domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
@@ -71,6 +73,8 @@ pub struct DaemonConfig {
     pub agent_service: Option<Arc<AgentService>>,
     /// Daemon-private approval service used by control requests.
     pub approval_service: Option<Arc<ApprovalService>>,
+    /// Daemon-private signed audit service used by control requests.
+    pub audit_service: Option<Arc<AuditService>>,
     /// Policy loader used to reload the effective policy set.
     pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 }
@@ -88,8 +92,15 @@ impl DaemonConfig {
             version: env!("CARGO_PKG_VERSION").to_string(),
             agent_service: None,
             approval_service: None,
+            audit_service: None,
             policy_loader: None,
         }
+    }
+
+    /// Binds the daemon-private signed audit service.
+    pub fn with_audit_service(mut self, service: Arc<AuditService>) -> Self {
+        self.audit_service = Some(service);
+        self
     }
 
     /// Binds the daemon-private approval service used by control requests.
@@ -251,6 +262,7 @@ pub struct RuntimeHandle {
     policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
     agent_service: Option<Arc<AgentService>>,
     approval_service: Option<Arc<ApprovalService>>,
+    audit_service: Option<Arc<AuditService>>,
 }
 
 fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
@@ -428,6 +440,68 @@ impl RuntimeHandle {
             .map_err(approval_control_error)
     }
 
+    fn audit_service(&self) -> Result<&Arc<AuditService>, DaemonControlError> {
+        self.audit_service
+            .as_ref()
+            .ok_or_else(|| DaemonControlError::Config("no audit store is configured".into()))
+    }
+
+    /// Whether a daemon audit service is configured.
+    pub fn has_audit_service(&self) -> bool {
+        self.audit_service.is_some()
+    }
+
+    /// Appends a signed audit entry with the daemon-assigned actor/timestamp.
+    pub async fn audit_record(
+        &self,
+        actor: &Actor,
+        entry: AuditEntry,
+    ) -> Result<AuditEntry, DaemonControlError> {
+        let service = self.audit_service()?;
+        service
+            .record(actor, entry)
+            .await
+            .map_err(nod_control_error)
+    }
+
+    /// Lists signed audit entries newest-first.
+    pub async fn audit_list(
+        &self,
+        host: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AuditEntry>, DaemonControlError> {
+        let service = self.audit_service()?;
+        service.list(host, limit).await.map_err(nod_control_error)
+    }
+
+    /// Verifies the signed audit log.
+    pub async fn audit_verify(&self) -> Result<AuditVerifyResult, DaemonControlError> {
+        let service = self.audit_service()?;
+        service.verify().await.map_err(nod_control_error)
+    }
+
+    /// Returns the audit public key info.
+    pub async fn audit_info(&self) -> Result<AuditInfo, DaemonControlError> {
+        let service = self.audit_service()?;
+        service.info().await.map_err(nod_control_error)
+    }
+
+    /// Records an admin-action audit entry when audit is configured.
+    pub async fn audit_admin(
+        &self,
+        actor: &Actor,
+        operation: AuditOperation,
+        detail: String,
+    ) -> Result<(), DaemonControlError> {
+        if !self.has_audit_service() {
+            return Ok(());
+        }
+        let entry = AuditEntry::new("daemon", operation, "completed")
+            .with_actor(Some(actor.clone()))
+            .with_detail(detail);
+        self.audit_record(actor, entry).await.map(|_| ())
+    }
+
     /// Reads the current snapshot without blocking activities.
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let mut snapshot = match self.snapshot.read() {
@@ -557,6 +631,7 @@ impl DaemonRuntime {
         let policy_slot = Arc::new(RwLock::new(initial_policy));
         let agent_service = config.agent_service.clone();
         let approval_service = config.approval_service.clone();
+        let audit_service = config.audit_service.clone();
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -607,6 +682,7 @@ impl DaemonRuntime {
             policy_slot: policy_slot.clone(),
             agent_service,
             approval_service,
+            audit_service,
         };
         Self {
             ctx,
@@ -1070,8 +1146,18 @@ impl DaemonRuntime {
                                 .unwrap_or(u64::MAX);
                             match *result {
                                 Ok(report) => {
-                                    sync_cycle::record_sync_audit(&ctx, &report, Some(duration_ms))
-                                        .await;
+                                    if let Err(error) = sync_cycle::record_sync_audit(
+                                        &ctx,
+                                        &report,
+                                        Some(duration_ms),
+                                    )
+                                    .await
+                                    {
+                                        tracing::error!(
+                                            %error,
+                                            "failed to record daemon sweep audit entries"
+                                        );
+                                    }
                                     let wait = if report.backoff_secs > 0 {
                                         report.backoff_secs
                                     } else {

@@ -8,11 +8,13 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::domain::actor::Actor;
+use crate::domain::audit::AuditEntry;
 use crate::domain::control::{
     EventSubscription, ResolvedDaemonTarget, RuntimeSnapshot, TriggerOutcome,
 };
 use crate::domain::event::{EventCursor, EventsPage};
 use crate::domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
+use crate::domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
 
 /// Typed failures a daemon control client can report.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -172,4 +174,31 @@ pub trait DaemonControlPort: Send + Sync {
         capability: &str,
         plan_hash: Option<&str>,
     ) -> Result<Approval, DaemonControlError>;
+
+    /// Appends a signed audit entry; the daemon assigns actor and timestamp.
+    async fn audit_record(
+        &self,
+        target: &ResolvedDaemonTarget,
+        entry: &AuditEntry,
+    ) -> Result<AuditEntry, DaemonControlError>;
+
+    /// Lists signed audit entries newest-first.
+    async fn audit_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+        host: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AuditEntry>, DaemonControlError>;
+
+    /// Verifies the signed audit log.
+    async fn audit_verify(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditVerifyResult, DaemonControlError>;
+
+    /// Returns the daemon audit public key information.
+    async fn audit_info(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditInfo, DaemonControlError>;
 }

@@ -14,6 +14,7 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::application::agent::AgentService;
 use crate::application::approval::ApprovalService;
+use crate::application::audit::AuditService;
 use crate::application::context::AppContext;
 use crate::application::contract::Envelope;
 use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
@@ -39,8 +40,8 @@ use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::{DaemonClient, DaemonServer};
 use crate::infrastructure::state::shared::{ensure_state_layout, migrate_legacy_shared_state};
 use crate::infrastructure::state::{
-    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, TokioEventBroadcast,
-    DEFAULT_BROADCAST_CAPACITY,
+    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
+    TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
 };
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
@@ -72,6 +73,9 @@ pub async fn execute(
         ))
     })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
+    let private_audit = Arc::new(PrivateAuditStore::open(&options.state_dir)?);
+    let audit_service = Arc::new(AuditService::new(private_audit.clone()));
+    let ctx = ctx.with_audit_store(private_audit);
     let lock = ctx.sync_lock()?.acquire(&options.state_dir)?;
 
     let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
@@ -86,7 +90,8 @@ pub async fn execute(
         .with_policy(policy)
         .with_policy_loader(policy_loader)
         .with_agent_service(agent_service)
-        .with_approval_service(approval_service);
+        .with_approval_service(approval_service)
+        .with_audit_service(audit_service);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

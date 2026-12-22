@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 
 use nod::application::agent::AgentService;
 use nod::application::approval::ApprovalService;
+use nod::application::audit::AuditService;
 use nod::application::context::AppContext;
 use nod::application::daemon::{
     DaemonConfig, DaemonRuntime, FollowCloseReason, FollowItem, RuntimeHandle,
@@ -40,7 +41,8 @@ use nod::domain::watch::SyncOptions;
 use nod::infrastructure::control::protocol::{read_frame, write_frame, RequestId, MAX_FRAME_BYTES};
 use nod::infrastructure::control::{DaemonClient, DaemonServer};
 use nod::infrastructure::state::{
-    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, TokioEventBroadcast,
+    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
+    TokioEventBroadcast,
 };
 
 struct TestEvaluator {
@@ -255,10 +257,13 @@ fn build_runtime_full(
     policy: Option<Arc<PolicySet>>,
 ) -> (DaemonRuntime, RuntimeHandle, LockGuard, Arc<TestLock>) {
     let lock_port = Arc::new(TestLock::new());
+    let audit_store = Arc::new(PrivateAuditStore::open(dir).unwrap());
+    let audit_service = Arc::new(AuditService::new(audit_store.clone()));
     let ctx = AppContext::new(evaluator, Arc::new(NoDeployer), Arc::new(NoDeployer))
         .with_git_port(git)
         .with_sync_state(Arc::new(TestSyncState))
-        .with_sync_lock(lock_port.clone());
+        .with_sync_lock(lock_port.clone())
+        .with_audit_store(audit_store);
     let lock = ctx.sync_lock().unwrap().acquire(dir).unwrap();
     let options = test_options(dir);
     sync_cycle::validate_options(&options).unwrap();
@@ -266,7 +271,8 @@ fn build_runtime_full(
     let approval_store = Arc::new(PrivateApprovalStore::new(dir));
     let mut config = DaemonConfig::new("/flake", options)
         .with_agent_service(Arc::new(AgentService::new(agent_store)))
-        .with_approval_service(Arc::new(ApprovalService::new(approval_store)));
+        .with_approval_service(Arc::new(ApprovalService::new(approval_store)))
+        .with_audit_service(audit_service);
     if let Some(policy) = policy {
         config = config.with_policy(Some(policy));
     }
@@ -309,6 +315,10 @@ impl RunningDaemon {
         ResolvedDaemonTarget::Local {
             socket: self.socket.display().to_string(),
         }
+    }
+
+    fn state_dir(&self) -> &Path {
+        self._dir.path()
     }
 
     async fn wait_running(&self) {
@@ -651,6 +661,101 @@ effect = "allow"
     client.drain(&target).await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_record_list_verify_agent_and_actor_override_over_control_socket() {
+    let daemon = RunningDaemon::start().await;
+    let client = DaemonClient::new();
+    let target = daemon.target();
+    let base_actor = client.auth_resolve(&target).await.unwrap();
+
+    let mut entry = nod::domain::audit::AuditEntry::new(
+        "atlas",
+        nod::domain::audit::AuditOperation::Deploy,
+        "completed",
+    )
+    .with_actor(Some(base_actor.clone()));
+    entry.duration_ms = Some(12);
+    let first = client.audit_record(&target, &entry).await.unwrap();
+    assert_eq!(first.seq, Some(1));
+    assert_eq!(first.version, Some(nod::domain::audit::AUDIT_ENTRY_VERSION));
+    assert_eq!(
+        first.prev_hash.as_deref(),
+        Some(nod::domain::audit::AUDIT_GENESIS_PREV_HASH)
+    );
+    assert!(first.hash.is_some());
+    assert!(first.signature.is_some());
+    assert_eq!(
+        first.actor.as_ref().map(|actor| &actor.user),
+        Some(&base_actor.user)
+    );
+
+    // Actor override is rejected instead of trusting client-supplied identity.
+    let mut spoofed = entry.clone();
+    spoofed.actor = Some(nod::domain::actor::Actor {
+        uid: 4242,
+        user: "mallory".into(),
+        groups: Vec::new(),
+        agent: None,
+    });
+    let error = client.audit_record(&target, &spoofed).await.unwrap_err();
+    match error {
+        DaemonControlError::Unauthorized(_) => {}
+        other => panic!("expected Unauthorized, got {other:?}"),
+    }
+
+    // Agent-token actor is assigned by the daemon and recorded.
+    let issued = client
+        .agent_add(&target, "ci", Some(&base_actor.user))
+        .await
+        .unwrap();
+    let token_client = DaemonClient::new().with_agent_token(Some(issued.token));
+    let mut agent_entry = nod::domain::audit::AuditEntry::new(
+        "boreas",
+        nod::domain::audit::AuditOperation::Sync,
+        "deployed",
+    );
+    agent_entry.actor = None;
+    let signed_agent = token_client
+        .audit_record(&target, &agent_entry)
+        .await
+        .unwrap();
+    assert_eq!(
+        signed_agent
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.agent.as_deref()),
+        Some("ci")
+    );
+
+    let listed = client.audit_list(&target, None, Some(10)).await.unwrap();
+    // The agent.add admin action is also recorded in the signed audit log.
+    assert!(listed.len() >= 3);
+    assert_eq!(listed[0].seq, Some(3));
+    assert_eq!(listed[1].seq, Some(2));
+    assert_eq!(listed[2].seq, Some(1));
+
+    let info = client.audit_info(&target).await.unwrap();
+    assert_eq!(info.algorithm, "ed25519");
+    assert_eq!(info.key_id, first.key_id.clone().unwrap());
+    assert_eq!(info.public_key.len(), 64);
+
+    let verified = client.audit_verify(&target).await.unwrap();
+    assert!(verified.valid, "{verified:?}");
+    assert!(verified.entries >= 2);
+
+    // Tampering with a logged entry is detected.
+    let audit_path = daemon.state_dir().join("private/audit.jsonl");
+    let original = std::fs::read_to_string(&audit_path).unwrap();
+    let tampered = original.replacen("atlas", "atlasX", 1);
+    std::fs::write(&audit_path, tampered).unwrap();
+    let verified = client.audit_verify(&target).await.unwrap();
+    assert!(!verified.valid);
+    assert_eq!(verified.first_invalid.unwrap().reason, "hash_mismatch");
+    std::fs::write(&audit_path, original).unwrap();
+
+    daemon.stop().await;
 }
 
 #[tokio::test]

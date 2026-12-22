@@ -167,6 +167,15 @@ impl AppContext {
             .ok_or_else(|| NodError::missing_binding("AuditStorePort"))
     }
 
+    /// Checks that the audit store is usable before a destructive mutation.
+    /// A context without an audit binding is treated as standalone.
+    pub async fn preflight_audit(&self) -> Result<(), NodError> {
+        match &self.audit_store {
+            Some(store) => store.preflight().await,
+            None => Ok(()),
+        }
+    }
+
     /// Registers the Git port used by the reconciler.
     pub fn with_git_port(mut self, value: Arc<dyn GitPort>) -> Self {
         self.git_port = Some(value);

@@ -635,6 +635,7 @@ pub async fn deploy_apply_inner(
         } else {
             None
         };
+        ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
             capability: "deploy_apply".to_string(),
             permit: permit.clone(),
@@ -694,6 +695,7 @@ pub async fn deploy_apply_inner(
         .map(|outcome| outcome.to_dto())
         .collect();
 
+    let mut audit_error: Option<ApiError> = None;
     if !dry_run {
         for outcome in &summary.outcomes {
             let outcome_label = match outcome.state {
@@ -709,7 +711,9 @@ pub async fn deploy_apply_inner(
             if let Some(failure) = &outcome.failure {
                 entry = entry.with_detail(failure.clone());
             }
-            super::audit::record(ctx, entry).await;
+            if let Err(error) = super::audit::record_strict(ctx, entry).await {
+                audit_error.get_or_insert(error);
+            }
         }
     }
 
@@ -744,6 +748,7 @@ pub async fn deploy_apply_inner(
     } else {
         None
     };
+    let error = super::audit::merge_completion_error(error, audit_error);
     Ok((output, error))
 }
 
@@ -809,6 +814,7 @@ pub async fn rollback_host_with_approval(
         &[crate::domain::governance::PolicyHost::from_host(host)],
         now,
     )?;
+    ctx.preflight_audit().await?;
     enforce_destructive(DestructiveCheck {
         capability: "rollback_apply".to_string(),
         permit,
@@ -828,14 +834,14 @@ pub async fn rollback_host_with_approval(
         .execute_with_run_id(host, run_id.clone())
         .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    super::audit::record(
+    super::audit::record_strict(
         ctx,
         AuditEntry::new(&host.name, AuditOperation::Rollback, "rolled_back")
             .with_duration_ms(duration_ms)
             .with_actor(Some(ctx.actor()))
             .with_run_id(Some(run_id)),
     )
-    .await;
+    .await?;
     Ok(RollbackOutput {
         host: host.name.clone(),
         rolled_back: true,
@@ -1195,6 +1201,125 @@ mod tests {
                 .unwrap()
                 .get_version_num(),
             4
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_surfaces_audit_append_failure() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_resolve()
+            .returning(|host| Ok(SshProfile::for_host(host)));
+        let mut audit = MockFakeAuditStore::new();
+        audit.expect_record().times(1).returning(|_| {
+            Err(NodError::policy(
+                "audit.unavailable",
+                "daemon audit is down",
+                true,
+            ))
+        });
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store))
+        .with_audit_store(Arc::new(audit));
+        let error = deploy_apply(
+            &ctx(app),
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "audit.unavailable");
+        assert!(error.body.details.is_some());
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_preflight_audit_failure_blocks_mutation() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_resolve()
+            .returning(|host| Ok(SshProfile::for_host(host)));
+        struct PreflightFailingAudit;
+        #[async_trait]
+        impl AuditStorePort for PreflightFailingAudit {
+            async fn record(
+                &self,
+                _entry: crate::domain::audit::AuditEntry,
+            ) -> Result<(), NodError> {
+                Ok(())
+            }
+            async fn entries(
+                &self,
+                _host: Option<String>,
+                _limit: Option<usize>,
+            ) -> Result<Vec<crate::domain::audit::AuditEntry>, NodError> {
+                Ok(Vec::new())
+            }
+            async fn preflight(&self) -> Result<(), NodError> {
+                Err(NodError::policy(
+                    "audit.unavailable",
+                    "daemon audit is down",
+                    true,
+                ))
+            }
+        }
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store))
+        .with_audit_store(Arc::new(PreflightFailingAudit));
+        let error = deploy_apply(
+            &ctx(app),
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "audit.unavailable");
+        assert_eq!(
+            error.body.kind,
+            crate::application::contract::ErrorKind::Unavailable
         );
     }
 

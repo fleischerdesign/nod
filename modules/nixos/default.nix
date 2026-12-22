@@ -880,7 +880,6 @@ in
         SupplementaryGroups = [ cfg.group ];
         Environment = [
           "HOME=${cfg.stateDir}"
-          "NOD_AUDIT_PATH=${cfg.stateDir}/shared/history.json"
         ];
       }
       // lib.optionalAttrs (cfg.flakePath != null) {

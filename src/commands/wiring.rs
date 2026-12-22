@@ -19,6 +19,7 @@ use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::errors::NodError;
 use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::ApprovalStorePort;
+use crate::domain::ports::audit_store::AuditStorePort;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::infrastructure::config::policy::FilePolicyLoader;
@@ -34,7 +35,7 @@ use crate::infrastructure::nix::cli_flake::NixCliFlakeStore;
 use crate::infrastructure::nix::closure_diff::CliClosureDiff;
 use crate::infrastructure::provision::NixosAnywhereProvisioner;
 use crate::infrastructure::secret::PluggableSecretStore;
-use crate::infrastructure::state::{DaemonApprovalStore, FileApprovalStore};
+use crate::infrastructure::state::{DaemonApprovalStore, DaemonAuditStore, FileApprovalStore};
 use crate::infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
 use crate::infrastructure::storage::json_audit_store::JsonAuditStore;
 use crate::infrastructure::storage::provider_state::FileProviderState;
@@ -76,6 +77,8 @@ pub struct Governance {
     pub policy: Option<Arc<PolicySet>>,
     /// Approval store in the shared state directory.
     pub approvals: Option<Arc<dyn ApprovalStorePort>>,
+    /// Daemon-first signed audit store with standalone legacy fallback.
+    pub audit_store: Option<Arc<dyn AuditStorePort>>,
     /// Shared state directory for approvals and reconciler state.
     pub state_dir: std::path::PathBuf,
     /// Policy loader used to reload the system+local policy set.
@@ -108,10 +111,12 @@ impl Governance {
         };
         let state_dir = default_state_dir();
         let approvals = default_approval_store(policy.as_ref(), &state_dir);
+        let audit_store = default_audit_store(policy.as_ref(), &state_dir);
         Ok(Self {
             actor: identity::current_actor(),
             policy,
             approvals: Some(approvals),
+            audit_store: Some(audit_store),
             state_dir,
             policy_loader: Some(loader),
         })
@@ -134,15 +139,21 @@ impl Governance {
             next.policy.as_ref(),
             &next.state_dir,
         ));
+        next.audit_store = Some(default_audit_store(next.policy.as_ref(), &next.state_dir));
         Ok(next)
     }
 
     /// Applies this governance state to an application context.
     pub fn apply(&self, ctx: AppContext) -> AppContext {
-        ctx.with_actor(self.actor.clone())
+        let mut ctx = ctx
+            .with_actor(self.actor.clone())
             .with_policy(self.policy.clone())
             .with_approvals(self.approvals.clone())
-            .with_state_dir(self.state_dir.clone())
+            .with_state_dir(self.state_dir.clone());
+        if let Some(audit_store) = &self.audit_store {
+            ctx = ctx.with_audit_store(audit_store.clone());
+        }
+        ctx
     }
 
     /// Builds a dependency-free operations context carrying governance only.
@@ -189,6 +200,29 @@ fn default_approval_store(
             socket: local_daemon_socket(),
         },
         fallback,
+    ))
+}
+
+/// Builds the audit backend for a governance policy: daemon-first, with the
+/// legacy per-user JSON store only when no mandatory system policy exists.
+fn default_audit_store(
+    policy: Option<&Arc<PolicySet>>,
+    state_dir: &Path,
+) -> Arc<dyn AuditStorePort> {
+    let has_system = policy.is_some_and(|policy| policy.has_system());
+    let fallback: Option<Arc<dyn AuditStorePort>> = if has_system {
+        None
+    } else {
+        Some(Arc::new(JsonAuditStore::from_env()))
+    };
+    let client: Arc<dyn DaemonControlPort> = Arc::new(DaemonClient::from_env());
+    Arc::new(DaemonAuditStore::new(
+        client,
+        ResolvedDaemonTarget::Local {
+            socket: local_daemon_socket(),
+        },
+        fallback,
+        Some(state_dir.join("private").join("audit.jsonl")),
     ))
 }
 

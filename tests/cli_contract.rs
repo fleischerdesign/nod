@@ -371,6 +371,29 @@ fn policy_flag_and_env_enforce_cli_governance() {
 }
 
 #[test]
+fn audit_verify_requires_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("missing.sock");
+    let output = nod()
+        .args([
+            "--json",
+            "audit",
+            "--verify",
+            "--socket",
+            socket.to_str().unwrap(),
+        ])
+        .env_remove("NOD_DAEMON_SOCKET")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "audit_verify");
+    assert_eq!(value["error"]["kind"], "unavailable");
+    assert_eq!(value["error"]["code"], "audit.unavailable");
+}
+
+#[test]
 fn audit_human_output_shows_actor_and_run_id() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.json");

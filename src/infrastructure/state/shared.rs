@@ -273,6 +273,57 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> 
     result
 }
 
+/// Opens (creating when needed) a daemon-private `flock` target with mode
+/// `0600`.
+pub(crate) fn open_private_lock(path: &Path) -> io::Result<File> {
+    ensure_private_dir(parent_of(path))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    let _ = chgrp_to_parent(path);
+    Ok(file)
+}
+
+/// Writes `bytes` atomically to a public state-root path (for example
+/// `audit.pub`) with mode `0644` without changing the parent directory mode.
+pub(crate) fn write_atomic_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_of(path);
+    if !parent.as_os_str().is_empty() && parent != Path::new(".") {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("public");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        let _ = chgrp_to_parent(&temp_path);
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
 /// Opens (creating when needed) a shared `flock` target with mode `0660`.
 pub(crate) fn open_shared_lock(path: &Path) -> io::Result<File> {
     ensure_shared_dir(parent_of(path))?;

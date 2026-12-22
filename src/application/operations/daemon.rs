@@ -653,6 +653,38 @@ mod operation_tests {
         ) -> Result<crate::domain::ports::approval_store::Approval, DaemonControlError> {
             Err(DaemonControlError::Internal("not implemented".into()))
         }
+
+        async fn audit_record(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _entry: &crate::domain::audit::AuditEntry,
+        ) -> Result<crate::domain::audit::AuditEntry, DaemonControlError> {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn audit_list(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _host: Option<&str>,
+            _limit: Option<usize>,
+        ) -> Result<Vec<crate::domain::audit::AuditEntry>, DaemonControlError> {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn audit_verify(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::ports::audit_store::AuditVerifyResult, DaemonControlError>
+        {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn audit_info(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::ports::audit_store::AuditInfo, DaemonControlError> {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
     }
 
     fn snapshot() -> RuntimeSnapshot {

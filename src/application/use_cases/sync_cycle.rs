@@ -196,13 +196,19 @@ pub fn validate_options(options: &SyncOptions) -> Result<(), NodError> {
     Ok(())
 }
 
-/// Records one audit entry per host outcome for a sync cycle.
-pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_ms: Option<u64>) {
+/// Records one audit entry per host outcome for a sync cycle. Returns the
+/// first append failure, when any.
+pub async fn record_sync_audit(
+    app: &AppContext,
+    report: &SyncReport,
+    duration_ms: Option<u64>,
+) -> Result<(), NodError> {
     let Ok(store) = app.audit_store() else {
-        return;
+        return Ok(());
     };
     let run_id = RunId::generate();
     let fallback_duration_ms = duration_ms.or(report.total_ms);
+    let mut first_error = None;
     for host in &report.hosts {
         let outcome = match host.result {
             SyncHostResult::Deployed => "deployed",
@@ -224,7 +230,14 @@ pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_m
         }
         if let Err(error) = store.record(entry).await {
             tracing::warn!(host = %host.host, %error, "failed to record audit entry");
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
         }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

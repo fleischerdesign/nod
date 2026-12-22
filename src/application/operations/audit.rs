@@ -46,7 +46,7 @@ pub async fn audit_list(
 }
 
 /// Records one audit entry when an audit store is bound; failures are logged
-/// and never fail the operation.
+/// and never fail the operation (non-mutating/best-effort paths).
 pub(crate) async fn record(ctx: &OperationsContext, mut entry: AuditEntry) {
     let Ok(app) = ctx.app() else {
         return;
@@ -60,6 +60,43 @@ pub(crate) async fn record(ctx: &OperationsContext, mut entry: AuditEntry) {
     let host = entry.host.clone();
     if let Err(error) = store.record(entry).await {
         tracing::warn!(%error, %host, "failed to record audit entry");
+    }
+}
+
+/// Records one audit entry for a completed mutation; append failures are
+/// returned as operation errors instead of being silently swallowed.
+pub(crate) async fn record_strict(
+    ctx: &OperationsContext,
+    mut entry: AuditEntry,
+) -> Result<(), ApiError> {
+    let Ok(app) = ctx.app() else {
+        return Ok(());
+    };
+    let Ok(store) = app.audit_store() else {
+        return Ok(());
+    };
+    if entry.actor.is_none() {
+        entry.actor = Some(ctx.actor());
+    }
+    store.record(entry).await.map_err(ApiError::from)
+}
+
+/// Combines an operation's existing error with a completion-time audit append
+/// failure without losing either.
+pub(crate) fn merge_completion_error(
+    existing: Option<ApiError>,
+    audit: Option<ApiError>,
+) -> Option<ApiError> {
+    match (existing, audit) {
+        (Some(mut existing), Some(audit)) => {
+            existing.body.message = format!(
+                "{}; audit append failed: {}",
+                existing.body.message, audit.body.message
+            );
+            Some(existing)
+        }
+        (None, Some(audit)) => Some(audit),
+        (existing, None) => existing,
     }
 }
 

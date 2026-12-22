@@ -188,7 +188,7 @@ in
     service_user = machine.succeed("systemctl show -p User --value nod-daemon.service").strip()
     assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
     service_env = machine.succeed("systemctl show -p Environment --value nod-daemon.service").strip()
-    assert "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json" in service_env, service_env
+    assert "NOD_AUDIT_PATH" not in service_env, service_env
     state_mode = machine.succeed("stat -c '%a' /var/lib/nod").strip()
     state_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod").strip()
     assert state_mode == "750", f"state dir mode is {state_mode}, expected 750"
@@ -421,7 +421,6 @@ in
     machine.succeed("chmod 644 /tmp/nod-provider/*.json /tmp/nod-provider/config.toml")
     reader_common = (
         f"{runuser} -u reader -- {env_bin} "
-        f"NOD_AUDIT_PATH=/var/lib/nod/shared/history.json "
         f"NOD_STATE_DIR=/var/lib/nod {nod} --policy /etc/nod/policy.toml "
         f"--json reconcile example --config /tmp/nod-provider/config.toml "
         "--state-dir /var/lib/nod "
@@ -471,17 +470,20 @@ in
         assert file_mode == expected, f"{path} mode is {file_mode}, expected {expected}"
         assert file_group == "nod", f"{path} group is {file_group}, expected nod"
     for path in [
-        "/var/lib/nod/shared/history.json",
-        "/var/lib/nod/shared/history.lock",
+        "/var/lib/nod/private/audit.jsonl",
+        "/var/lib/nod/private/audit.key",
     ]:
         file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
-        file_group = machine.succeed(f"stat -c '%G' {path}").strip()
-        assert file_mode == "660", f"{path} mode is {file_mode}, expected 660"
-        assert file_group == "nod", f"{path} group is {file_group}, expected nod"
+        file_owner = machine.succeed(f"stat -c '%U:%G' {path}").strip()
+        assert file_mode == "600", f"{path} mode is {file_mode}, expected 600"
+        assert file_owner == "nod:nod", f"{path} owner is {file_owner}, expected nod:nod"
+    file_mode = machine.succeed("stat -c '%a' /var/lib/nod/audit.pub").strip()
+    file_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod/audit.pub").strip()
+    assert file_mode == "644", f"audit.pub mode is {file_mode}, expected 644"
+    assert file_owner == "nod:nod", f"audit.pub owner is {file_owner}, expected nod:nod"
 
     audit = run_json(
-        f"{runuser} -u operator -- {env_bin} "
-        f"NOD_AUDIT_PATH=/var/lib/nod/shared/history.json {nod} --json audit "
+        f"{runuser} -u operator -- {nod} --json audit "
         "--flake /tmp/nod-provider"
     )
     entries = audit["data"]["entries"]
@@ -489,6 +491,13 @@ in
         entry.get("actor") and entry["actor"]["user"] == "reader"
         for entry in entries
     ), entries
+    assert all(entry.get("signature") for entry in entries), entries
+    verified = run_json(
+        f"{runuser} -u operator -- {nod} --json audit --verify"
+    )
+    assert verified["operation"] == "audit_verify", verified
+    assert verified["data"]["valid"] is True, verified
+    assert verified["data"]["entries"] >= 1, verified
 
     drain = run_json(f"{nod} --json daemon drain")
     assert drain["data"]["draining"] is True

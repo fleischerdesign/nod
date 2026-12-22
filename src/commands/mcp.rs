@@ -601,6 +601,7 @@ mod tests {
             actor: crate::domain::actor::Actor::default(),
             policy: None,
             approvals: None,
+            audit_store: None,
             state_dir: state_dir.clone(),
             policy_loader: Some(Arc::new(loader)),
         };
@@ -663,6 +664,7 @@ mod tests {
             actor: crate::domain::actor::Actor::default(),
             policy: None,
             approvals: None,
+            audit_store: None,
             state_dir: shared.clone(),
             policy_loader: None,
         };

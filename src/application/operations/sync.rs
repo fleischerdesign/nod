@@ -174,7 +174,15 @@ pub async fn run_options_inner_with(
     .await
     .map_err(map_selection_error)?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    record_sync_audit(&app, &report, Some(duration_ms)).await;
+    let audit_result = record_sync_audit(&app, &report, Some(duration_ms)).await;
+    let audit_error = if dry_run || plan {
+        if let Err(error) = audit_result {
+            tracing::warn!(%error, "failed to record preview audit entry");
+        }
+        None
+    } else {
+        audit_result.err().map(ApiError::from)
+    };
 
     let error = if let Some(reason) = &report.refused {
         Some(ApiError::from(NodError::refused(reason.clone())))
@@ -197,6 +205,7 @@ pub async fn run_options_inner_with(
             None
         }
     };
+    let error = super::audit::merge_completion_error(error, audit_error);
     Ok((report, error))
 }
 
@@ -543,7 +552,7 @@ mod operation_tests {
             deploy_ms: None,
             total_ms: None,
         };
-        record_sync_audit(&app, &report, Some(42)).await;
+        record_sync_audit(&app, &report, Some(42)).await.unwrap();
         let entries = audit.entries.lock().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].host, "atlas");

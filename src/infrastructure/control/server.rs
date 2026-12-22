@@ -494,6 +494,18 @@ enum RequestError {
     Application(DaemonControlError),
 }
 
+async fn record_admin_audit(
+    handle: &RuntimeHandle,
+    actor: &Actor,
+    operation: crate::domain::audit::AuditOperation,
+    detail: String,
+) -> Result<(), RequestError> {
+    handle
+        .audit_admin(actor, operation, detail)
+        .await
+        .map_err(RequestError::Application)
+}
+
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RequestError> {
     let params = if params.is_null() {
         serde_json::Value::Object(serde_json::Map::new())
@@ -595,6 +607,16 @@ async fn dispatch_request(
                 .agent_add(&params.name, params.owner_user.as_deref())
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Agent,
+                format!(
+                    "agent add {} id={}",
+                    issued.credential.agent, issued.credential.id
+                ),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(issued)?))
         }
         "agent.list" => {
@@ -628,6 +650,13 @@ async fn dispatch_request(
                 .agent_revoke(&identifier)
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Agent,
+                format!("agent revoke {} id={}", revoked.agent, revoked.id),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(revoked)?))
         }
         "agent.rotate" => {
@@ -641,6 +670,16 @@ async fn dispatch_request(
                 .agent_rotate(&params.name)
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Agent,
+                format!(
+                    "agent rotate {} id={}",
+                    issued.credential.agent, issued.credential.id
+                ),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(issued)?))
         }
         "approval.create" => {
@@ -667,6 +706,16 @@ async fn dispatch_request(
                 )
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Approval,
+                format!(
+                    "approval create {} capability={}",
+                    approval.id, approval.capability
+                ),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(approval)?))
         }
         "approval.request" => {
@@ -691,6 +740,16 @@ async fn dispatch_request(
                 )
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Approval,
+                format!(
+                    "approval request {} capability={}",
+                    approval_request.id, approval_request.capability
+                ),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(approval_request)?))
         }
         "approval.list" => {
@@ -720,7 +779,101 @@ async fn dispatch_request(
                 )
                 .await
                 .map_err(RequestError::Application)?;
+            record_admin_audit(
+                handle,
+                actor,
+                crate::domain::audit::AuditOperation::Approval,
+                format!(
+                    "approval consume {} capability={}",
+                    approval.id, approval.capability
+                ),
+            )
+            .await?;
             Ok(DispatchOutcome::value(serialize_result(approval)?))
+        }
+        "audit.record" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AuditRecordParams {
+                operation: crate::domain::audit::AuditOperation,
+                #[serde(default)]
+                host: Option<String>,
+                outcome: String,
+                #[serde(default)]
+                revision: Option<String>,
+                #[serde(default)]
+                duration_ms: Option<u64>,
+                #[serde(default)]
+                detail: Option<String>,
+                #[serde(default)]
+                run_id: Option<String>,
+                #[serde(default)]
+                actor: Option<Actor>,
+            }
+            let params: AuditRecordParams = parse_params(request.params.clone())?;
+            if let Some(client_actor) = &params.actor {
+                if client_actor != actor {
+                    return Err(RequestError::Application(DaemonControlError::Unauthorized(
+                        "audit actor does not match the authenticated peer".to_string(),
+                    )));
+                }
+            }
+            let mut entry = crate::domain::audit::AuditEntry::new(
+                params.host.unwrap_or_else(|| "daemon".to_string()),
+                params.operation,
+                params.outcome,
+            );
+            if let Some(revision) = params.revision {
+                entry = entry.with_revision(revision);
+            }
+            if let Some(duration_ms) = params.duration_ms {
+                entry = entry.with_duration_ms(duration_ms);
+            }
+            if let Some(detail) = params.detail {
+                entry = entry.with_detail(detail);
+            }
+            if let Some(run_id) = params.run_id {
+                entry = entry.with_run_id(Some(crate::domain::event::RunId(run_id)));
+            }
+            let signed = handle
+                .audit_record(actor, entry)
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(signed)?))
+        }
+        "audit.list" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AuditListParams {
+                #[serde(default)]
+                host: Option<String>,
+                #[serde(default)]
+                limit: Option<u32>,
+            }
+            let params: AuditListParams = parse_params(request.params.clone())?;
+            let entries = handle
+                .audit_list(params.host, params.limit.map(|value| value as usize))
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(
+                json!({ "entries": entries }),
+            )?))
+        }
+        "audit.verify" => {
+            ensure_no_params(request.params.clone())?;
+            let result = handle
+                .audit_verify()
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(result)?))
+        }
+        "audit.info" => {
+            ensure_no_params(request.params.clone())?;
+            let info = handle
+                .audit_info()
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(info)?))
         }
         "status" => {
             ensure_no_params(request.params.clone())?;

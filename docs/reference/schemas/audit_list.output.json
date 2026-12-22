@@ -73,9 +73,23 @@
             "null"
           ]
         },
+        "hash": {
+          "description": "SHA-256 of the canonical entry excluding hash and signature.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "host": {
           "description": "Host or provider the entry is about.",
           "type": "string"
+        },
+        "key_id": {
+          "description": "Signing key identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "operation": {
           "$ref": "#/$defs/AuditOperation",
@@ -84,6 +98,13 @@
         "outcome": {
           "description": "The terminal outcome (`completed`, `rolled_back`, `failed`, ...).",
           "type": "string"
+        },
+        "prev_hash": {
+          "description": "Previous entry hash (the fixed genesis hash for sequence 1).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "revision": {
           "default": null,
@@ -104,6 +125,31 @@
           ],
           "default": null,
           "description": "Deployment/reconcile run identifier, when known."
+        },
+        "seq": {
+          "description": "Monotonic sequence number in the signed daemon audit log.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signature": {
+          "description": "Ed25519 signature (hex) over the entry hash.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Signed audit entry schema version, when signed by the daemon.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -161,6 +207,11 @@
         {
           "const": "agent",
           "description": "Agent credential administration.",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "Approval creation, request or consumption.",
           "type": "string"
         }
       ]

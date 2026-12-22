@@ -16,6 +16,7 @@ use crate::domain::errors::NodError;
 use crate::domain::governance::ProviderPlanDigest;
 use crate::domain::policy::Policy;
 use crate::domain::ports::approval_store::ApprovalStorePort;
+use crate::domain::ports::audit_store::AuditStorePort;
 use crate::domain::provider::{
     AppliedChange, Change, ChangeKind, Condition, DesiredResource, Handshake, InverseChange,
     ObservedResource,
@@ -49,6 +50,8 @@ pub struct ReconcileGuard {
     pub now: Timestamp,
     /// Approval store, when bound.
     pub approvals: Option<Arc<dyn ApprovalStorePort>>,
+    /// Audit store used for the preflight availability check.
+    pub audit_store: Option<Arc<dyn AuditStorePort>>,
 }
 
 /// What one reconcile run produced.
@@ -406,6 +409,9 @@ pub async fn execute_guarded_with_observer(
     let plan_hash = plan_digest.hash();
     if options.apply {
         if let Some(guard) = guard {
+            if let Some(audit) = &guard.audit_store {
+                audit.preflight().await?;
+            }
             enforce_destructive(DestructiveCheck {
                 capability: "provider_apply".to_string(),
                 permit: guard.permit.clone(),

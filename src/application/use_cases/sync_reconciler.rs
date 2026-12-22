@@ -725,6 +725,7 @@ impl SyncReconcilerUseCase {
         );
         let computed_plan_hash = plan_hash(&digest);
         let policy_constraints = permit.constraints.clone();
+        self.ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
             capability: "sync_apply".to_string(),
             permit,

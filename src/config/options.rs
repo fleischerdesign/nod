@@ -562,6 +562,14 @@ pub enum Commands {
         /// Cap the newest entries returned
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+
+        /// Verify the daemon's tamper-evident audit log
+        #[arg(long)]
+        verify: bool,
+
+        /// Path to the local daemon control socket (for --verify)
+        #[arg(long)]
+        socket: Option<String>,
     },
 
     /// Open an interactive SSH session or execute a remote command on a host
@@ -1763,10 +1771,14 @@ mod tests {
                 flake,
                 target,
                 limit,
+                verify,
+                socket,
             } => {
                 assert_eq!(flake, ".");
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(limit, Some(5));
+                assert!(!verify);
+                assert!(socket.is_none());
             }
             _ => panic!("expected an audit command"),
         }
@@ -1789,10 +1801,14 @@ mod tests {
                 flake,
                 target,
                 limit,
+                verify,
+                socket,
             } => {
                 assert_eq!(flake, "/srv/nixos");
                 assert_eq!(target, None);
                 assert_eq!(limit, Some(3));
+                assert!(!verify);
+                assert!(socket.is_none());
             }
             _ => panic!("expected an audit command"),
         }

@@ -194,7 +194,8 @@ fn operation_id(command: &Commands) -> &'static str {
         Commands::Plan { .. } => CapabilityId::FleetPlan.as_str(),
         Commands::Drift { .. } => CapabilityId::FleetDrift.as_str(),
         Commands::Rollback { .. } => CapabilityId::RollbackApply.as_str(),
-        Commands::Audit { .. } => CapabilityId::AuditList.as_str(),
+        Commands::Audit { verify: true, .. } => "audit_verify",
+        Commands::Audit { verify: false, .. } => CapabilityId::AuditList.as_str(),
         Commands::Sync { sync, command, .. } => match command {
             Some(SyncCommand::Status { .. }) => CapabilityId::SyncStatus.as_str(),
             None => {
@@ -660,11 +661,17 @@ async fn run(
             flake,
             target,
             limit,
+            verify,
+            socket,
         } => {
-            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = governance.production(&flake_path, CliOverrides::default())?;
-            nod::commands::audit::execute(ctx, &flake_path, target.as_deref(), limit, output)
-                .await?;
+            if verify {
+                nod::commands::audit::execute_verify(socket, output).await?;
+            } else {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
+                nod::commands::audit::execute(ctx, &flake_path, target.as_deref(), limit, output)
+                    .await?;
+            }
         }
         Commands::Ssh {
             flake,

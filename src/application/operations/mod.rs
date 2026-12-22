@@ -264,6 +264,12 @@ impl OperationsContext {
         )
         .map_err(ApiError::from)
     }
+
+    /// Checks daemon-backed audit availability before a destructive mutation.
+    pub async fn preflight_audit(&self) -> Result<(), ApiError> {
+        let app = self.app()?;
+        app.preflight_audit().await.map_err(ApiError::from)
+    }
 }
 
 /// Local daemon socket path (`NOD_DAEMON_SOCKET` when set).

@@ -21,6 +21,7 @@ use crate::domain::control::{
 use crate::domain::event::{EventCursor, EventsPage};
 use crate::domain::host::SshProfile;
 use crate::domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
+use crate::domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ssh_args::build_ssh_bridge_args;
 use crate::infrastructure::control::protocol::{
@@ -587,6 +588,74 @@ impl DaemonClient {
         parse_result(value, "approval.consume")
     }
 
+    /// Appends a signed audit entry; the daemon assigns actor and timestamp.
+    pub async fn audit_record(
+        &self,
+        target: &ResolvedDaemonTarget,
+        entry: &crate::domain::audit::AuditEntry,
+    ) -> Result<crate::domain::audit::AuditEntry, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "audit.record",
+                json!({
+                    "operation": entry.operation,
+                    "host": entry.host,
+                    "outcome": entry.outcome,
+                    "revision": entry.revision,
+                    "duration_ms": entry.duration_ms,
+                    "detail": entry.detail,
+                    "run_id": entry.run_id.as_ref().map(|run| run.as_str()),
+                    "actor": entry.actor,
+                }),
+            )
+            .await?;
+        parse_result(value, "audit.record")
+    }
+
+    /// Lists signed audit entries newest-first.
+    pub async fn audit_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+        host: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::domain::audit::AuditEntry>, DaemonControlError> {
+        #[derive(Debug, Deserialize)]
+        struct AuditListResult {
+            entries: Vec<crate::domain::audit::AuditEntry>,
+        }
+        let value = self
+            .request(
+                target,
+                "audit.list",
+                json!({
+                    "host": host,
+                    "limit": limit.map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
+                }),
+            )
+            .await?;
+        let result: AuditListResult = parse_result(value, "audit.list")?;
+        Ok(result.entries)
+    }
+
+    /// Verifies the signed audit log.
+    pub async fn audit_verify(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditVerifyResult, DaemonControlError> {
+        let value = self.request(target, "audit.verify", json!({})).await?;
+        parse_result(value, "audit.verify")
+    }
+
+    /// Returns the daemon audit public key information.
+    pub async fn audit_info(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditInfo, DaemonControlError> {
+        let value = self.request(target, "audit.info", json!({})).await?;
+        parse_result(value, "audit.info")
+    }
+
     /// Sends `ping` to the target.
     pub async fn ping(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError> {
         let _ = self.request(target, "ping", json!({})).await?;
@@ -850,6 +919,37 @@ impl DaemonControlPort for DaemonClient {
         plan_hash: Option<&str>,
     ) -> Result<Approval, DaemonControlError> {
         DaemonClient::approval_consume(self, target, approval_id, capability, plan_hash).await
+    }
+
+    async fn audit_record(
+        &self,
+        target: &ResolvedDaemonTarget,
+        entry: &crate::domain::audit::AuditEntry,
+    ) -> Result<crate::domain::audit::AuditEntry, DaemonControlError> {
+        DaemonClient::audit_record(self, target, entry).await
+    }
+
+    async fn audit_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+        host: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::domain::audit::AuditEntry>, DaemonControlError> {
+        DaemonClient::audit_list(self, target, host, limit).await
+    }
+
+    async fn audit_verify(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditVerifyResult, DaemonControlError> {
+        DaemonClient::audit_verify(self, target).await
+    }
+
+    async fn audit_info(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<AuditInfo, DaemonControlError> {
+        DaemonClient::audit_info(self, target).await
     }
 }
 

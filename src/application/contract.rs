@@ -520,6 +520,21 @@ impl From<NodError> for ApiError {
                 if code == "daemon.unavailable" {
                     return Self::daemon_unavailable(detail);
                 }
+                if code == "audit.unavailable" {
+                    return Self::audit_unavailable(detail);
+                }
+                if code == "auth.invalid_token" {
+                    return Self::auth_invalid_token(detail);
+                }
+                if code == "auth.owner_mismatch" {
+                    return Self::auth_owner_mismatch(detail);
+                }
+                if code == "auth.unavailable" {
+                    return Self::auth_unavailable(detail);
+                }
+                if code == "control.unauthorized" {
+                    return Self::unauthorized(detail);
+                }
                 let mut api = Self::new(ErrorKind::Refused, code.clone(), detail, retryable);
                 let mut details = serde_json::Map::new();
                 if let Some(reason) = reason {

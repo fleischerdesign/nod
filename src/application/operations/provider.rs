@@ -577,6 +577,7 @@ async fn reconcile_provider_inner(
                 "provider rollback cannot be bound to a plan hash",
             ));
         }
+        ctx.preflight_audit().await?;
         crate::application::governance::enforce_destructive(
             crate::application::governance::DestructiveCheck {
                 capability: "provider_apply".to_string(),
@@ -636,7 +637,7 @@ async fn reconcile_provider_inner(
         if let Some(detail) = detail {
             entry = entry.with_detail(detail);
         }
-        super::audit::record(ctx, entry).await;
+        super::audit::record_strict(ctx, entry).await?;
         return Ok((
             ProviderCommandOutput::Rollback(ProviderRollbackOutput {
                 provider: report.provider,
@@ -686,6 +687,7 @@ async fn reconcile_provider_inner(
             approval_id: request.approval_id.clone(),
             now,
             approvals: ctx.approvals(),
+            audit_store: app.audit_store().ok(),
         })
     } else {
         None
@@ -755,7 +757,12 @@ async fn reconcile_provider_inner(
     if let Some(detail) = detail {
         entry = entry.with_detail(detail);
     }
-    super::audit::record(ctx, entry).await;
+    let audit_error = if request.apply {
+        super::audit::record_strict(ctx, entry).await.err()
+    } else {
+        super::audit::record(ctx, entry).await;
+        None
+    };
 
     let output = ProviderReconcileOutput {
         provider: report.provider.clone(),
@@ -795,6 +802,7 @@ async fn reconcile_provider_inner(
     } else {
         None
     };
+    let error = super::audit::merge_completion_error(error, audit_error);
     Ok((ProviderCommandOutput::Reconcile(output), error))
 }
 

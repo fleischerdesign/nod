@@ -10,6 +10,59 @@ use crate::application::contract::ApiError;
 use crate::application::operations::audit::{audit_list, AuditListInput};
 use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
+use crate::domain::control::ResolvedDaemonTarget;
+use crate::domain::ports::audit_store::AuditVerifyResult;
+use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::infrastructure::control::{local_daemon_socket, DaemonClient};
+
+/// Verifies the daemon's signed audit log (`nod audit --verify`).
+pub async fn execute_verify(
+    socket: Option<String>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    let target = ResolvedDaemonTarget::Local {
+        socket: socket.unwrap_or_else(local_daemon_socket),
+    };
+    let client = DaemonClient::from_env();
+    let result: AuditVerifyResult = match client.audit_verify(&target).await {
+        Ok(result) => result,
+        Err(DaemonControlError::Unavailable(detail)) => {
+            return Err(ApiError::audit_unavailable(format!(
+                "audit verify requires the local daemon: {detail}"
+            )))
+        }
+        Err(other) => return Err(ApiError::from(other)),
+    };
+    if output.is_machine() {
+        output.emit_success("audit_verify", &result)?;
+        return Ok(());
+    }
+    if result.valid {
+        println!(
+            "{} audit chain valid ({} entries)",
+            "✓".green(),
+            result.entries
+        );
+    } else {
+        println!(
+            "{} audit chain invalid ({} entries)",
+            "✗".red(),
+            result.entries
+        );
+        if let Some(invalid) = &result.first_invalid {
+            println!(
+                "  first invalid: index {} seq {} reason {}",
+                invalid.index,
+                invalid
+                    .seq
+                    .map(|seq| seq.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                invalid.reason
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Reads and renders the audit history.
 pub async fn execute(

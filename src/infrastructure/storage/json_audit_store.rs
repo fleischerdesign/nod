@@ -346,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn version_three_and_two_documents_remain_readable() {
         let dir = tempdir().unwrap();
-        for version in [3u32, 2] {
+        for version in [4u32, 3, 2] {
             let path = dir.path().join(format!("history-v{version}.json"));
             std::fs::write(
                 &path,

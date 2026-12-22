@@ -56,6 +56,10 @@ pub const METHODS: &[&str] = &[
     "approval.request",
     "approval.list",
     "approval.consume",
+    "audit.record",
+    "audit.list",
+    "audit.verify",
+    "audit.info",
 ];
 
 /// Methods that change daemon state and require matching peer credentials.

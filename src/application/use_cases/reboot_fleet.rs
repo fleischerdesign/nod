@@ -77,6 +77,7 @@ impl RebootFleetUseCase {
         targets: Vec<HostEntity>,
         options: RebootOptions,
     ) -> Result<RebootSummary, NodError> {
+        self.ctx.preflight_audit().await?;
         let mut summary = RebootSummary::default();
 
         let waves = partition_into_waves(&targets, &options.strategy, options.batch_size);
