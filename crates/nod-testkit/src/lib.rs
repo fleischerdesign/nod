@@ -1,6 +1,6 @@
-//! nod test kit: fakes, transport conformance harness and multi-node
-//! simulation helpers. I1 reserves the workspace boundary; conformance and
-//! simulation utilities land with the node protocol and transport phases.
+//! nod test kit: transport conformance harness and simulation helpers.
+
+pub mod conformance;
 
 /// Marker describing the testkit crate's role.
 pub const TESTKIT_ROLE: &str = "nod-testkit";
