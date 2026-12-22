@@ -88,6 +88,7 @@ let
         outputs = { self }: {
           ${hostConfig "target" "target" "root" "v1"}
           ${hostConfig "target-reader" "target" "reader" "v1"}
+          ${hostConfig "target-denied" "target" "denied" "v1"}
         };
       }
     '';
@@ -151,11 +152,41 @@ in
     nix.settings.substituters = lib.mkForce [ ];
 
     users.groups.reader = { };
+    users.groups.denied = { };
     users.users.reader = {
       isNormalUser = true;
       group = "reader";
       extraGroups = [ "nod" ];
     };
+    users.users.denied = {
+      isNormalUser = true;
+      group = "denied";
+      extraGroups = [ "nod" ];
+    };
+
+    environment.etc."nod/policy.toml".text = ''
+      version = 1
+      default = "deny"
+
+      [[rules]]
+      id = "daemon-service"
+      actors = ["user:nod"]
+      capabilities = ["sync_apply", "provider_apply"]
+      effect = "allow"
+
+      [[rules]]
+      id = "reader-trigger"
+      actors = ["user:reader"]
+      capabilities = ["daemon_trigger"]
+      scope = { hosts = ["web-*"] }
+      effect = "allow"
+
+      [[rules]]
+      id = "denied-trigger"
+      actors = ["user:denied"]
+      capabilities = ["daemon_trigger"]
+      effect = "deny"
+    '';
 
     nod = {
       enable = true;
@@ -166,6 +197,7 @@ in
         enable = true;
         package = nod;
         flakePath = "${fleetFlake}";
+        policyFile = "/etc/nod/policy.toml";
         stateDir = "/var/lib/nod";
         socket = "/run/nod/daemon.sock";
         interval = 60;
@@ -269,12 +301,19 @@ in
     target.succeed(
         "printf '%s\\n' '" + pubkey + "' > /home/reader/.ssh/authorized_keys && chmod 600 /home/reader/.ssh/authorized_keys && chown -R reader:reader /home/reader/.ssh"
     )
+    target.succeed("mkdir -p /home/denied/.ssh && chmod 700 /home/denied/.ssh")
+    target.succeed(
+        "printf '%s\\n' '" + pubkey + "' > /home/denied/.ssh/authorized_keys && chmod 600 /home/denied/.ssh/authorized_keys && chown -R denied:denied /home/denied/.ssh"
+    )
 
     control.wait_until_succeeds(
         "ssh -o BatchMode=yes -o ConnectTimeout=5 root@target true"
     )
     control.wait_until_succeeds(
         "ssh -o BatchMode=yes -o ConnectTimeout=5 reader@target true"
+    )
+    control.wait_until_succeeds(
+        "ssh -o BatchMode=yes -o ConnectTimeout=5 denied@target true"
     )
 
     status = wait_for_json(
@@ -312,8 +351,19 @@ in
         f"{nod} --json daemon status --host target-reader --flake {fleet_flake}",
     )
     assert reader_status["ok"] is True
+    reader_trigger = run_json(
+        control,
+        f"{nod} --json daemon trigger --host target-reader --flake {fleet_flake}",
+    )
+    assert reader_trigger["data"]["outcome"] in ("started", "queued"), reader_trigger
+
+    denied_status = run_json(
+        control,
+        f"{nod} --json daemon status --host target-denied --flake {fleet_flake}",
+    )
+    assert denied_status["ok"] is True
     status_code, out = control.execute(
-        f"{nod} --json daemon trigger --host target-reader --flake {fleet_flake}"
+        f"{nod} --json daemon trigger --host target-denied --flake {fleet_flake}"
     )
     assert status_code == 1, f"remote unauthorized trigger exit {status_code}: {out}"
     value = parse_json(out)

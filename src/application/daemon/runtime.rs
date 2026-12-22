@@ -190,9 +190,15 @@ pub struct RuntimeHandle {
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     control: mpsc::UnboundedSender<ControlCommand>,
     event_bus: Arc<EventBus>,
+    control_policy: Option<Arc<PolicyDocument>>,
 }
 
 impl RuntimeHandle {
+    /// Governance policy used to authorize non-root control-socket peers.
+    pub fn control_policy(&self) -> Option<Arc<PolicyDocument>> {
+        self.control_policy.clone()
+    }
+
     /// Reads the current snapshot without blocking activities.
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let mut snapshot = match self.snapshot.read() {
@@ -317,6 +323,7 @@ impl DaemonRuntime {
     ) -> Self {
         let instance_id = new_instance_id();
         let started_at = now();
+        let control_policy = config.policy.clone().or_else(|| ctx.policy());
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -364,6 +371,7 @@ impl DaemonRuntime {
             snapshot: snapshot.clone(),
             control: control_tx,
             event_bus: event_bus.clone(),
+            control_policy,
         };
         Self {
             ctx,
@@ -2408,6 +2416,20 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         )
         .await;
         let _ = log;
+    }
+
+    #[tokio::test]
+    async fn control_policy_is_exposed_from_daemon_config() {
+        let ports = ports();
+        let policy = Arc::new(
+            PolicyDocument::from_toml_str(
+                "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"t\"\nactors = [\"user:philipp\"]\ncapabilities = [\"daemon_trigger\"]\neffect = \"allow\"\n",
+            )
+            .unwrap(),
+        );
+        let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
+        assert!(handle.control_policy().is_some());
+        drop(runtime);
     }
 
     #[tokio::test]

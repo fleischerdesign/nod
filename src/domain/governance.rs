@@ -244,12 +244,25 @@ pub struct PolicyRule {
 
 impl PolicyRule {
     fn matches(&self, actor: &Actor, capability: &str, hosts: &[PolicyHost]) -> bool {
+        self.matches_with_scope(actor, capability, hosts, true)
+    }
+
+    /// Matches actor and capability; `check_scope` controls whether the host
+    /// scope restriction participates. Daemon control authorization ignores
+    /// host scope because the operation layer enforces it client-side.
+    fn matches_with_scope(
+        &self,
+        actor: &Actor,
+        capability: &str,
+        hosts: &[PolicyHost],
+        check_scope: bool,
+    ) -> bool {
         self.actors.iter().any(|pattern| actor.matches(pattern))
             && self
                 .capabilities
                 .iter()
                 .any(|pattern| glob_match(pattern, capability))
-            && self.scope.as_ref().is_none_or(|scope| scope.matches(hosts))
+            && (!check_scope || self.scope.as_ref().is_none_or(|scope| scope.matches(hosts)))
     }
 }
 
@@ -474,10 +487,41 @@ impl PolicyDocument {
     /// Evaluates the request: first matching rule in file order, else the
     /// document default.
     pub fn evaluate(&self, request: &PolicyRequest) -> PolicyDecision {
-        let matching = self
-            .rules
-            .iter()
-            .find(|rule| rule.matches(&request.actor, &request.capability, &request.hosts));
+        self.evaluate_with_scope(request, true)
+    }
+
+    /// Evaluates actor, capability and windows while ignoring host scope.
+    ///
+    /// Used by daemon control-socket authorization: the operation layer
+    /// already enforces host scope for client calls, so a host-scoped rule
+    /// such as `capabilities = ["daemon_trigger"], scope.hosts = ["web-*"]`
+    /// still authorizes the actor at the socket. Actor, capability, windows,
+    /// effect and constraints are evaluated exactly as in [`Self::evaluate`];
+    /// `max_hosts` sees an empty host list and therefore passes.
+    pub fn evaluate_unscoped(
+        &self,
+        actor: &Actor,
+        capability: &str,
+        now: Timestamp,
+    ) -> PolicyDecision {
+        let request = PolicyRequest {
+            actor: actor.clone(),
+            capability: capability.to_string(),
+            hosts: Vec::new(),
+            now,
+        };
+        self.evaluate_with_scope(&request, false)
+    }
+
+    fn evaluate_with_scope(&self, request: &PolicyRequest, check_scope: bool) -> PolicyDecision {
+        let matching = self.rules.iter().find(|rule| {
+            rule.matches_with_scope(
+                &request.actor,
+                &request.capability,
+                &request.hosts,
+                check_scope,
+            )
+        });
         let Some(rule) = matching else {
             return decision_for_effect(self.default, PolicyConstraints::default(), "default");
         };
@@ -1064,5 +1108,89 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             "[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"a\"]\neffect = \"allow\"\n[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"b\"]\neffect = \"deny\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn evaluate_unscoped_ignores_host_scope_but_keeps_actor_capability_and_windows() {
+        let doc = policy(
+            r#"
+version = 1
+default = "deny"
+
+[[rules]]
+id = "scoped-trigger"
+actors = ["user:philipp"]
+capabilities = ["daemon_trigger"]
+scope = { hosts = ["web-*"], tags = ["prod"], roles = ["server"] }
+effect = "allow"
+
+[[rules]]
+id = "windowed-pause"
+actors = ["user:philipp"]
+capabilities = ["daemon_pause"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/Berlin" }]
+"#,
+        );
+        let philipp = actor(1000, "philipp", &["nod"]);
+        let now = from_unix_secs(1_700_000_000);
+
+        // Normal evaluation with no resolved hosts does not match the scoped rule.
+        let scoped = doc.evaluate(&PolicyRequest {
+            actor: philipp.clone(),
+            capability: "daemon_trigger".to_string(),
+            hosts: Vec::new(),
+            now,
+        });
+        assert!(matches!(
+            scoped,
+            PolicyDecision::Deny { code, .. } if code == "policy.denied"
+        ));
+
+        // Daemon control evaluation ignores host scope and matches the rule.
+        let unscoped = doc.evaluate_unscoped(&philipp, "daemon_trigger", now);
+        assert!(matches!(unscoped, PolicyDecision::Allow { .. }));
+        assert!(matches!(
+            doc.evaluate_unscoped(&actor(1001, "other", &[]), "daemon_trigger", now),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            doc.evaluate_unscoped(&philipp, "daemon_drain", now),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Windows still apply when scope is ignored.
+        let monday_inside = Utc.with_ymd_and_hms(2023, 11, 13, 1, 30, 0).unwrap();
+        let monday_outside = Utc.with_ymd_and_hms(2023, 11, 13, 5, 0, 0).unwrap();
+        assert!(matches!(
+            doc.evaluate_unscoped(&philipp, "daemon_pause", monday_inside),
+            PolicyDecision::Allow { .. }
+        ));
+        let closed = doc.evaluate_unscoped(&philipp, "daemon_pause", monday_outside);
+        assert!(matches!(
+            closed,
+            PolicyDecision::Deny { code, .. } if code == "policy.window_closed"
+        ));
+    }
+
+    #[test]
+    fn evaluate_unscoped_preserves_require_approval_effect() {
+        let doc = policy(
+            r#"
+version = 1
+default = "deny"
+[[rules]]
+id = "approve-trigger"
+actors = ["user:philipp"]
+capabilities = ["daemon_trigger"]
+effect = "require_approval"
+"#,
+        );
+        let decision = doc.evaluate_unscoped(
+            &actor(1000, "philipp", &[]),
+            "daemon_trigger",
+            from_unix_secs(1_700_000_000),
+        );
+        assert!(matches!(decision, PolicyDecision::RequireApproval { .. }));
     }
 }

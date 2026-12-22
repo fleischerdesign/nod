@@ -44,11 +44,40 @@ in
     nix.settings.sandbox = false;
 
     users.groups.reader = { };
+    users.groups.operator = { };
     users.users.reader = {
       isNormalUser = true;
       group = "reader";
       extraGroups = [ "nod" ];
     };
+    users.users.operator = {
+      isNormalUser = true;
+      group = "operator";
+      extraGroups = [ "nod" ];
+    };
+
+    environment.etc."nod/policy.toml".text = ''
+      version = 1
+      default = "deny"
+
+      [[rules]]
+      id = "daemon-service"
+      actors = ["user:nod"]
+      capabilities = ["sync_apply", "provider_apply"]
+      effect = "allow"
+
+      [[rules]]
+      id = "operator-trigger"
+      actors = ["user:operator"]
+      capabilities = ["daemon_trigger"]
+      effect = "allow"
+
+      [[rules]]
+      id = "reader-trigger-denied"
+      actors = ["user:reader"]
+      capabilities = ["daemon_trigger"]
+      effect = "deny"
+    '';
 
     nod = {
       enable = true;
@@ -59,6 +88,7 @@ in
         enable = true;
         package = nod;
         flakePath = "${minimalFlake}";
+        policyFile = "/etc/nod/policy.toml";
         stateDir = "/var/lib/nod";
         socket = "/run/nod/daemon.sock";
         interval = 60;
@@ -263,6 +293,11 @@ in
     assert value["ok"] is False
     assert value["error"]["kind"] == "auth", value["error"]
     assert value["error"]["code"] == "control.unauthorized", value["error"]
+
+    operator_trigger = run_json(
+        f"{runuser} -u operator -- {nod} --json daemon trigger"
+    )
+    assert operator_trigger["data"]["outcome"] in ("started", "queued"), operator_trigger
 
     drain = run_json(f"{nod} --json daemon drain")
     assert drain["data"]["draining"] is True

@@ -284,6 +284,7 @@ async fn handle_connection(
                     &handle,
                     peer,
                     daemon_uid,
+                    peer_actor.as_ref(),
                     &mut subscriptions,
                 )
                 .await;
@@ -493,6 +494,7 @@ async fn dispatch_request(
     handle: &RuntimeHandle,
     peer_uid: Option<u32>,
     daemon_uid: u32,
+    peer_actor: Option<&crate::domain::actor::Actor>,
     subscriptions: &mut HashMap<String, SubscriptionEntry>,
 ) -> Result<DispatchOutcome, RequestError> {
     if request.method == "initialize" {
@@ -530,7 +532,14 @@ async fn dispatch_request(
         ));
     }
 
-    if let Err(error) = authorize_method(&request.method, peer_uid, daemon_uid) {
+    let control_policy = handle.control_policy();
+    if let Err(error) = authorize_method(
+        &request.method,
+        peer_uid,
+        daemon_uid,
+        peer_actor,
+        control_policy.as_deref(),
+    ) {
         return Err(RequestError::Application(error));
     }
 
