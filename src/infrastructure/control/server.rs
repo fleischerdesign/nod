@@ -11,15 +11,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::application::daemon::{EventSubscription, FollowCloseReason, FollowItem, RuntimeHandle};
+use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::infrastructure::control::auth::{authorize_method, current_uid, peer_uid};
 use crate::infrastructure::control::protocol::{
     closed_notification, control_error_rpc_error, encode_message, event_notification, read_frame,
-    write_frame, EventsFollowParams, EventsReadParams, EventsUnsubscribeParams, IncomingMessage,
-    InitializeParams, InitializeResult, OutgoingMessage, ParseFailure, RequestId, RpcRequest,
-    INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, JSONRPC_VERSION, MAX_FRAME_BYTES, METHODS,
-    METHOD_NOT_FOUND_CODE, PROTOCOL_VERSION,
+    write_frame, ErrorResponse, EventsFollowParams, EventsReadParams, EventsUnsubscribeParams,
+    IncomingMessage, InitializeParams, InitializeResult, OutgoingMessage, ParseFailure, RequestId,
+    RpcRequest, INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, JSONRPC_VERSION, MAX_FRAME_BYTES,
+    METHODS, METHOD_NOT_FOUND_CODE, PROTOCOL_VERSION,
 };
 
 /// One bound local control server.
@@ -278,13 +279,29 @@ async fn handle_connection(
                     IncomingMessage::Notification(_) => continue,
                     IncomingMessage::Success(_) | IncomingMessage::Error(_) => continue,
                 };
+                let base_actor = base_peer_actor(peer, peer_actor.as_ref());
+                let token = request
+                    .auth
+                    .as_ref()
+                    .and_then(|auth| auth.agent_token.as_deref());
+                let resolved_actor = match handle.resolve_actor(&base_actor, token).await {
+                    Ok(actor) => actor,
+                    Err(error) => {
+                        send_message(
+                            &writer_tx,
+                            request_error_response(&request.id, RequestError::Application(error)),
+                            None,
+                        );
+                        continue;
+                    }
+                };
                 let outcome = dispatch_request(
                     &request,
                     &mut initialized,
                     &handle,
                     peer,
                     daemon_uid,
-                    peer_actor.as_ref(),
+                    &resolved_actor,
                     &mut subscriptions,
                 )
                 .await;
@@ -315,34 +332,7 @@ async fn handle_connection(
                         }
                     }
                     Err(error) => {
-                        let response = match error {
-                            RequestError::InvalidParams(message) => OutgoingMessage::error(
-                                request.id,
-                                INVALID_PARAMS_CODE,
-                                format!("Invalid params: {message}"),
-                                None,
-                            ),
-                            RequestError::MethodNotFound(method) => OutgoingMessage::error(
-                                request.id,
-                                METHOD_NOT_FOUND_CODE,
-                                format!("Method not found: {method}"),
-                                None,
-                            ),
-                            RequestError::Internal(message) => OutgoingMessage::error(
-                                request.id,
-                                crate::infrastructure::control::protocol::INTERNAL_ERROR_CODE,
-                                message,
-                                None,
-                            ),
-                            RequestError::Application(error) => OutgoingMessage::Error(
-                                crate::infrastructure::control::protocol::ErrorResponse {
-                                    jsonrpc: JSONRPC_VERSION.to_string(),
-                                    id: request.id,
-                                    error: control_error_rpc_error(error),
-                                },
-                            ),
-                        };
-                        send_message(&writer_tx, response, None);
+                        send_message(&writer_tx, request_error_response(&request.id, error), None);
                     }
                 }
             }
@@ -362,6 +352,46 @@ async fn handle_connection(
     drop(writer_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+fn base_peer_actor(peer: Option<u32>, peer_actor: Option<&Actor>) -> Actor {
+    peer_actor.cloned().unwrap_or_else(|| match peer {
+        Some(uid) => Actor {
+            uid,
+            user: uid.to_string(),
+            groups: Vec::new(),
+            agent: None,
+        },
+        None => Actor::unknown(),
+    })
+}
+
+fn request_error_response(id: &RequestId, error: RequestError) -> OutgoingMessage {
+    match error {
+        RequestError::InvalidParams(message) => OutgoingMessage::error(
+            id.clone(),
+            INVALID_PARAMS_CODE,
+            format!("Invalid params: {message}"),
+            None,
+        ),
+        RequestError::MethodNotFound(method) => OutgoingMessage::error(
+            id.clone(),
+            METHOD_NOT_FOUND_CODE,
+            format!("Method not found: {method}"),
+            None,
+        ),
+        RequestError::Internal(message) => OutgoingMessage::error(
+            id.clone(),
+            crate::infrastructure::control::protocol::INTERNAL_ERROR_CODE,
+            message,
+            None,
+        ),
+        RequestError::Application(error) => OutgoingMessage::Error(ErrorResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.clone(),
+            error: control_error_rpc_error(error),
+        }),
+    }
 }
 
 fn send_message(
@@ -494,7 +524,7 @@ async fn dispatch_request(
     handle: &RuntimeHandle,
     peer_uid: Option<u32>,
     daemon_uid: u32,
-    peer_actor: Option<&crate::domain::actor::Actor>,
+    actor: &Actor,
     subscriptions: &mut HashMap<String, SubscriptionEntry>,
 ) -> Result<DispatchOutcome, RequestError> {
     if request.method == "initialize" {
@@ -537,7 +567,7 @@ async fn dispatch_request(
         &request.method,
         peer_uid,
         daemon_uid,
-        peer_actor,
+        Some(actor),
         control_policy.as_deref(),
     ) {
         return Err(RequestError::Application(error));
@@ -547,6 +577,71 @@ async fn dispatch_request(
         "ping" => {
             ensure_no_params(request.params.clone())?;
             Ok(DispatchOutcome::value(json!({})))
+        }
+        "auth.resolve" => {
+            ensure_no_params(request.params.clone())?;
+            Ok(DispatchOutcome::value(serialize_result(actor)?))
+        }
+        "agent.add" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AgentAddParams {
+                name: String,
+                #[serde(default)]
+                owner_user: Option<String>,
+            }
+            let params: AgentAddParams = parse_params(request.params.clone())?;
+            let issued = handle
+                .agent_add(&params.name, params.owner_user.as_deref())
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(issued)?))
+        }
+        "agent.list" => {
+            ensure_no_params(request.params.clone())?;
+            let agents = handle
+                .agent_list()
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(
+                json!({ "agents": agents }),
+            )?))
+        }
+        "agent.revoke" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AgentRevokeParams {
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                identifier: Option<String>,
+            }
+            let params: AgentRevokeParams = parse_params(request.params.clone())?;
+            let identifier = params
+                .identifier
+                .or(params.id)
+                .or(params.name)
+                .ok_or_else(|| RequestError::InvalidParams("name or id is required".into()))?;
+            let revoked = handle
+                .agent_revoke(&identifier)
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(revoked)?))
+        }
+        "agent.rotate" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AgentRotateParams {
+                name: String,
+            }
+            let params: AgentRotateParams = parse_params(request.params.clone())?;
+            let issued = handle
+                .agent_rotate(&params.name)
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(issued)?))
         }
         "status" => {
             ensure_no_params(request.params.clone())?;

@@ -47,10 +47,34 @@ pub const METHODS: &[&str] = &[
     "reload",
     "drain",
     "ping",
+    "auth.resolve",
+    "agent.add",
+    "agent.list",
+    "agent.revoke",
+    "agent.rotate",
 ];
 
 /// Methods that change daemon state and require matching peer credentials.
-pub const MUTATING_METHODS: &[&str] = &["trigger", "pause", "resume", "reload", "drain"];
+pub const MUTATING_METHODS: &[&str] = &[
+    "trigger",
+    "pause",
+    "resume",
+    "reload",
+    "drain",
+    "agent.add",
+    "agent.list",
+    "agent.revoke",
+    "agent.rotate",
+];
+
+/// Optional request authentication extension (never logged).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestAuth {
+    /// Plaintext agent token supplied by CLI/MCP.
+    #[serde(default)]
+    pub agent_token: Option<String>,
+}
 
 /// Whether a method mutates daemon state and requires peer authorization.
 pub fn is_mutating_method(method: &str) -> bool {
@@ -276,6 +300,8 @@ pub struct RpcRequest {
     pub method: String,
     /// Parameters value (Null when omitted).
     pub params: Value,
+    /// Optional authentication extension.
+    pub auth: Option<RequestAuth>,
 }
 
 /// Why a line could not be parsed as a JSON-RPC message.
@@ -371,11 +397,23 @@ pub fn parse_message_value(value: Value) -> Result<IncomingMessage, ParseFailure
             });
         };
         let params = object.get("params").cloned().unwrap_or(Value::Null);
+        let auth = match object.get("auth") {
+            Some(value) if !value.is_null() => Some(
+                serde_json::from_value::<RequestAuth>(value.clone()).map_err(|error| {
+                    ParseFailure::InvalidRequest {
+                        id: id.clone(),
+                        message: format!("invalid auth object: {error}"),
+                    }
+                })?,
+            ),
+            _ => None,
+        };
         return match id {
             Some(id) => Ok(IncomingMessage::Request(RpcRequest {
                 id,
                 method: method.to_string(),
                 params,
+                auth,
             })),
             None => Ok(IncomingMessage::Notification(RpcNotification {
                 jsonrpc: JSONRPC_VERSION.to_string(),
@@ -430,18 +468,31 @@ pub fn encode_request(
     method: &str,
     params: &Value,
 ) -> Result<String, serde_json::Error> {
+    encode_request_with_auth(id, method, params, None)
+}
+
+/// Serializes a request line with an optional auth extension.
+pub fn encode_request_with_auth(
+    id: &RequestId,
+    method: &str,
+    params: &Value,
+    auth: Option<&RequestAuth>,
+) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     struct RequestWire<'a> {
         jsonrpc: &'a str,
         id: &'a RequestId,
         method: &'a str,
         params: &'a Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<&'a RequestAuth>,
     }
     serde_json::to_string(&RequestWire {
         jsonrpc: JSONRPC_VERSION,
         id,
         method,
         params,
+        auth,
     })
 }
 
@@ -637,6 +688,14 @@ mod tests {
             },
             DaemonControlError::SubscriptionLagged,
             DaemonControlError::Unauthorized("u".into()),
+            DaemonControlError::InvalidToken("t".into()),
+            DaemonControlError::OwnerMismatch("o".into()),
+            DaemonControlError::ApprovalInvalid {
+                detail: "a".into(),
+                reason: "used".into(),
+            },
+            DaemonControlError::ApprovalRequired("a".into()),
+            DaemonControlError::AuditUnavailable("a".into()),
             DaemonControlError::NotFound("n".into()),
             DaemonControlError::InvalidInput("i".into()),
             DaemonControlError::Config("c".into()),

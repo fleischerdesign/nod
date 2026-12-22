@@ -16,6 +16,9 @@ pub struct Actor {
     /// Supplementary and primary group names.
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Agent identity when the request was authenticated with an agent token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl Actor {
@@ -27,6 +30,7 @@ impl Actor {
             uid: u32::MAX,
             user: "unknown".to_string(),
             groups: Vec::new(),
+            agent: None,
         }
     }
 
@@ -45,12 +49,16 @@ impl Actor {
         if let Some(group) = pattern.strip_prefix("group:") {
             return !group.is_empty();
         }
+        if let Some(agent) = pattern.strip_prefix("agent:") {
+            return agent == "*" || crate::domain::agent::is_valid_agent_name(agent);
+        }
         false
     }
 
     /// Whether this actor matches one policy pattern.
     ///
-    /// Supported forms: `*`, `user:<name>`, `uid:<n>`, `group:<name>`.
+    /// Supported forms: `*`, `user:<name>`, `uid:<n>`, `group:<name>`,
+    /// `agent:<name>` and `agent:*`.
     pub fn matches(&self, pattern: &str) -> bool {
         let pattern = pattern.trim();
         if pattern == "*" {
@@ -65,6 +73,13 @@ impl Actor {
         if let Some(group) = pattern.strip_prefix("group:") {
             return self.groups.iter().any(|candidate| candidate == group);
         }
+        if let Some(pattern) = pattern.strip_prefix("agent:") {
+            return match self.agent.as_deref() {
+                Some(_) if pattern == "*" => true,
+                Some(agent) => agent == pattern,
+                None => false,
+            };
+        }
         false
     }
 
@@ -73,9 +88,15 @@ impl Actor {
         patterns.iter().any(|pattern| self.matches(pattern))
     }
 
-    /// Whether two actors denote the same identity (uid or login name).
+    /// Whether two actors denote the same identity.
+    ///
+    /// Identity is the OS uid/login (either matching) combined with the agent:
+    /// a human and an agent on the same OS user are the same identity, while
+    /// two distinct agent identities on the same OS user are distinct.
     pub fn same_identity(&self, other: &Actor) -> bool {
-        self.uid == other.uid || self.user == other.user
+        let same_os = self.uid == other.uid || self.user == other.user;
+        let same_agent = self.agent.is_none() || other.agent.is_none() || self.agent == other.agent;
+        same_os && same_agent
     }
 }
 
@@ -94,6 +115,7 @@ mod tests {
             uid: 1000,
             user: "alice".to_string(),
             groups: vec!["wheel".to_string(), "ops".to_string()],
+            agent: None,
         }
     }
 
@@ -122,30 +144,69 @@ mod tests {
             "uid:not-a-number",
             "user:",
             "group:",
+            "agent:",
+            "agent:Bad Name",
             "sudo:yes",
         ] {
             assert!(!actor.matches(pattern), "pattern={pattern}");
+            assert!(!Actor::is_valid_pattern(pattern), "pattern={pattern}");
         }
     }
 
     #[test]
-    fn identity_comparison_uses_uid_or_name() {
+    fn agent_patterns_match_and_validate() {
+        let agent = Actor {
+            agent: Some("ci-worker".into()),
+            ..alice()
+        };
+        assert!(agent.matches("agent:ci-worker"));
+        assert!(agent.matches("agent:*"));
+        assert!(!agent.matches("agent:other"));
+        assert!(!alice().matches("agent:*"));
+        assert!(Actor::is_valid_pattern("agent:ci-worker"));
+        assert!(Actor::is_valid_pattern("agent:*"));
+        assert!(Actor::is_valid_pattern("agent:a.b_c-1"));
+        assert!(!Actor::is_valid_pattern("agent:"));
+        assert!(!Actor::is_valid_pattern("agent:-bad"));
+        assert!(!Actor::is_valid_pattern("agent:UPPER"));
+        assert!(!Actor::is_valid_pattern("agent:bad name"));
+    }
+
+    #[test]
+    fn identity_comparison_uses_uid_or_name_and_agent_identity() {
         let actor = alice();
         assert!(actor.same_identity(&Actor {
             uid: 1000,
             user: "other".into(),
             groups: vec![],
+            agent: None,
         }));
         assert!(actor.same_identity(&Actor {
             uid: 42,
             user: "alice".into(),
             groups: vec![],
+            agent: None,
         }));
         assert!(!actor.same_identity(&Actor {
             uid: 42,
             user: "bob".into(),
             groups: vec![],
+            agent: None,
         }));
+
+        let agent_a = Actor {
+            agent: Some("agent-a".into()),
+            ..actor.clone()
+        };
+        let agent_b = Actor {
+            agent: Some("agent-b".into()),
+            ..actor.clone()
+        };
+        assert!(actor.same_identity(&agent_a));
+        assert!(agent_a.same_identity(&actor));
+        assert!(agent_a.same_identity(&agent_a));
+        assert!(!agent_a.same_identity(&agent_b));
+        assert!(!agent_b.same_identity(&agent_a));
     }
 
     #[test]

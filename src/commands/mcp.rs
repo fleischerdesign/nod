@@ -23,11 +23,13 @@ use crate::application::contract::{ApiError, Envelope};
 use crate::application::operations::dispatch::execute_capability;
 use crate::application::operations::{default_state_dir, OperationsContext};
 use crate::commands::wiring;
+use crate::domain::actor::Actor;
 use crate::domain::config::CliOverrides;
+use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::event::Event;
 use crate::domain::ports::daemon_control::DaemonControlPort;
 use crate::domain::ports::events::EventSink;
-use crate::infrastructure::control::DaemonClient;
+use crate::infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 
 /// Embedded agent guide exposed as `nod://guide`.
 const AGENT_GUIDE: &str = include_str!("../../docs/agent-guide.md");
@@ -64,7 +66,7 @@ impl NodMcpServer {
         self
     }
 
-    fn build_context(
+    async fn build_context(
         &self,
         _id: CapabilityId,
         _args: &Value,
@@ -72,25 +74,44 @@ impl NodMcpServer {
     ) -> Result<OperationsContext, ApiError> {
         // MCP always uses the resolved governance/global state directory.
         // Sync input cannot choose the state dir or lock location.
-        let state_dir = self
-            .governance
+        let mut governance = self.governance.clone();
+        let mut resolved_actor: Option<Actor> = None;
+        if agent_token_from_env().is_some() {
+            let client = DaemonClient::from_env();
+            let target = ResolvedDaemonTarget::Local {
+                socket: local_daemon_socket(),
+            };
+            let actor = client
+                .auth_resolve(&target)
+                .await
+                .map_err(wiring::map_agent_resolve_error)?;
+            if let Some(governance) = &mut governance {
+                governance.actor = actor;
+            } else {
+                resolved_actor = Some(actor);
+            }
+        }
+        let state_dir = governance
             .as_ref()
             .map(|governance| governance.state_dir.clone())
             .unwrap_or_else(default_state_dir);
-        let app = match &self.governance {
+        let mut app = match &governance {
             Some(governance) => governance
                 .production(&self.flake_path, CliOverrides::default())
                 .map_err(ApiError::from)?,
             None => wiring::production(&self.flake_path, CliOverrides::default())
                 .map_err(ApiError::from)?,
         };
+        if let Some(actor) = resolved_actor {
+            app = app.with_actor(actor);
+        }
         let app = wiring::with_sync(app, &state_dir).map_err(ApiError::from)?;
         let app = match event_sink {
             Some(sink) => app.with_event_sink(sink),
             None => app,
         };
         Ok(OperationsContext::new(Arc::new(app), &self.flake_path)
-            .with_daemon(Arc::new(DaemonClient::new()) as Arc<dyn DaemonControlPort>))
+            .with_daemon(Arc::new(DaemonClient::from_env()) as Arc<dyn DaemonControlPort>))
     }
 
     async fn invoke(&self, id: CapabilityId, args: Value) -> CallToolResult {
@@ -112,7 +133,7 @@ impl NodMcpServer {
                 )),
             )
         } else {
-            match self.build_context(id, &args, event_sink) {
+            match self.build_context(id, &args, event_sink).await {
                 Ok(ctx) => match execute_capability(id, &ctx, args).await {
                     Ok(data) => Envelope::success(id.as_str(), data),
                     Err(error) => Envelope::error(id.as_str(), error),
@@ -556,8 +577,8 @@ mod tests {
             .is_some_and(|text| text.contains("nod://guide")));
     }
 
-    #[test]
-    fn mcp_context_uses_governance_state_dir_and_ignores_args() {
+    #[tokio::test]
+    async fn mcp_context_uses_governance_state_dir_and_ignores_args() {
         let dir = tempfile::tempdir().unwrap();
         let flake = dir.path().join("flake");
         std::fs::create_dir_all(&flake).unwrap();
@@ -575,6 +596,7 @@ mod tests {
                 &json!({ "scope": { "all": true }, "state_dir": "/tmp/evil" }),
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(ctx.state_dir(), shared.as_path());
         assert_eq!(ctx.provider_state_dir(), shared.as_path());

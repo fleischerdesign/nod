@@ -3,6 +3,13 @@
     "Actor": {
       "description": "One authenticated operator or service identity.",
       "properties": {
+        "agent": {
+          "description": "Agent identity when the request was authenticated with an agent token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "groups": {
           "default": [],
           "description": "Supplementary and primary group names.",
@@ -149,6 +156,11 @@
         {
           "const": "reconcile",
           "description": "A provider reconcile run.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Agent credential administration.",
           "type": "string"
         }
       ]

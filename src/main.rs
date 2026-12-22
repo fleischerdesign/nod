@@ -8,8 +8,8 @@ use nod::application::operations::TargetScope;
 use nod::commands::output::{resolve_color, OutputOptions};
 use nod::commands::wiring::Governance;
 use nod::config::options::{
-    Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
-    SyncArgs, SyncCommand, TargetArgs,
+    AgentCommands, Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands,
+    StoreCommands, SyncArgs, SyncCommand, TargetArgs,
 };
 use nod::domain::config::CliOverrides;
 use nod::domain::watch::SyncOptions;
@@ -78,6 +78,19 @@ async fn main() -> std::process::ExitCode {
             let _ = output.emit_error(operation, &error);
             return std::process::ExitCode::from(error.exit_code());
         }
+    };
+    let resolve_token = !matches!(cli.command, Commands::Mcp { .. })
+        && !matches!(cli.command, Commands::Daemon { command: None, .. });
+    let governance = if resolve_token {
+        match nod::commands::wiring::resolve_agent_actor(governance).await {
+            Ok(governance) => governance,
+            Err(error) => {
+                let _ = output.emit_error(operation, &error);
+                return std::process::ExitCode::from(error.exit_code());
+            }
+        }
+    } else {
+        governance
     };
 
     tracing::debug!(operation, "running nod command");
@@ -166,6 +179,12 @@ fn operation_id(command: &Commands) -> &'static str {
         Commands::Capabilities => CapabilityId::CapabilitiesList.as_str(),
         Commands::Approve { .. } => "approve",
         Commands::Approvals { .. } => "approvals",
+        Commands::Agent { command } => match command {
+            AgentCommands::Add { .. } => "agent_add",
+            AgentCommands::List { .. } => "agent_list",
+            AgentCommands::Revoke { .. } => "agent_revoke",
+            AgentCommands::Rotate { .. } => "agent_rotate",
+        },
         Commands::Mcp { .. } => "mcp",
         Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
             CapabilityId::DeployApply.as_str()
@@ -299,6 +318,9 @@ async fn run(
         }
         Commands::Approvals { state_dir } => {
             nod::commands::approve::execute_list(state_dir, output).await?;
+        }
+        Commands::Agent { command } => {
+            nod::commands::agent::execute(command, output).await?;
         }
         Commands::Switch {
             target_args:

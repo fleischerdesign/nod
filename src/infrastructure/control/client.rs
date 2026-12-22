@@ -12,18 +12,20 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
+use crate::domain::actor::Actor;
+use crate::domain::agent::{AgentCredentialMetadata, IssuedAgentCredential};
 use crate::domain::control::{
     EventSubscription, FollowCloseReason, FollowItem, ResolvedDaemonTarget, RuntimeSnapshot,
-    TriggerOutcome,
+    TriggerOutcome, DEFAULT_DAEMON_SOCKET,
 };
 use crate::domain::event::{EventCursor, EventsPage};
 use crate::domain::host::SshProfile;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ssh_args::build_ssh_bridge_args;
 use crate::infrastructure::control::protocol::{
-    daemon_error_from_rpc, encode_request, read_frame, write_frame, EventsClosedNotification,
-    EventsEventNotification, IncomingMessage, InitializeParams, InitializeResult, RequestId,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    daemon_error_from_rpc, encode_request_with_auth, read_frame, write_frame,
+    EventsClosedNotification, EventsEventNotification, IncomingMessage, InitializeParams,
+    InitializeResult, RequestAuth, RequestId, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::infrastructure::deployment::ssh_cli_deployer::looks_like_auth_failure;
 
@@ -34,11 +36,28 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Capacity of the client-side follow delivery channel.
 const FOLLOW_CHANNEL_CAPACITY: usize = 256;
 
+/// Local daemon socket path, honouring `NOD_DAEMON_SOCKET` for tests and
+/// isolated deployments when set.
+pub fn local_daemon_socket() -> String {
+    std::env::var("NOD_DAEMON_SOCKET")
+        .ok()
+        .filter(|socket| !socket.is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_SOCKET.to_string())
+}
+
+/// Reads `NOD_AGENT_TOKEN` when set and non-empty.
+pub fn agent_token_from_env() -> Option<String> {
+    std::env::var("NOD_AGENT_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
 /// Generic newline-delimited JSON-RPC 2.0 client over any async reader/writer.
 pub struct JsonRpcClient<R, W> {
     reader: BufReader<R>,
     writer: W,
     next_id: i64,
+    agent_token: Option<String>,
 }
 
 impl<R, W> JsonRpcClient<R, W>
@@ -52,7 +71,14 @@ where
             reader: BufReader::new(reader),
             writer,
             next_id: 1,
+            agent_token: None,
         }
+    }
+
+    /// Attaches an agent token sent as the request auth extension.
+    pub fn with_agent_token(mut self, token: Option<String>) -> Self {
+        self.agent_token = token;
+        self
     }
 
     /// Sends one request and returns its result value.
@@ -63,9 +89,13 @@ where
     ) -> Result<Value, DaemonControlError> {
         let id = RequestId::Number(self.next_id);
         self.next_id += 1;
-        let line = encode_request(&id, method, &params).map_err(|error| {
-            DaemonControlError::Internal(format!("cannot encode request: {error}"))
-        })?;
+        let auth = self.agent_token.as_ref().map(|token| RequestAuth {
+            agent_token: Some(token.clone()),
+        });
+        let line =
+            encode_request_with_auth(&id, method, &params, auth.as_ref()).map_err(|error| {
+                DaemonControlError::Internal(format!("cannot encode request: {error}"))
+            })?;
         write_frame(&mut self.writer, &line)
             .await
             .map_err(|error| {
@@ -231,7 +261,10 @@ impl SshSession {
     }
 }
 
-async fn connect_local(socket: &str) -> Result<LocalClient, DaemonControlError> {
+async fn connect_local(
+    socket: &str,
+    agent_token: Option<&str>,
+) -> Result<LocalClient, DaemonControlError> {
     let stream = UnixStream::connect(socket).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             DaemonControlError::Unauthorized(format!(
@@ -244,7 +277,8 @@ async fn connect_local(socket: &str) -> Result<LocalClient, DaemonControlError> 
         }
     })?;
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut client = JsonRpcClient::new(read_half, write_half);
+    let mut client =
+        JsonRpcClient::new(read_half, write_half).with_agent_token(agent_token.map(str::to_string));
     client.initialize(CLIENT_NAME, CLIENT_VERSION).await?;
     Ok(client)
 }
@@ -297,8 +331,12 @@ async fn connect_ssh(
     host: &str,
     profile: &SshProfile,
     socket: &str,
+    agent_token: Option<&str>,
 ) -> Result<SshSession, DaemonControlError> {
     let mut session = spawn_ssh(host, profile, socket).await?;
+    session.client = session
+        .client
+        .with_agent_token(agent_token.map(str::to_string));
     match session.client.initialize(CLIENT_NAME, CLIENT_VERSION).await {
         Ok(_) => Ok(session),
         Err(error) => Err(session.classify(error).await),
@@ -343,13 +381,36 @@ fn closed_reason(reason: &str) -> FollowCloseReason {
 
 /// Concrete daemon control client implementing local UDS and SSH-bridge
 /// transports.
-#[derive(Debug, Default, Clone)]
-pub struct DaemonClient;
+#[derive(Clone, Default)]
+pub struct DaemonClient {
+    agent_token: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("has_agent_token", &self.agent_token.is_some())
+            .finish()
+    }
+}
 
 impl DaemonClient {
     /// Builds a client with default local and SSH transports.
     pub fn new() -> Self {
-        Self
+        Self { agent_token: None }
+    }
+
+    /// Builds a client that sends `NOD_AGENT_TOKEN` when configured.
+    pub fn from_env() -> Self {
+        Self {
+            agent_token: agent_token_from_env(),
+        }
+    }
+
+    /// Attaches an explicit agent token.
+    pub fn with_agent_token(mut self, token: Option<String>) -> Self {
+        self.agent_token = token.filter(|value| !value.is_empty());
+        self
     }
 
     async fn request(
@@ -360,7 +421,7 @@ impl DaemonClient {
     ) -> Result<Value, DaemonControlError> {
         match target {
             ResolvedDaemonTarget::Local { socket } => {
-                let mut client = connect_local(socket).await?;
+                let mut client = connect_local(socket, self.agent_token.as_deref()).await?;
                 client.request(method, params).await
             }
             ResolvedDaemonTarget::Ssh {
@@ -368,7 +429,8 @@ impl DaemonClient {
                 profile,
                 socket,
             } => {
-                let mut session = connect_ssh(host, profile, socket).await?;
+                let mut session =
+                    connect_ssh(host, profile, socket, self.agent_token.as_deref()).await?;
                 match session.client.request(method, params).await {
                     Ok(value) => {
                         session.finish().await;
@@ -378,6 +440,70 @@ impl DaemonClient {
                 }
             }
         }
+    }
+
+    /// Resolves the peer actor for this client's token.
+    pub async fn auth_resolve(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<Actor, DaemonControlError> {
+        let value = self.request(target, "auth.resolve", json!({})).await?;
+        parse_result(value, "auth.resolve")
+    }
+
+    /// Adds an agent credential (admin control method).
+    pub async fn agent_add(
+        &self,
+        target: &ResolvedDaemonTarget,
+        name: &str,
+        owner_user: Option<&str>,
+    ) -> Result<IssuedAgentCredential, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "agent.add",
+                json!({ "name": name, "owner_user": owner_user }),
+            )
+            .await?;
+        parse_result(value, "agent.add")
+    }
+
+    /// Lists agent credentials (admin control method).
+    pub async fn agent_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<Vec<AgentCredentialMetadata>, DaemonControlError> {
+        #[derive(Debug, Deserialize)]
+        struct AgentListResult {
+            agents: Vec<AgentCredentialMetadata>,
+        }
+        let value = self.request(target, "agent.list", json!({})).await?;
+        let result: AgentListResult = parse_result(value, "agent.list")?;
+        Ok(result.agents)
+    }
+
+    /// Revokes an agent credential (admin control method).
+    pub async fn agent_revoke(
+        &self,
+        target: &ResolvedDaemonTarget,
+        identifier: &str,
+    ) -> Result<AgentCredentialMetadata, DaemonControlError> {
+        let value = self
+            .request(target, "agent.revoke", json!({ "name": identifier }))
+            .await?;
+        parse_result(value, "agent.revoke")
+    }
+
+    /// Rotates an agent credential (admin control method).
+    pub async fn agent_rotate(
+        &self,
+        target: &ResolvedDaemonTarget,
+        name: &str,
+    ) -> Result<IssuedAgentCredential, DaemonControlError> {
+        let value = self
+            .request(target, "agent.rotate", json!({ "name": name }))
+            .await?;
+        parse_result(value, "agent.rotate")
     }
 
     /// Sends `ping` to the target.
@@ -394,7 +520,7 @@ impl DaemonClient {
         let params = json!({ "after": after });
         match target {
             ResolvedDaemonTarget::Local { socket } => {
-                let mut client = connect_local(socket).await?;
+                let mut client = connect_local(socket, self.agent_token.as_deref()).await?;
                 let value = client.request("events.follow", params).await?;
                 let result: FollowResult = parse_result(value, "events.follow")?;
                 let subscription_id = result.subscription_id;
@@ -460,7 +586,8 @@ impl DaemonClient {
                 profile,
                 socket,
             } => {
-                let mut session = connect_ssh(host, profile, socket).await?;
+                let mut session =
+                    connect_ssh(host, profile, socket, self.agent_token.as_deref()).await?;
                 let value = match session.client.request("events.follow", params).await {
                     Ok(value) => value,
                     Err(error) => return Err(session.classify(error).await),
@@ -531,6 +658,13 @@ impl DaemonClient {
 
 #[async_trait]
 impl DaemonControlPort for DaemonClient {
+    async fn auth_resolve(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<Actor, DaemonControlError> {
+        DaemonClient::auth_resolve(self, target).await
+    }
+
     async fn status(
         &self,
         target: &ResolvedDaemonTarget,

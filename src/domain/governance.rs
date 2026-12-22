@@ -798,6 +798,8 @@ mod tests {
             uid,
             user: user.to_string(),
             groups: groups.iter().map(|group| group.to_string()).collect(),
+
+            agent: None,
         }
     }
 
@@ -1117,6 +1119,25 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
         .is_err());
         assert!(PolicyDocument::from_toml_str(
             "[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"a\"]\neffect = \"allow\"\n[[rules]]\nid = \"x\"\nactors = [\"*\"]\ncapabilities = [\"b\"]\neffect = \"deny\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validation_accepts_agent_actor_patterns() {
+        let doc = PolicyDocument::from_toml_str(
+            r#"
+[[rules]]
+id = "agents"
+actors = ["agent:ci", "agent:*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+"#,
+        )
+        .unwrap();
+        assert_eq!(doc.rules[0].actors.len(), 2);
+        assert!(PolicyDocument::from_toml_str(
+            "[[rules]]\nid = \"bad\"\nactors = [\"agent:\"]\ncapabilities = [\"a\"]\neffect = \"allow\"\n"
         )
         .is_err());
     }

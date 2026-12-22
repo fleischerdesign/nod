@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
+use nod::application::agent::AgentService;
 use nod::application::context::AppContext;
 use nod::application::daemon::{
     DaemonConfig, DaemonRuntime, FollowCloseReason, FollowItem, RuntimeHandle,
@@ -33,7 +34,7 @@ use nod::domain::sync::SyncState;
 use nod::domain::watch::SyncOptions;
 use nod::infrastructure::control::protocol::{read_frame, write_frame, RequestId, MAX_FRAME_BYTES};
 use nod::infrastructure::control::{DaemonClient, DaemonServer};
-use nod::infrastructure::state::{JsonlEventLog, TokioEventBroadcast};
+use nod::infrastructure::state::{FileAgentCredentialStore, JsonlEventLog, TokioEventBroadcast};
 
 struct TestEvaluator {
     hosts: Vec<HostEntity>,
@@ -244,9 +245,12 @@ fn build_runtime_with_git(
     let lock = ctx.sync_lock().unwrap().acquire(dir).unwrap();
     let options = test_options(dir);
     sync_cycle::validate_options(&options).unwrap();
+    let agent_store = Arc::new(FileAgentCredentialStore::new(dir));
+    let config = DaemonConfig::new("/flake", options)
+        .with_agent_service(Arc::new(AgentService::new(agent_store)));
     let runtime = DaemonRuntime::new(
         ctx,
-        DaemonConfig::new("/flake", options),
+        config,
         Arc::new(JsonlEventLog::new(dir)),
         Arc::new(TokioEventBroadcast::new(broadcast_capacity)),
     );
@@ -378,6 +382,74 @@ impl RawClient {
             .await;
         response
     }
+}
+
+#[tokio::test]
+async fn agent_credentials_resolve_and_revoke_over_control_socket() {
+    let daemon = RunningDaemon::start().await;
+    let client = DaemonClient::new();
+    let target = daemon.target();
+
+    let base = client.auth_resolve(&target).await.unwrap();
+    assert_eq!(base.agent, None);
+    let owner = base.user.clone();
+
+    let issued = client.agent_add(&target, "ci", Some(&owner)).await.unwrap();
+    assert_eq!(issued.credential.agent, "ci");
+    let token = issued.token.clone();
+
+    let token_client = DaemonClient::new().with_agent_token(Some(token.clone()));
+    let actor = token_client.auth_resolve(&target).await.unwrap();
+    assert_eq!(actor.agent.as_deref(), Some("ci"));
+    assert_eq!(actor.user, owner);
+
+    let listed = client.agent_list(&target).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent, "ci");
+    let listed_json = serde_json::to_string(&listed).unwrap();
+    assert!(!listed_json.contains("token"));
+    assert!(!listed_json.contains(&token));
+
+    let bad = DaemonClient::new().with_agent_token(Some("nod_bad".into()));
+    assert!(matches!(
+        bad.auth_resolve(&target).await.unwrap_err(),
+        DaemonControlError::InvalidToken(_)
+    ));
+
+    let other = client
+        .agent_add(&target, "other", Some("someone-else"))
+        .await
+        .unwrap();
+    let other_client = DaemonClient::new().with_agent_token(Some(other.token));
+    assert!(matches!(
+        other_client.auth_resolve(&target).await.unwrap_err(),
+        DaemonControlError::OwnerMismatch(_)
+    ));
+
+    let rotated = client.agent_rotate(&target, "ci").await.unwrap();
+    assert_ne!(rotated.token, token);
+    assert!(matches!(
+        token_client.auth_resolve(&target).await.unwrap_err(),
+        DaemonControlError::InvalidToken(_)
+    ));
+    let rotated_client = DaemonClient::new().with_agent_token(Some(rotated.token));
+    assert_eq!(
+        rotated_client
+            .auth_resolve(&target)
+            .await
+            .unwrap()
+            .agent
+            .as_deref(),
+        Some("ci")
+    );
+
+    client.agent_revoke(&target, "ci").await.unwrap();
+    assert!(matches!(
+        rotated_client.auth_resolve(&target).await.unwrap_err(),
+        DaemonControlError::InvalidToken(_)
+    ));
+
+    daemon.stop().await;
 }
 
 #[tokio::test]

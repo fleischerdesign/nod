@@ -1,6 +1,6 @@
-//! JSON audit store adapter (v3).
+//! JSON audit store adapter (v4).
 //!
-//! The file is a versioned document `{"version":3,"entries":[...]}` written
+//! The file is a versioned document `{"version":4,"entries":[...]}` written
 //! atomically (unique temp file + rename) with mode 0660 and the state
 //! directory's group so operators in the service group share it. `record`
 //! holds a blocking `flock` across read/append/write so concurrent writers
@@ -20,7 +20,9 @@ use crate::domain::ports::audit_store::AuditStorePort;
 use crate::infrastructure::state::shared::{open_shared_lock, write_atomic_shared};
 
 /// On-disk audit history format version.
-pub const AUDIT_FORMAT_VERSION: u32 = 3;
+pub const AUDIT_FORMAT_VERSION: u32 = 4;
+/// Older v3 documents remain readable (actor may include the optional agent).
+const AUDIT_FORMAT_VERSION_V3: u32 = 3;
 /// Older v2 documents remain readable (the new actor/run_id fields default).
 const AUDIT_FORMAT_VERSION_V2: u32 = 2;
 
@@ -98,7 +100,10 @@ impl JsonAuditStore {
         let parsed: AuditFile = serde_json::from_str(&raw).map_err(|e| {
             NodError::config(format!("corrupt history {}: {}", self.path.display(), e))
         })?;
-        if parsed.version != AUDIT_FORMAT_VERSION && parsed.version != AUDIT_FORMAT_VERSION_V2 {
+        if parsed.version != AUDIT_FORMAT_VERSION
+            && parsed.version != AUDIT_FORMAT_VERSION_V3
+            && parsed.version != AUDIT_FORMAT_VERSION_V2
+        {
             return Err(NodError::config(format!(
                 "unsupported history version {} in {} (expected {})",
                 parsed.version,
@@ -238,7 +243,7 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(value["version"], 3);
+        assert_eq!(value["version"], 4);
         assert_eq!(value["entries"].as_array().unwrap().len(), 1);
         let dir_meta = std::fs::metadata(dir.path()).unwrap();
         assert_eq!(dir_meta.permissions().mode() & 0o777, 0o770);
@@ -336,6 +341,31 @@ mod tests {
         assert!(matches!(err, NodError::Config { .. }));
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("not valid json"));
+    }
+
+    #[tokio::test]
+    async fn version_three_and_two_documents_remain_readable() {
+        let dir = tempdir().unwrap();
+        for version in [3u32, 2] {
+            let path = dir.path().join(format!("history-v{version}.json"));
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"version":{version},"entries":[{{"at":"2023-11-14T22:13:20Z","host":"atlas","operation":"deploy","outcome":"completed","actor":{{"uid":1000,"user":"alice","groups":["ops"],"agent":"ci"}}}}]}}"#
+                ),
+            )
+            .unwrap();
+            let store = JsonAuditStore::at(path);
+            let entries = store.entries(None, None).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0]
+                    .actor
+                    .as_ref()
+                    .and_then(|actor| actor.agent.as_deref()),
+                Some("ci")
+            );
+        }
     }
 
     #[tokio::test]

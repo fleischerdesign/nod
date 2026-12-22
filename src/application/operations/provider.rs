@@ -1004,6 +1004,8 @@ mod tests {
                 uid: 1000,
                 user: "alice".to_string(),
                 groups: Vec::new(),
+
+                agent: None,
             })
             .with_policy(Some(policy));
         let error = provider_plan(
@@ -1038,6 +1040,8 @@ effect = "require_approval"
                 uid: 1000,
                 user: "alice".to_string(),
                 groups: Vec::new(),
+
+                agent: None,
             })
             .with_policy(Some(policy));
         let error = reconcile_provider(

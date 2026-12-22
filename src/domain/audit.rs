@@ -25,6 +25,8 @@ pub enum AuditOperation {
     Provider,
     /// A provider reconcile run.
     Reconcile,
+    /// Agent credential administration.
+    Agent,
 }
 
 impl AuditOperation {
@@ -36,6 +38,7 @@ impl AuditOperation {
             AuditOperation::Sync => "sync",
             AuditOperation::Provider => "provider",
             AuditOperation::Reconcile => "reconcile",
+            AuditOperation::Agent => "agent",
         }
     }
 }
@@ -159,6 +162,8 @@ mod tests {
             uid: 1000,
             user: "alice".into(),
             groups: vec!["ops".into()],
+
+            agent: None,
         }))
         .with_run_id(Some(RunId("run-1".into())));
         let json = serde_json::to_string(&entry).unwrap();
@@ -172,6 +177,29 @@ mod tests {
     }
 
     #[test]
+    fn audit_actor_can_carry_an_agent_identity() {
+        let entry = AuditEntry::at(
+            from_unix_secs(1_700_000_000),
+            "atlas",
+            AuditOperation::Deploy,
+            "completed",
+        )
+        .with_actor(Some(Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: vec!["ops".into()],
+            agent: Some("ci".into()),
+        }));
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains("\"agent\":\"ci\""), "got: {json}");
+        let back: AuditEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.actor.as_ref().and_then(|actor| actor.agent.as_deref()),
+            Some("ci")
+        );
+    }
+
+    #[test]
     fn operation_labels_are_snake_case() {
         for (operation, expected) in [
             (AuditOperation::Deploy, "deploy"),
@@ -179,6 +207,7 @@ mod tests {
             (AuditOperation::Sync, "sync"),
             (AuditOperation::Provider, "provider"),
             (AuditOperation::Reconcile, "reconcile"),
+            (AuditOperation::Agent, "agent"),
         ] {
             assert_eq!(operation.as_str(), expected);
             assert_eq!(

@@ -528,6 +528,13 @@ mod operation_tests {
 
     #[async_trait]
     impl DaemonControlPort for FakeDaemon {
+        async fn auth_resolve(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::actor::Actor, DaemonControlError> {
+            Ok(crate::domain::actor::Actor::default())
+        }
+
         async fn status(
             &self,
             target: &ResolvedDaemonTarget,

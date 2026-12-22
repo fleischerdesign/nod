@@ -2023,6 +2023,8 @@ mod tests {
                 uid: 1000,
                 user: "alice".to_string(),
                 groups: Vec::new(),
+
+                agent: None,
             },
             policy: Some(Arc::new(PolicyDocument::from_toml_str(policy).unwrap())),
             approvals: None,

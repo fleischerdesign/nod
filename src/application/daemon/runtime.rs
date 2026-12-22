@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::application::agent::AgentService;
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::daemon::event_bus::EventBus;
 use crate::application::daemon::EventSubscription;
 use crate::application::governance::evaluate_policy;
@@ -21,6 +23,8 @@ use crate::application::use_cases::provider_schedule::ProviderSchedule;
 use crate::application::use_cases::reconcile::{self, Desired, ReconcileOptions};
 use crate::application::use_cases::self_check;
 use crate::application::use_cases::sync_cycle;
+use crate::domain::actor::Actor;
+use crate::domain::agent::{AgentAuthError, AgentCredentialMetadata, IssuedAgentCredential};
 use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::control::{
     Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
@@ -58,6 +62,8 @@ pub struct DaemonConfig {
     pub event_notify: Option<String>,
     /// Binary version reported in the snapshot and `daemon_started`.
     pub version: String,
+    /// Agent credential service used by control requests.
+    pub agent_service: Option<Arc<AgentService>>,
 }
 
 impl DaemonConfig {
@@ -71,7 +77,14 @@ impl DaemonConfig {
             policy: None,
             event_notify: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_service: None,
         }
+    }
+
+    /// Binds the agent credential service used by control requests.
+    pub fn with_agent_service(mut self, service: Arc<AgentService>) -> Self {
+        self.agent_service = Some(service);
+        self
     }
 
     /// Enables or disables provider scheduling.
@@ -191,12 +204,93 @@ pub struct RuntimeHandle {
     control: mpsc::UnboundedSender<ControlCommand>,
     event_bus: Arc<EventBus>,
     control_policy: Option<Arc<PolicyDocument>>,
+    agent_service: Option<Arc<AgentService>>,
+}
+
+fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
+    match error {
+        AgentAuthError::InvalidToken => {
+            DaemonControlError::InvalidToken("agent token is invalid or revoked".to_string())
+        }
+        AgentAuthError::OwnerMismatch { .. } => {
+            DaemonControlError::OwnerMismatch(error.to_string())
+        }
+    }
+}
+
+fn nod_control_error(error: NodError) -> DaemonControlError {
+    ApiError::from(error).into()
 }
 
 impl RuntimeHandle {
     /// Governance policy used to authorize non-root control-socket peers.
     pub fn control_policy(&self) -> Option<Arc<PolicyDocument>> {
         self.control_policy.clone()
+    }
+
+    /// Resolves the effective actor for a peer and optional agent token.
+    pub async fn resolve_actor(
+        &self,
+        base: &Actor,
+        token: Option<&str>,
+    ) -> Result<Actor, DaemonControlError> {
+        let Some(token) = token else {
+            return Ok(base.clone());
+        };
+        let Some(service) = &self.agent_service else {
+            return Err(DaemonControlError::InvalidToken(
+                "agent token supplied but no credential store is configured".to_string(),
+            ));
+        };
+        service
+            .resolve_actor(base, Some(token))
+            .await
+            .map_err(agent_control_error)
+    }
+
+    /// Adds an agent credential.
+    pub async fn agent_add(
+        &self,
+        name: &str,
+        owner_user: Option<&str>,
+    ) -> Result<IssuedAgentCredential, DaemonControlError> {
+        let service = self.agent_service.as_ref().ok_or_else(|| {
+            DaemonControlError::Config("no agent credential store is configured".into())
+        })?;
+        service
+            .add(name, owner_user)
+            .await
+            .map_err(nod_control_error)
+    }
+
+    /// Lists agent credential metadata.
+    pub async fn agent_list(&self) -> Result<Vec<AgentCredentialMetadata>, DaemonControlError> {
+        let service = self.agent_service.as_ref().ok_or_else(|| {
+            DaemonControlError::Config("no agent credential store is configured".into())
+        })?;
+        service.list().await.map_err(nod_control_error)
+    }
+
+    /// Revokes an agent credential.
+    pub async fn agent_revoke(
+        &self,
+        identifier: &str,
+    ) -> Result<AgentCredentialMetadata, DaemonControlError> {
+        let service = self.agent_service.as_ref().ok_or_else(|| {
+            DaemonControlError::Config("no agent credential store is configured".into())
+        })?;
+        service.revoke(identifier).await.map_err(nod_control_error)
+    }
+
+    /// Rotates an agent credential token.
+    pub async fn agent_rotate(
+        &self,
+        name: &str,
+    ) -> Result<IssuedAgentCredential, DaemonControlError> {
+        let service = self.agent_service.as_ref().ok_or_else(|| {
+            DaemonControlError::Config("no agent credential store is configured".into())
+        })?;
+        service.rotate(name).await.map_err(nod_control_error)
     }
 
     /// Reads the current snapshot without blocking activities.
@@ -324,6 +418,7 @@ impl DaemonRuntime {
         let instance_id = new_instance_id();
         let started_at = now();
         let control_policy = config.policy.clone().or_else(|| ctx.policy());
+        let agent_service = config.agent_service.clone();
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -372,6 +467,7 @@ impl DaemonRuntime {
             control: control_tx,
             event_bus: event_bus.clone(),
             control_policy,
+            agent_service,
         };
         Self {
             ctx,
@@ -3241,6 +3337,8 @@ effect = "deny"
             uid: 1000,
             user: "daemon".to_string(),
             groups: Vec::new(),
+
+            agent: None,
         });
         let approval_policy = PolicyDocument::from_toml_str(
             r#"version = 1

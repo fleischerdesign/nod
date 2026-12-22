@@ -455,6 +455,12 @@ pub enum Commands {
         state_dir: Option<PathBuf>,
     },
 
+    /// Manage per-agent credentials through the local daemon (CLI-only)
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommands,
+    },
+
     /// Display live status matrix of all discovered NixOS hosts
     Status {
         #[command(flatten)]
@@ -1019,6 +1025,44 @@ pub enum Commands {
         /// Command invoked asynchronously with each event record JSON line on stdin
         #[arg(long, value_name = "COMMAND")]
         event_notify: Option<String>,
+    },
+}
+
+/// Agent credential management subcommands (CLI-only).
+#[derive(Subcommand, Debug)]
+pub enum AgentCommands {
+    /// Create a new agent credential and print its one-time token
+    Add {
+        /// Agent name ([a-z0-9][a-z0-9._-]{0,63})
+        name: String,
+        /// Bind the token to this OS user
+        #[arg(long, value_name = "USER")]
+        owner: Option<String>,
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
+    },
+    /// List agent credentials (metadata only)
+    List {
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
+    },
+    /// Revoke an agent credential by name or id
+    Revoke {
+        /// Agent name or credential id
+        name: String,
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
+    },
+    /// Rotate an agent credential's token; the old token stops working immediately
+    Rotate {
+        /// Agent name
+        name: String,
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
     },
 }
 

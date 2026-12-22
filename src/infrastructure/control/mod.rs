@@ -6,5 +6,5 @@ pub mod protocol;
 pub mod server;
 
 pub use auth::authorize_method;
-pub use client::DaemonClient;
+pub use client::{agent_token_from_env, local_daemon_socket, DaemonClient};
 pub use server::DaemonServer;

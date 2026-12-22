@@ -107,6 +107,27 @@ async fn handle_daemon_connection(stream: UnixStream) -> std::io::Result<()> {
         let Ok(IncomingMessage::Request(request)) = parse_message_line(&line) else {
             continue;
         };
+        let token = request
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.agent_token.as_deref());
+        if let Some(token) = token {
+            if token != "nod_valid" {
+                let error = control_error_rpc_error(DaemonControlError::InvalidToken(
+                    "invalid test token".into(),
+                ));
+                send_message(
+                    &mut writer,
+                    OutgoingMessage::Error(ErrorResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: request.id,
+                        error,
+                    }),
+                )
+                .await?;
+                continue;
+            }
+        }
         match request.method.as_str() {
             "initialize" => {
                 send_message(
@@ -117,7 +138,22 @@ async fn handle_daemon_connection(stream: UnixStream) -> std::io::Result<()> {
                             "protocol_version": 1,
                             "server_version": "3.0.0",
                             "instance_id": "fake-instance",
-                            "methods": ["status", "trigger"]
+                            "methods": ["status", "trigger", "auth.resolve"]
+                        }),
+                    ),
+                )
+                .await?;
+            }
+            "auth.resolve" => {
+                send_message(
+                    &mut writer,
+                    OutgoingMessage::success(
+                        request.id,
+                        json!({
+                            "uid": 1000,
+                            "user": "philipp",
+                            "groups": ["nod"],
+                            "agent": token.map(|_| "ci")
                         }),
                     ),
                 )
@@ -185,10 +221,21 @@ async fn spawn_client(
     flake: &std::path::Path,
     read_only: bool,
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    spawn_client_with_env(flake, read_only, &[]).await
+}
+
+async fn spawn_client_with_env(
+    flake: &std::path::Path,
+    read_only: bool,
+    env: &[(&str, &str)],
+) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"));
     command.args(["mcp", "--flake", flake.to_str().unwrap()]);
     if read_only {
         command.arg("--read-only");
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     let (transport, _stderr) = TokioChildProcess::builder(command)
         .stderr(Stdio::null())
@@ -202,6 +249,59 @@ fn structured(result: &CallToolResult) -> &Value {
         .structured_content
         .as_ref()
         .expect("structured content is present")
+}
+
+#[tokio::test]
+async fn mcp_agent_token_resolves_per_tool_call_and_fails_closed() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let daemon = spawn_fake_daemon(socket.clone()).await;
+    let socket_text = socket.to_str().unwrap();
+
+    let client = spawn_client_with_env(
+        &flake,
+        false,
+        &[
+            ("NOD_DAEMON_SOCKET", socket_text),
+            ("NOD_AGENT_TOKEN", "nod_valid"),
+        ],
+    )
+    .await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("daemon_status")
+                .with_arguments(args_map(&[("socket", json!(socket_text))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(structured(&result)["ok"], true);
+
+    let bad = spawn_client_with_env(
+        &flake,
+        false,
+        &[
+            ("NOD_DAEMON_SOCKET", socket_text),
+            ("NOD_AGENT_TOKEN", "nod_invalid"),
+        ],
+    )
+    .await;
+    let result = bad
+        .call_tool(
+            CallToolRequestParams::new("daemon_status")
+                .with_arguments(args_map(&[("socket", json!(socket_text))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let envelope = structured(&result);
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["kind"], "auth");
+    assert_eq!(envelope["error"]["code"], "auth.invalid_token");
+
+    daemon.abort();
 }
 
 #[tokio::test]

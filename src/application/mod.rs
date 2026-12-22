@@ -2,6 +2,7 @@
 //!
 //! Depends on Domain only through ports (ADR-001).
 
+pub mod agent;
 pub mod catalog;
 pub mod concurrency;
 pub mod context;

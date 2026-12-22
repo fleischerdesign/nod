@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 
+use crate::application::agent::AgentService;
 use crate::application::context::AppContext;
 use crate::application::contract::Envelope;
 use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
@@ -35,7 +36,7 @@ use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::{DaemonClient, DaemonServer};
 use crate::infrastructure::state::{
-    JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
+    FileAgentCredentialStore, JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
 };
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
@@ -56,11 +57,14 @@ pub async fn execute(
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
     let lock = ctx.sync_lock()?.acquire(&options.state_dir)?;
 
+    let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
+    let agent_service = Arc::new(AgentService::new(agent_store));
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
         .with_event_notify(event_notify)
-        .with_policy(policy);
+        .with_policy(policy)
+        .with_agent_service(agent_service);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);
@@ -152,7 +156,7 @@ pub async fn execute_subcommand(
 ) -> Result<(), crate::application::contract::ApiError> {
     let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path)
         .with_verbose(output.verbose)
-        .with_daemon(Arc::new(DaemonClient::new()) as Arc<dyn DaemonControlPort>);
+        .with_daemon(Arc::new(DaemonClient::from_env()) as Arc<dyn DaemonControlPort>);
 
     match command {
         DaemonCommands::Bridge { socket } => bridge(&socket).await,

@@ -198,6 +198,8 @@ mod tests {
             uid,
             user: user.to_string(),
             groups: Vec::new(),
+
+            agent: None,
         }
     }
 

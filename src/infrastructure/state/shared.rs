@@ -18,6 +18,10 @@ use uuid::Uuid;
 pub(crate) const STATE_DIR_MODE: u32 = 0o770;
 /// Shared state file mode: owner and group rw, no access for others.
 pub(crate) const SHARED_FILE_MODE: u32 = 0o660;
+/// Daemon-private directory mode: owner-only.
+pub(crate) const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Daemon-private file mode: owner read/write only.
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
 
 fn parent_of(path: &Path) -> &Path {
     path.parent()
@@ -97,6 +101,62 @@ pub(crate) fn write_atomic_shared(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
         share_file(&file, &temp_path)?;
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Creates a daemon-private directory with mode `0700`.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let existed = dir.exists();
+    if !existed {
+        fs::create_dir_all(dir)?;
+    }
+    let metadata = fs::metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    if metadata.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
+        fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    }
+    if !existed {
+        let _ = chgrp_to_parent(dir);
+    }
+    Ok(())
+}
+
+/// Writes `bytes` atomically to a daemon-private path with mode `0600`.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_of(path);
+    ensure_private_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("private");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
         drop(file);
         fs::rename(&temp_path, path)
     })();

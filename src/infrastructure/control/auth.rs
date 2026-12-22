@@ -26,6 +26,7 @@ pub fn control_capability(method: &str) -> Option<&'static str> {
         "resume" => Some("daemon_resume"),
         "reload" => Some("daemon_reload"),
         "drain" => Some("daemon_drain"),
+        "agent.add" | "agent.list" | "agent.revoke" | "agent.rotate" => Some("agents_manage"),
         _ => None,
     }
 }
@@ -69,6 +70,7 @@ pub fn authorize_method(
         uid,
         user: uid.to_string(),
         groups: Vec::new(),
+        agent: None,
     };
     let actor = peer_actor.unwrap_or(&fallback);
     match policy.evaluate_unscoped(actor, capability, now()) {
@@ -129,6 +131,7 @@ mod tests {
             uid,
             user: user.to_string(),
             groups: groups.iter().map(|group| group.to_string()).collect(),
+            agent: None,
         }
     }
 
@@ -255,6 +258,11 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         assert_eq!(control_capability("resume"), Some("daemon_resume"));
         assert_eq!(control_capability("reload"), Some("daemon_reload"));
         assert_eq!(control_capability("drain"), Some("daemon_drain"));
+        assert_eq!(control_capability("agent.add"), Some("agents_manage"));
+        assert_eq!(control_capability("agent.list"), Some("agents_manage"));
+        assert_eq!(control_capability("agent.revoke"), Some("agents_manage"));
+        assert_eq!(control_capability("agent.rotate"), Some("agents_manage"));
+        assert_eq!(control_capability("auth.resolve"), None);
         assert_eq!(control_capability("status"), None);
     }
 

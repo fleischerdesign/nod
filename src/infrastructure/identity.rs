@@ -46,12 +46,18 @@ pub fn actor_for_uid(uid: u32) -> Actor {
                         }
                     }
                 }
-                Actor { uid, user, groups }
+                Actor {
+                    uid,
+                    user,
+                    groups,
+                    agent: None,
+                }
             }
             None => Actor {
                 uid,
                 user: uid.to_string(),
                 groups: Vec::new(),
+                agent: None,
             },
         }
     }

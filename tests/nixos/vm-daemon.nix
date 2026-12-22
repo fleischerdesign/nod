@@ -70,8 +70,20 @@ in
       effect = "allow"
 
       [[rules]]
+      id = "operator-agents"
+      actors = ["user:operator"]
+      capabilities = ["agents_manage"]
+      effect = "allow"
+
+      [[rules]]
       id = "operator-trigger"
       actors = ["user:operator"]
+      capabilities = ["daemon_trigger"]
+      effect = "allow"
+
+      [[rules]]
+      id = "ci-trigger"
+      actors = ["agent:ci"]
       capabilities = ["daemon_trigger"]
       effect = "allow"
 
@@ -326,6 +338,51 @@ in
         f"{runuser} -u operator -- {nod} --json daemon trigger"
     )
     assert operator_trigger["data"]["outcome"] in ("started", "queued"), operator_trigger
+
+    # Per-agent credential over the real socket: operator (agents_manage)
+    # issues a token bound to reader, the token authenticates reader as
+    # agent:ci, invalid/revoked tokens fail closed.
+    agent_add = run_json(
+        f"{runuser} -u operator -- {nod} --json agent add ci "
+        "--owner reader --socket /run/nod/daemon.sock"
+    )
+    assert agent_add["data"]["agent"] == "ci", agent_add
+    assert agent_add["data"]["owner_user"] == "reader", agent_add
+    agent_token = agent_add["data"]["token"]
+    assert agent_token.startswith("nod_"), agent_token
+    private_mode = machine.succeed("stat -c '%a' /var/lib/nod/private").strip()
+    assert private_mode == "700", f"private dir mode is {private_mode}, expected 700"
+    agents_mode = machine.succeed("stat -c '%a' /var/lib/nod/private/agents.json").strip()
+    agents_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod/private/agents.json").strip()
+    assert agents_mode == "600", f"agents.json mode is {agents_mode}, expected 600"
+    assert agents_owner == "nod:nod", f"agents.json owner is {agents_owner}, expected nod:nod"
+
+    agent_trigger = run_json(
+        f"{runuser} -u reader -- {env_bin} NOD_AGENT_TOKEN={agent_token} "
+        f"{nod} --json daemon trigger"
+    )
+    assert agent_trigger["data"]["outcome"] in ("started", "queued"), agent_trigger
+
+    status_code, out = machine.execute(
+        f"{runuser} -u reader -- {env_bin} NOD_AGENT_TOKEN=nod_invalid "
+        f"{nod} --json daemon status"
+    )
+    assert status_code == 1, f"invalid token exit {status_code}: {out}"
+    value = parse_json(out)
+    assert value["error"]["kind"] == "auth", value["error"]
+    assert value["error"]["code"] == "auth.invalid_token", value["error"]
+
+    run_json(
+        f"{runuser} -u operator -- {nod} --json agent revoke ci "
+        "--socket /run/nod/daemon.sock"
+    )
+    status_code, out = machine.execute(
+        f"{runuser} -u reader -- {env_bin} NOD_AGENT_TOKEN={agent_token} "
+        f"{nod} --json daemon status"
+    )
+    assert status_code == 1, f"revoked token exit {status_code}: {out}"
+    value = parse_json(out)
+    assert value["error"]["code"] == "auth.invalid_token", value["error"]
 
     # Cross-user approvals and shared audit/provider state: the operator
     # approves a provider plan and the reader consumes it. Both accounts are

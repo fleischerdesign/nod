@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::domain::actor::Actor;
 use crate::domain::control::{
     EventSubscription, ResolvedDaemonTarget, RuntimeSnapshot, TriggerOutcome,
 };
@@ -50,6 +51,26 @@ pub enum DaemonControlError {
     /// Peer is not authorized for a mutating control method.
     #[error("control request unauthorized: {0}")]
     Unauthorized(String),
+    /// Supplied agent token is invalid or revoked.
+    #[error("agent token is invalid or revoked: {0}")]
+    InvalidToken(String),
+    /// Agent token belongs to a different OS user.
+    #[error("agent token owner mismatch: {0}")]
+    OwnerMismatch(String),
+    /// A supplied approval was missing, used, expired or otherwise invalid.
+    #[error("approval invalid: {detail} ({reason})")]
+    ApprovalInvalid {
+        /// Human-readable detail.
+        detail: String,
+        /// Stable reason slug.
+        reason: String,
+    },
+    /// Policy requires an approval that was not supplied.
+    #[error("approval required: {0}")]
+    ApprovalRequired(String),
+    /// Daemon-backed audit is unavailable.
+    #[error("daemon audit unavailable: {0}")]
+    AuditUnavailable(String),
     /// Target host not found in the fleet declaration.
     #[error("host not found: {0}")]
     NotFound(String),
@@ -70,6 +91,12 @@ pub enum DaemonControlError {
 /// Client port used by CLI and MCP operations.
 #[async_trait]
 pub trait DaemonControlPort: Send + Sync {
+    /// Resolves the effective actor for this peer and optional agent token.
+    async fn auth_resolve(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<Actor, DaemonControlError>;
+
     /// Reads the runtime snapshot.
     async fn status(
         &self,

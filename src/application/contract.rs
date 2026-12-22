@@ -313,6 +313,26 @@ impl ApiError {
         Self::new(ErrorKind::Auth, "control.unauthorized", detail, false)
     }
 
+    /// Agent token is invalid or revoked.
+    pub fn auth_invalid_token(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Auth, "auth.invalid_token", detail, false)
+    }
+
+    /// Agent token is bound to another OS user.
+    pub fn auth_owner_mismatch(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Auth, "auth.owner_mismatch", detail, false)
+    }
+
+    /// Agent token resolution failed because the local daemon is unavailable.
+    pub fn auth_unavailable(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Auth, "auth.unavailable", detail, false)
+    }
+
+    /// Daemon-backed audit is unavailable.
+    pub fn audit_unavailable(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unavailable, "audit.unavailable", detail, true)
+    }
+
     /// Target host deployment lock is busy.
     pub fn host_busy(detail: impl Into<String>) -> Self {
         Self::new(ErrorKind::Busy, "host.busy", detail, true)
@@ -562,6 +582,13 @@ impl From<DaemonControlError> for ApiError {
                 Self::subscription_lagged("event subscription lagged behind the journal")
             }
             DaemonControlError::Unauthorized(detail) => Self::unauthorized(detail),
+            DaemonControlError::InvalidToken(detail) => Self::auth_invalid_token(detail),
+            DaemonControlError::OwnerMismatch(detail) => Self::auth_owner_mismatch(detail),
+            DaemonControlError::ApprovalInvalid { detail, reason } => {
+                Self::policy_approval_invalid(detail, reason)
+            }
+            DaemonControlError::ApprovalRequired(detail) => Self::policy_approval_required(detail),
+            DaemonControlError::AuditUnavailable(detail) => Self::audit_unavailable(detail),
             DaemonControlError::NotFound(detail) => Self::not_found(detail),
             DaemonControlError::InvalidInput(detail) => Self::invalid_input(detail),
             DaemonControlError::Config(detail) => Self::config(detail),
@@ -608,6 +635,20 @@ impl From<ApiError> for DaemonControlError {
             "daemon.cursor_expired" => DaemonControlError::CursorExpired { detail, details },
             "daemon.subscription_lagged" => DaemonControlError::SubscriptionLagged,
             "control.unauthorized" => DaemonControlError::Unauthorized(detail),
+            "auth.invalid_token" => DaemonControlError::InvalidToken(detail),
+            "auth.owner_mismatch" => DaemonControlError::OwnerMismatch(detail),
+            "auth.unavailable" => DaemonControlError::Unavailable(detail),
+            "policy.approval_required" => DaemonControlError::ApprovalRequired(detail),
+            "policy.approval_invalid" => DaemonControlError::ApprovalInvalid {
+                reason: details
+                    .as_ref()
+                    .and_then(|value| value.get("reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("invalid")
+                    .to_string(),
+                detail,
+            },
+            "audit.unavailable" => DaemonControlError::AuditUnavailable(detail),
             "scope.unknown_host" | "not_found" => DaemonControlError::NotFound(detail),
             "invalid_input" => DaemonControlError::InvalidInput(detail),
             "config" => DaemonControlError::Config(detail),
@@ -1068,6 +1109,39 @@ mod tests {
                 "control.unauthorized",
                 ErrorKind::Auth,
                 1,
+            ),
+            (
+                DaemonControlError::InvalidToken("x".into()),
+                "auth.invalid_token",
+                ErrorKind::Auth,
+                1,
+            ),
+            (
+                DaemonControlError::OwnerMismatch("x".into()),
+                "auth.owner_mismatch",
+                ErrorKind::Auth,
+                1,
+            ),
+            (
+                DaemonControlError::ApprovalInvalid {
+                    detail: "x".into(),
+                    reason: "used".into(),
+                },
+                "policy.approval_invalid",
+                ErrorKind::Refused,
+                3,
+            ),
+            (
+                DaemonControlError::ApprovalRequired("x".into()),
+                "policy.approval_required",
+                ErrorKind::Refused,
+                3,
+            ),
+            (
+                DaemonControlError::AuditUnavailable("x".into()),
+                "audit.unavailable",
+                ErrorKind::Unavailable,
+                4,
             ),
         ];
         for (error, code, kind, exit) in cases {

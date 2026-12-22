@@ -10,16 +10,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::operations::{default_state_dir, OperationsContext};
 use crate::commands::output::{OutputOptions, OutputStreamSink};
 use crate::domain::actor::Actor;
 use crate::domain::config::CliOverrides;
+use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::errors::NodError;
 use crate::domain::governance::PolicyDocument;
 use crate::domain::ports::approval_store::ApprovalStorePort;
+use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::infrastructure::config::policy::load_policy;
 use crate::infrastructure::config::provider_declarations::FleetProviderDeclarations;
 use crate::infrastructure::config::toml_config::{effective_policy, TomlConfigStore};
+use crate::infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 use crate::infrastructure::deployment::local_deployer::LocalDeployer;
 use crate::infrastructure::deployment::ssh_cli_deployer::SshCliDeployer;
 use crate::infrastructure::git::CliGit;
@@ -132,6 +136,45 @@ impl Governance {
     ) -> Result<AppContext, NodError> {
         Ok(self.apply(production(flake_path, cli_overrides)?))
     }
+
+    /// Replaces the bound actor (for example after resolving an agent token).
+    pub fn with_actor(mut self, actor: Actor) -> Self {
+        self.actor = actor;
+        self
+    }
+}
+
+/// Maps an agent-token resolution failure to the public auth error contract.
+pub fn map_agent_resolve_error(error: DaemonControlError) -> ApiError {
+    match error {
+        DaemonControlError::InvalidToken(detail) => ApiError::auth_invalid_token(detail),
+        DaemonControlError::OwnerMismatch(detail) => ApiError::auth_owner_mismatch(detail),
+        DaemonControlError::Unavailable(detail) => ApiError::auth_unavailable(format!(
+            "cannot resolve NOD_AGENT_TOKEN via the local daemon: {detail}"
+        )),
+        other => ApiError::from(other),
+    }
+}
+
+/// Resolves `NOD_AGENT_TOKEN` through the local daemon when it is set.
+///
+/// Without a token this returns the governance unchanged. With a token any
+/// resolution failure is fail-closed so an invalid/revoked token or an
+/// unavailable daemon cannot silently downgrade to the plain OS actor.
+pub async fn resolve_agent_actor(mut governance: Governance) -> Result<Governance, ApiError> {
+    if agent_token_from_env().is_none() {
+        return Ok(governance);
+    }
+    let client = DaemonClient::from_env();
+    let target = ResolvedDaemonTarget::Local {
+        socket: local_daemon_socket(),
+    };
+    let actor = client
+        .auth_resolve(&target)
+        .await
+        .map_err(map_agent_resolve_error)?;
+    governance.actor = actor;
+    Ok(governance)
 }
 
 /// Binds the CLI stream sink for `--json-stream` operations.

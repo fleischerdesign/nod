@@ -932,6 +932,8 @@ mod tests {
             uid: 1001,
             user: "bob".to_string(),
             groups: vec!["ops".to_string()],
+
+            agent: None,
         }
     }
 
@@ -984,6 +986,8 @@ mod tests {
                 uid: 1000,
                 user: approver.to_string(),
                 groups: Vec::new(),
+
+                agent: None,
             },
             created_at,
             expires_at: created_at + chrono::Duration::hours(1),
@@ -1161,6 +1165,8 @@ mod tests {
             uid: 1000,
             user: "alice".to_string(),
             groups: Vec::new(),
+
+            agent: None,
         });
         let output = deploy_apply(
             &op_ctx,
