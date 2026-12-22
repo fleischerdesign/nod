@@ -20,6 +20,7 @@ use crate::domain::control::{
 };
 use crate::domain::event::{EventCursor, EventsPage};
 use crate::domain::host::SshProfile;
+use crate::domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ssh_args::build_ssh_bridge_args;
 use crate::infrastructure::control::protocol::{
@@ -506,6 +507,86 @@ impl DaemonClient {
         parse_result(value, "agent.rotate")
     }
 
+    /// Creates an approval or approves a pending request by id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approval_create(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: Option<&str>,
+        plan_hash: Option<&str>,
+        ttl_secs: Option<u64>,
+        request_id: Option<uuid::Uuid>,
+    ) -> Result<Approval, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "approval.create",
+                json!({
+                    "capability": capability,
+                    "plan_hash": plan_hash,
+                    "ttl_secs": ttl_secs,
+                    "request_id": request_id,
+                }),
+            )
+            .await?;
+        parse_result(value, "approval.create")
+    }
+
+    /// Creates a pending approval request.
+    pub async fn approval_request(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: &str,
+        plan_hash: Option<&str>,
+        reason: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalRequest, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "approval.request",
+                json!({
+                    "capability": capability,
+                    "plan_hash": plan_hash,
+                    "reason": reason,
+                    "ttl_secs": ttl_secs,
+                }),
+            )
+            .await?;
+        parse_result(value, "approval.request")
+    }
+
+    /// Lists approvals and pending requests.
+    pub async fn approval_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<ApprovalSnapshot, DaemonControlError> {
+        let value = self.request(target, "approval.list", json!({})).await?;
+        parse_result(value, "approval.list")
+    }
+
+    /// Consumes an approval for the authenticated requester.
+    pub async fn approval_consume(
+        &self,
+        target: &ResolvedDaemonTarget,
+        approval_id: uuid::Uuid,
+        capability: &str,
+        plan_hash: Option<&str>,
+    ) -> Result<Approval, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "approval.consume",
+                json!({
+                    "approval_id": approval_id,
+                    "capability": capability,
+                    "plan_hash": plan_hash,
+                }),
+            )
+            .await?;
+        parse_result(value, "approval.consume")
+    }
+
     /// Sends `ping` to the target.
     pub async fn ping(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError> {
         let _ = self.request(target, "ping", json!({})).await?;
@@ -729,6 +810,46 @@ impl DaemonControlPort for DaemonClient {
         let value = self.request(target, "drain", json!({})).await?;
         let _: BoolResult = parse_result(value, "drain")?;
         Ok(())
+    }
+
+    async fn approval_create(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: Option<&str>,
+        plan_hash: Option<&str>,
+        ttl_secs: Option<u64>,
+        request_id: Option<uuid::Uuid>,
+    ) -> Result<Approval, DaemonControlError> {
+        DaemonClient::approval_create(self, target, capability, plan_hash, ttl_secs, request_id)
+            .await
+    }
+
+    async fn approval_request(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: &str,
+        plan_hash: Option<&str>,
+        reason: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalRequest, DaemonControlError> {
+        DaemonClient::approval_request(self, target, capability, plan_hash, reason, ttl_secs).await
+    }
+
+    async fn approval_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<ApprovalSnapshot, DaemonControlError> {
+        DaemonClient::approval_list(self, target).await
+    }
+
+    async fn approval_consume(
+        &self,
+        target: &ResolvedDaemonTarget,
+        approval_id: uuid::Uuid,
+        capability: &str,
+        plan_hash: Option<&str>,
+    ) -> Result<Approval, DaemonControlError> {
+        DaemonClient::approval_consume(self, target, approval_id, capability, plan_hash).await
     }
 }
 

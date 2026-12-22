@@ -19,7 +19,7 @@ use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::errors::NodError;
 use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::ApprovalStorePort;
-use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::infrastructure::config::policy::FilePolicyLoader;
 use crate::infrastructure::config::provider_declarations::FleetProviderDeclarations;
@@ -34,7 +34,7 @@ use crate::infrastructure::nix::cli_flake::NixCliFlakeStore;
 use crate::infrastructure::nix::closure_diff::CliClosureDiff;
 use crate::infrastructure::provision::NixosAnywhereProvisioner;
 use crate::infrastructure::secret::PluggableSecretStore;
-use crate::infrastructure::state::FileApprovalStore;
+use crate::infrastructure::state::{DaemonApprovalStore, FileApprovalStore};
 use crate::infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
 use crate::infrastructure::storage::json_audit_store::JsonAuditStore;
 use crate::infrastructure::storage::provider_state::FileProviderState;
@@ -107,7 +107,7 @@ impl Governance {
             Some(Arc::new(policy_set))
         };
         let state_dir = default_state_dir();
-        let approvals: Arc<dyn ApprovalStorePort> = Arc::new(FileApprovalStore::new(&state_dir));
+        let approvals = default_approval_store(policy.as_ref(), &state_dir);
         Ok(Self {
             actor: identity::current_actor(),
             policy,
@@ -130,6 +130,10 @@ impl Governance {
         } else {
             Some(Arc::new(policy_set))
         };
+        next.approvals = Some(default_approval_store(
+            next.policy.as_ref(),
+            &next.state_dir,
+        ));
         Ok(next)
     }
 
@@ -164,6 +168,28 @@ impl Governance {
         self.actor = actor;
         self
     }
+}
+
+/// Builds the approval backend for a governance policy: daemon-first, with
+/// the legacy shared file store only when no mandatory system policy exists.
+fn default_approval_store(
+    policy: Option<&Arc<PolicySet>>,
+    state_dir: &Path,
+) -> Arc<dyn ApprovalStorePort> {
+    let has_system = policy.is_some_and(|policy| policy.has_system());
+    let fallback: Option<Arc<dyn ApprovalStorePort>> = if has_system {
+        None
+    } else {
+        Some(Arc::new(FileApprovalStore::new(state_dir)))
+    };
+    let client: Arc<dyn DaemonControlPort> = Arc::new(DaemonClient::from_env());
+    Arc::new(DaemonApprovalStore::new(
+        client,
+        ResolvedDaemonTarget::Local {
+            socket: local_daemon_socket(),
+        },
+        fallback,
+    ))
 }
 
 /// Maps an agent-token resolution failure to the public auth error contract.

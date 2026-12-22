@@ -13,7 +13,8 @@ use crate::domain::errors::NodError;
 use crate::domain::ports::sync_state::SyncStatePort;
 use crate::domain::sync::{SyncState, STATE_VERSION};
 use crate::infrastructure::state::shared::{
-    create_shared_file_new, ensure_shared_dir, write_atomic_shared,
+    create_shared_file_new, ensure_shared_dir, ensure_state_layout, migrate_legacy_shared_state,
+    shared_dir, write_atomic_shared,
 };
 
 /// Name of the state document inside the state directory.
@@ -29,20 +30,28 @@ const LOCK_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// Stores [`SyncState`] as a versioned JSON document.
 #[derive(Debug, Clone)]
 pub struct JsonSyncStateStore {
+    base_dir: Option<PathBuf>,
     path: PathBuf,
+    legacy_path: Option<PathBuf>,
 }
 
 impl JsonSyncStateStore {
-    /// Creates the store inside `dir`.
+    /// Creates the store inside `<dir>/shared` (`state.json`).
     pub fn new(dir: &Path) -> Self {
         Self {
-            path: dir.join(STATE_FILE),
+            base_dir: Some(dir.to_path_buf()),
+            path: shared_dir(dir).join(STATE_FILE),
+            legacy_path: Some(dir.join(STATE_FILE)),
         }
     }
 
     /// Creates the store at an explicit document path.
     pub fn with_path(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            base_dir: None,
+            path,
+            legacy_path: None,
+        }
     }
 
     /// The document path, for operator-facing messages.
@@ -56,7 +65,26 @@ impl SyncStatePort for JsonSyncStateStore {
     async fn load(&self) -> Result<Option<SyncState>, NodError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(legacy) = &self.legacy_path {
+                    match fs::read(legacy) {
+                        Ok(bytes) => bytes,
+                        Err(legacy_error)
+                            if legacy_error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            return Ok(None)
+                        }
+                        Err(legacy_error) => {
+                            return Err(NodError::internal(format!(
+                                "cannot read sync state {}: {legacy_error}",
+                                legacy.display()
+                            )))
+                        }
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
             Err(e) => {
                 return Err(NodError::internal(format!(
                     "cannot read sync state {}: {e}",
@@ -78,6 +106,14 @@ impl SyncStatePort for JsonSyncStateStore {
     }
 
     async fn save(&self, state: &SyncState) -> Result<(), NodError> {
+        if let Some(base) = &self.base_dir {
+            ensure_state_layout(base).map_err(|e| {
+                NodError::internal(format!(
+                    "cannot create state directory {}: {e}",
+                    base.display()
+                ))
+            })?;
+        }
         if let Some(parent) = self
             .path
             .parent()
@@ -125,20 +161,24 @@ impl SyncLock {
     /// Read-only commands use this to say that the checkout may move
     /// underneath them instead of waiting for the writer.
     pub fn held(dir: &Path) -> bool {
-        let path = dir.join(LOCK_FILE);
-        path.exists() && !lock_is_stale(&path)
+        let path = shared_dir(dir).join(LOCK_FILE);
+        if path.exists() && !lock_is_stale(&path) {
+            return true;
+        }
+        let legacy = dir.join(LOCK_FILE);
+        legacy.exists() && !lock_is_stale(&legacy)
     }
 
     /// Acquires the lock, reclaiming it when the recorded owner is dead.
     pub fn acquire(dir: &Path) -> Result<Self, NodError> {
-        ensure_shared_dir(dir).map_err(|e| {
+        migrate_legacy_shared_state(dir).map_err(|e| {
             NodError::internal(format!(
-                "cannot create state directory {}: {e}",
+                "cannot prepare state directory {}: {e}",
                 dir.display()
             ))
         })?;
 
-        let path = dir.join(LOCK_FILE);
+        let path = shared_dir(dir).join(LOCK_FILE);
         for attempt in 0..2 {
             match create_shared_file_new(&path, format!("{}\n", std::process::id()).as_bytes()) {
                 Ok(()) => {
@@ -234,6 +274,9 @@ mod tests {
     async fn corrupt_state_is_an_error_not_a_silent_reset() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonSyncStateStore::new(dir.path());
+        if let Some(parent) = store.path().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(store.path(), b"{ not json").unwrap();
         assert!(store.load().await.is_err());
     }
@@ -242,7 +285,7 @@ mod tests {
     fn lock_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let first = SyncLock::acquire(dir.path()).unwrap();
-        let lock_path = dir.path().join(LOCK_FILE);
+        let lock_path = dir.path().join("shared").join(LOCK_FILE);
         let lock_meta = std::fs::metadata(&lock_path).unwrap();
         assert_eq!(lock_meta.permissions().mode() & 0o777, 0o660);
         assert_eq!(
@@ -258,7 +301,8 @@ mod tests {
     #[test]
     fn dead_owner_lock_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LOCK_FILE);
+        let path = dir.path().join("shared").join(LOCK_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"999999999\n").unwrap();
         assert!(SyncLock::acquire(dir.path()).is_ok());
     }
@@ -270,7 +314,9 @@ mod tests {
         store.save(&SyncState::new("repo", "main")).await.unwrap();
 
         let dir_meta = std::fs::metadata(dir.path()).unwrap();
-        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o770);
+        assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o750);
+        let shared_meta = std::fs::metadata(dir.path().join("shared")).unwrap();
+        assert_eq!(shared_meta.permissions().mode() & 0o777, 0o770);
         let file_meta = std::fs::metadata(store.path()).unwrap();
         assert_eq!(
             file_meta.permissions().mode() & 0o777,

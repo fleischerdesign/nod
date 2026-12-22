@@ -12,6 +12,7 @@ use crate::domain::control::{
     EventSubscription, ResolvedDaemonTarget, RuntimeSnapshot, TriggerOutcome,
 };
 use crate::domain::event::{EventCursor, EventsPage};
+use crate::domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
 
 /// Typed failures a daemon control client can report.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -136,4 +137,39 @@ pub trait DaemonControlPort: Send + Sync {
 
     /// Drains and stops the daemon.
     async fn drain(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError>;
+
+    /// Creates an approval or approves a pending request by id.
+    async fn approval_create(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: Option<&str>,
+        plan_hash: Option<&str>,
+        ttl_secs: Option<u64>,
+        request_id: Option<uuid::Uuid>,
+    ) -> Result<Approval, DaemonControlError>;
+
+    /// Creates a pending approval request.
+    async fn approval_request(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: &str,
+        plan_hash: Option<&str>,
+        reason: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalRequest, DaemonControlError>;
+
+    /// Lists approvals and pending requests.
+    async fn approval_list(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<ApprovalSnapshot, DaemonControlError>;
+
+    /// Consumes an approval for the authenticated requester.
+    async fn approval_consume(
+        &self,
+        target: &ResolvedDaemonTarget,
+        approval_id: uuid::Uuid,
+        capability: &str,
+        plan_hash: Option<&str>,
+    ) -> Result<Approval, DaemonControlError>;
 }

@@ -304,6 +304,8 @@ async fn run(
             capability,
             plan_hash,
             ttl,
+            request,
+            socket,
             state_dir,
         } => {
             nod::commands::approve::execute_approve(
@@ -311,13 +313,21 @@ async fn run(
                 capability,
                 plan_hash,
                 ttl,
+                request,
+                socket,
                 state_dir,
                 output,
             )
             .await?;
         }
-        Commands::Approvals { state_dir } => {
-            nod::commands::approve::execute_list(state_dir, output).await?;
+        Commands::Approvals { socket, state_dir } => {
+            nod::commands::approve::execute_list(
+                governance.policy.clone(),
+                socket,
+                state_dir,
+                output,
+            )
+            .await?;
         }
         Commands::Agent { command } => {
             nod::commands::agent::execute(command, output).await?;

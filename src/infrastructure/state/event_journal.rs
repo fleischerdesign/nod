@@ -27,7 +27,9 @@ use crate::domain::event::{EventCursor, EventRecord, EventsPage};
 use crate::domain::ports::events::{
     EventBroadcastPort, EventLogPort, EventSubscriptionError, EventSubscriptionPort,
 };
-use crate::infrastructure::state::shared::{ensure_shared_dir, open_shared_append};
+use crate::infrastructure::state::shared::{
+    ensure_shared_dir, migrate_legacy_shared_state, open_shared_append, shared_dir,
+};
 
 /// Rotation threshold for the current journal file (8 MiB).
 pub const MAX_EVENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -104,16 +106,20 @@ fn read_page(
 
 /// JSONL journal with bounded rotation.
 pub struct JsonlEventLog {
-    state_dir: PathBuf,
+    base_dir: PathBuf,
+    shared_dir: PathBuf,
     max_bytes: u64,
     lock: Mutex<()>,
 }
 
 impl JsonlEventLog {
-    /// Builds a journal in `state_dir` with the standard 8 MiB rotation limit.
+    /// Builds a journal in `<state_dir>/shared` with the standard 8 MiB
+    /// rotation limit.
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        let base_dir = state_dir.into();
         Self {
-            state_dir: state_dir.into(),
+            shared_dir: shared_dir(&base_dir),
+            base_dir,
             max_bytes: MAX_EVENT_FILE_BYTES,
             lock: Mutex::new(()),
         }
@@ -121,8 +127,10 @@ impl JsonlEventLog {
 
     /// Builds a journal with an explicit rotation limit (for tests).
     pub fn with_max_bytes(state_dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        let base_dir = state_dir.into();
         Self {
-            state_dir: state_dir.into(),
+            shared_dir: shared_dir(&base_dir),
+            base_dir,
             max_bytes: max_bytes.max(1),
             lock: Mutex::new(()),
         }
@@ -130,12 +138,12 @@ impl JsonlEventLog {
 
     /// Path of the current journal file.
     pub fn current_path(&self) -> PathBuf {
-        self.state_dir.join("events.jsonl")
+        self.shared_dir.join("events.jsonl")
     }
 
     /// Path of archive `index` (1 is newest, 3 is oldest).
     pub fn archive_path(&self, index: usize) -> PathBuf {
-        self.state_dir.join(format!("events.jsonl.{index}"))
+        self.shared_dir.join(format!("events.jsonl.{index}"))
     }
 
     fn rotate(&self) -> Result<(), NodError> {
@@ -221,10 +229,16 @@ impl JsonlEventLog {
 impl EventLogPort for JsonlEventLog {
     fn append(&self, record: EventRecord) -> Result<(), NodError> {
         let _guard = self.lock.lock().unwrap();
-        ensure_shared_dir(&self.state_dir).map_err(|error| {
+        migrate_legacy_shared_state(&self.base_dir).map_err(|error| {
+            NodError::config(format!(
+                "cannot prepare event journal dir {}: {error}",
+                self.shared_dir.display()
+            ))
+        })?;
+        ensure_shared_dir(&self.shared_dir).map_err(|error| {
             NodError::config(format!(
                 "cannot create event journal dir {}: {error}",
-                self.state_dir.display()
+                self.shared_dir.display()
             ))
         })?;
 
@@ -525,6 +539,9 @@ mod tests {
             serde_json::to_string(&record("I", 1)).unwrap(),
             serde_json::to_string(&record("I", 2)).unwrap()
         );
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         fs::write(&path, text).unwrap();
         let page = log.read(None, None, None).unwrap();
         assert_eq!(

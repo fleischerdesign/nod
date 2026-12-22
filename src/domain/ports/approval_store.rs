@@ -1,5 +1,6 @@
 //! Approval store port: persisted, single-use approvals bound to a capability
-//! and (for destructive operations) a plan hash (P1).
+//! and (for destructive operations) a plan hash, plus daemon-mediated pending
+//! approval requests (H3).
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -9,6 +10,24 @@ use uuid::Uuid;
 use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
 use crate::domain::time::Timestamp;
+
+/// Destructive capabilities that accept an approval.
+pub const APPROVAL_CAPABILITIES: &[&str] = &[
+    "deploy_apply",
+    "rollback_apply",
+    "sync_apply",
+    "provider_apply",
+    "provider_rollback",
+];
+
+/// Default approval/request lifetime in seconds (15 minutes).
+pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 15 * 60;
+/// Maximum approval/request lifetime in seconds (7 days).
+pub const MAX_APPROVAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Maximum pending requests per requester actor.
+pub const MAX_PENDING_REQUESTS_PER_ACTOR: usize = 20;
+/// Maximum pending requests in one store.
+pub const MAX_PENDING_REQUESTS: usize = 200;
 
 /// One approval created by an approver and consumed by a requester.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -29,6 +48,57 @@ pub struct Approval {
     /// Consumption time, once used.
     #[serde(default)]
     pub used_at: Option<Timestamp>,
+}
+
+/// Lifecycle state of a pending approval request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRequestStatus {
+    /// Waiting for an approver.
+    #[default]
+    Pending,
+    /// Approved; an approval with the same id exists.
+    Approved,
+}
+
+/// A pending request for an approval created by a requester (H3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalRequest {
+    /// Unique request identifier; becomes the approval id once approved.
+    pub id: Uuid,
+    /// Capability the requester wants to run.
+    pub capability: String,
+    /// Plan hash bound to the request, when required.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Actor asking for approval.
+    pub requester: Actor,
+    /// Human-readable reason for the request.
+    pub reason: String,
+    /// Creation time.
+    pub created_at: Timestamp,
+    /// Expiry time of the request (and of the resulting approval).
+    pub expires_at: Timestamp,
+    /// Request status.
+    #[serde(default)]
+    pub status: ApprovalRequestStatus,
+}
+
+impl ApprovalRequest {
+    /// Whether the request has expired at `now`.
+    pub fn is_expired(&self, now: Timestamp) -> bool {
+        self.expires_at <= now
+    }
+}
+
+/// All approvals and pending requests known to a store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalSnapshot {
+    /// Created approvals.
+    pub approvals: Vec<Approval>,
+    /// Pending and approved requests.
+    #[serde(default)]
+    pub requests: Vec<ApprovalRequest>,
 }
 
 /// Request to atomically validate and consume an approval.
@@ -75,13 +145,36 @@ pub enum ApprovalError {
     NotApprover(String),
     /// The approver is the same identity as the requester.
     SelfApproval(String),
+    /// The capability does not accept approvals.
+    UnsupportedCapability(String),
+    /// The capability requires a plan hash but none was supplied.
+    PlanRequired(String),
+    /// The capability cannot be bound to a plan hash.
+    PlanNotAllowed(String),
+    /// The TTL is outside the allowed bounds.
+    InvalidTtl(String),
+    /// Too many pending requests exist.
+    TooManyPending(String),
+    /// A policy is required for this approval operation.
+    PolicyRequired,
+    /// Invalid approval input.
+    InvalidInput(String),
+    /// The daemon approval backend is unavailable.
+    Unavailable(String),
+    /// A remote daemon rejected the approval operation.
+    Remote {
+        /// Stable reason slug returned by the daemon.
+        reason: String,
+        /// Human-readable detail.
+        detail: String,
+    },
     /// The store could not be read or written.
     Io(String),
 }
 
 impl ApprovalError {
     /// Stable reason slug for machine error details.
-    pub fn reason(&self) -> &'static str {
+    pub fn reason(&self) -> &str {
         match self {
             ApprovalError::NotFound(_) => "not_found",
             ApprovalError::Used => "used",
@@ -90,6 +183,15 @@ impl ApprovalError {
             ApprovalError::PlanMismatch { .. } => "plan_mismatch",
             ApprovalError::NotApprover(_) => "not_approver",
             ApprovalError::SelfApproval(_) => "self_approval",
+            ApprovalError::UnsupportedCapability(_) => "unsupported_capability",
+            ApprovalError::PlanRequired(_) => "plan_required",
+            ApprovalError::PlanNotAllowed(_) => "plan_unsupported",
+            ApprovalError::InvalidTtl(_) => "invalid_ttl",
+            ApprovalError::TooManyPending(_) => "pending_limit",
+            ApprovalError::PolicyRequired => "policy_required",
+            ApprovalError::InvalidInput(_) => "invalid_input",
+            ApprovalError::Unavailable(_) => "unavailable",
+            ApprovalError::Remote { reason, .. } => reason.as_str(),
             ApprovalError::Io(_) => "io",
         }
     }
@@ -114,6 +216,32 @@ impl std::fmt::Display for ApprovalError {
             }
             ApprovalError::SelfApproval(actor) => {
                 write!(f, "approver '{actor}' cannot approve their own request")
+            }
+            ApprovalError::UnsupportedCapability(capability) => {
+                write!(f, "capability '{capability}' does not accept approvals")
+            }
+            ApprovalError::PlanRequired(capability) => {
+                write!(f, "capability '{capability}' requires a plan hash")
+            }
+            ApprovalError::PlanNotAllowed(capability) => {
+                write!(
+                    f,
+                    "capability '{capability}' cannot be bound to a plan hash"
+                )
+            }
+            ApprovalError::InvalidTtl(detail) => write!(f, "invalid approval ttl: {detail}"),
+            ApprovalError::TooManyPending(detail) => {
+                write!(f, "too many pending approval requests: {detail}")
+            }
+            ApprovalError::PolicyRequired => {
+                write!(f, "approvals require a governance policy")
+            }
+            ApprovalError::InvalidInput(detail) => write!(f, "invalid approval input: {detail}"),
+            ApprovalError::Unavailable(detail) => {
+                write!(f, "daemon approval backend unavailable: {detail}")
+            }
+            ApprovalError::Remote { reason, detail } => {
+                write!(f, "approval rejected ({reason}): {detail}")
             }
             ApprovalError::Io(detail) => write!(f, "approval store I/O failed: {detail}"),
         }
@@ -163,6 +291,61 @@ pub fn validate_approval(approval: &Approval, check: &ApprovalCheck) -> Result<(
     Ok(())
 }
 
+/// Validates capability and plan-hash rules for an approval or request.
+pub fn validate_approval_target(
+    capability: &str,
+    plan_hash: Option<&str>,
+) -> Result<(), ApprovalError> {
+    if !APPROVAL_CAPABILITIES.contains(&capability) {
+        return Err(ApprovalError::UnsupportedCapability(capability.to_string()));
+    }
+    let forbids_plan = matches!(capability, "rollback_apply" | "provider_rollback");
+    if forbids_plan {
+        if plan_hash.is_some() {
+            return Err(ApprovalError::PlanNotAllowed(capability.to_string()));
+        }
+    } else if plan_hash.map(str::trim).unwrap_or("").is_empty() {
+        return Err(ApprovalError::PlanRequired(capability.to_string()));
+    }
+    Ok(())
+}
+
+/// Validates TTL bounds and returns the effective lifetime in seconds.
+pub fn validate_approval_ttl(ttl_secs: Option<u64>) -> Result<u64, ApprovalError> {
+    let ttl = ttl_secs.unwrap_or(DEFAULT_APPROVAL_TTL_SECS);
+    if ttl == 0 || ttl > MAX_APPROVAL_TTL_SECS {
+        return Err(ApprovalError::InvalidTtl(format!(
+            "ttl must be between 1 and {MAX_APPROVAL_TTL_SECS} seconds"
+        )));
+    }
+    Ok(ttl)
+}
+
+/// Computes an expiry timestamp from `now` and a validated TTL.
+pub fn approval_expiry(now: Timestamp, ttl_secs: u64) -> Result<Timestamp, ApprovalError> {
+    let seconds = i64::try_from(ttl_secs)
+        .map_err(|_| ApprovalError::InvalidTtl("ttl is too large".to_string()))?;
+    Ok(now + chrono::Duration::seconds(seconds))
+}
+
+/// Validates that a pending request may be approved by `approver`.
+pub fn validate_request_approval(
+    request: &ApprovalRequest,
+    approver: &Actor,
+    now: Timestamp,
+) -> Result<(), ApprovalError> {
+    if request.status != ApprovalRequestStatus::Pending {
+        return Err(ApprovalError::Used);
+    }
+    if request.is_expired(now) {
+        return Err(ApprovalError::Expired);
+    }
+    if request.requester.same_identity(approver) {
+        return Err(ApprovalError::SelfApproval(approver.user.clone()));
+    }
+    Ok(())
+}
+
 /// Persists approvals and consumes them atomically.
 #[async_trait]
 pub trait ApprovalStorePort: Send + Sync {
@@ -174,6 +357,31 @@ pub trait ApprovalStorePort: Send + Sync {
 
     /// Lists all approvals, newest first or in store order.
     async fn list(&self) -> Result<Vec<Approval>, NodError>;
+}
+
+/// Daemon-side approval administration: pending requests and atomic approval.
+#[async_trait]
+pub trait ApprovalAdminPort: ApprovalStorePort + std::fmt::Debug {
+    /// Stores a newly created pending request.
+    async fn create_request(&self, request: ApprovalRequest) -> Result<(), ApprovalError>;
+
+    /// Atomically transitions a pending request to approved and stores the
+    /// approval with the same id.
+    async fn approve_request(
+        &self,
+        request_id: Uuid,
+        approver: Actor,
+        now: Timestamp,
+    ) -> Result<Approval, ApprovalError>;
+
+    /// Reads one request by id.
+    async fn get_request(&self, request_id: Uuid) -> Result<Option<ApprovalRequest>, NodError>;
+
+    /// Lists all pending/approved requests.
+    async fn list_requests(&self) -> Result<Vec<ApprovalRequest>, NodError>;
+
+    /// Lists approvals and requests together.
+    async fn snapshot(&self) -> Result<ApprovalSnapshot, NodError>;
 }
 
 #[cfg(test)]

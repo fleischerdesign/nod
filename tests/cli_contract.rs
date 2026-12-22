@@ -41,9 +41,15 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 24);
+    assert_eq!(operations.len(), 25);
     assert_eq!(operations[0]["id"], "capabilities_list");
     assert_eq!(operations[23]["id"], "audit_list");
+    assert_eq!(operations[24]["id"], "approval_request");
+    assert_eq!(operations[24]["effect"], "state_changing");
+    assert_eq!(operations[24]["scope"], "none");
+    assert_eq!(operations[24]["idempotency"], "non_idempotent");
+    assert_eq!(operations[24]["open_world"], false);
+    assert_eq!(operations[24]["mcp_exposed"], true);
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);

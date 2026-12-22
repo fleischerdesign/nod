@@ -52,6 +52,10 @@ pub const METHODS: &[&str] = &[
     "agent.list",
     "agent.revoke",
     "agent.rotate",
+    "approval.create",
+    "approval.request",
+    "approval.list",
+    "approval.consume",
 ];
 
 /// Methods that change daemon state and require matching peer credentials.
@@ -65,6 +69,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "agent.list",
     "agent.revoke",
     "agent.rotate",
+    "approval.request",
 ];
 
 /// Optional request authentication extension (never logged).

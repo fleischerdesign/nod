@@ -96,14 +96,14 @@
         assert enabledService.serviceConfig.RuntimeDirectory == "nod";
         assert enabledService.serviceConfig.RuntimeDirectoryMode == "0750";
         assert enabledService.serviceConfig.StateDirectory == "nod";
-        assert enabledService.serviceConfig.StateDirectoryMode == "0770";
+        assert enabledService.serviceConfig.StateDirectoryMode == "0750";
         assert enabledService.serviceConfig.UMask == "0007";
         assert enabledService.serviceConfig.User == "nodsvc";
         assert enabledService.serviceConfig.Group == "nodsvc";
         assert enabledService.serviceConfig.SupplementaryGroups == [ "nodsvc" ];
         assert enabledService.serviceConfig.Environment == [
           "HOME=/var/lib/nod"
-          "NOD_AUDIT_PATH=/var/lib/nod/history.json"
+          "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json"
         ];
         assert enabledService.serviceConfig.Restart == "on-failure";
         assert enabledService.serviceConfig.KillSignal == "SIGTERM";
@@ -119,12 +119,15 @@
         assert defaultService.serviceConfig.User == "nod";
         assert defaultService.serviceConfig.Group == "nod";
         assert defaultService.serviceConfig.SupplementaryGroups == [ "nod" ];
-        assert defaultService.serviceConfig.StateDirectoryMode == "0770";
+        assert defaultService.serviceConfig.StateDirectoryMode == "0750";
         assert defaultService.serviceConfig.UMask == "0007";
         assert defaultService.serviceConfig.Environment == [
           "HOME=/var/lib/nod"
-          "NOD_AUDIT_PATH=/var/lib/nod/history.json"
+          "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json"
         ];
+        assert builtins.elem "d /var/lib/nod 0750 nod nod -" moduleDefault.config.systemd.tmpfiles.rules;
+        assert builtins.elem "d /var/lib/nod/private 0700 nod nod -" moduleDefault.config.systemd.tmpfiles.rules;
+        assert builtins.elem "d /var/lib/nod/shared 2770 nod nod -" moduleDefault.config.systemd.tmpfiles.rules;
         assert !(moduleEnabled.config.users.users ? nod);
         assert !(moduleEnabled.config.users.groups ? nod);
         assert

@@ -517,6 +517,9 @@ impl From<NodError> for ApiError {
                 reason,
                 next_open,
             } => {
+                if code == "daemon.unavailable" {
+                    return Self::daemon_unavailable(detail);
+                }
                 let mut api = Self::new(ErrorKind::Refused, code.clone(), detail, retryable);
                 let mut details = serde_json::Map::new();
                 if let Some(reason) = reason {

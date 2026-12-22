@@ -23,6 +23,7 @@ use crate::domain::ports::daemon_control::DaemonControlPort;
 use crate::domain::time::Timestamp;
 use crate::domain::watch::SyncOptions;
 
+pub mod approval;
 pub mod audit;
 pub mod capabilities;
 pub mod daemon;
@@ -263,6 +264,14 @@ impl OperationsContext {
         )
         .map_err(ApiError::from)
     }
+}
+
+/// Local daemon socket path (`NOD_DAEMON_SOCKET` when set).
+pub(crate) fn local_daemon_socket() -> String {
+    std::env::var("NOD_DAEMON_SOCKET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| crate::domain::control::DEFAULT_DAEMON_SOCKET.to_string())
 }
 
 /// The local machine's hostname, used by the shared selector.

@@ -13,6 +13,7 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::application::agent::AgentService;
+use crate::application::approval::ApprovalService;
 use crate::application::context::AppContext;
 use crate::application::contract::Envelope;
 use crate::application::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
@@ -36,8 +37,10 @@ use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::{DaemonClient, DaemonServer};
+use crate::infrastructure::state::shared::{ensure_state_layout, migrate_legacy_shared_state};
 use crate::infrastructure::state::{
-    FileAgentCredentialStore, JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
+    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, TokioEventBroadcast,
+    DEFAULT_BROADCAST_CAPACITY,
 };
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
@@ -56,18 +59,34 @@ pub async fn execute(
     // ADR-048 startup order: validate options, acquire the sync lock, bind
     // and serve the UDS with lifecycle `starting`, then self-check/providers.
     sync_cycle::validate_options(&options)?;
+    ensure_state_layout(&options.state_dir).map_err(|error| {
+        NodError::config(format!(
+            "cannot prepare state directory {}: {error}",
+            options.state_dir.display()
+        ))
+    })?;
+    migrate_legacy_shared_state(&options.state_dir).map_err(|error| {
+        NodError::config(format!(
+            "cannot migrate shared state in {}: {error}",
+            options.state_dir.display()
+        ))
+    })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
     let lock = ctx.sync_lock()?.acquire(&options.state_dir)?;
 
     let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
     let agent_service = Arc::new(AgentService::new(agent_store));
+    let approval_store = Arc::new(PrivateApprovalStore::new(&options.state_dir));
+    approval_store.migrate_legacy()?;
+    let approval_service = Arc::new(ApprovalService::new(approval_store));
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
         .with_event_notify(event_notify)
         .with_policy(policy)
         .with_policy_loader(policy_loader)
-        .with_agent_service(agent_service);
+        .with_agent_service(agent_service)
+        .with_approval_service(approval_service);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

@@ -852,6 +852,15 @@ in
       }
     ];
 
+    # State layout (H3): root 0750 (not group-writable), private 0700 and
+    # shared 2770 (setgid) owned by the service account. The daemon also
+    # repairs/migrates the layout on start; tmpfiles covers boot ordering.
+    systemd.tmpfiles.rules = lib.optionals (stateDirectory != null) [
+      "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.stateDir}/private 0700 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.stateDir}/shared 2770 ${cfg.user} ${cfg.group} -"
+    ];
+
     systemd.services."nod-daemon" = lib.mkIf cfg.enable {
       description = "Nod GitOps reconciler daemon";
       wantedBy = [ "multi-user.target" ];
@@ -861,7 +870,7 @@ in
         ExecStart = "${packageBin} daemon ${lib.concatStringsSep " " flags}";
         RuntimeDirectory = "nod";
         RuntimeDirectoryMode = "0750";
-        StateDirectoryMode = "0770";
+        StateDirectoryMode = "0750";
         UMask = "0007";
         Restart = "on-failure";
         KillSignal = "SIGTERM";
@@ -871,7 +880,7 @@ in
         SupplementaryGroups = [ cfg.group ];
         Environment = [
           "HOME=${cfg.stateDir}"
-          "NOD_AUDIT_PATH=${cfg.stateDir}/history.json"
+          "NOD_AUDIT_PATH=${cfg.stateDir}/shared/history.json"
         ];
       }
       // lib.optionalAttrs (cfg.flakePath != null) {

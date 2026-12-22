@@ -188,14 +188,18 @@ in
     service_user = machine.succeed("systemctl show -p User --value nod-daemon.service").strip()
     assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
     service_env = machine.succeed("systemctl show -p Environment --value nod-daemon.service").strip()
-    assert "NOD_AUDIT_PATH=/var/lib/nod/history.json" in service_env, service_env
+    assert "NOD_AUDIT_PATH=/var/lib/nod/shared/history.json" in service_env, service_env
     state_mode = machine.succeed("stat -c '%a' /var/lib/nod").strip()
     state_owner = machine.succeed("stat -c '%U:%G' /var/lib/nod").strip()
-    assert state_mode == "770", f"state dir mode is {state_mode}, expected 770"
+    assert state_mode == "750", f"state dir mode is {state_mode}, expected 750"
     assert state_owner == "nod:nod", f"state dir owner is {state_owner}, expected nod:nod"
-    machine.wait_until_succeeds("test -e /var/lib/nod/sync.lock")
-    file_mode = machine.succeed("stat -c '%a' /var/lib/nod/sync.lock").strip()
-    file_group = machine.succeed("stat -c '%G' /var/lib/nod/sync.lock").strip()
+    private_mode = machine.succeed("stat -c '%a' /var/lib/nod/private").strip()
+    assert private_mode == "700", f"private dir mode is {private_mode}, expected 700"
+    shared_mode = machine.succeed("stat -c '%a' /var/lib/nod/shared").strip()
+    assert shared_mode == "2770", f"shared dir mode is {shared_mode}, expected 2770"
+    machine.wait_until_succeeds("test -e /var/lib/nod/shared/sync.lock")
+    file_mode = machine.succeed("stat -c '%a' /var/lib/nod/shared/sync.lock").strip()
+    file_group = machine.succeed("stat -c '%G' /var/lib/nod/shared/sync.lock").strip()
     assert file_mode == "660", f"sync.lock mode is {file_mode}, expected 660"
     assert file_group == "nod", f"sync.lock group is {file_group}, expected nod"
 
@@ -219,9 +223,9 @@ in
         "daemon idle",
     )
 
-    machine.wait_until_succeeds("test -s /var/lib/nod/events.jsonl")
-    events_mode = machine.succeed("stat -c '%a' /var/lib/nod/events.jsonl").strip()
-    events_group = machine.succeed("stat -c '%G' /var/lib/nod/events.jsonl").strip()
+    machine.wait_until_succeeds("test -s /var/lib/nod/shared/events.jsonl")
+    events_mode = machine.succeed("stat -c '%a' /var/lib/nod/shared/events.jsonl").strip()
+    events_group = machine.succeed("stat -c '%G' /var/lib/nod/shared/events.jsonl").strip()
     assert events_mode == "660", f"events.jsonl mode is {events_mode}, expected 660"
     assert events_group == "nod", f"events.jsonl group is {events_group}, expected nod"
     page = run_json(f"{nod} --json daemon events --tail 50")
@@ -417,7 +421,7 @@ in
     machine.succeed("chmod 644 /tmp/nod-provider/*.json /tmp/nod-provider/config.toml")
     reader_common = (
         f"{runuser} -u reader -- {env_bin} "
-        f"NOD_AUDIT_PATH=/var/lib/nod/history.json "
+        f"NOD_AUDIT_PATH=/var/lib/nod/shared/history.json "
         f"NOD_STATE_DIR=/var/lib/nod {nod} --policy /etc/nod/policy.toml "
         f"--json reconcile example --config /tmp/nod-provider/config.toml "
         "--state-dir /var/lib/nod "
@@ -434,11 +438,12 @@ in
         f"--plan-hash {plan_hash} --ttl 5m --state-dir /var/lib/nod"
     )
     approval_id = approve["data"]["id"]
-    for path in ["/var/lib/nod/approvals.json", "/var/lib/nod/approvals.lock"]:
-        file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
-        file_group = machine.succeed(f"stat -c '%G' {path}").strip()
-        assert file_mode == "660", f"{path} mode is {file_mode}, expected 660"
-        assert file_group == "nod", f"{path} group is {file_group}, expected nod"
+    private_approvals = "/var/lib/nod/private/approvals.json"
+    file_mode = machine.succeed(f"stat -c '%a' {private_approvals}").strip()
+    file_owner = machine.succeed(f"stat -c '%U:%G' {private_approvals}").strip()
+    assert file_mode == "600", f"{private_approvals} mode is {file_mode}, expected 600"
+    assert file_owner == "nod:nod", f"{private_approvals} owner is {file_owner}, expected nod:nod"
+    assert machine.execute("test ! -e /var/lib/nod/approvals.json")[0] == 0
 
     applied = run_json(
         f"{reader_common} --apply --plan-hash {plan_hash} "
@@ -457,15 +462,18 @@ in
     assert entry["created_by"]["user"] == "operator", entry
 
     for path in [
-        "/var/lib/nod/providers",
-        "/var/lib/nod/providers/example.ownership.json",
+        "/var/lib/nod/shared/providers",
+        "/var/lib/nod/shared/providers/example.ownership.json",
     ]:
         file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
         file_group = machine.succeed(f"stat -c '%G' {path}").strip()
-        expected = "770" if path.endswith("providers") else "660"
+        expected = "2770" if path.endswith("providers") else "660"
         assert file_mode == expected, f"{path} mode is {file_mode}, expected {expected}"
         assert file_group == "nod", f"{path} group is {file_group}, expected nod"
-    for path in ["/var/lib/nod/history.json", "/var/lib/nod/history.lock"]:
+    for path in [
+        "/var/lib/nod/shared/history.json",
+        "/var/lib/nod/shared/history.lock",
+    ]:
         file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
         file_group = machine.succeed(f"stat -c '%G' {path}").strip()
         assert file_mode == "660", f"{path} mode is {file_mode}, expected 660"
@@ -473,7 +481,7 @@ in
 
     audit = run_json(
         f"{runuser} -u operator -- {env_bin} "
-        f"NOD_AUDIT_PATH=/var/lib/nod/history.json {nod} --json audit "
+        f"NOD_AUDIT_PATH=/var/lib/nod/shared/history.json {nod} --json audit "
         "--flake /tmp/nod-provider"
     )
     entries = audit["data"]["entries"]

@@ -9,18 +9,24 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::errors::NodError;
 use crate::domain::ownership::Ownership;
-use crate::infrastructure::state::shared::{ensure_shared_dir, write_atomic_shared};
+use crate::infrastructure::state::shared::{
+    ensure_shared_dir, migrate_legacy_shared_state, shared_dir, write_atomic_shared,
+};
 
-/// Stores one record per provider under `<state_dir>/providers/`.
+/// Stores one record per provider under `<state_dir>/shared/providers/`.
 pub struct ProviderOwnershipStore {
+    base: PathBuf,
     root: PathBuf,
+    legacy_root: PathBuf,
 }
 
 impl ProviderOwnershipStore {
     /// Builds a store rooted at `state_dir`.
     pub fn new(state_dir: &Path) -> Self {
         Self {
-            root: state_dir.join("providers"),
+            base: state_dir.to_path_buf(),
+            root: shared_dir(state_dir).join("providers"),
+            legacy_root: state_dir.join("providers"),
         }
     }
 
@@ -41,11 +47,10 @@ impl ProviderOwnershipStore {
     /// Records `ownership`, replacing any previous record for the provider.
     pub fn save(&self, ownership: &Ownership) -> Result<(), NodError> {
         let path = self.path(&ownership.provider)?;
-        let state_dir = self.root.parent().unwrap_or_else(|| Path::new("."));
-        ensure_shared_dir(state_dir).map_err(|error| {
+        migrate_legacy_shared_state(&self.base).map_err(|error| {
             NodError::config(format!(
-                "cannot create ownership directory {}: {error}",
-                state_dir.display()
+                "cannot prepare ownership directory {}: {error}",
+                self.base.display()
             ))
         })?;
         ensure_shared_dir(&self.root).map_err(|error| {
@@ -70,7 +75,24 @@ impl ProviderOwnershipStore {
         let path = self.path(provider)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = self.legacy_root.join(
+                    path.file_name()
+                        .ok_or_else(|| NodError::config("invalid ownership path"))?,
+                );
+                match std::fs::read_to_string(&legacy) {
+                    Ok(raw) => raw,
+                    Err(legacy_error) if legacy_error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None)
+                    }
+                    Err(legacy_error) => {
+                        return Err(NodError::config(format!(
+                            "cannot read ownership {}: {legacy_error}",
+                            legacy.display()
+                        )))
+                    }
+                }
+            }
             Err(error) => {
                 return Err(NodError::config(format!(
                     "cannot read ownership {}: {error}",
@@ -87,14 +109,22 @@ impl ProviderOwnershipStore {
     /// Removes the record for `provider`.
     pub fn clear(&self, provider: &str) -> Result<(), NodError> {
         let path = self.path(provider)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(NodError::config(format!(
-                "cannot remove ownership {}: {error}",
-                path.display()
-            ))),
+        let legacy = self
+            .legacy_root
+            .join(path.file_name().unwrap_or_else(|| path.as_os_str()));
+        for candidate in [path, legacy] {
+            match std::fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(NodError::config(format!(
+                        "cannot remove ownership {}: {error}",
+                        candidate.display()
+                    )))
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -152,12 +182,15 @@ mod tests {
         assert!(loaded.owns("authentik.application", "static"));
 
         let state_meta = std::fs::metadata(dir.path()).unwrap();
-        assert_eq!(state_meta.permissions().mode() & 0o777, 0o770);
-        let providers_meta = std::fs::metadata(dir.path().join("providers")).unwrap();
+        assert_eq!(state_meta.permissions().mode() & 0o7777, 0o750);
+        let shared_meta = std::fs::metadata(dir.path().join("shared")).unwrap();
+        assert_eq!(shared_meta.permissions().mode() & 0o777, 0o770);
+        let providers_meta = std::fs::metadata(dir.path().join("shared/providers")).unwrap();
         assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
         assert_eq!(providers_meta.gid(), state_meta.gid());
         let record_meta =
-            std::fs::metadata(dir.path().join("providers/authentik.ownership.json")).unwrap();
+            std::fs::metadata(dir.path().join("shared/providers/authentik.ownership.json"))
+                .unwrap();
         assert_eq!(record_meta.permissions().mode() & 0o777, 0o660);
         assert_eq!(record_meta.gid(), state_meta.gid());
 

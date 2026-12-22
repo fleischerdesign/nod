@@ -27,6 +27,7 @@ pub fn control_capability(method: &str) -> Option<&'static str> {
         "reload" => Some("daemon_reload"),
         "drain" => Some("daemon_drain"),
         "agent.add" | "agent.list" | "agent.revoke" | "agent.rotate" => Some("agents_manage"),
+        "approval.request" => Some("approval_request"),
         _ => None,
     }
 }

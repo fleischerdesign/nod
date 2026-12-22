@@ -14,6 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use nod::application::agent::AgentService;
+use nod::application::approval::ApprovalService;
 use nod::application::context::AppContext;
 use nod::application::daemon::{
     DaemonConfig, DaemonRuntime, FollowCloseReason, FollowItem, RuntimeHandle,
@@ -22,8 +23,12 @@ use nod::application::use_cases::sync_cycle;
 use nod::domain::control::{Activity, Lifecycle, ResolvedDaemonTarget};
 use nod::domain::errors::NodError;
 use nod::domain::event::EventCursor;
+use nod::domain::governance::{PolicyDocument, PolicySet};
 use nod::domain::health::DeploymentReport;
 use nod::domain::host::{BuilderHost, HostEntity, SshProfile};
+use nod::domain::ports::approval_store::{
+    ApprovalAdminPort, ApprovalRequestStatus, ApprovalStorePort,
+};
 use nod::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod::domain::ports::deployer::DeployerPort;
 use nod::domain::ports::evaluator::EvaluatorPort;
@@ -34,7 +39,9 @@ use nod::domain::sync::SyncState;
 use nod::domain::watch::SyncOptions;
 use nod::infrastructure::control::protocol::{read_frame, write_frame, RequestId, MAX_FRAME_BYTES};
 use nod::infrastructure::control::{DaemonClient, DaemonServer};
-use nod::infrastructure::state::{FileAgentCredentialStore, JsonlEventLog, TokioEventBroadcast};
+use nod::infrastructure::state::{
+    FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, TokioEventBroadcast,
+};
 
 struct TestEvaluator {
     hosts: Vec<HostEntity>,
@@ -237,6 +244,16 @@ fn build_runtime_with_git(
     git: Arc<dyn GitPort>,
     broadcast_capacity: usize,
 ) -> (DaemonRuntime, RuntimeHandle, LockGuard, Arc<TestLock>) {
+    build_runtime_full(dir, evaluator, git, broadcast_capacity, None)
+}
+
+fn build_runtime_full(
+    dir: &Path,
+    evaluator: Arc<TestEvaluator>,
+    git: Arc<dyn GitPort>,
+    broadcast_capacity: usize,
+    policy: Option<Arc<PolicySet>>,
+) -> (DaemonRuntime, RuntimeHandle, LockGuard, Arc<TestLock>) {
     let lock_port = Arc::new(TestLock::new());
     let ctx = AppContext::new(evaluator, Arc::new(NoDeployer), Arc::new(NoDeployer))
         .with_git_port(git)
@@ -246,8 +263,13 @@ fn build_runtime_with_git(
     let options = test_options(dir);
     sync_cycle::validate_options(&options).unwrap();
     let agent_store = Arc::new(FileAgentCredentialStore::new(dir));
-    let config = DaemonConfig::new("/flake", options)
-        .with_agent_service(Arc::new(AgentService::new(agent_store)));
+    let approval_store = Arc::new(PrivateApprovalStore::new(dir));
+    let mut config = DaemonConfig::new("/flake", options)
+        .with_agent_service(Arc::new(AgentService::new(agent_store)))
+        .with_approval_service(Arc::new(ApprovalService::new(approval_store)));
+    if let Some(policy) = policy {
+        config = config.with_policy(Some(policy));
+    }
     let runtime = DaemonRuntime::new(
         ctx,
         config,
@@ -402,6 +424,18 @@ async fn agent_credentials_resolve_and_revoke_over_control_socket() {
     let actor = token_client.auth_resolve(&target).await.unwrap();
     assert_eq!(actor.agent.as_deref(), Some("ci"));
     assert_eq!(actor.user, owner);
+    let agent_request = token_client
+        .approval_request(
+            &target,
+            "deploy_apply",
+            Some("sha256:abc"),
+            "agent needs approval",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_request.requester.agent.as_deref(), Some("ci"));
+    assert_eq!(agent_request.requester.user, owner);
 
     let listed = client.agent_list(&target).await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -450,6 +484,173 @@ async fn agent_credentials_resolve_and_revoke_over_control_socket() {
     ));
 
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn approval_request_approve_and_list_over_control_socket() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let actor = nod::infrastructure::identity::current_actor();
+    let policy = Arc::new(PolicySet::from_document(
+        PolicyDocument::from_toml_str(&format!(
+            r#"version = 1
+default = "deny"
+approvers = ["uid:{}", "uid:1001"]
+
+[[rules]]
+id = "request"
+actors = ["*"]
+capabilities = ["approval_request"]
+effect = "allow"
+"#,
+            actor.uid
+        ))
+        .unwrap(),
+    ));
+    let (runtime, handle, lock, _) = build_runtime_full(
+        dir.path(),
+        Arc::new(TestEvaluator::new(Vec::new())),
+        Arc::new(TestGit::new()),
+        64,
+        Some(policy),
+    );
+    let server = DaemonServer::bind(&socket, handle).await.unwrap();
+    let mut task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let target = ResolvedDaemonTarget::Local {
+        socket: socket.display().to_string(),
+    };
+    let client = DaemonClient::new();
+    for _ in 0..500 {
+        if let Ok(snapshot) = client.status(&target).await {
+            if snapshot.lifecycle == Lifecycle::Running {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let store = PrivateApprovalStore::new(dir.path());
+    let requester = nod::domain::actor::Actor {
+        uid: 1001,
+        user: "other".to_string(),
+        groups: Vec::new(),
+        agent: None,
+    };
+    let seeded = nod::domain::ports::approval_store::ApprovalRequest {
+        id: uuid::Uuid::new_v4(),
+        capability: "deploy_apply".to_string(),
+        plan_hash: Some("sha256:abc".to_string()),
+        requester: requester.clone(),
+        reason: "need to deploy".to_string(),
+        created_at: nod::domain::time::now(),
+        expires_at: nod::domain::time::now() + chrono::Duration::minutes(10),
+        status: ApprovalRequestStatus::Pending,
+    };
+    store.create_request(seeded.clone()).await.unwrap();
+
+    let snapshot = client.approval_list(&target).await.unwrap();
+    assert_eq!(snapshot.requests, vec![seeded.clone()]);
+    assert!(snapshot.approvals.is_empty());
+
+    let approval = client
+        .approval_create(&target, None, None, None, Some(seeded.id))
+        .await
+        .unwrap();
+    assert_eq!(approval.id, seeded.id);
+    assert_eq!(approval.capability, "deploy_apply");
+    assert_eq!(approval.plan_hash.as_deref(), Some("sha256:abc"));
+    assert_eq!(approval.created_by.user, actor.user);
+
+    let snapshot = client.approval_list(&target).await.unwrap();
+    assert_eq!(snapshot.requests[0].status, ApprovalRequestStatus::Approved);
+    assert_eq!(snapshot.approvals, vec![approval.clone()]);
+
+    let error = client
+        .approval_create(&target, None, None, None, Some(seeded.id))
+        .await
+        .unwrap_err();
+    match error {
+        DaemonControlError::ApprovalInvalid { reason, .. } => assert_eq!(reason, "used"),
+        other => panic!("expected used approval invalid, got {other:?}"),
+    }
+
+    // A request created by the approver themselves cannot be self-approved.
+    let own_request = client
+        .approval_request(
+            &target,
+            "deploy_apply",
+            Some("sha256:abc"),
+            "self request",
+            Some(60),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own_request.status, ApprovalRequestStatus::Pending);
+    assert_eq!(own_request.requester.user, actor.user);
+    let error = client
+        .approval_create(&target, None, None, None, Some(own_request.id))
+        .await
+        .unwrap_err();
+    match error {
+        DaemonControlError::ApprovalInvalid { reason, .. } => assert_eq!(reason, "self_approval"),
+        other => panic!("expected self_approval, got {other:?}"),
+    }
+
+    // A seeded approval from a distinct approver can be consumed by this peer.
+    let approval_to_consume = nod::domain::ports::approval_store::Approval {
+        id: uuid::Uuid::new_v4(),
+        capability: "deploy_apply".to_string(),
+        plan_hash: Some("sha256:consume".to_string()),
+        created_by: requester,
+        created_at: nod::domain::time::now(),
+        expires_at: nod::domain::time::now() + chrono::Duration::minutes(10),
+        used_at: None,
+    };
+    store.create(approval_to_consume.clone()).await.unwrap();
+    let consumed = client
+        .approval_consume(
+            &target,
+            approval_to_consume.id,
+            "deploy_apply",
+            Some("sha256:consume"),
+        )
+        .await
+        .unwrap();
+    assert!(consumed.used_at.is_some());
+    let error = client
+        .approval_consume(
+            &target,
+            approval_to_consume.id,
+            "deploy_apply",
+            Some("sha256:consume"),
+        )
+        .await
+        .unwrap_err();
+    match error {
+        DaemonControlError::ApprovalInvalid { reason, .. } => assert_eq!(reason, "used"),
+        other => panic!("expected used, got {other:?}"),
+    }
+
+    let error = client
+        .approval_request(
+            &target,
+            "rollback_apply",
+            Some("sha256:abc"),
+            "bad plan",
+            None,
+        )
+        .await
+        .unwrap_err();
+    match error {
+        DaemonControlError::ApprovalInvalid { reason, .. } => {
+            assert_eq!(reason, "plan_unsupported")
+        }
+        other => panic!("expected plan_unsupported, got {other:?}"),
+    }
+
+    client.drain(&target).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -908,7 +1109,7 @@ async fn startup_refusal_emits_daemon_stopped_and_removes_socket() {
     }
     server.shutdown().await;
     assert!(!socket.exists(), "socket must be removed after refusal");
-    let journal = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    let journal = std::fs::read_to_string(dir.path().join("shared/events.jsonl")).unwrap();
     assert!(journal.contains("\"daemon_stopped\""), "journal: {journal}");
     assert!(
         !journal.contains("\"daemon_started\""),

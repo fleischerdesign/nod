@@ -12,7 +12,7 @@ use crate::domain::governance::{
     PolicyConstraints, PolicyDecision, PolicyHost, PolicyRequest, PolicySet,
 };
 use crate::domain::host::HostEntity;
-use crate::domain::ports::approval_store::{ApprovalCheck, ApprovalStorePort};
+use crate::domain::ports::approval_store::{ApprovalCheck, ApprovalError, ApprovalStorePort};
 use crate::domain::time::Timestamp;
 
 /// Result of an allowed policy evaluation.
@@ -63,6 +63,17 @@ impl PolicyFailure {
             retryable: true,
             reason: None,
             next_open,
+        }
+    }
+
+    /// Daemon-backed approval storage is unavailable (strict mode).
+    pub fn daemon_unavailable(detail: impl Into<String>) -> Self {
+        Self {
+            code: "daemon.unavailable".to_string(),
+            detail: detail.into(),
+            retryable: true,
+            reason: None,
+            next_open: None,
         }
     }
 
@@ -131,6 +142,7 @@ impl PolicyFailure {
                 &self.detail,
                 self.reason.clone().unwrap_or_else(|| "invalid".to_string()),
             ),
+            "daemon.unavailable" => ApiError::daemon_unavailable(&self.detail),
             "plan.required" => ApiError::plan_required(&self.detail),
             "plan.mismatch" => ApiError::plan_mismatch(&self.detail),
             "plan.unsupported" => ApiError::plan_unsupported(&self.detail),
@@ -312,7 +324,10 @@ pub async fn enforce_destructive(check: DestructiveCheck) -> Result<(), PolicyFa
     store
         .consume(approval_check)
         .await
-        .map_err(|error| PolicyFailure::approval_invalid(error.to_string(), error.reason()))?;
+        .map_err(|error| match error {
+            ApprovalError::Unavailable(detail) => PolicyFailure::daemon_unavailable(detail),
+            other => PolicyFailure::approval_invalid(other.to_string(), other.reason()),
+        })?;
     Ok(())
 }
 

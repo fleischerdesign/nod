@@ -255,7 +255,7 @@ in
         deadline = time.time() + timeout
         last = None
         while time.time() < deadline:
-            status, out = machine.execute("cat /var/lib/nod/state.json")
+            status, out = machine.execute("cat /var/lib/nod/shared/state.json")
             if status == 0:
                 try:
                     state = json.loads(out)

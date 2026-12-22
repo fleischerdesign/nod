@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::application::catalog::CapabilityId;
 use crate::application::contract::ApiError;
+use crate::application::operations::approval::{approval_request, ApprovalRequestInput};
 use crate::application::operations::audit::{audit_list, AuditListInput};
 use crate::application::operations::capabilities::{capabilities_list, CapabilitiesListInput};
 use crate::application::operations::daemon::{
@@ -133,6 +134,10 @@ pub async fn execute_capability(
             let input: AuditListInput = parse_input(id, args)?;
             serialize_output(id, audit_list(ctx, input).await?)
         }
+        CapabilityId::ApprovalRequest => {
+            let input: ApprovalRequestInput = parse_input(id, args)?;
+            serialize_output(id, approval_request(ctx, input).await?)
+        }
     }
 }
 
@@ -173,7 +178,7 @@ mod tests {
         let value = execute_capability(CapabilityId::CapabilitiesList, &ctx, json!({}))
             .await
             .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 24);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 25);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
     }
 

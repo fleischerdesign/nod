@@ -429,11 +429,11 @@ pub enum Commands {
     /// List the machine-facing capability catalog
     Capabilities,
 
-    /// Create a single-use approval bound to a capability and plan hash (CLI-only)
+    /// Create a single-use approval or approve a pending request (CLI-only)
     Approve {
-        /// Capability to authorize (catalog operation id)
+        /// Capability to authorize (required unless --request is set)
         #[arg(long, value_name = "ID")]
-        capability: String,
+        capability: Option<String>,
 
         /// Plan hash returned by a plan operation (not used for rollback_apply)
         #[arg(long, value_name = "HASH")]
@@ -443,14 +443,26 @@ pub enum Commands {
         #[arg(long, default_value = "15m", value_name = "DURATION")]
         ttl: String,
 
-        /// Shared state directory holding approvals.json
+        /// Approve a pending request by id
+        #[arg(long, value_name = "ID")]
+        request: Option<String>,
+
+        /// Path to the local daemon control socket
+        #[arg(long)]
+        socket: Option<String>,
+
+        /// Legacy shared state directory (standalone fallback only)
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
 
-    /// List recorded approvals (CLI-only)
+    /// List pending approval requests and recorded approvals (CLI-only)
     Approvals {
-        /// Shared state directory holding approvals.json
+        /// Path to the local daemon control socket
+        #[arg(long)]
+        socket: Option<String>,
+
+        /// Legacy shared state directory (standalone fallback only)
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },

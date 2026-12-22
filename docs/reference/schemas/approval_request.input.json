@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `approval_request`.",
+  "properties": {
+    "capability": {
+      "description": "Destructive capability to authorize (for example `deploy_apply`).",
+      "type": "string"
+    },
+    "plan_hash": {
+      "default": null,
+      "description": "Plan hash returned by a plan operation; omitted for rollback capabilities.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "Human-readable reason for the request.",
+      "type": "string"
+    },
+    "ttl_secs": {
+      "default": null,
+      "description": "Request lifetime in seconds (default 900, max 604800).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "capability",
+    "reason"
+  ],
+  "title": "ApprovalRequestInput",
+  "type": "object"
+}

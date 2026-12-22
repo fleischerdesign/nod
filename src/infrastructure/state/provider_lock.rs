@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::domain::errors::NodError;
-use crate::infrastructure::state::shared::{create_shared_file_new, ensure_shared_dir};
+use crate::infrastructure::state::shared::{
+    create_shared_file_new, ensure_shared_dir, migrate_legacy_shared_state, shared_dir,
+};
 
 /// A lock older than this is abandoned even when its pid is still alive.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
@@ -33,10 +35,10 @@ impl ProviderLock {
             )));
         }
 
-        let directory = state_dir.join("providers");
-        ensure_shared_dir(state_dir).map_err(|error| {
+        let directory = shared_dir(state_dir).join("providers");
+        migrate_legacy_shared_state(state_dir).map_err(|error| {
             NodError::internal(format!(
-                "cannot create state directory {}: {error}",
+                "cannot prepare state directory {}: {error}",
                 state_dir.display()
             ))
         })?;
@@ -113,11 +115,11 @@ mod tests {
     fn a_second_acquire_is_refused_while_the_first_is_alive() {
         let dir = tempfile::tempdir().unwrap();
         let first = ProviderLock::acquire(dir.path(), "cloudflare").unwrap();
-        let lock_path = dir.path().join("providers/cloudflare.lock");
+        let lock_path = dir.path().join("shared/providers/cloudflare.lock");
         let lock_meta = fs::metadata(&lock_path).unwrap();
         assert_eq!(lock_meta.permissions().mode() & 0o777, 0o660);
         assert_eq!(lock_meta.gid(), fs::metadata(dir.path()).unwrap().gid());
-        let providers_meta = fs::metadata(dir.path().join("providers")).unwrap();
+        let providers_meta = fs::metadata(dir.path().join("shared/providers")).unwrap();
         assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
         let second = ProviderLock::acquire(dir.path(), "cloudflare");
         assert!(second.is_err(), "a live lock must not be taken twice");

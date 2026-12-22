@@ -8,18 +8,24 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::errors::NodError;
 use crate::domain::provider::RollbackPlan;
-use crate::infrastructure::state::shared::{ensure_shared_dir, write_atomic_shared};
+use crate::infrastructure::state::shared::{
+    ensure_shared_dir, migrate_legacy_shared_state, shared_dir, write_atomic_shared,
+};
 
-/// Stores one plan per provider under `<state_dir>/providers/`.
+/// Stores one plan per provider under `<state_dir>/shared/providers/`.
 pub struct ProviderPlanStore {
+    base: PathBuf,
     root: PathBuf,
+    legacy_root: PathBuf,
 }
 
 impl ProviderPlanStore {
     /// Builds a store rooted at `state_dir`.
     pub fn new(state_dir: &Path) -> Self {
         Self {
-            root: state_dir.join("providers"),
+            base: state_dir.to_path_buf(),
+            root: shared_dir(state_dir).join("providers"),
+            legacy_root: state_dir.join("providers"),
         }
     }
 
@@ -40,11 +46,10 @@ impl ProviderPlanStore {
     /// Records `plan`, replacing any previous plan for the same provider.
     pub fn save(&self, plan: &RollbackPlan) -> Result<(), NodError> {
         let path = self.path(&plan.provider)?;
-        let state_dir = self.root.parent().unwrap_or_else(|| Path::new("."));
-        ensure_shared_dir(state_dir).map_err(|error| {
+        migrate_legacy_shared_state(&self.base).map_err(|error| {
             NodError::config(format!(
-                "cannot create plan directory {}: {error}",
-                state_dir.display()
+                "cannot prepare plan directory {}: {error}",
+                self.base.display()
             ))
         })?;
         ensure_shared_dir(&self.root).map_err(|error| {
@@ -66,7 +71,24 @@ impl ProviderPlanStore {
         let path = self.path(provider)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = self.legacy_root.join(
+                    path.file_name()
+                        .ok_or_else(|| NodError::config("invalid plan path"))?,
+                );
+                match std::fs::read_to_string(&legacy) {
+                    Ok(raw) => raw,
+                    Err(legacy_error) if legacy_error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None)
+                    }
+                    Err(legacy_error) => {
+                        return Err(NodError::config(format!(
+                            "cannot read plan {}: {legacy_error}",
+                            legacy.display()
+                        )))
+                    }
+                }
+            }
             Err(error) => {
                 return Err(NodError::config(format!(
                     "cannot read plan {}: {error}",
@@ -83,14 +105,22 @@ impl ProviderPlanStore {
     /// Removes the plan for `provider` after a completed rollback.
     pub fn clear(&self, provider: &str) -> Result<(), NodError> {
         let path = self.path(provider)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(NodError::config(format!(
-                "cannot remove plan {}: {error}",
-                path.display()
-            ))),
+        let legacy = self
+            .legacy_root
+            .join(path.file_name().unwrap_or_else(|| path.as_os_str()));
+        for candidate in [path, legacy] {
+            match std::fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(NodError::config(format!(
+                        "cannot remove plan {}: {error}",
+                        candidate.display()
+                    )))
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -131,11 +161,14 @@ mod tests {
         assert_eq!(loaded.changes.len(), 1);
 
         let state_meta = std::fs::metadata(dir.path()).unwrap();
-        assert_eq!(state_meta.permissions().mode() & 0o777, 0o770);
-        let providers_meta = std::fs::metadata(dir.path().join("providers")).unwrap();
+        assert_eq!(state_meta.permissions().mode() & 0o7777, 0o750);
+        let shared_meta = std::fs::metadata(dir.path().join("shared")).unwrap();
+        assert_eq!(shared_meta.permissions().mode() & 0o777, 0o770);
+        let providers_meta = std::fs::metadata(dir.path().join("shared/providers")).unwrap();
         assert_eq!(providers_meta.permissions().mode() & 0o777, 0o770);
         assert_eq!(providers_meta.gid(), state_meta.gid());
-        let plan_meta = std::fs::metadata(dir.path().join("providers/cloudflare.json")).unwrap();
+        let plan_meta =
+            std::fs::metadata(dir.path().join("shared/providers/cloudflare.json")).unwrap();
         assert_eq!(plan_meta.permissions().mode() & 0o777, 0o660);
         assert_eq!(plan_meta.gid(), state_meta.gid());
 

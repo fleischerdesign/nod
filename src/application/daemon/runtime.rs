@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::application::agent::AgentService;
+use crate::application::approval::ApprovalService;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::daemon::event_bus::EventBus;
@@ -36,6 +37,9 @@ use crate::domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsP
 use crate::domain::governance::PolicySet;
 use crate::domain::ownership::{Ownership, OwnershipSink};
 use crate::domain::policy::Policy;
+use crate::domain::ports::approval_store::{
+    Approval, ApprovalError, ApprovalRequest, ApprovalSnapshot,
+};
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
@@ -65,6 +69,8 @@ pub struct DaemonConfig {
     pub version: String,
     /// Agent credential service used by control requests.
     pub agent_service: Option<Arc<AgentService>>,
+    /// Daemon-private approval service used by control requests.
+    pub approval_service: Option<Arc<ApprovalService>>,
     /// Policy loader used to reload the effective policy set.
     pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 }
@@ -81,8 +87,15 @@ impl DaemonConfig {
             event_notify: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             agent_service: None,
+            approval_service: None,
             policy_loader: None,
         }
+    }
+
+    /// Binds the daemon-private approval service used by control requests.
+    pub fn with_approval_service(mut self, service: Arc<ApprovalService>) -> Self {
+        self.approval_service = Some(service);
+        self
     }
 
     /// Binds the policy loader used by reload/SIGHUP.
@@ -237,6 +250,7 @@ pub struct RuntimeHandle {
     event_bus: Arc<EventBus>,
     policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
     agent_service: Option<Arc<AgentService>>,
+    approval_service: Option<Arc<ApprovalService>>,
 }
 
 fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
@@ -252,6 +266,16 @@ fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
 
 fn nod_control_error(error: NodError) -> DaemonControlError {
     ApiError::from(error).into()
+}
+
+fn approval_control_error(error: ApprovalError) -> DaemonControlError {
+    match error {
+        ApprovalError::Unavailable(detail) => DaemonControlError::Unavailable(detail),
+        other => DaemonControlError::ApprovalInvalid {
+            detail: other.to_string(),
+            reason: other.reason().to_string(),
+        },
+    }
 }
 
 impl RuntimeHandle {
@@ -326,6 +350,82 @@ impl RuntimeHandle {
             DaemonControlError::Config("no agent credential store is configured".into())
         })?;
         service.rotate(name).await.map_err(nod_control_error)
+    }
+
+    fn approval_service(&self) -> Result<&Arc<ApprovalService>, DaemonControlError> {
+        self.approval_service
+            .as_ref()
+            .ok_or_else(|| DaemonControlError::Config("no approval store is configured".into()))
+    }
+
+    /// Creates an approval, or approves a pending request by id.
+    pub async fn approval_create(
+        &self,
+        actor: &Actor,
+        capability: Option<&str>,
+        plan_hash: Option<&str>,
+        ttl_secs: Option<u64>,
+        request_id: Option<uuid::Uuid>,
+    ) -> Result<Approval, DaemonControlError> {
+        let service = self.approval_service()?;
+        let policy = self.control_policy();
+        service
+            .create(
+                actor,
+                capability,
+                plan_hash,
+                ttl_secs,
+                request_id,
+                policy.as_deref(),
+                now(),
+            )
+            .await
+            .map_err(approval_control_error)
+    }
+
+    /// Creates a pending approval request.
+    pub async fn approval_request(
+        &self,
+        actor: &Actor,
+        capability: &str,
+        plan_hash: Option<&str>,
+        reason: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<ApprovalRequest, DaemonControlError> {
+        let service = self.approval_service()?;
+        service
+            .request(actor, capability, plan_hash, reason, ttl_secs, now())
+            .await
+            .map_err(approval_control_error)
+    }
+
+    /// Lists approvals and pending requests.
+    pub async fn approval_list(&self) -> Result<ApprovalSnapshot, DaemonControlError> {
+        let service = self.approval_service()?;
+        service.snapshot().await.map_err(nod_control_error)
+    }
+
+    /// Validates and consumes an approval for the authenticated requester.
+    pub async fn approval_consume(
+        &self,
+        actor: &Actor,
+        approval_id: uuid::Uuid,
+        capability: &str,
+        plan_hash: Option<&str>,
+    ) -> Result<Approval, DaemonControlError> {
+        let service = self.approval_service()?;
+        let policy = self.control_policy();
+        service
+            .consume(
+                actor,
+                approval_id,
+                capability,
+                plan_hash,
+                policy.as_deref(),
+                now(),
+            )
+            .await
+            .map_err(approval_control_error)
     }
 
     /// Reads the current snapshot without blocking activities.
@@ -456,6 +556,7 @@ impl DaemonRuntime {
         let initial_policy = config.policy.clone().or_else(|| ctx.policy());
         let policy_slot = Arc::new(RwLock::new(initial_policy));
         let agent_service = config.agent_service.clone();
+        let approval_service = config.approval_service.clone();
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -505,6 +606,7 @@ impl DaemonRuntime {
             event_bus: event_bus.clone(),
             policy_slot: policy_slot.clone(),
             agent_service,
+            approval_service,
         };
         Self {
             ctx,
@@ -3398,7 +3500,7 @@ effect = "deny"
         assert!(kinds.contains(&"cycle_started"));
         assert!(kinds.contains(&"cycle_finished"));
         let cursor = page.next_cursor.expect("journal has a cursor");
-        let journal = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        let journal = std::fs::read_to_string(dir.path().join("shared/events.jsonl")).unwrap();
         assert_eq!(journal.lines().count(), page.records.len());
 
         let mut subscription = handle.events_follow(Some(cursor)).await.unwrap();

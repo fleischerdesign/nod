@@ -612,6 +612,47 @@ mod operation_tests {
             self.controls.lock().unwrap().push("drain".into());
             Ok(())
         }
+
+        async fn approval_create(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _capability: Option<&str>,
+            _plan_hash: Option<&str>,
+            _ttl_secs: Option<u64>,
+            _request_id: Option<uuid::Uuid>,
+        ) -> Result<crate::domain::ports::approval_store::Approval, DaemonControlError> {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn approval_request(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _capability: &str,
+            _plan_hash: Option<&str>,
+            _reason: &str,
+            _ttl_secs: Option<u64>,
+        ) -> Result<crate::domain::ports::approval_store::ApprovalRequest, DaemonControlError>
+        {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn approval_list(
+            &self,
+            _target: &ResolvedDaemonTarget,
+        ) -> Result<crate::domain::ports::approval_store::ApprovalSnapshot, DaemonControlError>
+        {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
+
+        async fn approval_consume(
+            &self,
+            _target: &ResolvedDaemonTarget,
+            _approval_id: uuid::Uuid,
+            _capability: &str,
+            _plan_hash: Option<&str>,
+        ) -> Result<crate::domain::ports::approval_store::Approval, DaemonControlError> {
+            Err(DaemonControlError::Internal("not implemented".into()))
+        }
     }
 
     fn snapshot() -> RuntimeSnapshot {

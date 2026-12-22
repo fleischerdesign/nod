@@ -129,7 +129,8 @@
         "sync",
         "daemon",
         "provider",
-        "audit"
+        "audit",
+        "approval"
       ],
       "type": "string"
     },
@@ -159,7 +160,8 @@
         "provider_status",
         "provider_plan",
         "provider_apply",
-        "audit_list"
+        "audit_list",
+        "approval_request"
       ],
       "type": "string"
     },

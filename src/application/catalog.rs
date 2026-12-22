@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::application::contract::{ApiError, Envelope};
+use crate::application::operations::approval::ApprovalRequestInput;
 use crate::application::operations::audit::{AuditListInput, AuditListOutput};
 use crate::application::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::application::operations::daemon::{
@@ -29,6 +30,7 @@ use crate::application::operations::provider::{
 use crate::application::operations::sync::SyncStatusInput;
 use crate::domain::errors::NodError;
 use crate::domain::event::EventsPage;
+use crate::domain::ports::approval_store::ApprovalRequest;
 use crate::domain::sync::{SyncReport, SyncStatus};
 
 /// Stable identifier of one catalog operation.
@@ -59,11 +61,12 @@ pub enum CapabilityId {
     ProviderPlan,
     ProviderApply,
     AuditList,
+    ApprovalRequest,
 }
 
 impl CapabilityId {
     /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 24] = [
+    pub const ALL: [CapabilityId; 25] = [
         CapabilityId::CapabilitiesList,
         CapabilityId::FleetStatus,
         CapabilityId::FleetPlan,
@@ -88,6 +91,7 @@ impl CapabilityId {
         CapabilityId::ProviderPlan,
         CapabilityId::ProviderApply,
         CapabilityId::AuditList,
+        CapabilityId::ApprovalRequest,
     ];
 
     /// The stable operation id / MCP tool name.
@@ -117,6 +121,7 @@ impl CapabilityId {
             CapabilityId::ProviderPlan => "provider_plan",
             CapabilityId::ProviderApply => "provider_apply",
             CapabilityId::AuditList => "audit_list",
+            CapabilityId::ApprovalRequest => "approval_request",
         }
     }
 }
@@ -187,6 +192,7 @@ pub enum CapabilityGroup {
     Daemon,
     Provider,
     Audit,
+    Approval,
 }
 
 /// MCP-style annotation mapping derived from a capability spec.
@@ -306,7 +312,7 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 24] = [
+static CATALOG: [CapabilitySpec; 25] = [
     CapabilitySpec {
         id: CapabilityId::CapabilitiesList,
         title: "List capabilities",
@@ -670,6 +676,22 @@ static CATALOG: [CapabilitySpec; 24] = [
         input_schema: || schema_of::<AuditListInput>(),
         output_schema: || envelope_schema::<AuditListOutput>(),
     },
+    CapabilitySpec {
+        id: CapabilityId::ApprovalRequest,
+        title: "Request approval",
+        description:
+            "Create a pending approval request for a destructive capability; an approver can approve it by id.",
+        group: CapabilityGroup::Approval,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        input_schema: || schema_of::<ApprovalRequestInput>(),
+        output_schema: || envelope_schema::<ApprovalRequest>(),
+    },
 ];
 
 /// The full v1 catalog in deterministic order.
@@ -728,11 +750,11 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 24);
+        assert_eq!(entries.len(), 25);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, CapabilityId::ALL.to_vec());
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 24);
+        assert_eq!(unique.len(), 25);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -768,7 +790,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            23
+            24
         );
     }
 
@@ -807,10 +829,13 @@ mod tests {
 
     #[test]
     fn open_world_matches_the_design() {
-        let closed: HashSet<CapabilityId> =
-            [CapabilityId::CapabilitiesList, CapabilityId::AuditList]
-                .into_iter()
-                .collect();
+        let closed: HashSet<CapabilityId> = [
+            CapabilityId::CapabilitiesList,
+            CapabilityId::AuditList,
+            CapabilityId::ApprovalRequest,
+        ]
+        .into_iter()
+        .collect();
         for entry in catalog() {
             assert_eq!(
                 entry.open_world,

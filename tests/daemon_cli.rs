@@ -1199,7 +1199,7 @@ async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("declared daemon scope"), "stderr: {stderr}");
     assert!(!socket.exists(), "socket must be removed after refusal");
-    let journal = std::fs::read_to_string(state_dir.join("events.jsonl")).unwrap();
+    let journal = std::fs::read_to_string(state_dir.join("shared/events.jsonl")).unwrap();
     assert!(journal.contains("\"daemon_stopped\""), "journal: {journal}");
     assert!(
         !journal.contains("\"daemon_started\""),

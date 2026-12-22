@@ -193,6 +193,25 @@ async fn handle_daemon_connection(stream: UnixStream) -> std::io::Result<()> {
                 )
                 .await?;
             }
+            "approval.request" => {
+                send_message(
+                    &mut writer,
+                    OutgoingMessage::success(
+                        request.id,
+                        json!({
+                            "id": "11111111-1111-4111-8111-111111111111",
+                            "capability": request.params.get("capability").and_then(Value::as_str).unwrap_or("deploy_apply"),
+                            "plan_hash": request.params.get("plan_hash"),
+                            "requester": { "uid": 1000, "user": "philipp", "groups": ["nod"] },
+                            "reason": request.params.get("reason").and_then(Value::as_str).unwrap_or("reason"),
+                            "created_at": "2023-11-14T22:13:20Z",
+                            "expires_at": "2023-11-14T22:28:20Z",
+                            "status": "pending"
+                        }),
+                    ),
+                )
+                .await?;
+            }
             other => {
                 send_message(
                     &mut writer,
@@ -305,6 +324,43 @@ async fn mcp_agent_token_resolves_per_tool_call_and_fails_closed() {
 }
 
 #[tokio::test]
+async fn mcp_approval_request_calls_daemon_and_returns_request_record() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let daemon = spawn_fake_daemon(socket.clone()).await;
+    let socket_text = socket.to_str().unwrap();
+    let client = spawn_client_with_env(&flake, false, &[("NOD_DAEMON_SOCKET", socket_text)]).await;
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("approval_request").with_arguments(args_map(&[
+                ("capability", json!("deploy_apply")),
+                ("plan_hash", json!("sha256:abc")),
+                ("reason", json!("need to deploy")),
+                ("ttl_secs", json!(60)),
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+    let envelope = structured(&result);
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["operation"], "approval_request");
+    assert_eq!(
+        envelope["data"]["id"],
+        "11111111-1111-4111-8111-111111111111"
+    );
+    assert_eq!(envelope["data"]["capability"], "deploy_apply");
+    assert_eq!(envelope["data"]["plan_hash"], "sha256:abc");
+    assert_eq!(envelope["data"]["status"], "pending");
+
+    client.cancel().await.unwrap();
+    daemon.abort();
+}
+
+#[tokio::test]
 async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     let dir = tempdir().unwrap();
     let flake = dir.path().join("flake");
@@ -325,7 +381,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     assert!(info.capabilities.resources.is_some());
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 23);
+    assert_eq!(tools.tools.len(), 24);
     assert!(!tools
         .tools
         .iter()
@@ -500,7 +556,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 24);
+    assert_eq!(catalog.as_array().unwrap().len(), 25);
     assert_eq!(catalog[0]["id"], "capabilities_list");
 
     let error = client
@@ -881,7 +937,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 24);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));
@@ -988,7 +1044,7 @@ async fn mcp_supports_2026_discover_lifecycle() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 23);
+    assert_eq!(tools.tools.len(), 24);
     let result = client
         .call_tool(
             CallToolRequestParams::new("daemon_status").with_arguments(args_map(&[(

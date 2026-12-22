@@ -643,6 +643,85 @@ async fn dispatch_request(
                 .map_err(RequestError::Application)?;
             Ok(DispatchOutcome::value(serialize_result(issued)?))
         }
+        "approval.create" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ApprovalCreateParams {
+                #[serde(default)]
+                capability: Option<String>,
+                #[serde(default)]
+                plan_hash: Option<String>,
+                #[serde(default)]
+                ttl_secs: Option<u64>,
+                #[serde(default)]
+                request_id: Option<uuid::Uuid>,
+            }
+            let params: ApprovalCreateParams = parse_params(request.params.clone())?;
+            let approval = handle
+                .approval_create(
+                    actor,
+                    params.capability.as_deref(),
+                    params.plan_hash.as_deref(),
+                    params.ttl_secs,
+                    params.request_id,
+                )
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(approval)?))
+        }
+        "approval.request" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ApprovalRequestParams {
+                capability: String,
+                #[serde(default)]
+                plan_hash: Option<String>,
+                reason: String,
+                #[serde(default)]
+                ttl_secs: Option<u64>,
+            }
+            let params: ApprovalRequestParams = parse_params(request.params.clone())?;
+            let approval_request = handle
+                .approval_request(
+                    actor,
+                    &params.capability,
+                    params.plan_hash.as_deref(),
+                    &params.reason,
+                    params.ttl_secs,
+                )
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(approval_request)?))
+        }
+        "approval.list" => {
+            ensure_no_params(request.params.clone())?;
+            let snapshot = handle
+                .approval_list()
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(snapshot)?))
+        }
+        "approval.consume" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ApprovalConsumeParams {
+                approval_id: uuid::Uuid,
+                capability: String,
+                #[serde(default)]
+                plan_hash: Option<String>,
+            }
+            let params: ApprovalConsumeParams = parse_params(request.params.clone())?;
+            let approval = handle
+                .approval_consume(
+                    actor,
+                    params.approval_id,
+                    &params.capability,
+                    params.plan_hash.as_deref(),
+                )
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(approval)?))
+        }
         "status" => {
             ensure_no_params(request.params.clone())?;
             Ok(DispatchOutcome::value(serialize_result(handle.snapshot())?))
