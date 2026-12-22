@@ -157,6 +157,26 @@
             enabled = false;
             timeoutSecs = 30;
           };
+          artifacts = {
+            enabled = true;
+            cacheDir = "/var/lib/nod/artifacts";
+            nixStoreRoot = "/var/lib/nod/custom-store";
+            maxBlobBytes = 1048576;
+            maxChunkBytes = 65536;
+            maxChunks = 4096;
+            maxClosurePaths = 512;
+            maxParallelPulls = 3;
+            maxManifestBytes = 1048576;
+            requireManifestSignature = true;
+            requireNixSignatures = false;
+            trustedNodes = [ "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c" ];
+            trustedNixPublicKeys = [ "nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+            serveStorePaths = [ "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact" ];
+            httpCache = {
+              baseUrl = "http://127.0.0.1:8080";
+              timeoutSecs = 5;
+            };
+          };
         };
       });
       enabledService = moduleEnabled.config.systemd.services.nod-daemon;
@@ -248,8 +268,8 @@
           grep -qF -- '--verbose' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"' ${moduleNode.config.environment.etc."nod/node.toml".source}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]' ${moduleDefault.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "http_cache" not in a' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
     in
@@ -359,6 +379,10 @@
         vm-fleet = pkgs.testers.nixosTest (import ./tests/nixos/vm-fleet.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;
+        });
+
+        vm-artifacts = pkgs.testers.nixosTest (import ./tests/nixos/vm-artifacts.nix {
+          inherit pkgs nod;
         });
       };
 
