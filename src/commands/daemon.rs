@@ -29,6 +29,7 @@ use crate::domain::control::{
 };
 use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
+use crate::domain::governance::PolicyDocument;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::{DaemonClient, DaemonServer};
@@ -44,6 +45,7 @@ pub async fn execute(
     reconcile_providers: bool,
     config: Option<&Path>,
     socket: &str,
+    policy: Option<Arc<PolicyDocument>>,
 ) -> Result<(), NodError> {
     // ADR-048 startup order: validate options, acquire the sync lock, bind
     // and serve the UDS with lifecycle `starting`, then self-check/providers.
@@ -53,7 +55,8 @@ pub async fn execute(
 
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
-        .with_config_path(config.map(Path::to_path_buf));
+        .with_config_path(config.map(Path::to_path_buf))
+        .with_policy(policy);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

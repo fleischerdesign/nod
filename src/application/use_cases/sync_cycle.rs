@@ -4,19 +4,56 @@
 //! Keeping selection, option validation, the cycle call and audit recording
 //! here means the daemon runtime never imports presentation code.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
 use crate::application::selection::TargetSelection;
 use crate::application::use_cases::sync_reconciler::SyncReconcilerUseCase;
+use crate::domain::actor::Actor;
 use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
-use crate::domain::event::CycleId;
+use crate::domain::event::{CycleId, RunId};
+use crate::domain::governance::PolicyDocument;
 use crate::domain::host::{HostEntity, TargetKind};
+use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::sync::{SyncHostResult, SyncReport};
 use crate::domain::watch::SyncOptions;
+
+/// Governance context passed from an operation into one sync cycle.
+#[derive(Clone)]
+pub struct SyncAuthorization {
+    /// Authenticated actor invoking the operation.
+    pub actor: Actor,
+    /// Active policy document, when loaded.
+    pub policy: Option<Arc<PolicyDocument>>,
+    /// Approval store, when bound.
+    pub approvals: Option<Arc<dyn ApprovalStorePort>>,
+    /// Shared state directory for approvals.
+    pub state_dir: PathBuf,
+    /// Caller-supplied plan hash for `sync_apply`.
+    pub plan_hash: Option<String>,
+    /// Caller-supplied approval id for `sync_apply`.
+    pub approval_id: Option<String>,
+}
+
+impl SyncAuthorization {
+    /// Builds a default authorization from the application context (used by
+    /// daemon sweeps and direct use-case callers).
+    pub fn from_app(ctx: &AppContext) -> Self {
+        Self {
+            actor: ctx.actor().unwrap_or_default(),
+            policy: ctx.policy(),
+            approvals: ctx.approvals(),
+            state_dir: ctx
+                .state_dir()
+                .unwrap_or_else(|| PathBuf::from("/var/lib/nod")),
+            plan_hash: None,
+            approval_id: None,
+        }
+    }
+}
 
 /// Runs one cycle over the lazily selected host set.
 pub async fn cycle(
@@ -26,6 +63,19 @@ pub async fn cycle(
     trigger: TriggerKind,
     cycle_id: Option<CycleId>,
 ) -> Result<SyncReport, NodError> {
+    cycle_with_authorization(ctx, flake_path, options, trigger, cycle_id, None).await
+}
+
+/// Runs one cycle with explicit operation governance (plan hash/approval and
+/// policy actor/policy from the calling operation).
+pub async fn cycle_with_authorization(
+    ctx: &Arc<AppContext>,
+    flake_path: &Path,
+    options: &SyncOptions,
+    trigger: TriggerKind,
+    cycle_id: Option<CycleId>,
+    authorization: Option<SyncAuthorization>,
+) -> Result<SyncReport, NodError> {
     let hostname = hostname::get()
         .map(|host| host.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -33,7 +83,11 @@ pub async fn cycle(
     let selection_ctx = ctx.clone();
     let selection_options = options.clone();
 
-    SyncReconcilerUseCase::new(ctx.clone())
+    let mut use_case = SyncReconcilerUseCase::new(ctx.clone());
+    if let Some(authorization) = authorization {
+        use_case = use_case.with_authorization(authorization);
+    }
+    use_case
         .reconcile_once_with_trigger(flake_path, options, trigger, cycle_id, || {
             let sel_ctx = selection_ctx.clone();
             let sel_options = selection_options.clone();
@@ -147,6 +201,7 @@ pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_m
     let Ok(store) = app.audit_store() else {
         return;
     };
+    let run_id = RunId::generate();
     for host in &report.hosts {
         let outcome = match host.result {
             SyncHostResult::Deployed => "deployed",
@@ -157,7 +212,9 @@ pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_m
             SyncHostResult::Skipped => "skipped",
         };
         let mut entry = AuditEntry::new(&host.host, AuditOperation::Sync, outcome)
-            .with_revision(report.revision.clone());
+            .with_revision(report.revision.clone())
+            .with_actor(app.actor())
+            .with_run_id(Some(run_id.clone()));
         if let Some(duration_ms) = duration_ms {
             entry = entry.with_duration_ms(duration_ms);
         }

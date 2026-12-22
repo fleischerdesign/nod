@@ -160,7 +160,8 @@ pub async fn execute(
             &report.provider,
             crate::domain::audit::AuditOperation::Provider,
             outcome,
-        );
+        )
+        .with_actor(Some(crate::infrastructure::identity::current_actor()));
         if let Err(error) = store.record(entry).await {
             tracing::warn!(provider = %report.provider, %error, "cannot record the provider run in the audit trail");
         }

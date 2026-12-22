@@ -21,13 +21,18 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::application::context::AppContext;
+use crate::application::governance::{
+    enforce_destructive, evaluate_policy, policy_hosts, DestructiveCheck, PolicyPermit,
+};
 use crate::application::pipeline::state_machine::DeploymentState;
 use crate::application::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
+use crate::application::use_cases::sync_cycle::SyncAuthorization;
 use crate::application::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::application::use_cases::verify_fleet::VerifyFleetUseCase;
 use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
 use crate::domain::event::{CycleId, Event, RunId};
+use crate::domain::governance::{plan_hash, PlanHostDigest, SyncPlanDigest};
 use crate::domain::health::HealthVerdict;
 use crate::domain::host::HostEntity;
 use crate::domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
@@ -40,12 +45,23 @@ use crate::domain::watch::SyncOptions;
 /// Reconciles a repository into the running fleet.
 pub struct SyncReconcilerUseCase {
     ctx: Arc<AppContext>,
+    authorization: Option<SyncAuthorization>,
 }
 
 impl SyncReconcilerUseCase {
     /// Builds the use case over a seeded context.
     pub fn new(ctx: Arc<AppContext>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            authorization: None,
+        }
+    }
+
+    /// Supplies explicit operation governance (actor, policy, approvals and
+    /// plan hash/approval inputs) for this cycle.
+    pub fn with_authorization(mut self, authorization: SyncAuthorization) -> Self {
+        self.authorization = Some(authorization);
+        self
     }
 
     /// Runs one reconciliation cycle.
@@ -136,6 +152,10 @@ impl SyncReconcilerUseCase {
         let git = self.ctx.git_port()?;
         let state_store = self.ctx.sync_state()?;
         let now = now_secs();
+        let authorization = self
+            .authorization
+            .clone()
+            .unwrap_or_else(|| SyncAuthorization::from_app(&self.ctx));
 
         let mut state = match state_store.load().await? {
             Some(state) => state,
@@ -144,6 +164,28 @@ impl SyncReconcilerUseCase {
                 options.branch.clone(),
             ),
         };
+
+        let mut selected: Option<Vec<HostEntity>> = None;
+        let mut evaluated: Option<(PolicyPermit, crate::domain::time::Timestamp)> = None;
+        if self.authorization.is_some() && authorization.policy.is_some() {
+            let hosts = select_hosts().await?;
+            let capability = if options.dry_run {
+                "sync_plan"
+            } else {
+                "sync_apply"
+            };
+            let policy_now = crate::domain::time::now();
+            let permit = evaluate_policy(
+                &authorization.actor,
+                authorization.policy.as_deref(),
+                capability,
+                &policy_hosts(&hosts),
+                policy_now,
+            )
+            .map_err(NodError::from)?;
+            selected = Some(hosts);
+            evaluated = Some((permit, policy_now));
+        }
 
         if state.backoff_remaining(now) > 0 {
             let mut report = SyncReport::refused(
@@ -188,7 +230,6 @@ impl SyncReconcilerUseCase {
         let recovered = state.in_progress.is_some();
         let revision_unchanged = remote == local_before;
         let proven_applied = state.last_applied_rev.as_deref() == Some(local_before.as_str());
-        let mut selected: Option<Vec<HostEntity>> = None;
 
         if revision_unchanged && proven_applied && !recovered {
             let policy = RetryPolicy::from_options(options);
@@ -199,7 +240,20 @@ impl SyncReconcilerUseCase {
                 // idle cycle that observed nothing may preserve the marker,
                 // never create it.
                 if !options.dry_run && state.verification_is_due(now) {
-                    let hosts = select_hosts().await?;
+                    let hosts = match selected.take() {
+                        Some(hosts) => hosts,
+                        None => select_hosts().await?,
+                    };
+                    if evaluated.is_none() {
+                        evaluate_policy(
+                            &authorization.actor,
+                            authorization.policy.as_deref(),
+                            "sync_apply",
+                            &policy_hosts(&hosts),
+                            crate::domain::time::now(),
+                        )
+                        .map_err(NodError::from)?;
+                    }
                     let problems = VerifyFleetUseCase::new(self.ctx.clone())
                         .observe_stale(&hosts, &mut state, now)
                         .await?;
@@ -224,6 +278,7 @@ impl SyncReconcilerUseCase {
                         error: None,
                         backoff_secs: 0,
                         plan: Vec::new(),
+                        plan_hash: None,
                     };
                     state_store.save(&state).await?;
                     self.notify(&report, options).await;
@@ -241,6 +296,7 @@ impl SyncReconcilerUseCase {
                     error: None,
                     backoff_secs: 0,
                     plan: Vec::new(),
+                    plan_hash: None,
                 };
                 if !options.dry_run {
                     // Nothing was observed, so the marker is preserved, not
@@ -255,7 +311,26 @@ impl SyncReconcilerUseCase {
 
             // Retry only the hosts whose retry is due. A host that is simply
             // off costs one probe per backoff step, not one per cycle.
-            let hosts = select_hosts().await?;
+            let hosts = match selected.take() {
+                Some(hosts) => hosts,
+                None => select_hosts().await?,
+            };
+            if evaluated.is_none() {
+                let policy_now = crate::domain::time::now();
+                let permit = evaluate_policy(
+                    &authorization.actor,
+                    authorization.policy.as_deref(),
+                    if options.dry_run {
+                        "sync_plan"
+                    } else {
+                        "sync_apply"
+                    },
+                    &policy_hosts(&hosts),
+                    policy_now,
+                )
+                .map_err(NodError::from)?;
+                evaluated = Some((permit, policy_now));
+            }
             let mut any_back = false;
             for host in &hosts {
                 let due = match state.host(&host.name).map(|m| &m.condition) {
@@ -309,6 +384,7 @@ impl SyncReconcilerUseCase {
                     error: None,
                     backoff_secs: 0,
                     plan: Vec::new(),
+                    plan_hash: None,
                 };
                 // A cycle that only confirmed known outages is not a success and
                 // not a failure: nothing about the fleet changed.
@@ -321,9 +397,34 @@ impl SyncReconcilerUseCase {
             selected = Some(hosts);
         }
 
-        if revision_unchanged {
-            // Recovered cycle or first observation: verify drifts below.
-        } else {
+        let mut resolved_hosts = selected;
+        if !revision_unchanged {
+            let hosts = match resolved_hosts.take() {
+                Some(hosts) => hosts,
+                None => select_hosts().await?,
+            };
+            if hosts.is_empty() {
+                return Err(NodError::config(
+                    "no hosts selected; pass --target/--all or set [sync].targets",
+                ));
+            }
+            if evaluated.is_none() {
+                let capability = if options.dry_run {
+                    "sync_plan"
+                } else {
+                    "sync_apply"
+                };
+                let policy_now = crate::domain::time::now();
+                let permit = evaluate_policy(
+                    &authorization.actor,
+                    authorization.policy.as_deref(),
+                    capability,
+                    &policy_hosts(&hosts),
+                    policy_now,
+                )
+                .map_err(NodError::from)?;
+                evaluated = Some((permit, policy_now));
+            }
             if options.dry_run {
                 // A preview writes nothing, including the checkout: integrating
                 // the remote here would be a side effect the caller did not ask
@@ -333,6 +434,7 @@ impl SyncReconcilerUseCase {
                     format!("checkout is behind {remote}; a preview does not integrate"),
                 ));
             }
+            resolved_hosts = Some(hosts);
             if let Err(error) = git
                 .fetch(flake_path, &options.remote, &options.branch)
                 .await
@@ -373,7 +475,7 @@ impl SyncReconcilerUseCase {
                 .await?
         };
 
-        let hosts = match selected {
+        let hosts = match resolved_hosts {
             Some(hosts) => hosts,
             None => select_hosts().await?,
         };
@@ -382,6 +484,26 @@ impl SyncReconcilerUseCase {
                 "no hosts selected; pass --target/--all or set [sync].targets",
             ));
         }
+        let (permit, policy_now) = match evaluated {
+            Some((permit, policy_now)) => (permit, policy_now),
+            None => {
+                let capability = if options.dry_run {
+                    "sync_plan"
+                } else {
+                    "sync_apply"
+                };
+                let policy_now = crate::domain::time::now();
+                let permit = evaluate_policy(
+                    &authorization.actor,
+                    authorization.policy.as_deref(),
+                    capability,
+                    &policy_hosts(&hosts),
+                    policy_now,
+                )
+                .map_err(NodError::from)?;
+                (permit, policy_now)
+            }
+        };
 
         let self_host = hosts
             .iter()
@@ -404,6 +526,7 @@ impl SyncReconcilerUseCase {
         let mut changed = Vec::new();
         let mut reports = Vec::new();
         let mut plan = Vec::new();
+        let mut plan_hosts = Vec::new();
         for inspection in inspections {
             match &inspection.reachability {
                 Reachability::Deferred { reason } => {
@@ -448,6 +571,17 @@ impl SyncReconcilerUseCase {
                         state.observe_reachable(&inspection.host.name, now);
                     }
                     if inspection.drifted() {
+                        plan_hosts.push(PlanHostDigest {
+                            host: inspection.host.name.clone(),
+                            current_closure: inspection
+                                .current
+                                .as_ref()
+                                .map(|path| path.display().to_string()),
+                            target_closure: inspection
+                                .target
+                                .as_ref()
+                                .map(|path| path.display().to_string()),
+                        });
                         if options.plan || options.dry_run {
                             plan.push(SyncPlanEntry {
                                 host: inspection.host.name.clone(),
@@ -502,6 +636,15 @@ impl SyncReconcilerUseCase {
                     }
                 }
             }
+            let digest = SyncPlanDigest::new(
+                head.clone(),
+                plan_hosts.clone(),
+                options.strategy.clone(),
+                options.batch_size,
+                options.concurrency,
+                options.fail_fast,
+                options.auto_rollback,
+            );
             let report = SyncReport {
                 revision: head.clone(),
                 previous_revision: Some(local_before.clone()),
@@ -512,11 +655,40 @@ impl SyncReconcilerUseCase {
                 error: None,
                 backoff_secs: 0,
                 plan,
+                plan_hash: Some(plan_hash(&digest)),
             };
             // A preview also does not run notify hooks: they are deployment
             // side effects, not part of an answer about what would happen.
             return Ok(report);
         }
+
+        let digest = SyncPlanDigest::new(
+            head.clone(),
+            plan_hosts,
+            options.strategy.clone(),
+            options.batch_size,
+            options.concurrency,
+            options.fail_fast,
+            options.auto_rollback,
+        );
+        let computed_plan_hash = plan_hash(&digest);
+        enforce_destructive(DestructiveCheck {
+            capability: "sync_apply".to_string(),
+            permit,
+            approvers: authorization
+                .policy
+                .as_ref()
+                .map(|policy| policy.approvers.clone())
+                .unwrap_or_default(),
+            computed_plan_hash: Some(computed_plan_hash.clone()),
+            provided_plan_hash: authorization.plan_hash.clone(),
+            approval_id: authorization.approval_id.clone(),
+            plan_supported: true,
+            now: policy_now,
+            approvals: authorization.approvals.clone(),
+        })
+        .await
+        .map_err(NodError::from)?;
 
         if changed.is_empty() {
             let settled = reports.iter().all(|host| host.result.is_settled());
@@ -553,6 +725,7 @@ impl SyncReconcilerUseCase {
                 error: None,
                 backoff_secs: 0,
                 plan: Vec::new(),
+                plan_hash: Some(computed_plan_hash),
             };
             report.hosts.append(&mut problems);
             state_store.save(&state).await?;
@@ -609,6 +782,7 @@ impl SyncReconcilerUseCase {
             error: None,
             backoff_secs: 0,
             plan: Vec::new(),
+            plan_hash: Some(computed_plan_hash),
         };
 
         if failed {
@@ -866,6 +1040,8 @@ impl SyncReconcilerUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::actor::Actor;
+    use crate::domain::governance::PolicyDocument;
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{BuilderHost, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -1266,6 +1442,12 @@ mod tests {
         assert_eq!(report.hosts[0].result, SyncHostResult::Skipped);
         assert_eq!(report.plan.len(), 1, "a plan describes the drifted host");
         assert!(report.plan[0].current.is_some());
+        let hash = report
+            .plan_hash
+            .as_deref()
+            .expect("dry-run returns plan_hash");
+        assert!(hash.starts_with("sha256:"));
+        assert_eq!(hash.len(), 7 + 64);
     }
 
     #[tokio::test]
@@ -1731,5 +1913,160 @@ mod tests {
             event,
             Event::DeploymentFinished { run_id, .. } if run_id.as_str() == cycle_id.as_str()
         )));
+    }
+    fn authorization(policy: &str, plan_hash: Option<&str>) -> SyncAuthorization {
+        SyncAuthorization {
+            actor: Actor {
+                uid: 1000,
+                user: "alice".to_string(),
+                groups: Vec::new(),
+            },
+            policy: Some(Arc::new(PolicyDocument::from_toml_str(policy).unwrap())),
+            approvals: None,
+            state_dir: PathBuf::from("/tmp/nod-sync-policy-test"),
+            plan_hash: plan_hash.map(str::to_string),
+            approval_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_denial_stops_before_fetch_or_fast_forward() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().times(0);
+        git.expect_fast_forward().times(0);
+
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+        store.expect_save().times(0);
+
+        let evaluator = MockEvaluator::new();
+        let ctx = context(git, store, evaluator, MockDeployer::new());
+        let authorization = authorization(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "deny-sync"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "deny"
+"#,
+            None,
+        );
+        let error = SyncReconcilerUseCase::new(ctx)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap_err();
+        match error {
+            NodError::Policy { code, .. } => assert_eq!(code, "policy.denied"),
+            other => panic!("expected policy denial, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_apply_rejects_a_plan_hash_mismatch_before_activation() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+        deployer.expect_deploy_and_activate().times(0);
+
+        let ctx = context(git, store, evaluator, deployer);
+        let authorization = authorization(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "plan-first"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "allow"
+require_plan = true
+"#,
+            Some("sha256:stale"),
+        );
+        let error = SyncReconcilerUseCase::new(ctx)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap_err();
+        match error {
+            NodError::Policy { code, .. } => assert_eq!(code, "plan.mismatch"),
+            other => panic!("expected plan mismatch, got: {other:?}"),
+        }
+    }
+    #[tokio::test]
+    async fn policy_denial_applies_even_when_the_revision_is_unchanged() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_local_head().times(0);
+        git.expect_remote_head().times(0);
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.last_verification_at = Some(crate::domain::sync::now_secs());
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+
+        let evaluator = MockEvaluator::new();
+        let ctx = context(git, store, evaluator, MockDeployer::new());
+        let authorization = authorization(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "deny-sync"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "deny"
+"#,
+            None,
+        );
+        let error = SyncReconcilerUseCase::new(ctx)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap_err();
+        match error {
+            NodError::Policy { code, .. } => assert_eq!(code, "policy.denied"),
+            other => panic!("expected policy denial, got: {other:?}"),
+        }
     }
 }

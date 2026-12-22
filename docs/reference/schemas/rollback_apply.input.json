@@ -3,6 +3,14 @@
   "additionalProperties": false,
   "description": "Input for `rollback_apply`.",
   "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "host": {
       "description": "Exact host name to roll back.",
       "type": "string"

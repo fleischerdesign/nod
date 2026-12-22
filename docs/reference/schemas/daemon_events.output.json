@@ -405,6 +405,41 @@
           "type": "object"
         },
         {
+          "description": "A scheduled cycle or provider run was deferred by policy.",
+          "properties": {
+            "data": {
+              "properties": {
+                "reason": {
+                  "description": "Why the activity did not start.",
+                  "type": "string"
+                },
+                "until": {
+                  "default": null,
+                  "description": "When the next attempt is scheduled, when known.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cycle_deferred",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Gate observed a new remote head.",
           "properties": {
             "data": {
@@ -1111,6 +1146,14 @@
             "$ref": "#/$defs/SyncPlanEntry"
           },
           "type": "array"
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Deterministic digest of the dry-run/apply plan, when computed.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "previous_revision": {
           "description": "Revision the cycle started at, when known.",

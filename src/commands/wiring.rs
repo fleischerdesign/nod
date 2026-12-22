@@ -10,19 +10,26 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::operations::{default_state_dir, OperationsContext};
 use crate::commands::output::{OutputOptions, OutputStreamSink};
+use crate::domain::actor::Actor;
 use crate::domain::config::CliOverrides;
 use crate::domain::errors::NodError;
+use crate::domain::governance::PolicyDocument;
+use crate::domain::ports::approval_store::ApprovalStorePort;
+use crate::infrastructure::config::policy::load_policy;
 use crate::infrastructure::config::provider_declarations::FleetProviderDeclarations;
-use crate::infrastructure::config::toml_config::TomlConfigStore;
+use crate::infrastructure::config::toml_config::{effective_policy, TomlConfigStore};
 use crate::infrastructure::deployment::local_deployer::LocalDeployer;
 use crate::infrastructure::deployment::ssh_cli_deployer::SshCliDeployer;
 use crate::infrastructure::git::CliGit;
+use crate::infrastructure::identity;
 use crate::infrastructure::nix::cli_evaluator::NixCliEvaluator;
 use crate::infrastructure::nix::cli_flake::NixCliFlakeStore;
 use crate::infrastructure::nix::closure_diff::CliClosureDiff;
 use crate::infrastructure::provision::NixosAnywhereProvisioner;
 use crate::infrastructure::secret::PluggableSecretStore;
+use crate::infrastructure::state::FileApprovalStore;
 use crate::infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
 use crate::infrastructure::storage::json_audit_store::JsonAuditStore;
 use crate::infrastructure::storage::provider_state::FileProviderState;
@@ -41,6 +48,7 @@ pub fn production(flake_path: &Path, cli_overrides: CliOverrides) -> Result<AppC
     let ssh = Arc::new(SshCliDeployer::new());
     Ok(
         AppContext::new(Arc::new(NixCliEvaluator::new()), local.clone(), ssh.clone())
+            .with_actor(identity::current_actor())
             .with_config_store(Arc::new(TomlConfigStore::new(flake_path, cli_overrides)?))
             .with_audit_store(Arc::new(JsonAuditStore::from_env()))
             .with_flake_port(Arc::new(NixCliFlakeStore::new()))
@@ -52,6 +60,66 @@ pub fn production(flake_path: &Path, cli_overrides: CliOverrides) -> Result<AppC
             .with_provider_declarations(Arc::new(FleetProviderDeclarations::new()))
             .with_provider_state(Arc::new(FileProviderState::new())),
     )
+}
+
+/// Governance state loaded once per process (actor, policy, approvals, state dir).
+#[derive(Clone)]
+pub struct Governance {
+    /// Authenticated actor of this process.
+    pub actor: Actor,
+    /// Parsed governance policy, when one was configured.
+    pub policy: Option<Arc<PolicyDocument>>,
+    /// Approval store in the shared state directory.
+    pub approvals: Option<Arc<dyn ApprovalStorePort>>,
+    /// Shared state directory for approvals and reconciler state.
+    pub state_dir: std::path::PathBuf,
+}
+
+impl Governance {
+    /// Loads governance from the CLI/env policy path and `.nod.toml`
+    /// `[defaults].policy`, resolving the current actor and approval store.
+    pub fn load(cli_policy: Option<&Path>) -> Result<Self, NodError> {
+        let policy_path = effective_policy(cli_policy, Path::new("."))?;
+        let policy = policy_path
+            .as_deref()
+            .map(load_policy)
+            .transpose()?
+            .map(Arc::new);
+        let state_dir = default_state_dir();
+        let approvals: Arc<dyn ApprovalStorePort> = Arc::new(FileApprovalStore::new(&state_dir));
+        Ok(Self {
+            actor: identity::current_actor(),
+            policy,
+            approvals: Some(approvals),
+            state_dir,
+        })
+    }
+
+    /// Applies this governance state to an application context.
+    pub fn apply(&self, ctx: AppContext) -> AppContext {
+        ctx.with_actor(self.actor.clone())
+            .with_policy(self.policy.clone())
+            .with_approvals(self.approvals.clone())
+            .with_state_dir(self.state_dir.clone())
+    }
+
+    /// Builds a dependency-free operations context carrying governance only.
+    pub fn operations(&self, flake_path: &Path) -> OperationsContext {
+        OperationsContext::bare(flake_path)
+            .with_actor(self.actor.clone())
+            .with_policy(self.policy.clone())
+            .with_approvals(self.approvals.clone())
+            .with_state_dir(self.state_dir.clone())
+    }
+
+    /// Builds the production graph with governance bound.
+    pub fn production(
+        &self,
+        flake_path: &Path,
+        cli_overrides: CliOverrides,
+    ) -> Result<AppContext, NodError> {
+        Ok(self.apply(production(flake_path, cli_overrides)?))
+    }
 }
 
 /// Binds the CLI stream sink for `--json-stream` operations.

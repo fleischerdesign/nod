@@ -3,6 +3,7 @@
 //! Domain Core depends on these port *shapes* only; adapters in the
 //! Infrastructure layer implement them (ADR-001).
 
+pub mod approval_store;
 pub mod audit_store;
 pub mod closure_diff;
 pub mod config_store;

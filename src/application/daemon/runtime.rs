@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use crate::application::context::AppContext;
 use crate::application::daemon::event_bus::EventBus;
 use crate::application::daemon::EventSubscription;
+use crate::application::governance::evaluate_policy;
 use crate::application::use_cases::provider_schedule::ProviderSchedule;
 use crate::application::use_cases::reconcile::{self, Desired, ReconcileOptions};
 use crate::application::use_cases::self_check;
@@ -27,7 +28,8 @@ use crate::domain::control::{
     SNAPSHOT_SCHEMA_VERSION,
 };
 use crate::domain::errors::NodError;
-use crate::domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage};
+use crate::domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
+use crate::domain::governance::PolicyDocument;
 use crate::domain::ownership::{Ownership, OwnershipSink};
 use crate::domain::policy::Policy;
 use crate::domain::ports::daemon_control::DaemonControlError;
@@ -50,6 +52,8 @@ pub struct DaemonConfig {
     pub reconcile_providers: bool,
     /// Explicit configuration file override.
     pub config_path: Option<PathBuf>,
+    /// Governance policy loaded for unattended sweeps and provider runs.
+    pub policy: Option<Arc<PolicyDocument>>,
     /// Binary version reported in the snapshot and `daemon_started`.
     pub version: String,
 }
@@ -62,6 +66,7 @@ impl DaemonConfig {
             options,
             reconcile_providers: false,
             config_path: None,
+            policy: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -76,6 +81,68 @@ impl DaemonConfig {
     pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
         self.config_path = path;
         self
+    }
+
+    /// Binds the governance policy used for unattended daemon activities.
+    pub fn with_policy(mut self, policy: impl Into<Option<Arc<PolicyDocument>>>) -> Self {
+        self.policy = policy.into();
+        self
+    }
+}
+
+struct PolicyDeferral {
+    reason: String,
+    until: Timestamp,
+    delay: Duration,
+}
+
+fn daemon_policy_deferral(
+    ctx: &AppContext,
+    config: &DaemonConfig,
+    capability: &str,
+    default_interval_secs: u64,
+) -> Option<PolicyDeferral> {
+    let policy = config.policy.clone().or_else(|| ctx.policy())?;
+    let actor = ctx.actor().unwrap_or_default();
+    let now_ts = now();
+    let interval = Duration::from_secs(default_interval_secs.max(1));
+    match evaluate_policy(&actor, Some(policy.as_ref()), capability, &[], now_ts) {
+        Ok(permit) => {
+            if permit.requires_approval {
+                return Some(PolicyDeferral {
+                    reason: format!(
+                        "policy.approval_required: unattended daemon capability '{capability}' requires approval"
+                    ),
+                    until: now_ts + chrono::Duration::from_std(interval).unwrap_or_default(),
+                    delay: interval,
+                });
+            }
+            if permit.constraints.plan_required {
+                return Some(PolicyDeferral {
+                    reason: format!(
+                        "plan.required: unattended daemon capability '{capability}' requires a plan hash"
+                    ),
+                    until: now_ts + chrono::Duration::from_std(interval).unwrap_or_default(),
+                    delay: interval,
+                });
+            }
+            None
+        }
+        Err(failure) => {
+            let delay = failure
+                .next_open
+                .and_then(|until| (until - now_ts).to_std().ok())
+                .filter(|delay| !delay.is_zero())
+                .unwrap_or(interval);
+            let until = failure
+                .next_open
+                .unwrap_or_else(|| now_ts + chrono::Duration::from_std(delay).unwrap_or_default());
+            Some(PolicyDeferral {
+                reason: format!("{}: {}", failure.code, failure.detail),
+                until,
+                delay,
+            })
+        }
     }
 }
 
@@ -441,6 +508,29 @@ impl DaemonRuntime {
                         update_snapshot_runtime(&snapshot, |current| {
                             current.pending_trigger = None;
                         });
+                        if let Some(deferral) = daemon_policy_deferral(
+                            &ctx,
+                            &config,
+                            "sync_apply",
+                            config.options.interval_secs,
+                        ) {
+                            next_sweep = Instant::now() + deferral.delay;
+                            next_sweep_trigger = TriggerKind::Schedule;
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.schedule = schedule_snapshot(
+                                    &config.options,
+                                    next_sweep,
+                                    next_gate,
+                                    backoff_until_wall,
+                                    backoff_rev.clone(),
+                                );
+                            });
+                            event_bus.emit(Event::CycleDeferred {
+                                reason: deferral.reason,
+                                until: Some(deferral.until),
+                            });
+                            continue;
+                        }
                         next_sweep_trigger = TriggerKind::Schedule;
                         active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
                         continue;
@@ -451,6 +541,24 @@ impl DaemonRuntime {
                             entry.order == ProviderOrder::AfterHosts
                                 && entry.schedule.due(now_instant)
                         }) {
+                            if let Some(deferral) = daemon_policy_deferral(
+                                &ctx,
+                                &config,
+                                "provider_apply",
+                                providers[index].interval_secs,
+                            ) {
+                                providers[index]
+                                    .schedule
+                                    .defer_for(now_instant, deferral.delay);
+                                update_snapshot_runtime(&snapshot, |current| {
+                                    current.providers = provider_snapshots(&providers);
+                                });
+                                event_bus.emit(Event::CycleDeferred {
+                                    reason: deferral.reason,
+                                    until: Some(deferral.until),
+                                });
+                                continue;
+                            }
                             let provider = providers[index].clone();
                             active = Some(spawn_provider(
                                 &ctx,
@@ -468,6 +576,24 @@ impl DaemonRuntime {
                     if let Some(index) = providers.iter().position(|entry| {
                         entry.order == ProviderOrder::Independent && entry.schedule.due(now_instant)
                     }) {
+                        if let Some(deferral) = daemon_policy_deferral(
+                            &ctx,
+                            &config,
+                            "provider_apply",
+                            providers[index].interval_secs,
+                        ) {
+                            providers[index]
+                                .schedule
+                                .defer_for(now_instant, deferral.delay);
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.providers = provider_snapshots(&providers);
+                            });
+                            event_bus.emit(Event::CycleDeferred {
+                                reason: deferral.reason,
+                                until: Some(deferral.until),
+                            });
+                            continue;
+                        }
                         let provider = providers[index].clone();
                         active = Some(spawn_provider(
                             &ctx,
@@ -494,6 +620,24 @@ impl DaemonRuntime {
                     if let Some(index) = providers.iter().position(|entry| {
                         entry.order == ProviderOrder::BeforeHosts && entry.schedule.due(now_instant)
                     }) {
+                        if let Some(deferral) = daemon_policy_deferral(
+                            &ctx,
+                            &config,
+                            "provider_apply",
+                            providers[index].interval_secs,
+                        ) {
+                            providers[index]
+                                .schedule
+                                .defer_for(now_instant, deferral.delay);
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.providers = provider_snapshots(&providers);
+                            });
+                            event_bus.emit(Event::CycleDeferred {
+                                reason: deferral.reason,
+                                until: Some(deferral.until),
+                            });
+                            continue;
+                        }
                         let provider = providers[index].clone();
                         active = Some(spawn_provider(
                             &ctx,
@@ -506,6 +650,29 @@ impl DaemonRuntime {
                         continue;
                     }
                     if next_sweep <= now_instant {
+                        if let Some(deferral) = daemon_policy_deferral(
+                            &ctx,
+                            &config,
+                            "sync_apply",
+                            config.options.interval_secs,
+                        ) {
+                            next_sweep = Instant::now() + deferral.delay;
+                            next_sweep_trigger = TriggerKind::Schedule;
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.schedule = schedule_snapshot(
+                                    &config.options,
+                                    next_sweep,
+                                    next_gate,
+                                    backoff_until_wall,
+                                    backoff_rev.clone(),
+                                );
+                            });
+                            event_bus.emit(Event::CycleDeferred {
+                                reason: deferral.reason,
+                                until: Some(deferral.until),
+                            });
+                            continue;
+                        }
                         let trigger = next_sweep_trigger;
                         next_sweep_trigger = TriggerKind::Schedule;
                         active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
@@ -516,18 +683,18 @@ impl DaemonRuntime {
 
             enum Wake {
                 Control(Option<ControlCommand>),
-                Activity(Option<ActivityResult>),
+                Activity(Option<Box<ActivityResult>>),
                 Timer,
             }
             let wake = if active.is_some() {
                 if control_open {
                     tokio::select! {
                         command = control_rx.recv() => Wake::Control(command),
-                        done = activity_rx.recv() => Wake::Activity(done),
+                        done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
                     }
                 } else {
                     tokio::select! {
-                        done = activity_rx.recv() => Wake::Activity(done),
+                        done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
                     }
                 }
             } else if let Some(deadline) = next_wake(
@@ -585,7 +752,7 @@ impl DaemonRuntime {
                 }
                 Wake::Activity(Some(result)) => {
                     let finished = active.take();
-                    match result {
+                    match *result {
                         ActivityResult::Sweep {
                             cycle_id,
                             trigger,
@@ -1376,8 +1543,11 @@ async fn run_provider_task(
                 apply = spec.apply,
                 "provider reconcile"
             );
+            let run_id = RunId::generate();
             let mut entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, audit_outcome)
-                .with_duration_ms(duration_ms);
+                .with_duration_ms(duration_ms)
+                .with_actor(ctx.actor())
+                .with_run_id(Some(run_id));
             if let Some(detail) = &detail {
                 entry = entry.with_detail(detail.clone());
             }
@@ -1414,7 +1584,9 @@ async fn run_provider_task(
             let detail = error.to_string();
             let entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, "failed")
                 .with_duration_ms(duration_ms)
-                .with_detail(detail.clone());
+                .with_detail(detail.clone())
+                .with_actor(ctx.actor())
+                .with_run_id(Some(RunId::generate()));
             record_audit(&ctx, entry).await;
             let (condition, retry_after) = match &error {
                 NodError::Auth { .. } => (Some("auth".to_string()), None),
@@ -1435,10 +1607,13 @@ async fn run_provider_task(
     }
 }
 
-async fn record_audit(ctx: &AppContext, entry: AuditEntry) {
+async fn record_audit(ctx: &AppContext, mut entry: AuditEntry) {
     let Ok(store) = ctx.audit_store() else {
         return;
     };
+    if entry.actor.is_none() {
+        entry.actor = ctx.actor();
+    }
     let host = entry.host.clone();
     if let Err(error) = store.record(entry).await {
         tracing::warn!(%error, %host, "failed to record audit entry");
@@ -1562,9 +1737,11 @@ mod tests {
 
     use crate::application::contract::ApiError;
     use crate::application::daemon::{FollowCloseReason, FollowItem};
+    use crate::domain::actor::Actor;
     use crate::domain::control::{Lifecycle, TriggerOutcome};
     use crate::domain::desired::{Desired, DesiredSource};
     use crate::domain::event::EventRecord;
+    use crate::domain::governance::PolicyDocument;
     use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -2082,6 +2259,15 @@ mod tests {
         options: SyncOptions,
         reconcile_providers: bool,
     ) -> (DaemonRuntime, RuntimeHandle) {
+        runtime_for_policy(ports, options, reconcile_providers, None)
+    }
+
+    fn runtime_for_policy(
+        ports: &Ports,
+        options: SyncOptions,
+        reconcile_providers: bool,
+        policy: Option<Arc<PolicyDocument>>,
+    ) -> (DaemonRuntime, RuntimeHandle) {
         let ctx = AppContext::new(
             ports.evaluator.clone(),
             ports.deployer.clone(),
@@ -2092,8 +2278,9 @@ mod tests {
         .with_sync_lock(ports.lock.clone())
         .with_provider_declarations(ports.declarations.clone())
         .with_provider_state(ports.provider_state.clone());
-        let config =
-            DaemonConfig::new("/flake", options).with_reconcile_providers(reconcile_providers);
+        let config = DaemonConfig::new("/flake", options)
+            .with_reconcile_providers(reconcile_providers)
+            .with_policy(policy);
         let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
         let handle = runtime.handle();
         (runtime, handle)
@@ -2712,6 +2899,96 @@ mod tests {
         assert!(followed.contains(&"cycle_finished"));
         assert!(followed.contains(&"daemon_draining"));
         assert!(followed.contains(&"daemon_stopped"));
+    }
+    #[tokio::test]
+    async fn policy_denied_sweep_is_deferred_and_emits_cycle_deferred() {
+        let ports = ports();
+        let policy = Arc::new(
+            PolicyDocument::from_toml_str(
+                r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "deny-sync"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "deny"
+"#,
+            )
+            .unwrap(),
+        );
+        let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
+        let task = tokio::spawn(runtime.run());
+        wait_running_idle(&handle, &ports.log).await;
+        wait_until(|| ports.log.count("cycle_deferred") >= 1, "cycle deferred").await;
+
+        assert_eq!(ports.log.count("cycle_started"), 0);
+        let deferred = ports
+            .log
+            .records()
+            .into_iter()
+            .find_map(|record| match record.event {
+                Event::CycleDeferred { reason, until } => Some((reason, until)),
+                _ => None,
+            })
+            .expect("cycle_deferred emitted");
+        assert!(
+            deferred.0.contains("policy.denied"),
+            "reason: {}",
+            deferred.0
+        );
+        assert!(deferred.1.is_some(), "deferred until next attempt");
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn daemon_policy_deferral_treats_approval_and_window_as_deferrals() {
+        let ctx = AppContext::new(
+            Arc::new(TestEvaluator::new(Vec::new())),
+            Arc::new(TestDeployer),
+            Arc::new(TestDeployer),
+        )
+        .with_actor(Actor {
+            uid: 1000,
+            user: "daemon".to_string(),
+            groups: Vec::new(),
+        });
+        let approval_policy = PolicyDocument::from_toml_str(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "approval"
+actors = ["*"]
+capabilities = ["provider_apply"]
+effect = "require_approval"
+"#,
+        )
+        .unwrap();
+        let config =
+            DaemonConfig::new("/flake", options()).with_policy(Some(Arc::new(approval_policy)));
+        let deferral = daemon_policy_deferral(&ctx, &config, "provider_apply", 30).unwrap();
+        assert!(deferral.reason.contains("policy.approval_required"));
+
+        let window_policy = PolicyDocument::from_toml_str(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "window"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "00:00", end = "00:01", timezone = "UTC" }]
+"#,
+        )
+        .unwrap();
+        let config =
+            DaemonConfig::new("/flake", options()).with_policy(Some(Arc::new(window_policy)));
+        let deferral = daemon_policy_deferral(&ctx, &config, "sync_apply", 30).unwrap();
+        assert!(deferral.reason.contains("policy.window_closed"));
     }
 }
 

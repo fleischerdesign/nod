@@ -1,8 +1,48 @@
 {
   "$defs": {
+    "Actor": {
+      "description": "One authenticated operator or service identity.",
+      "properties": {
+        "groups": {
+          "default": [],
+          "description": "Supplementary and primary group names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "uid": {
+          "description": "Effective numeric user id.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "user": {
+          "description": "Login name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uid",
+        "user"
+      ],
+      "type": "object"
+    },
     "AuditEntry": {
       "description": "One recorded operation outcome in the audit log.",
       "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Actor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Authenticated actor that performed the operation, when known."
+        },
         "at": {
           "description": "When the outcome was recorded (RFC 3339 UTC).",
           "format": "date-time",
@@ -45,6 +85,18 @@
             "string",
             "null"
           ]
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Deployment/reconcile run identifier, when known."
         }
       },
       "required": [
@@ -252,6 +304,10 @@
           "type": "string"
         }
       ]
+    },
+    "RunId": {
+      "description": "Identifier of one deployment run (UUID v4 string newtype).",
+      "type": "string"
     },
     "SuccessEnvelope": {
       "description": "Success envelope body.",

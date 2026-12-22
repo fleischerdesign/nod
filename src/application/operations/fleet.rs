@@ -1,13 +1,16 @@
 //! Fleet observation and deployment operations.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::application::catalog::ScopeRequirement;
+use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
+use crate::application::governance::{enforce_destructive, policy_hosts, DestructiveCheck};
 use crate::application::operations::{
     apply_config_to_hosts, discover_hosts, require_selected, select_hosts, validate_scope,
     OperationsContext,
@@ -21,7 +24,10 @@ use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::deployment::{DeploymentState, HostOutcomeDto};
 use crate::domain::errors::NodError;
 use crate::domain::event::RunId;
-use crate::domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
+use crate::domain::governance::{plan_hash, DeployPlanDigest, PlanHostDigest};
+use crate::domain::host::HostEntity;
+use crate::domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
+use crate::domain::time::now;
 
 use super::inputs::{FleetAction, TargetScope};
 
@@ -75,6 +81,7 @@ pub async fn fleet_status(
             "no hosts matched the given target/tag/role filters",
         ));
     }
+    ctx.authorize("fleet_status", &policy_hosts(&selected), now())?;
 
     let mut statuses = Vec::with_capacity(selected.len());
     for host in selected {
@@ -127,6 +134,57 @@ pub struct HostPlanDto {
 pub struct FleetPlanOutput {
     /// Planned hosts in precedence order.
     pub hosts: Vec<HostPlanDto>,
+    /// Deterministic digest of the plan, accepted by `deploy_apply`.
+    pub plan_hash: String,
+}
+
+/// Builds the deterministic digest hash for a staged deployment plan.
+fn deploy_plan_hash(plan: &DeploymentPlan) -> String {
+    let hosts = plan
+        .targets
+        .iter()
+        .map(|target| PlanHostDigest {
+            host: target.host_name.clone(),
+            current_closure: target
+                .current_closure
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            target_closure: target
+                .new_closure
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        })
+        .collect();
+    let digest = DeployPlanDigest::new(plan.options.action.to_str(), hosts);
+    plan_hash(&digest)
+}
+
+/// Recomputes the deployment plan (building closures, cached by Nix) and its
+/// digest. `fleet_plan` and `deploy_apply` share this exact builder.
+async fn build_deploy_plan(
+    ctx: &OperationsContext,
+    app: &Arc<AppContext>,
+    hosts: Vec<HostEntity>,
+    action: DeploymentAction,
+) -> Result<(DeploymentPlan, String), ApiError> {
+    let options = DeploymentOptions {
+        dry_run: true,
+        concurrency: 1,
+        strategy: RolloutStrategy::All,
+        batch_size: 0,
+        fail_fast: false,
+        auto_rollback: false,
+        action,
+        verbose: ctx.verbose(),
+        out_link: None,
+        builder: None,
+        run_id: None,
+    };
+    let plan = GeneratePlanUseCase::new(app.clone())
+        .plan(hosts, options, ctx.flake_path())
+        .await?;
+    let hash = deploy_plan_hash(&plan);
+    Ok((plan, hash))
 }
 
 /// Builds closures and previews a deployment without activating.
@@ -147,6 +205,7 @@ pub async fn fleet_plan(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
+    ctx.authorize("fleet_plan", &policy_hosts(&staged), now())?;
 
     let action = input.action.unwrap_or_default().to_deployment_action();
     let options = DeploymentOptions {
@@ -169,6 +228,7 @@ pub async fn fleet_plan(
         .into_iter()
         .map(|diff| (diff.host_name, diff.changed))
         .collect();
+    let plan_hash = deploy_plan_hash(&plan);
     let hosts = plan
         .targets
         .into_iter()
@@ -183,7 +243,7 @@ pub async fn fleet_plan(
             depends_on: target.depends_on,
         })
         .collect();
-    Ok(FleetPlanOutput { hosts })
+    Ok(FleetPlanOutput { hosts, plan_hash })
 }
 
 /// Input for `fleet_diff`.
@@ -251,6 +311,7 @@ pub async fn fleet_diff(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
+    ctx.authorize("fleet_diff", &policy_hosts(&staged), now())?;
     let diff_port = app.closure_diff()?;
     let evaluator = app.evaluator();
 
@@ -371,6 +432,7 @@ pub async fn fleet_drift(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
+    ctx.authorize("fleet_drift", &policy_hosts(&staged), now())?;
     let use_case = DetectDriftUseCase::new(app);
     let mut rows = Vec::with_capacity(staged.len());
     for host in staged {
@@ -421,6 +483,12 @@ pub struct DeployApplyInput {
     /// Attempt a rollback before failing a host.
     #[serde(default)]
     pub auto_rollback: Option<bool>,
+    /// Plan hash returned by `fleet_plan`; verified before deploying.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Approval id for a policy that requires approval.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 /// Output for `deploy_apply`.
@@ -469,6 +537,33 @@ pub async fn deploy_apply_inner(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
+    let now = now();
+    let permit = ctx.authorize("deploy_apply", &policy_hosts(&staged), now)?;
+    let action = input.action.unwrap_or_default().to_deployment_action();
+    if !dry_run {
+        let needs_plan = permit.constraints.plan_required
+            || input.plan_hash.is_some()
+            || input.approval_id.is_some();
+        let computed_plan_hash = if needs_plan {
+            let (_, hash) = build_deploy_plan(ctx, &app, staged.clone(), action.clone()).await?;
+            Some(hash)
+        } else {
+            None
+        };
+        enforce_destructive(DestructiveCheck {
+            capability: "deploy_apply".to_string(),
+            permit: permit.clone(),
+            approvers: ctx.approvers(),
+            computed_plan_hash,
+            provided_plan_hash: input.plan_hash.clone(),
+            approval_id: input.approval_id.clone(),
+            plan_supported: true,
+            now,
+            approvals: ctx.approvals(),
+        })
+        .await
+        .map_err(ApiError::from)?;
+    }
 
     let strategy_name = input.strategy.as_deref().unwrap_or("batch");
     let strategy = RolloutStrategy::parse(strategy_name).ok_or_else(|| {
@@ -483,7 +578,6 @@ pub async fn deploy_apply_inner(
             "--concurrency must be at least 1",
         )));
     }
-    let action = input.action.unwrap_or_default().to_deployment_action();
     let run_id = RunId::generate();
     let options = DeploymentOptions {
         dry_run,
@@ -519,7 +613,9 @@ pub async fn deploy_apply_inner(
             };
             let mut entry =
                 AuditEntry::new(&outcome.host_name, AuditOperation::Deploy, outcome_label)
-                    .with_duration_ms(duration_ms);
+                    .with_duration_ms(duration_ms)
+                    .with_actor(Some(ctx.actor()))
+                    .with_run_id(Some(run_id.clone()));
             if let Some(failure) = &outcome.failure {
                 entry = entry.with_detail(failure.clone());
             }
@@ -560,6 +656,9 @@ pub async fn deploy_apply_inner(
 pub struct RollbackApplyInput {
     /// Exact host name to roll back.
     pub host: String,
+    /// Approval id for a policy that requires approval.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 /// Output for `rollback_apply`.
@@ -589,7 +688,7 @@ pub async fn rollback_apply(
         .ok_or_else(|| {
             ApiError::scope_unknown_host(format!("no hosts matched target '{}'", input.host))
         })?;
-    rollback_host(ctx, &host).await
+    rollback_host_with_approval(ctx, &host, input.approval_id.as_deref()).await
 }
 
 /// Reverts one already-resolved host to its previous generation.
@@ -597,14 +696,47 @@ pub async fn rollback_host(
     ctx: &OperationsContext,
     host: &crate::domain::host::HostEntity,
 ) -> Result<RollbackOutput, ApiError> {
+    rollback_host_with_approval(ctx, host, None).await
+}
+
+/// Reverts one host with an optional policy approval id.
+pub async fn rollback_host_with_approval(
+    ctx: &OperationsContext,
+    host: &crate::domain::host::HostEntity,
+    approval_id: Option<&str>,
+) -> Result<RollbackOutput, ApiError> {
     let app = ctx.app()?;
+    let now = now();
+    let permit = ctx.authorize(
+        "rollback_apply",
+        &[crate::domain::governance::PolicyHost::from_host(host)],
+        now,
+    )?;
+    enforce_destructive(DestructiveCheck {
+        capability: "rollback_apply".to_string(),
+        permit,
+        approvers: ctx.approvers(),
+        computed_plan_hash: None,
+        provided_plan_hash: None,
+        approval_id: approval_id.map(str::to_string),
+        plan_supported: false,
+        now,
+        approvals: ctx.approvals(),
+    })
+    .await
+    .map_err(ApiError::from)?;
     let started = Instant::now();
-    RollbackUseCase::new(app).execute(host).await?;
+    let run_id = RunId::generate();
+    RollbackUseCase::new(app)
+        .execute_with_run_id(host, run_id.clone())
+        .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     super::audit::record(
         ctx,
         AuditEntry::new(&host.name, AuditOperation::Rollback, "rolled_back")
-            .with_duration_ms(duration_ms),
+            .with_duration_ms(duration_ms)
+            .with_actor(Some(ctx.actor()))
+            .with_run_id(Some(run_id)),
     )
     .await;
     Ok(RollbackOutput {
@@ -618,10 +750,15 @@ mod tests {
     use super::*;
     use crate::application::context::AppContext;
     use crate::application::operations::TargetScope;
+    use crate::domain::actor::Actor;
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::errors::NodError;
+    use crate::domain::governance::PolicyDocument;
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
+    use crate::domain::ports::approval_store::{
+        validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
+    };
     use crate::domain::ports::audit_store::AuditStorePort;
     use crate::domain::ports::closure_diff::{ClosureDiff, ClosureDiffPort};
     use crate::domain::ports::config_store::ConfigStorePort;
@@ -690,6 +827,70 @@ mod tests {
             Arc::new(MockFakeDeployer::new()),
             Arc::new(MockFakeDeployer::new()),
         ))
+    }
+
+    fn test_actor() -> Actor {
+        Actor {
+            uid: 1001,
+            user: "bob".to_string(),
+            groups: vec!["ops".to_string()],
+        }
+    }
+
+    fn policy(raw: &str) -> Arc<PolicyDocument> {
+        Arc::new(PolicyDocument::from_toml_str(raw).unwrap())
+    }
+
+    struct MemoryApprovals {
+        approvals: std::sync::Mutex<Vec<Approval>>,
+    }
+
+    impl MemoryApprovals {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                approvals: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ApprovalStorePort for MemoryApprovals {
+        async fn create(&self, approval: Approval) -> Result<(), NodError> {
+            self.approvals.lock().unwrap().push(approval);
+            Ok(())
+        }
+
+        async fn consume(&self, check: ApprovalCheck) -> Result<Approval, ApprovalError> {
+            let mut approvals = self.approvals.lock().unwrap();
+            let approval = approvals
+                .iter_mut()
+                .find(|entry| entry.id == check.approval_id)
+                .ok_or_else(|| ApprovalError::NotFound(check.approval_id.to_string()))?;
+            validate_approval(approval, &check)?;
+            approval.used_at = Some(check.now);
+            Ok(approval.clone())
+        }
+
+        async fn list(&self) -> Result<Vec<Approval>, NodError> {
+            Ok(self.approvals.lock().unwrap().clone())
+        }
+    }
+
+    fn approval(capability: &str, plan_hash: Option<&str>, approver: &str) -> Approval {
+        let created_at = crate::domain::time::now();
+        Approval {
+            id: uuid::Uuid::new_v4(),
+            capability: capability.to_string(),
+            plan_hash: plan_hash.map(str::to_string),
+            created_by: Actor {
+                uid: 1000,
+                user: approver.to_string(),
+                groups: Vec::new(),
+            },
+            created_at,
+            expires_at: created_at + chrono::Duration::hours(1),
+            used_at: None,
+        }
     }
 
     #[tokio::test]
@@ -844,6 +1045,11 @@ mod tests {
                     && entry.operation == crate::domain::audit::AuditOperation::Deploy
                     && entry.outcome == "completed"
                     && entry.duration_ms.is_some()
+                    && entry
+                        .actor
+                        .as_ref()
+                        .is_some_and(|actor| actor.user == "alice")
+                    && entry.run_id.is_some()
             })
             .returning(|_| Ok(()));
         let app = AppContext::new(
@@ -853,8 +1059,13 @@ mod tests {
         )
         .with_config_store(Arc::new(store))
         .with_audit_store(Arc::new(audit));
+        let op_ctx = ctx(app).with_actor(Actor {
+            uid: 1000,
+            user: "alice".to_string(),
+            groups: Vec::new(),
+        });
         let output = deploy_apply(
-            &ctx(app),
+            &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
                 action: Some(FleetAction::Switch),
@@ -863,6 +1074,8 @@ mod tests {
                 concurrency: Some(1),
                 fail_fast: Some(false),
                 auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
             },
         )
         .await
@@ -909,6 +1122,8 @@ mod tests {
                 concurrency: Some(1),
                 fail_fast: Some(false),
                 auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
             },
         )
         .await
@@ -956,6 +1171,8 @@ mod tests {
                 concurrency: Some(1),
                 fail_fast: Some(false),
                 auto_rollback: Some(true),
+                plan_hash: None,
+                approval_id: None,
             },
         )
         .await
@@ -978,6 +1195,7 @@ mod tests {
             &empty_ctx(),
             RollbackApplyInput {
                 host: "web-*".to_string(),
+                approval_id: None,
             },
         )
         .await
@@ -1013,6 +1231,7 @@ mod tests {
             &ctx(app),
             RollbackApplyInput {
                 host: "rollins".to_string(),
+                approval_id: None,
             },
         )
         .await
@@ -1051,6 +1270,7 @@ mod tests {
             &ctx(app),
             RollbackApplyInput {
                 host: "rollins".to_string(),
+                approval_id: None,
             },
         )
         .await
@@ -1094,5 +1314,345 @@ mod tests {
             }
             other => panic!("unexpected last event: {other:?}"),
         }
+    }
+    #[tokio::test]
+    async fn fleet_status_policy_denial_window_and_max_hosts() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts().returning(|_, _| {
+            Ok(vec![
+                HostEntity::new("a", "10.0.0.1", false),
+                HostEntity::new("b", "10.0.0.2", false),
+            ])
+        });
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        );
+        let base = OperationsContext::new(Arc::new(app), "/flake").with_actor(test_actor());
+
+        let denied = fleet_status(
+            &base
+                .clone()
+                .with_policy(Some(policy("version = 1\ndefault = \"deny\"\n"))),
+            FleetStatusInput { scope: None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.body.code, "policy.denied");
+        assert_eq!(denied.exit_code(), 3);
+
+        let max_hosts = fleet_status(
+            &base.clone().with_policy(Some(policy(
+                r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "one-host"
+actors = ["*"]
+capabilities = ["fleet_status"]
+effect = "allow"
+max_hosts = 1
+"#,
+            ))),
+            FleetStatusInput { scope: None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(max_hosts.body.code, "policy.max_hosts");
+        assert_eq!(max_hosts.exit_code(), 3);
+
+        let today = {
+            use chrono::Datelike;
+            chrono::Utc::now().weekday()
+        };
+        let closed_day = if today == chrono::Weekday::Mon {
+            "Tue"
+        } else {
+            "Mon"
+        };
+        let window_policy = policy(&format!(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "maintenance"
+actors = ["*"]
+capabilities = ["fleet_status"]
+effect = "allow"
+windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone = "UTC" }}]
+"#
+        ));
+        let window = fleet_status(
+            &base.with_policy(Some(window_policy)),
+            FleetStatusInput { scope: None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(window.body.code, "policy.window_closed");
+        assert!(window.body.retryable);
+        assert_eq!(window.exit_code(), 3);
+        assert!(window.body.details.unwrap()["next_open"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_requires_plan_and_rejects_mismatch_before_deploying() {
+        let require_plan = policy(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "plan-first"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+require_plan = true
+"#,
+        );
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        let mut local = MockFakeDeployer::new();
+        local.expect_deploy_and_activate().times(0);
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store));
+        let op_ctx = OperationsContext::new(Arc::new(app), "/flake")
+            .with_actor(test_actor())
+            .with_policy(Some(require_plan));
+
+        let missing = deploy_apply(
+            &op_ctx,
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.body.code, "plan.required");
+        assert_eq!(missing.exit_code(), 3);
+
+        let mismatch = deploy_apply(
+            &op_ctx,
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: Some("sha256:stale".to_string()),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mismatch.body.code, "plan.mismatch");
+        assert_eq!(mismatch.exit_code(), 3);
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_requires_approval_and_consumes_it_on_success() {
+        let approval_policy = policy(
+            r#"version = 1
+default = "allow"
+approvers = ["user:alice"]
+
+[[rules]]
+id = "approved-deploy"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "require_approval"
+require_plan = true
+"#,
+        );
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_resolve()
+            .returning(|host| Ok(SshProfile::for_host(host)));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store));
+        let approvals = MemoryApprovals::new();
+        let op_ctx = OperationsContext::new(Arc::new(app), "/flake")
+            .with_actor(test_actor())
+            .with_policy(Some(approval_policy))
+            .with_approvals(Some(approvals.clone()));
+
+        let plan = fleet_plan(
+            &op_ctx,
+            FleetPlanInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+            },
+        )
+        .await
+        .unwrap();
+
+        let missing = deploy_apply(
+            &op_ctx,
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: Some(plan.plan_hash.clone()),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.body.code, "policy.approval_required");
+
+        let approval = approval("deploy_apply", Some(&plan.plan_hash), "alice");
+        let approval_id = approval.id.to_string();
+        approvals.create(approval).await.unwrap();
+        let output = deploy_apply(
+            &op_ctx,
+            DeployApplyInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(FleetAction::Switch),
+                strategy: Some("all".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: Some(plan.plan_hash),
+                approval_id: Some(approval_id),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.outcomes[0].ok);
+        let used = approvals.list().await.unwrap();
+        assert!(used[0].used_at.is_some(), "approval must be single-use");
+    }
+
+    #[tokio::test]
+    async fn rollback_apply_rejects_a_policy_plan_requirement() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
+        let mut local = MockFakeDeployer::new();
+        local.expect_rollback().times(0);
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        );
+        let plan_policy = policy(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "rollback-plan"
+actors = ["*"]
+capabilities = ["rollback_apply"]
+effect = "allow"
+require_plan = true
+"#,
+        );
+        let unsupported = rollback_apply(
+            &OperationsContext::new(Arc::new(app), "/flake")
+                .with_actor(test_actor())
+                .with_policy(Some(plan_policy)),
+            RollbackApplyInput {
+                host: "rollins".to_string(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unsupported.body.code, "plan.unsupported");
+        assert_eq!(unsupported.exit_code(), 3);
+    }
+
+    #[tokio::test]
+    async fn rollback_apply_requires_and_consumes_approval() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
+        let mut local = MockFakeDeployer::new();
+        local.expect_rollback().times(1).returning(|_, _| Ok(()));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        );
+        let approval_policy = policy(
+            r#"version = 1
+default = "allow"
+approvers = ["user:alice"]
+
+[[rules]]
+id = "rollback-approval"
+actors = ["*"]
+capabilities = ["rollback_apply"]
+effect = "require_approval"
+"#,
+        );
+        let approvals = MemoryApprovals::new();
+        let op_ctx = OperationsContext::new(Arc::new(app), "/flake")
+            .with_actor(test_actor())
+            .with_policy(Some(approval_policy))
+            .with_approvals(Some(approvals.clone()));
+        let missing = rollback_apply(
+            &op_ctx,
+            RollbackApplyInput {
+                host: "rollins".to_string(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.body.code, "policy.approval_required");
+
+        let approval = approval("rollback_apply", None, "alice");
+        let approval_id = approval.id.to_string();
+        approvals.create(approval).await.unwrap();
+        let output = rollback_apply(
+            &op_ctx,
+            RollbackApplyInput {
+                host: "rollins".to_string(),
+                approval_id: Some(approval_id),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.rolled_back);
+        assert!(approvals.list().await.unwrap()[0].used_at.is_some());
     }
 }

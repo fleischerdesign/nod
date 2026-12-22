@@ -6,8 +6,11 @@
 
 use std::sync::Arc;
 
+use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
+use crate::domain::governance::PolicyDocument;
 use crate::domain::host::{HostEntity, SshProfile};
+use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::ports::audit_store::AuditStorePort;
 use crate::domain::ports::closure_diff::ClosureDiffPort;
 use crate::domain::ports::config_store::ConfigStorePort;
@@ -44,6 +47,10 @@ pub struct AppContext {
     sync_lock: Option<Arc<dyn SyncLockPort>>,
     provider_declarations: Option<Arc<dyn ProviderDeclarationPort>>,
     provider_state: Option<Arc<dyn ProviderStatePort>>,
+    actor: Option<Actor>,
+    policy: Option<Arc<PolicyDocument>>,
+    approvals: Option<Arc<dyn ApprovalStorePort>>,
+    state_dir: Option<std::path::PathBuf>,
 }
 
 impl AppContext {
@@ -73,6 +80,10 @@ impl AppContext {
             sync_lock: None,
             provider_declarations: None,
             provider_state: None,
+            actor: None,
+            policy: None,
+            approvals: None,
+            state_dir: None,
         }
     }
 
@@ -301,6 +312,50 @@ impl AppContext {
         self.provider_state
             .clone()
             .ok_or_else(|| NodError::missing_binding("ProviderStatePort"))
+    }
+
+    /// Binds the authenticated actor for policy, approvals and audit.
+    pub fn with_actor(mut self, actor: Actor) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// The bound actor, when one was set.
+    pub fn actor(&self) -> Option<Actor> {
+        self.actor.clone()
+    }
+
+    /// Binds a governance policy document.
+    pub fn with_policy(mut self, policy: Option<Arc<PolicyDocument>>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The bound policy document, when one was loaded.
+    pub fn policy(&self) -> Option<Arc<PolicyDocument>> {
+        self.policy.clone()
+    }
+
+    /// Binds the approval store used by destructive operations.
+    pub fn with_approvals(mut self, approvals: Option<Arc<dyn ApprovalStorePort>>) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The bound approval store, when one was configured.
+    pub fn approvals(&self) -> Option<Arc<dyn ApprovalStorePort>> {
+        self.approvals.clone()
+    }
+
+    /// Binds the shared governance/state directory.
+    pub fn with_state_dir(mut self, state_dir: std::path::PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
+    /// The bound shared state directory, when one was set.
+    pub fn state_dir(&self) -> Option<std::path::PathBuf> {
+        self.state_dir.clone()
     }
 }
 

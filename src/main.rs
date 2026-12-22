@@ -6,6 +6,7 @@ use nod::application::catalog::{spec as catalog_spec, CapabilityId};
 use nod::application::contract::ApiError;
 use nod::application::operations::TargetScope;
 use nod::commands::output::{resolve_color, OutputOptions};
+use nod::commands::wiring::Governance;
 use nod::config::options::{
     Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
     SyncArgs, SyncCommand, TargetArgs,
@@ -52,9 +53,18 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(error.exit_code());
     }
 
+    let governance = match Governance::load(cli.policy.as_deref()) {
+        Ok(governance) => governance,
+        Err(error) => {
+            let error = ApiError::from(error);
+            let _ = output.emit_error(operation, &error);
+            return std::process::ExitCode::from(error.exit_code());
+        }
+    };
+
     tracing::debug!(operation, "running nod command");
 
-    match run(cli, &output).await {
+    match run(cli, &output, &governance).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             let _ = output.emit_error(operation, &error);
@@ -136,6 +146,8 @@ fn command_supports_machine(command: &Commands) -> bool {
 fn operation_id(command: &Commands) -> &'static str {
     match command {
         Commands::Capabilities => CapabilityId::CapabilitiesList.as_str(),
+        Commands::Approve { .. } => "approve",
+        Commands::Approvals { .. } => "approvals",
         Commands::Mcp { .. } => "mcp",
         Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
             CapabilityId::DeployApply.as_str()
@@ -224,16 +236,41 @@ fn operation_id(command: &Commands) -> &'static str {
     }
 }
 
-async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
+async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Result<(), ApiError> {
     let verbose = output.verbose;
     let quiet = output.quiet;
     match cli.command {
         Commands::Capabilities => {
-            nod::commands::capabilities::execute(output).await?;
+            let ctx = governance.operations(Path::new("."));
+            nod::commands::capabilities::execute(ctx, output).await?;
         }
         Commands::Mcp { flake, read_only } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            nod::commands::mcp::execute(&flake_path, read_only).await?;
+            nod::commands::mcp::execute_with_governance(
+                &flake_path,
+                read_only,
+                Some(governance.clone()),
+            )
+            .await?;
+        }
+        Commands::Approve {
+            capability,
+            plan_hash,
+            ttl,
+            state_dir,
+        } => {
+            nod::commands::approve::execute_approve(
+                governance.policy.clone(),
+                capability,
+                plan_hash,
+                ttl,
+                state_dir,
+                output,
+            )
+            .await?;
+        }
+        Commands::Approvals { state_dir } => {
+            nod::commands::approve::execute_list(state_dir, output).await?;
         }
         Commands::Switch {
             target_args:
@@ -253,10 +290,12 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             auto_rollback,
             on_error,
             action,
+            plan_hash,
+            approval_id,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::switch::execute(
                 ctx,
@@ -275,6 +314,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 auto_rollback,
                 on_error.as_deref(),
                 &action,
+                plan_hash.as_deref(),
+                approval_id.as_deref(),
                 output,
             )
             .await?;
@@ -294,13 +335,15 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             batch_size,
             fail_fast,
             auto_rollback,
+            plan_hash,
+            approval_id,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::test::execute(
                 ctx,
@@ -316,6 +359,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                plan_hash.as_deref(),
+                approval_id.as_deref(),
                 output,
             )
             .await?;
@@ -335,13 +380,15 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             batch_size,
             fail_fast,
             auto_rollback,
+            plan_hash,
+            approval_id,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::boot::execute(
                 ctx,
@@ -357,6 +404,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                plan_hash.as_deref(),
+                approval_id.as_deref(),
                 output,
             )
             .await?;
@@ -378,7 +427,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::build::execute(
                 ctx,
                 target.as_deref(),
@@ -409,7 +458,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             flake,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::status::execute(
                 ctx,
                 &flake_path,
@@ -435,7 +484,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             nod::commands::diff::execute(
                 ctx,
                 target.as_deref(),
@@ -461,7 +510,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             nod::commands::plan::execute(
                 ctx,
                 target.as_deref(),
@@ -485,6 +534,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             flake,
             user,
             port,
+            approval_id,
         } => {
             let overrides = CliOverrides {
                 user,
@@ -492,7 +542,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 identity_file: None,
             };
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = governance.production(&flake_path, overrides)?;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::rollback::execute(
                 ctx,
@@ -503,6 +553,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 tag.as_deref(),
                 role.as_deref(),
                 all,
+                approval_id.as_deref(),
             )
             .await?;
         }
@@ -517,7 +568,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             flake,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::drift::execute(
                 ctx,
                 &flake_path,
@@ -536,7 +587,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             limit,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::audit::execute(ctx, &flake_path, target.as_deref(), limit, output)
                 .await?;
         }
@@ -549,7 +600,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             command,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::ssh::execute(
                 ctx,
                 Some(&flake_path),
@@ -576,7 +627,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::exec::execute(
                 ctx,
                 Some(&flake_path),
@@ -594,27 +645,27 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         }
         Commands::Dashboard { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::dashboard::execute(Arc::new(ctx), &flake_path).await?;
         }
         Commands::Inputs { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::inputs::execute(ctx, &flake_path, output).await?;
         }
         Commands::Metadata { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::metadata::execute(ctx, &flake_path, output).await?;
         }
         Commands::Update { flake, inputs } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::update::execute(ctx, &flake_path, inputs, output).await?;
         }
         Commands::Generations { target_args, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::generations::execute(ctx, &flake_path, &target_args, verbose, output)
                 .await?;
         }
@@ -627,7 +678,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             concurrency,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::generation::GcOptions {
                 older_than,
                 keep,
@@ -644,7 +695,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             from,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::generation::CopyOptions { to, from };
             nod::commands::copy::execute(ctx, &flake_path, &target_args, options, verbose, output)
                 .await?;
@@ -656,7 +707,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             raw,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::eval::execute(
                 ctx,
                 &flake_path,
@@ -670,12 +721,12 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         }
         Commands::Repl { target, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::repl::execute(ctx, &flake_path, target.as_deref(), verbose).await?;
         }
         Commands::Info { target_args, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::info::execute(ctx, &flake_path, &target_args, verbose, output).await?;
         }
         Commands::Reboot {
@@ -688,7 +739,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             timeout,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::application::use_cases::reboot_fleet::RebootOptions {
                 strategy,
                 batch_size,
@@ -747,7 +798,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 config,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 nod::commands::provider_status::execute(
                     ctx,
                     &flake_path,
@@ -774,6 +825,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             desired,
             apply,
             rollback,
+            plan_hash,
+            approval_id,
             protect,
             max_deletions,
             env,
@@ -782,7 +835,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             config,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             nod::commands::reconcile::execute(
                 ctx,
                 &flake_path,
@@ -792,6 +845,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 desired.as_deref(),
                 apply,
                 rollback,
+                plan_hash.as_deref(),
+                approval_id.as_deref(),
                 &state_dir,
                 config.as_deref(),
                 &protect,
@@ -804,7 +859,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         Commands::Secrets { command } => match command {
             SecretCommands::Check { target_args, flake } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 nod::commands::secret::execute_check(
                     ctx,
                     &flake_path,
@@ -821,7 +876,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 no_backup,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 let options = nod::domain::secret::RekeyOptions {
                     dry_run,
                     backup: !no_backup,
@@ -840,7 +895,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         Commands::Store { command } => match command {
             StoreCommands::Optimize { target_args, flake } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 nod::commands::store::execute_optimize(
                     ctx,
                     &flake_path,
@@ -860,7 +915,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 dry_run,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 let options = nod::domain::cache::CachePushOptions {
                     cache_uri: cache,
                     dry_run,
@@ -879,7 +934,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         },
         Commands::Graph { format, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let parsed_format = format
                 .parse::<nod::domain::topology::GraphFormat>()
                 .map_err(nod::domain::errors::NodError::config)?;
@@ -887,7 +942,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
         }
         Commands::Export { format, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let parsed_format = format
                 .parse::<nod::domain::topology::ExportFormat>()
                 .map_err(nod::domain::errors::NodError::config)?;
@@ -904,7 +959,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             debug,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::provision::BootstrapOptions {
                 target_ip: ip,
                 ssh_user: user,
@@ -933,7 +988,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             format,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::provision::IsoOptions {
                 target_format: format,
             };
@@ -953,7 +1008,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             interval,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+            let ctx = governance.production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::watch::WatchOptions {
                 poll_interval_secs: interval,
                 debounce_ms: 500,
@@ -965,6 +1020,8 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             sync,
             once,
             command,
+            plan_hash,
+            approval_id,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             match command {
@@ -984,8 +1041,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                     options.all = false;
                     options.tag = None;
                     options.role = None;
-                    let ctx =
-                        nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                    let ctx = governance.production(&flake_path, CliOverrides::default())?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     let scope = if target_args.target.is_some()
                         || target_args.tag.is_some()
@@ -1015,11 +1071,18 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                 None => {
                     let mut options = sync_options(sync, once);
                     options.verbose = verbose;
-                    let ctx =
-                        nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                    let ctx = governance.production(&flake_path, CliOverrides::default())?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-                    nod::commands::sync::execute(ctx, &flake_path, options, output).await?;
+                    nod::commands::sync::execute(
+                        ctx,
+                        &flake_path,
+                        options,
+                        plan_hash,
+                        approval_id,
+                        output,
+                    )
+                    .await?;
                 }
             }
         }
@@ -1037,13 +1100,13 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
             Some(command) => {
                 let flake_str = command.flake().unwrap_or(".").to_string();
                 let flake_path = effective_flake(Path::new(&flake_str), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 nod::commands::daemon::execute_subcommand(ctx, &flake_path, command, output)
                     .await?;
             }
             None => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let ctx = governance.production(&flake_path, CliOverrides::default())?;
                 let mut options = sync_options(sync, false);
                 options.verbose = verbose;
                 nod::commands::daemon::execute(
@@ -1053,6 +1116,7 @@ async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
                     reconcile_providers,
                     config.as_deref(),
                     &socket,
+                    governance.policy.clone(),
                 )
                 .await?;
             }

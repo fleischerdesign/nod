@@ -49,6 +49,14 @@
         "null"
       ]
     },
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "auto_rollback": {
       "default": null,
       "description": "Attempt a rollback before failing a host.",
@@ -142,6 +150,14 @@
       "minimum": 0,
       "type": [
         "integer",
+        "null"
+      ]
+    },
+    "plan_hash": {
+      "default": null,
+      "description": "Plan hash returned by `sync_plan`; verified before activating.",
+      "type": [
+        "string",
         "null"
       ]
     },

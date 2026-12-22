@@ -69,6 +69,20 @@ pub enum NodError {
         /// Newest cursor still available, when any.
         latest_cursor: Option<String>,
     },
+    /// Governance policy, plan binding or approval refusal.
+    #[error("policy refused: {detail}")]
+    Policy {
+        /// Stable machine code (`policy.*`, `plan.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+        /// Whether retrying may succeed (window closures).
+        retryable: bool,
+        /// Stable reason slug for approval failures.
+        reason: Option<String>,
+        /// Next allowed time for window closures.
+        next_open: Option<crate::domain::time::Timestamp>,
+    },
 }
 
 impl NodError {
@@ -98,6 +112,32 @@ impl NodError {
     pub fn unavailable(detail: impl Into<String>) -> Self {
         NodError::Unavailable {
             detail: detail.into(),
+        }
+    }
+
+    /// Raises a governance refusal with a stable code.
+    pub fn policy(code: impl Into<String>, detail: impl Into<String>, retryable: bool) -> Self {
+        NodError::Policy {
+            code: code.into(),
+            detail: detail.into(),
+            retryable,
+            reason: None,
+            next_open: None,
+        }
+    }
+
+    /// Raises a governance refusal carrying an approval reason slug.
+    pub fn policy_with_reason(
+        code: impl Into<String>,
+        detail: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        NodError::Policy {
+            code: code.into(),
+            detail: detail.into(),
+            retryable: false,
+            reason: Some(reason.into()),
+            next_open: None,
         }
     }
 

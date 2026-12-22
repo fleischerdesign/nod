@@ -10,12 +10,17 @@ use std::sync::Arc;
 
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
+use crate::application::governance::{evaluate_policy, PolicyPermit};
 use crate::application::selection::{
     resolve_targets, DefaultScope, TargetAxes, TargetRequirement, TargetSelection,
 };
+use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
+use crate::domain::governance::{PolicyDocument, PolicyHost};
 use crate::domain::host::HostEntity;
+use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::ports::daemon_control::DaemonControlPort;
+use crate::domain::time::Timestamp;
 use crate::domain::watch::SyncOptions;
 
 pub mod audit;
@@ -40,19 +45,39 @@ pub struct OperationsContext {
     sync_defaults: SyncOptions,
     provider_config: Option<PathBuf>,
     provider_state_dir: PathBuf,
+    actor: Option<Actor>,
+    policy: Option<Arc<PolicyDocument>>,
+    approvals: Option<Arc<dyn ApprovalStorePort>>,
+    state_dir: PathBuf,
+}
+
+/// Default shared governance state directory (`NOD_STATE_DIR` or `/var/lib/nod`).
+pub fn default_state_dir() -> PathBuf {
+    std::env::var_os("NOD_STATE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/nod"))
 }
 
 impl OperationsContext {
     /// Builds a context over a seeded application context and flake root.
     pub fn new(app: Arc<AppContext>, flake_path: impl Into<PathBuf>) -> Self {
+        let state_dir = app
+            .state_dir()
+            .or_else(|| Some(default_state_dir()))
+            .unwrap_or_else(default_state_dir);
         Self {
+            actor: app.actor(),
+            policy: app.policy(),
+            approvals: app.approvals(),
+            state_dir: state_dir.clone(),
             app: Some(app),
             flake_path: flake_path.into(),
             verbose: false,
             daemon: None,
             sync_defaults: SyncOptions::default(),
             provider_config: None,
-            provider_state_dir: PathBuf::from("/var/lib/nod"),
+            provider_state_dir: state_dir.clone(),
         }
     }
 
@@ -65,7 +90,11 @@ impl OperationsContext {
             daemon: None,
             sync_defaults: SyncOptions::default(),
             provider_config: None,
-            provider_state_dir: PathBuf::from("/var/lib/nod"),
+            provider_state_dir: default_state_dir(),
+            actor: None,
+            policy: None,
+            approvals: None,
+            state_dir: default_state_dir(),
         }
     }
 
@@ -141,6 +170,81 @@ impl OperationsContext {
     /// The provider state directory.
     pub fn provider_state_dir(&self) -> &Path {
         &self.provider_state_dir
+    }
+
+    /// Sets the authenticated actor for policy, approvals and audit.
+    pub fn with_actor(mut self, actor: Actor) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// The effective actor for this operation.
+    pub fn actor(&self) -> Actor {
+        self.actor
+            .clone()
+            .or_else(|| self.app.as_ref().and_then(|app| app.actor()))
+            .unwrap_or_default()
+    }
+
+    /// Sets the governance policy document.
+    pub fn with_policy(mut self, policy: Option<Arc<PolicyDocument>>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The active policy document, when loaded.
+    pub fn policy(&self) -> Option<Arc<PolicyDocument>> {
+        self.policy.clone()
+    }
+
+    /// Sets the approval store used by destructive operations.
+    pub fn with_approvals(mut self, approvals: Option<Arc<dyn ApprovalStorePort>>) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The approval store, when bound.
+    pub fn approvals(&self) -> Option<Arc<dyn ApprovalStorePort>> {
+        self.approvals.clone()
+    }
+
+    /// Sets the shared governance state directory.
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
+    /// The shared governance state directory.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// The policy's approver patterns (empty when no policy is loaded).
+    pub fn approvers(&self) -> Vec<String> {
+        self.policy
+            .as_ref()
+            .map(|policy| policy.approvers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Authorizes one operation against the bound policy.
+    ///
+    /// Returns a permit carrying the actor and constraints; policy denials map
+    /// to the stable `policy.*` API errors.
+    pub fn authorize(
+        &self,
+        capability: &str,
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> Result<PolicyPermit, ApiError> {
+        evaluate_policy(
+            &self.actor(),
+            self.policy.as_deref(),
+            capability,
+            hosts,
+            now,
+        )
+        .map_err(ApiError::from)
     }
 }
 

@@ -7,6 +7,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::actor::Actor;
+use crate::domain::event::RunId;
 use crate::domain::time::{now, Timestamp};
 
 /// What kind of operation produced an audit entry.
@@ -58,6 +60,12 @@ pub struct AuditEntry {
     /// Operator-facing detail, when useful.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Authenticated actor that performed the operation, when known.
+    #[serde(default)]
+    pub actor: Option<Actor>,
+    /// Deployment/reconcile run identifier, when known.
+    #[serde(default)]
+    pub run_id: Option<RunId>,
 }
 
 impl AuditEntry {
@@ -75,6 +83,8 @@ impl AuditEntry {
             revision: None,
             duration_ms: None,
             detail: None,
+            actor: None,
+            run_id: None,
         }
     }
 
@@ -93,7 +103,21 @@ impl AuditEntry {
             revision: None,
             duration_ms: None,
             detail: None,
+            actor: None,
+            run_id: None,
         }
+    }
+
+    /// Attaches the authenticated actor.
+    pub fn with_actor(mut self, actor: Option<Actor>) -> Self {
+        self.actor = actor;
+        self
+    }
+
+    /// Attaches the run identifier.
+    pub fn with_run_id(mut self, run_id: Option<RunId>) -> Self {
+        self.run_id = run_id;
+        self
     }
 
     /// Attaches the revision involved.
@@ -130,7 +154,13 @@ mod tests {
         )
         .with_revision("abc123")
         .with_duration_ms(1500)
-        .with_detail("all hosts healthy");
+        .with_detail("all hosts healthy")
+        .with_actor(Some(Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: vec!["ops".into()],
+        }))
+        .with_run_id(Some(RunId("run-1".into())));
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("\"operation\":\"deploy\""), "got: {json}");
         assert!(json.contains("\"at\":\"2023-11-14T22:13:20"), "got: {json}");

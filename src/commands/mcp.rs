@@ -42,6 +42,7 @@ the final machine envelope; the asynchronous daemon path is daemon_trigger plus 
 pub struct NodMcpServer {
     flake_path: PathBuf,
     read_only: bool,
+    governance: Option<wiring::Governance>,
 }
 
 impl NodMcpServer {
@@ -50,7 +51,14 @@ impl NodMcpServer {
         Self {
             flake_path: flake_path.into(),
             read_only,
+            governance: None,
         }
+    }
+
+    /// Binds process governance (actor, policy, approvals, state dir).
+    pub fn with_governance(mut self, governance: wiring::Governance) -> Self {
+        self.governance = Some(governance);
+        self
     }
 
     fn build_context(&self, id: CapabilityId, args: &Value) -> Result<OperationsContext, ApiError> {
@@ -63,8 +71,13 @@ impl NodMcpServer {
         } else {
             default_state_dir
         };
-        let app = wiring::production(&self.flake_path, CliOverrides::default())
-            .map_err(ApiError::from)?;
+        let app = match &self.governance {
+            Some(governance) => governance
+                .production(&self.flake_path, CliOverrides::default())
+                .map_err(ApiError::from)?,
+            None => wiring::production(&self.flake_path, CliOverrides::default())
+                .map_err(ApiError::from)?,
+        };
         let app = wiring::with_sync(app, &state_dir).map_err(ApiError::from)?;
         Ok(OperationsContext::new(Arc::new(app), &self.flake_path)
             .with_daemon(Arc::new(DaemonClient::new()) as Arc<dyn DaemonControlPort>))
@@ -243,7 +256,19 @@ impl ServerHandler for NodMcpServer {
 
 /// Runs the MCP stdio server until the client closes stdin.
 pub async fn execute(flake_path: &Path, read_only: bool) -> Result<(), ApiError> {
-    let server = NodMcpServer::new(flake_path, read_only);
+    execute_with_governance(flake_path, read_only, None).await
+}
+
+/// Runs the MCP server with process governance bound to every tool context.
+pub async fn execute_with_governance(
+    flake_path: &Path,
+    read_only: bool,
+    governance: Option<wiring::Governance>,
+) -> Result<(), ApiError> {
+    let mut server = NodMcpServer::new(flake_path, read_only);
+    if let Some(governance) = governance {
+        server = server.with_governance(governance);
+    }
     let running = match server.serve(rmcp::transport::stdio()).await {
         Ok(running) => running,
         Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),

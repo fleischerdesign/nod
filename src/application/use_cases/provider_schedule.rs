@@ -68,6 +68,12 @@ impl ProviderSchedule {
         self.next_run = now + self.interval;
     }
 
+    /// Defers the next run by an explicit duration without changing failure
+    /// state (used for policy windows and approval deferrals).
+    pub fn defer_for(&mut self, now: Instant, delay: Duration) {
+        self.next_run = now + delay;
+    }
+
     /// Records a failure and returns the delay plus whether the condition
     /// changed since the previous failure.
     ///

@@ -1166,6 +1166,14 @@
           },
           "type": "array"
         },
+        "plan_hash": {
+          "default": null,
+          "description": "Deterministic digest of the dry-run/apply plan, when computed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "previous_revision": {
           "description": "Revision the cycle started at, when known.",
           "type": [

@@ -24,6 +24,8 @@ pub async fn execute(
     desired_path: Option<&Path>,
     apply: bool,
     rollback: bool,
+    plan_hash: Option<&str>,
+    approval_id: Option<&str>,
     state_dir: &Path,
     config: Option<&Path>,
     protect: &[String],
@@ -46,6 +48,8 @@ pub async fn execute(
         protect: protect.to_vec(),
         max_deletions,
         env: env.to_vec(),
+        plan_hash: plan_hash.map(str::to_string),
+        approval_id: approval_id.map(str::to_string),
     };
     let (result, error) = reconcile_provider(&op_ctx, request).await?;
 
@@ -84,6 +88,9 @@ pub async fn execute(
 
 fn render_reconcile(report: &ProviderReconcileOutput, apply: bool) {
     println!("provider  {} {}", report.provider, report.version);
+    if !report.plan_hash.is_empty() {
+        println!("plan hash {}", report.plan_hash);
+    }
     println!("observed  {}", report.observed);
     println!("unowned   {}", report.unowned);
     println!("planned   {}", report.planned);

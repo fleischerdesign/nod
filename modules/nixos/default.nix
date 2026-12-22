@@ -31,6 +31,7 @@ let
   packageBin = if cfg.package == null then "" else "${cfg.package}/bin/nod";
   flakePathArg = if cfg.flakePath == null then "" else escapeArg cfg.flakePath;
   configFileArg = if cfg.configFile == null then null else escapeArg cfg.configFile;
+  policyFileArg = if cfg.policyFile == null then null else escapeArg cfg.policyFile;
   tagArg = if cfg.tag == null then null else escapeArg cfg.tag;
   roleArg = if cfg.role == null then null else escapeArg cfg.role;
 
@@ -57,6 +58,7 @@ let
     (toString cfg.concurrency)
   ]
   ++ lib.optionals (configFileArg != null) [ "--config" configFileArg ]
+  ++ lib.optionals (policyFileArg != null) [ "--policy" policyFileArg ]
   ++ lib.concatMap (target: [ "--target" (escapeArg target) ]) cfg.targets
   ++ lib.optional cfg.all "--all"
   ++ lib.optionals (tagArg != null) [ "--tag" tagArg ]
@@ -593,6 +595,13 @@ in
             default = null;
             description = ''
               Configuration file passed as `--config`.
+            '';
+          };
+          policyFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Governance policy file passed as `--policy`.
             '';
           };
           stateDir = lib.mkOption {

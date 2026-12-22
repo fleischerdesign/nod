@@ -10,7 +10,7 @@ use colored::Colorize;
 use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
-use crate::application::operations::sync::run_options_inner;
+use crate::application::operations::sync::run_options_inner_with;
 use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
 use crate::domain::sync::{SyncHostResult, SyncReport};
@@ -23,6 +23,8 @@ pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
     options: SyncOptions,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let dry_run = options.dry_run || options.plan;
@@ -35,7 +37,15 @@ pub async fn execute(
     let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path)
         .with_verbose(options.verbose)
         .with_sync_defaults(options.clone());
-    let (report, error) = run_options_inner(&op_ctx, options.clone(), dry_run, plan).await?;
+    let (report, error) = run_options_inner_with(
+        &op_ctx,
+        options.clone(),
+        dry_run,
+        plan,
+        plan_hash,
+        approval_id,
+    )
+    .await?;
 
     if output.is_machine() {
         if let Some(error) = error {
@@ -95,5 +105,8 @@ pub(crate) fn emit(report: &SyncReport, options: &SyncOptions) {
     }
     if report.backoff_secs > 0 {
         println!("  next attempt in {}s", report.backoff_secs);
+    }
+    if let Some(hash) = &report.plan_hash {
+        println!("  plan hash: {hash}");
     }
 }

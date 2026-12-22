@@ -61,6 +61,9 @@ pub struct TomlDefaults {
     /// Optional default flake root. Relative values are resolved against the
     /// directory containing the `.nod.toml` file by [`effective_flake`].
     pub flake: Option<PathBuf>,
+    /// Optional governance policy path. Relative values resolve against the
+    /// directory containing the `.nod.toml` file by [`effective_policy`].
+    pub policy: Option<PathBuf>,
     #[serde(flatten)]
     pub ssh: SshOverrides,
 }
@@ -496,6 +499,28 @@ pub fn effective_flake(cli_flake: &Path, search_start: &Path) -> Result<PathBuf,
     effective_flake_inner(cli_flake, search_start, Path::new(SYSTEM_FLAKE_MARKER))
 }
 
+/// Resolves the effective governance policy path (P1).
+///
+/// Precedence: explicit CLI/env `--policy` wins; else `[defaults].policy` of
+/// the nearest `.nod.toml` discovered walking up from `search_start`, resolved
+/// relative to that file; else no policy. Invalid config surfaces as an error,
+/// matching [`effective_flake`].
+pub fn effective_policy(
+    cli_policy: Option<&Path>,
+    search_start: &Path,
+) -> Result<Option<PathBuf>, NodError> {
+    if let Some(policy) = cli_policy {
+        return Ok(Some(policy.to_path_buf()));
+    }
+    if let Some(config) = TomlConfigStore::discover(search_start) {
+        let toml = TomlConfigStore::parse(&config)?;
+        if let Some(policy) = toml.defaults.as_ref().and_then(|d| d.policy.as_ref()) {
+            return Ok(Some(resolve_default_flake(&config, policy)));
+        }
+    }
+    Ok(None)
+}
+
 /// [`effective_flake`] with an injectable system-marker path. Production goes
 /// through the public two-argument wrapper with [`SYSTEM_FLAKE_MARKER`]; tests
 /// pass a temp-dir marker so the tier is pinned without touching the real
@@ -737,6 +762,7 @@ impl ConfigStorePort for TomlConfigStore {
             },
             // `[defaults].flake` (tier 2); `[fleet]` has no flake key.
             flake: self.toml.defaults.as_ref().and_then(|d| d.flake.clone()),
+            policy: self.toml.defaults.as_ref().and_then(|d| d.policy.clone()),
             description: None,
             build: None,
             rollout: None,
@@ -1405,5 +1431,30 @@ mod tests {
             resolve_default_flake(Path::new("/etc/nixos/.nod.toml"), Path::new("flakes/vm")),
             PathBuf::from("/etc/nixos/flakes/vm")
         );
+    }
+    #[test]
+    fn effective_policy_prefers_cli_then_toml_and_resolves_relative() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_toml(root, "[defaults]\npolicy = \"policies/governance.toml\"\n");
+
+        assert_eq!(
+            effective_policy(Some(Path::new("/explicit/policy.toml")), root).unwrap(),
+            Some(PathBuf::from("/explicit/policy.toml"))
+        );
+        assert_eq!(
+            effective_policy(None, root).unwrap(),
+            Some(root.join("policies/governance.toml"))
+        );
+        let empty = tempdir().unwrap();
+        assert_eq!(effective_policy(None, empty.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn effective_policy_surfaces_invalid_config() {
+        let dir = tempdir().unwrap();
+        write_toml(dir.path(), "[defaults\npolicy = \"broken\"\n");
+        let error = effective_policy(None, dir.path()).unwrap_err();
+        assert!(matches!(error, NodError::Config { .. }));
     }
 }

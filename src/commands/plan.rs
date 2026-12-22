@@ -72,5 +72,6 @@ pub async fn execute(
             println!("  - {}: {}", host.host, flag);
         }
     }
+    println!("\n{} {}", "plan hash:".bold(), result.plan_hash);
     Ok(())
 }

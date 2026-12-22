@@ -147,6 +147,12 @@ pub struct SyncRunInput {
     /// Random jitter applied to intervals, in percent (0-50).
     #[serde(default)]
     pub jitter_percent: Option<u8>,
+    /// Plan hash returned by `sync_plan`; verified before activating.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Approval id for a policy that requires approval.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 impl SyncRunInput {

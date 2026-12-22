@@ -1,10 +1,12 @@
 //! Adapter module: reconciler state storage.
 
+pub mod approval_store;
 pub mod event_journal;
 pub mod json_sync_state;
 pub mod provider_lock;
 pub mod sync_lock;
 
+pub use approval_store::FileApprovalStore;
 pub use event_journal::{
     InMemoryEventLog, JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
     EVENT_ARCHIVE_COUNT, MAX_EVENT_FILE_BYTES,

@@ -11,6 +11,8 @@ use crate::domain::control::{
     ResolvedDaemonTarget, RuntimeSnapshot, ScopeSummary, TriggerOutcome, DEFAULT_DAEMON_SOCKET,
 };
 use crate::domain::event::{EventCursor, EventsPage};
+use crate::domain::governance::PolicyHost;
+use crate::domain::time::now;
 
 /// Input for `daemon_fleet_status` (empty object).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -139,12 +141,25 @@ pub(crate) async fn resolve_daemon_target(
     })
 }
 
+fn target_policy_host(target: &ResolvedDaemonTarget) -> PolicyHost {
+    let name = match target {
+        ResolvedDaemonTarget::Local { .. } => local_hostname(),
+        ResolvedDaemonTarget::Ssh { host, .. } => host.clone(),
+    };
+    PolicyHost {
+        name,
+        tags: Vec::new(),
+        role: String::new(),
+    }
+}
+
 /// Reads a daemon's runtime snapshot.
 pub async fn daemon_status(
     ctx: &OperationsContext,
     input: DaemonTarget,
 ) -> Result<DaemonStatusOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_status", &[target_policy_host(&target)], now())?;
     let snapshot = ctx.daemon()?.status(&target).await?;
     Ok(DaemonStatusOutput { snapshot })
 }
@@ -158,6 +173,12 @@ pub async fn daemon_fleet_status(
     let app = ctx.app()?;
     let hosts = discover_hosts(ctx).await?;
     let hostname = local_hostname();
+    let daemon_hosts: Vec<PolicyHost> = hosts
+        .iter()
+        .filter(|host| host.nod_config.daemon.enable)
+        .map(PolicyHost::from_host)
+        .collect();
+    ctx.authorize("daemon_fleet_status", &daemon_hosts, now())?;
 
     let mut tasks = JoinSet::new();
     for host in hosts {
@@ -314,6 +335,7 @@ pub async fn daemon_events(
         None
     };
     let target = resolve_daemon_target(ctx, &input.target).await?;
+    ctx.authorize("daemon_events", &[target_policy_host(&target)], now())?;
     let page = ctx
         .daemon()?
         .events_read(&target, input.after.as_ref(), tail, Some(limit))
@@ -327,6 +349,7 @@ pub async fn daemon_events_follow(
     input: DaemonEventsInput,
 ) -> Result<EventSubscription, ApiError> {
     let target = resolve_daemon_target(ctx, &input.target).await?;
+    ctx.authorize("daemon_events", &[target_policy_host(&target)], now())?;
     let subscription = ctx.daemon()?.events_follow(&target, input.after).await?;
     Ok(subscription)
 }
@@ -337,6 +360,7 @@ pub async fn daemon_trigger(
     input: DaemonTarget,
 ) -> Result<DaemonTriggerOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_trigger", &[target_policy_host(&target)], now())?;
     let outcome = ctx.daemon()?.trigger(&target).await?;
     Ok(DaemonTriggerOutput { outcome })
 }
@@ -347,6 +371,7 @@ pub async fn daemon_pause(
     input: DaemonTarget,
 ) -> Result<DaemonPauseOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_pause", &[target_policy_host(&target)], now())?;
     ctx.daemon()?.pause(&target).await?;
     Ok(DaemonPauseOutput { paused: true })
 }
@@ -357,6 +382,7 @@ pub async fn daemon_resume(
     input: DaemonTarget,
 ) -> Result<DaemonResumeOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_resume", &[target_policy_host(&target)], now())?;
     ctx.daemon()?.resume(&target).await?;
     Ok(DaemonResumeOutput { paused: false })
 }
@@ -367,6 +393,7 @@ pub async fn daemon_reload(
     input: DaemonTarget,
 ) -> Result<DaemonReloadOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_reload", &[target_policy_host(&target)], now())?;
     let providers = ctx.daemon()?.reload(&target).await?;
     Ok(DaemonReloadOutput { providers })
 }
@@ -377,6 +404,7 @@ pub async fn daemon_drain(
     input: DaemonTarget,
 ) -> Result<DaemonDrainOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
+    ctx.authorize("daemon_drain", &[target_policy_host(&target)], now())?;
     ctx.daemon()?.drain(&target).await?;
     Ok(DaemonDrainOutput { draining: true })
 }

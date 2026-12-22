@@ -6,15 +6,20 @@
 //! unowned resource is refused no matter who proposed it.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::derive;
+use crate::application::governance::{enforce_destructive, DestructiveCheck, PolicyPermit};
 use crate::domain::errors::NodError;
+use crate::domain::governance::ProviderPlanDigest;
 use crate::domain::policy::Policy;
+use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::provider::{
     AppliedChange, Change, ChangeKind, Condition, DesiredResource, Handshake, InverseChange,
     ObservedResource,
 };
+use crate::domain::time::Timestamp;
 use crate::infrastructure::provider::process::ProcessProvider;
 
 /// What a reconcile run should do.
@@ -22,6 +27,24 @@ use crate::infrastructure::provider::process::ProcessProvider;
 pub struct ReconcileOptions {
     /// Apply the approved changes instead of only showing them.
     pub apply: bool,
+}
+
+/// Governance gate passed into an apply run: verifies the plan hash and
+/// consumes an approval after the provider planned and before any write.
+#[derive(Clone)]
+pub struct ReconcileGuard {
+    /// Policy permit for `provider_apply`.
+    pub permit: PolicyPermit,
+    /// Approver patterns from the active policy.
+    pub approvers: Vec<String>,
+    /// Caller-supplied plan hash.
+    pub provided_plan_hash: Option<String>,
+    /// Caller-supplied approval id.
+    pub approval_id: Option<String>,
+    /// Evaluation time for expiry checks.
+    pub now: Timestamp,
+    /// Approval store, when bound.
+    pub approvals: Option<Arc<dyn ApprovalStorePort>>,
 }
 
 /// What one reconcile run produced.
@@ -66,6 +89,10 @@ pub struct ReconcileReport {
     pub conditions: Vec<Condition>,
     /// Inverse of what was applied, for `nod reconcile --rollback`.
     pub inverse: Vec<InverseChange>,
+    /// All changes the provider proposed, in provider order.
+    pub planned_changes: Vec<Change>,
+    /// Deterministic digest of the planned changes.
+    pub plan_hash: String,
 }
 
 /// Appends the conditions the provider has not reported yet.
@@ -271,6 +298,27 @@ pub async fn execute(
     env: &[String],
     timeout: Duration,
 ) -> Result<ReconcileReport, NodError> {
+    execute_guarded(
+        command, settings, desired, record, sink, options, policy, env, timeout, None,
+    )
+    .await
+}
+
+/// Runs one reconcile cycle, optionally gated by plan/approval governance
+/// before any write.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_guarded(
+    command: &Path,
+    settings: &serde_json::Value,
+    desired: &Desired,
+    record: &crate::domain::ownership::Ownership,
+    sink: &dyn crate::domain::ownership::OwnershipSink,
+    options: ReconcileOptions,
+    policy: &Policy,
+    env: &[String],
+    timeout: Duration,
+    guard: Option<&ReconcileGuard>,
+) -> Result<ReconcileReport, NodError> {
     let (mut provider, handshake) = ProcessProvider::open(command, timeout, env).await?;
 
     let mut observed = provider.observe(settings).await?;
@@ -322,6 +370,26 @@ pub async fn execute(
     let declared = desired.declared(&record);
     check_absent(&desired.absent, &observed.resources, &plan.changes)?;
     let (approved, refused) = approve_declared(&handshake, &plan.changes, policy, &declared);
+
+    let plan_digest = ProviderPlanDigest::from_changes(&handshake.provider, &plan.changes);
+    let plan_hash = plan_digest.hash();
+    if options.apply {
+        if let Some(guard) = guard {
+            enforce_destructive(DestructiveCheck {
+                capability: "provider_apply".to_string(),
+                permit: guard.permit.clone(),
+                approvers: guard.approvers.clone(),
+                computed_plan_hash: Some(plan_hash.clone()),
+                provided_plan_hash: guard.provided_plan_hash.clone(),
+                approval_id: guard.approval_id.clone(),
+                plan_supported: true,
+                now: guard.now,
+                approvals: guard.approvals.clone(),
+            })
+            .await
+            .map_err(NodError::from)?;
+        }
+    }
 
     let mut applied = 0;
     let mut failed = Vec::new();
@@ -522,6 +590,8 @@ pub async fn execute(
         implicit_deletions,
         conditions,
         inverse,
+        planned_changes: plan.changes.clone(),
+        plan_hash,
     })
 }
 

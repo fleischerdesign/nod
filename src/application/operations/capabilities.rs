@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::application::catalog::{descriptors, CapabilityDescriptor};
 use crate::application::contract::ApiError;
 use crate::application::operations::OperationsContext;
+use crate::domain::time::now;
 
 /// Input for `capabilities_list` (empty object).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -21,9 +22,10 @@ pub struct CapabilitiesListOutput {
 
 /// Lists the v1 capability catalog.
 pub async fn capabilities_list(
-    _ctx: &OperationsContext,
+    ctx: &OperationsContext,
     _input: CapabilitiesListInput,
 ) -> Result<CapabilitiesListOutput, ApiError> {
+    ctx.authorize("capabilities_list", &[], now())?;
     Ok(CapabilitiesListOutput {
         operations: descriptors(),
     })

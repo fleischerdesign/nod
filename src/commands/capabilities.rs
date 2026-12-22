@@ -7,8 +7,7 @@ use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
 
 /// Lists every catalog operation.
-pub async fn execute(output: &OutputOptions) -> Result<(), ApiError> {
-    let ctx = OperationsContext::bare(".");
+pub async fn execute(ctx: OperationsContext, output: &OutputOptions) -> Result<(), ApiError> {
     let result = capabilities_list(&ctx, CapabilitiesListInput {}).await?;
     if output.is_machine() {
         output.emit_success(CapabilityId::CapabilitiesList.as_str(), &result)?;

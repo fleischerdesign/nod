@@ -776,6 +776,7 @@ mod tests {
             error: None,
             backoff_secs: 0,
             plan: Vec::new(),
+            plan_hash: None,
         };
         bus.emit(Event::CycleFinished {
             cycle_id: cycle_id.clone(),

@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod approve;
 pub mod audit;
 pub mod boot;
 pub mod bootstrap;

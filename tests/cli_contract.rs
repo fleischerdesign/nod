@@ -203,3 +203,153 @@ fn broken_pipe_on_machine_output_is_clean() {
         "broken pipe should be treated as a clean end of output, got {status:?}"
     );
 }
+#[test]
+fn approve_and_approvals_round_trip_with_policy_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = nod::infrastructure::identity::current_actor();
+    let policy_path = dir.path().join("policy.toml");
+    std::fs::write(
+        &policy_path,
+        format!(
+            r#"version = 1
+default = "allow"
+approvers = ["uid:{}"]
+
+[[rules]]
+id = "deploy"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "require_approval"
+require_plan = true
+"#,
+            actor.uid
+        ),
+    )
+    .unwrap();
+    let state_dir = dir.path().join("state");
+    let output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "approve",
+            "--capability",
+            "deploy_apply",
+            "--plan-hash",
+            "sha256:abc",
+            "--ttl",
+            "15m",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["operation"], "approve");
+    assert_eq!(value["data"]["capability"], "deploy_apply");
+    assert_eq!(value["data"]["plan_hash"], "sha256:abc");
+    assert_eq!(value["data"]["created_by"]["uid"], actor.uid);
+    let approval_id = value["data"]["id"].as_str().unwrap().to_string();
+
+    let list = nod()
+        .args([
+            "--json",
+            "approvals",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let value = stdout_json(&list);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["operation"], "approvals");
+    let approvals = value["data"]["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["id"], approval_id);
+}
+
+#[test]
+fn policy_flag_and_env_enforce_cli_governance() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("deny.toml");
+    std::fs::write(&policy_path, "version = 1\ndefault = \"deny\"\n").unwrap();
+
+    let output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "capabilities",
+        ])
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "capabilities_list");
+    assert_eq!(value["error"]["kind"], "refused");
+    assert_eq!(value["error"]["code"], "policy.denied");
+    assert_eq!(value["error"]["retryable"], false);
+
+    let env_output = nod()
+        .args(["--json", "capabilities"])
+        .env("NOD_POLICY", &policy_path)
+        .output()
+        .unwrap();
+    assert_eq!(env_output.status.code(), Some(3));
+    let value = stdout_json(&env_output);
+    assert_eq!(value["error"]["code"], "policy.denied");
+}
+
+#[test]
+fn audit_human_output_shows_actor_and_run_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "version": 3,
+            "entries": [
+                {
+                    "at": "2023-11-14T22:13:20Z",
+                    "host": "atlas",
+                    "operation": "deploy",
+                    "outcome": "completed",
+                    "revision": "abc123",
+                    "duration_ms": 120,
+                    "detail": null,
+                    "actor": {"uid": 1000, "user": "alice", "groups": ["ops"]},
+                    "run_id": "run-123"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let output = nod()
+        .args(["audit", "--flake", dir.path().to_str().unwrap()])
+        .env("NOD_AUDIT_PATH", &path)
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("alice"), "stdout: {stdout}");
+    assert!(stdout.contains("run-123"), "stdout: {stdout}");
+    assert!(stdout.contains("1000"), "stdout: {stdout}");
+}

@@ -219,6 +219,12 @@ async fn handle_connection(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), NodError> {
     let peer = peer_uid(&stream);
+    let peer_actor = crate::infrastructure::identity::peer_actor(peer);
+    tracing::debug!(
+        peer_uid = ?peer,
+        peer_user = ?peer_actor.as_ref().map(|actor| actor.user.as_str()),
+        "control connection opened"
+    );
     let daemon_uid = current_uid();
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);

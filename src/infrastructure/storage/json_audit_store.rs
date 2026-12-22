@@ -1,6 +1,6 @@
-//! JSON audit store adapter (v2).
+//! JSON audit store adapter (v3).
 //!
-//! The file is a versioned document `{"version":2,"entries":[...]}` written
+//! The file is a versioned document `{"version":3,"entries":[...]}` written
 //! atomically (temp file + rename) with mode 0644. `record` appends an
 //! already-built entry; `entries` reads newest-first with optional host filter
 //! and count cap. A missing file reads as an empty history; a corrupt or
@@ -17,7 +17,9 @@ use crate::domain::errors::NodError;
 use crate::domain::ports::audit_store::AuditStorePort;
 
 /// On-disk audit history format version.
-pub const AUDIT_FORMAT_VERSION: u32 = 2;
+pub const AUDIT_FORMAT_VERSION: u32 = 3;
+/// Older v2 documents remain readable (the new actor/run_id fields default).
+const AUDIT_FORMAT_VERSION_V2: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AuditFile {
@@ -88,7 +90,7 @@ impl JsonAuditStore {
         let parsed: AuditFile = serde_json::from_str(&raw).map_err(|e| {
             NodError::config(format!("corrupt history {}: {}", self.path.display(), e))
         })?;
-        if parsed.version != AUDIT_FORMAT_VERSION {
+        if parsed.version != AUDIT_FORMAT_VERSION && parsed.version != AUDIT_FORMAT_VERSION_V2 {
             return Err(NodError::config(format!(
                 "unsupported history version {} in {} (expected {})",
                 parsed.version,
@@ -248,7 +250,7 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(value["version"], 2);
+        assert_eq!(value["version"], 3);
         assert_eq!(value["entries"].as_array().unwrap().len(), 1);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);

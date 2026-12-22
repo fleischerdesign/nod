@@ -51,11 +51,13 @@ pub async fn execute(
     }
 
     println!(
-        "\n{:<20} {:<12} {:<14} {:<24} {}",
+        "\n{:<20} {:<12} {:<14} {:<24} {:<14} {:<12} {}",
         "HOST".bold(),
         "OPERATION".bold(),
         "OUTCOME".bold(),
         "RECORDED (UTC)".bold(),
+        "ACTOR".bold(),
+        "RUN".bold(),
         "REVISION".bold()
     );
     for entry in &result.entries {
@@ -66,12 +68,24 @@ pub async fn execute(
         };
         let timestamp = entry.at.format("%Y-%m-%d %H:%M:%S UTC").to_string();
         let revision = entry.revision.as_deref().unwrap_or("-");
+        let actor = entry
+            .actor
+            .as_ref()
+            .map(|actor| format!("{} ({})", actor.user, actor.uid))
+            .unwrap_or_else(|| "-".to_string());
+        let run = entry
+            .run_id
+            .as_ref()
+            .map(|run_id| run_id.as_str())
+            .unwrap_or("-");
         println!(
-            "{:<20} {:<12} {:<14} {:<24} {}",
+            "{:<20} {:<12} {:<14} {:<24} {:<14} {:<12} {}",
             entry.host,
             entry.operation.as_str(),
             colored,
             timestamp,
+            actor,
+            run,
             revision
         );
     }

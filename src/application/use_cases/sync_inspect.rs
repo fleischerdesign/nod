@@ -80,7 +80,8 @@ pub async fn inspect_hosts(
 ) -> Result<Vec<HostInspection>, NodError> {
     let evaluator = ctx.evaluator();
     let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks: tokio::task::JoinSet<Result<HostInspection, NodError>> =
+        tokio::task::JoinSet::new();
 
     for host in hosts {
         let evaluator = evaluator.clone();

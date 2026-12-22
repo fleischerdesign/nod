@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
-use crate::application::operations::fleet::rollback_host;
+use crate::application::operations::fleet::rollback_host_with_approval;
 use crate::application::operations::OperationsContext;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement};
 use crate::commands::output::OutputOptions;
@@ -23,6 +23,7 @@ pub async fn execute(
     tag: Option<&str>,
     role: Option<&str>,
     all: bool,
+    approval_id: Option<&str>,
 ) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator.discover_hosts_strict(flake_path, verbose).await?;
@@ -63,7 +64,7 @@ pub async fn execute(
             format!("> Rolling back {}", host.name).bold().yellow()
         );
     }
-    let result = rollback_host(&op_ctx, &host).await?;
+    let result = rollback_host_with_approval(&op_ctx, &host, approval_id).await?;
     if output.is_machine() {
         output.emit_success(CapabilityId::RollbackApply.as_str(), &result)?;
     } else {
@@ -145,6 +146,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap_err();
@@ -178,6 +180,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
         assert!(res.is_ok());

@@ -196,10 +196,15 @@
             "$ref": "#/$defs/HostPlanDto"
           },
           "type": "array"
+        },
+        "plan_hash": {
+          "description": "Deterministic digest of the plan, accepted by `deploy_apply`.",
+          "type": "string"
         }
       },
       "required": [
-        "hosts"
+        "hosts",
+        "plan_hash"
       ],
       "type": "object"
     },

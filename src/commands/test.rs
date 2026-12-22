@@ -25,6 +25,8 @@ pub async fn execute(
     batch_size: Option<usize>,
     fail_fast: bool,
     auto_rollback: bool,
+    plan_hash: Option<&str>,
+    approval_id: Option<&str>,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let flake_path = flake_path.unwrap_or_else(|| Path::new("."));
@@ -47,6 +49,8 @@ pub async fn execute(
             batch_size,
             fail_fast,
             auto_rollback,
+            plan_hash,
+            approval_id,
             verbose,
             quiet,
         },

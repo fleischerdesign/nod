@@ -650,6 +650,9 @@ pub struct SyncReport {
     /// What a plan would do per host; only populated for dry-run and plan mode.
     #[serde(default)]
     pub plan: Vec<SyncPlanEntry>,
+    /// Deterministic digest of the dry-run/apply plan, when computed.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
 }
 
 /// One host's entry in a deployment plan.
@@ -754,6 +757,7 @@ impl SyncReport {
             error: None,
             backoff_secs: 0,
             plan: Vec::new(),
+            plan_hash: None,
         }
     }
 
@@ -769,6 +773,7 @@ impl SyncReport {
             error: Some(error.into()),
             backoff_secs: 0,
             plan: Vec::new(),
+            plan_hash: None,
         }
     }
 

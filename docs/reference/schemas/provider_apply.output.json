@@ -268,6 +268,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "plan_hash": {
+          "default": "",
+          "description": "Deterministic digest of the planned changes.",
+          "type": "string"
+        },
         "planned": {
           "description": "Proposed changes.",
           "format": "uint",

@@ -3,6 +3,22 @@
   "additionalProperties": false,
   "description": "Input for `provider_apply`.",
   "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "plan_hash": {
+      "default": null,
+      "description": "Plan hash returned by `provider_plan`; verified before writing.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "provider": {
       "description": "Provider name declared in the fleet.",
       "type": "string"

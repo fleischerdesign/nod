@@ -260,6 +260,9 @@ pub struct FleetDefaults {
     /// directory at bootstrap time by the config adapter
     /// (`toml_config::effective_flake`).
     pub flake: Option<PathBuf>,
+    /// Optional default governance policy file from `[defaults].policy`.
+    #[serde(default)]
+    pub policy: Option<PathBuf>,
     pub description: Option<String>,
     pub build: Option<BuildConfig>,
     pub rollout: Option<RolloutConfig>,

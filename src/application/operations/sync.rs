@@ -7,14 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::application::catalog::ScopeRequirement;
 use crate::application::contract::ApiError;
+use crate::application::governance::policy_hosts;
 use crate::application::operations::{
     discover_hosts, local_hostname, validate_scope, OperationsContext,
 };
-use crate::application::use_cases::sync_cycle;
+use crate::application::use_cases::sync_cycle::{self, SyncAuthorization};
 use crate::application::use_cases::sync_status::SyncStatusUseCase;
 use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
 use crate::domain::sync::{SyncReport, SyncStatus};
+use crate::domain::time::now;
 
 pub use crate::application::use_cases::sync_cycle::{
     record_sync_audit, select_hosts, validate_options,
@@ -54,8 +56,11 @@ pub async fn sync_status(
     let hosts = if input.drift {
         let hosts = discover_hosts(ctx).await?;
         let hostname = local_hostname();
-        Some(select_hosts(hosts, &options, &hostname).map_err(map_selection_error)?)
+        let selected = select_hosts(hosts, &options, &hostname).map_err(map_selection_error)?;
+        ctx.authorize("sync_status", &policy_hosts(&selected), now())?;
+        Some(selected)
     } else {
+        ctx.authorize("sync_status", &[], now())?;
         None
     };
 
@@ -94,16 +99,36 @@ pub async fn sync_run_inner(
     validate_scope(ScopeRequirement::Required, &input.scope)?;
     let mut options = input.to_sync_options(ctx.sync_defaults())?;
     options.verbose = ctx.verbose();
-    run_options_inner(ctx, options, dry_run, plan).await
+    run_options_inner_with(
+        ctx,
+        options,
+        dry_run,
+        plan,
+        input.plan_hash.clone(),
+        input.approval_id.clone(),
+    )
+    .await
 }
 
 /// Runs one cycle from already-built reconciler options (used by the CLI so
 /// multi-target options survive unchanged).
 pub async fn run_options_inner(
     ctx: &OperationsContext,
+    options: SyncOptions,
+    dry_run: bool,
+    plan: bool,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    run_options_inner_with(ctx, options, dry_run, plan, None, None).await
+}
+
+/// Runs one cycle with optional plan-hash and approval inputs.
+pub async fn run_options_inner_with(
+    ctx: &OperationsContext,
     mut options: SyncOptions,
     dry_run: bool,
     plan: bool,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
 ) -> Result<(SyncReport, Option<ApiError>), ApiError> {
     let app = ctx.app()?;
     options.json = false;
@@ -130,9 +155,24 @@ pub async fn run_options_inner(
     };
 
     let started = Instant::now();
-    let report = sync_cycle::cycle(&app, ctx.flake_path(), &options, TriggerKind::Manual, None)
-        .await
-        .map_err(map_selection_error)?;
+    let authorization = SyncAuthorization {
+        actor: ctx.actor(),
+        policy: ctx.policy(),
+        approvals: ctx.approvals(),
+        state_dir: ctx.state_dir().to_path_buf(),
+        plan_hash,
+        approval_id,
+    };
+    let report = sync_cycle::cycle_with_authorization(
+        &app,
+        ctx.flake_path(),
+        &options,
+        TriggerKind::Manual,
+        None,
+        Some(authorization),
+    )
+    .await
+    .map_err(map_selection_error)?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     record_sync_audit(&app, &report, Some(duration_ms)).await;
 
@@ -497,6 +537,7 @@ mod operation_tests {
             error: None,
             backoff_secs: 0,
             plan: Vec::new(),
+            plan_hash: None,
         };
         record_sync_audit(&app, &report, Some(42)).await;
         let entries = audit.entries.lock().unwrap();

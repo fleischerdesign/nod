@@ -125,7 +125,8 @@ impl RebootFleetUseCase {
                         crate::domain::audit::AuditOperation::Deploy,
                         outcome_str,
                     )
-                    .with_duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                    .with_duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                    .with_actor(self.ctx.actor());
                     if let Some(failure) = &failure {
                         entry = entry.with_detail(failure.clone());
                     }

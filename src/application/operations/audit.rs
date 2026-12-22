@@ -7,6 +7,7 @@ use crate::application::contract::ApiError;
 use crate::application::operations::OperationsContext;
 use crate::application::use_cases::audit_log::AuditLogUseCase;
 use crate::domain::audit::AuditEntry;
+use crate::domain::time::now;
 
 /// Input for `audit_list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -32,6 +33,7 @@ pub async fn audit_list(
     ctx: &OperationsContext,
     input: AuditListInput,
 ) -> Result<AuditListOutput, ApiError> {
+    ctx.authorize("audit_list", &[], now())?;
     let app = ctx.app()?;
     let use_case = AuditLogUseCase::new(app);
     let entries = use_case
@@ -45,13 +47,16 @@ pub async fn audit_list(
 
 /// Records one audit entry when an audit store is bound; failures are logged
 /// and never fail the operation.
-pub(crate) async fn record(ctx: &OperationsContext, entry: AuditEntry) {
+pub(crate) async fn record(ctx: &OperationsContext, mut entry: AuditEntry) {
     let Ok(app) = ctx.app() else {
         return;
     };
     let Ok(store) = app.audit_store() else {
         return;
     };
+    if entry.actor.is_none() {
+        entry.actor = Some(ctx.actor());
+    }
     let host = entry.host.clone();
     if let Err(error) = store.record(entry).await {
         tracing::warn!(%error, %host, "failed to record audit entry");
@@ -60,10 +65,13 @@ pub(crate) async fn record(ctx: &OperationsContext, entry: AuditEntry) {
 
 /// Records one audit entry against an application context (used by commands
 /// that already hold an `AppContext`).
-pub async fn record_for_app(app: &crate::application::context::AppContext, entry: AuditEntry) {
+pub async fn record_for_app(app: &crate::application::context::AppContext, mut entry: AuditEntry) {
     let Ok(store) = app.audit_store() else {
         return;
     };
+    if entry.actor.is_none() {
+        entry.actor = app.actor();
+    }
     let host = entry.host.clone();
     if let Err(error) = store.record(entry).await {
         tracing::warn!(%error, %host, "failed to record audit entry");

@@ -122,6 +122,14 @@ pub enum Event {
     DaemonDraining {},
     /// Daemon stopped cleanly.
     DaemonStopped {},
+    /// A scheduled cycle or provider run was deferred by policy.
+    CycleDeferred {
+        /// Why the activity did not start.
+        reason: String,
+        /// When the next attempt is scheduled, when known.
+        #[serde(default)]
+        until: Option<Timestamp>,
+    },
     /// Gate observed a new remote head.
     GateHeadChanged {
         /// Previous head, when known.
@@ -199,6 +207,7 @@ impl Event {
             Event::DaemonResumed {} => "daemon_resumed",
             Event::DaemonDraining {} => "daemon_draining",
             Event::DaemonStopped {} => "daemon_stopped",
+            Event::CycleDeferred { .. } => "cycle_deferred",
             Event::GateHeadChanged { .. } => "gate_head_changed",
             Event::CycleStarted { .. } => "cycle_started",
             Event::CycleFinished { .. } => "cycle_finished",

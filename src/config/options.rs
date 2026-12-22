@@ -207,6 +207,10 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "auto", global = true)]
     pub color: ColorChoice,
 
+    /// Governance policy file (overrides [defaults].policy; env NOD_POLICY)
+    #[arg(long, value_name = "PATH", global = true, env = "NOD_POLICY")]
+    pub policy: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -256,6 +260,14 @@ pub enum Commands {
         /// Deployment action: switch, boot or test
         #[arg(long, value_name = "ACTION", default_value = "switch")]
         action: String,
+
+        /// Plan hash returned by `nod plan`; verified before deploying
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
     },
 
     /// Run `switch-to-configuration test` on one host or a fleet
@@ -289,6 +301,14 @@ pub enum Commands {
         /// Attempt a rollback before failing a host
         #[arg(long)]
         auto_rollback: bool,
+
+        /// Plan hash returned by `nod plan`; verified before deploying
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
     },
 
     /// Run `switch-to-configuration boot` on one host or a fleet
@@ -322,6 +342,14 @@ pub enum Commands {
         /// Attempt a rollback before failing a host
         #[arg(long)]
         auto_rollback: bool,
+
+        /// Plan hash returned by `nod plan`; verified before deploying
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
     },
 
     /// Build a host or fleet's toplevel closure without transferring it
@@ -367,6 +395,32 @@ pub enum Commands {
 
     /// List the machine-facing capability catalog
     Capabilities,
+
+    /// Create a single-use approval bound to a capability and plan hash (CLI-only)
+    Approve {
+        /// Capability to authorize (catalog operation id)
+        #[arg(long, value_name = "ID")]
+        capability: String,
+
+        /// Plan hash returned by a plan operation (not used for rollback_apply)
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval lifetime (for example 15m, 1h, 30s)
+        #[arg(long, default_value = "15m", value_name = "DURATION")]
+        ttl: String,
+
+        /// Shared state directory holding approvals.json
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+
+    /// List recorded approvals (CLI-only)
+    Approvals {
+        /// Shared state directory holding approvals.json
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
 
     /// Display live status matrix of all discovered NixOS hosts
     Status {
@@ -427,6 +481,10 @@ pub enum Commands {
         /// Override the SSH port for the target
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
     },
 
     /// Detect configuration drift between live closures and the flake
@@ -731,6 +789,14 @@ pub enum Commands {
         #[arg(long)]
         rollback: bool,
 
+        /// Plan hash returned by a provider plan; verified before writing
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
+
         /// Glob pattern on resource ids that must never be deleted (repeatable;
         /// adds to the declared list, never replaces it)
         #[arg(long)]
@@ -880,6 +946,14 @@ pub enum Commands {
         /// Run a single reconciliation cycle and exit
         #[arg(long)]
         once: bool,
+
+        /// Plan hash returned by `nod sync --dry-run`; verified before activating
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
 
         #[command(subcommand)]
         command: Option<SyncCommand>,
@@ -1220,6 +1294,8 @@ mod tests {
                 auto_rollback,
                 on_error,
                 action,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, "/tmp/flake");
@@ -1269,6 +1345,8 @@ mod tests {
                 auto_rollback,
                 on_error,
                 action,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(target, None);
                 assert_eq!(tag, None);
@@ -1334,6 +1412,8 @@ mod tests {
                 auto_rollback,
                 on_error,
                 action,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert!(dry_run);
                 assert_eq!(concurrency, 2);
@@ -1377,6 +1457,8 @@ mod tests {
                 auto_rollback,
                 on_error,
                 action,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(on_error, Some("continue".to_string()));
                 assert!(!all);
@@ -1533,6 +1615,7 @@ mod tests {
                 flake,
                 user,
                 port,
+                approval_id: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(tag, Some("server".to_string()));
@@ -1825,6 +1908,8 @@ mod tests {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, Some(PathBuf::from("/tmp/flake")));
@@ -1868,6 +1953,8 @@ mod tests {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(target, None);
                 assert_eq!(flake, None);
@@ -1923,6 +2010,8 @@ mod tests {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                plan_hash: _,
+                approval_id: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, Some(PathBuf::from("/tmp/flake")));

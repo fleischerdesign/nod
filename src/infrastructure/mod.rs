@@ -5,6 +5,7 @@ pub mod control;
 pub mod deployment;
 pub mod git;
 pub mod health;
+pub mod identity;
 pub mod nix;
 pub mod provider;
 pub mod provision;

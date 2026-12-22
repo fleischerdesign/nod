@@ -73,6 +73,14 @@
       "default": null,
       "description": "Deployment action; defaults to `switch`."
     },
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "auto_rollback": {
       "default": null,
       "description": "Attempt a rollback before failing a host.",
@@ -106,6 +114,14 @@
       "description": "Abort on the first failed host.",
       "type": [
         "boolean",
+        "null"
+      ]
+    },
+    "plan_hash": {
+      "default": null,
+      "description": "Plan hash returned by `fleet_plan`; verified before deploying.",
+      "type": [
+        "string",
         "null"
       ]
     },

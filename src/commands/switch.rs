@@ -27,6 +27,8 @@ pub async fn execute(
     auto_rollback: bool,
     on_error: Option<&str>,
     action: &str,
+    plan_hash: Option<&str>,
+    approval_id: Option<&str>,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     // `--continue-on-error` is the inverse of `--fail-fast`.
@@ -49,6 +51,8 @@ pub async fn execute(
             batch_size,
             fail_fast: effective_fail_fast,
             auto_rollback,
+            plan_hash,
+            approval_id,
             verbose,
             quiet,
         },

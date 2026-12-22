@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::domain::errors::NodError;
 use crate::domain::event::EventRecord;
 use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::domain::time::Timestamp;
 
 /// Public schema version of the machine contract.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -317,6 +318,58 @@ impl ApiError {
         Self::new(ErrorKind::Busy, "host.busy", detail, true)
     }
 
+    /// Governance policy denied the operation.
+    pub fn policy_denied(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, "policy.denied", detail, false)
+    }
+
+    /// The operation is outside a policy maintenance window.
+    pub fn policy_window_closed(detail: impl Into<String>, next_open: Option<Timestamp>) -> Self {
+        let mut api = Self::new(ErrorKind::Refused, "policy.window_closed", detail, true);
+        let next_open = next_open
+            .map(|value| serde_json::to_value(value).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+        api.body.details = Some(serde_json::json!({ "next_open": next_open }));
+        api
+    }
+
+    /// The resolved host count exceeds a policy's blast-radius limit.
+    pub fn policy_max_hosts(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, "policy.max_hosts", detail, false)
+    }
+
+    /// The operation requires an approval that was not supplied.
+    pub fn policy_approval_required(detail: impl Into<String>) -> Self {
+        Self::new(
+            ErrorKind::Refused,
+            "policy.approval_required",
+            detail,
+            false,
+        )
+    }
+
+    /// A supplied approval was missing, used, expired or otherwise invalid.
+    pub fn policy_approval_invalid(detail: impl Into<String>, reason: impl Into<String>) -> Self {
+        let mut api = Self::new(ErrorKind::Refused, "policy.approval_invalid", detail, false);
+        api.body.details = Some(serde_json::json!({ "reason": reason.into() }));
+        api
+    }
+
+    /// A plan hash is required but was not supplied.
+    pub fn plan_required(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, "plan.required", detail, false)
+    }
+
+    /// A supplied plan hash does not match the freshly computed plan.
+    pub fn plan_mismatch(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, "plan.mismatch", detail, false)
+    }
+
+    /// The capability cannot be bound to a plan hash (rollback).
+    pub fn plan_unsupported(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, "plan.unsupported", detail, false)
+    }
+
     /// Daemon is unavailable.
     pub fn daemon_unavailable(detail: impl Into<String>) -> Self {
         Self::new(ErrorKind::Unavailable, "daemon.unavailable", detail, true)
@@ -426,6 +479,34 @@ impl From<NodError> for ApiError {
             NodError::Busy { .. } => Self::new(ErrorKind::Busy, "host.busy", message, true),
             NodError::Unavailable { .. } => {
                 Self::new(ErrorKind::Unavailable, "unavailable", message, true)
+            }
+            NodError::Policy {
+                code,
+                detail,
+                retryable,
+                reason,
+                next_open,
+            } => {
+                let mut api = Self::new(ErrorKind::Refused, code.clone(), detail, retryable);
+                let mut details = serde_json::Map::new();
+                if let Some(reason) = reason {
+                    details.insert("reason".into(), Value::String(reason));
+                }
+                if code == "policy.window_closed" {
+                    let next = next_open
+                        .map(|value| serde_json::to_value(value).unwrap_or(Value::Null))
+                        .unwrap_or(Value::Null);
+                    details.insert("next_open".into(), next);
+                } else if let Some(next_open) = next_open {
+                    details.insert(
+                        "next_open".into(),
+                        serde_json::to_value(next_open).unwrap_or(Value::Null),
+                    );
+                }
+                if !details.is_empty() {
+                    api = api.with_details(Value::Object(details));
+                }
+                api
             }
             NodError::CursorExpired {
                 detail,
@@ -1062,5 +1143,102 @@ mod tests {
             r#"{"type":"result","schema_version":1,"ok":true,"operation":"x","data":7}"#;
         let parsed: StreamLine<u32> = serde_json::from_str(result_line).unwrap();
         assert!(matches!(parsed, StreamLine::Result(_)));
+    }
+    #[test]
+    fn policy_and_plan_errors_map_to_refused_exit_three() {
+        let cases = [
+            (ApiError::policy_denied("denied"), "policy.denied", false, 3),
+            (
+                ApiError::policy_max_hosts("too many"),
+                "policy.max_hosts",
+                false,
+                3,
+            ),
+            (
+                ApiError::policy_approval_required("needs approval"),
+                "policy.approval_required",
+                false,
+                3,
+            ),
+            (
+                ApiError::policy_approval_invalid("bad approval", "self_approval"),
+                "policy.approval_invalid",
+                false,
+                3,
+            ),
+            (
+                ApiError::plan_required("needs plan"),
+                "plan.required",
+                false,
+                3,
+            ),
+            (
+                ApiError::plan_mismatch("changed"),
+                "plan.mismatch",
+                false,
+                3,
+            ),
+            (
+                ApiError::plan_unsupported("rollback"),
+                "plan.unsupported",
+                false,
+                3,
+            ),
+        ];
+        for (api, code, retryable, exit) in cases {
+            assert_eq!(api.body.kind, ErrorKind::Refused, "for {code}");
+            assert_eq!(api.body.code, code);
+            assert_eq!(api.body.retryable, retryable, "for {code}");
+            assert_eq!(api.exit_code(), exit, "for {code}");
+        }
+        let invalid = ApiError::policy_approval_invalid("bad", "self_approval");
+        assert_eq!(
+            invalid.body.details.unwrap()["reason"],
+            Value::String("self_approval".into())
+        );
+    }
+
+    #[test]
+    fn window_closed_error_is_retryable_and_carries_next_open() {
+        let next_open = from_unix_secs(1_700_000_000);
+        let api = ApiError::policy_window_closed("closed", Some(next_open));
+        assert_eq!(api.body.kind, ErrorKind::Refused);
+        assert_eq!(api.body.code, "policy.window_closed");
+        assert!(api.body.retryable);
+        assert_eq!(api.exit_code(), 3);
+        assert_eq!(
+            api.body.details.unwrap()["next_open"],
+            serde_json::to_value(next_open).unwrap()
+        );
+    }
+
+    #[test]
+    fn nod_policy_error_keeps_code_reason_retry_and_next_open() {
+        let next_open = from_unix_secs(1_700_000_000);
+        let api = ApiError::from(NodError::Policy {
+            code: "policy.window_closed".into(),
+            detail: "outside window".into(),
+            retryable: true,
+            reason: None,
+            next_open: Some(next_open),
+        });
+        assert_eq!(api.body.kind, ErrorKind::Refused);
+        assert_eq!(api.body.code, "policy.window_closed");
+        assert!(api.body.retryable);
+        assert_eq!(api.exit_code(), 3);
+        assert_eq!(
+            api.body.details.unwrap()["next_open"],
+            serde_json::to_value(next_open).unwrap()
+        );
+
+        let invalid = ApiError::from(NodError::Policy {
+            code: "policy.approval_invalid".into(),
+            detail: "used".into(),
+            retryable: false,
+            reason: Some("used".into()),
+            next_open: None,
+        });
+        assert_eq!(invalid.body.code, "policy.approval_invalid");
+        assert_eq!(invalid.body.details.unwrap()["reason"], "used");
     }
 }

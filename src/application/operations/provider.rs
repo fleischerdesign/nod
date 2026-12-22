@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::application::contract::ApiError;
 use crate::application::operations::OperationsContext;
-use crate::application::use_cases::reconcile::{self, ReconcileOptions};
+use crate::application::use_cases::reconcile::{self, ReconcileGuard, ReconcileOptions};
 use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::errors::NodError;
+use crate::domain::event::RunId;
 use crate::domain::ownership::{NoopSink, Ownership, OwnershipSink};
 use crate::domain::policy::Policy;
 use crate::domain::ports::provider_runtime::ProviderStatePort;
 use crate::domain::provider::{Condition, RollbackPlan};
 use crate::domain::sync::now_secs;
+use crate::domain::time::now;
 
 /// Input for `provider_status` (empty object).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +139,7 @@ pub async fn provider_status_with(
     ctx: &OperationsContext,
     request: ProviderStatusRequest,
 ) -> Result<ProviderStatusOutput, ApiError> {
+    ctx.authorize("provider_status", &[], now())?;
     let app = ctx.app()?;
     let declarations_port = app.provider_declarations()?;
     let state_port = app.provider_state()?;
@@ -243,6 +246,12 @@ pub struct ProviderPlanInput {
 pub struct ProviderApplyInput {
     /// Provider name declared in the fleet.
     pub provider: String,
+    /// Plan hash returned by `provider_plan`; verified before writing.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Approval id for a policy that requires approval.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 /// One derived resource in a reconcile report.
@@ -267,6 +276,9 @@ pub struct ProviderReconcileOutput {
     pub provider: String,
     /// Provider implementation version.
     pub version: String,
+    /// Deterministic digest of the planned changes.
+    #[serde(default)]
+    pub plan_hash: String,
     /// Observed resources.
     pub observed: usize,
     /// Unowned matching resources.
@@ -349,6 +361,10 @@ pub struct ReconcileRequest {
     pub max_deletions: Option<usize>,
     /// Extra environment variable names.
     pub env: Vec<String>,
+    /// Plan hash supplied by a destructive caller.
+    pub plan_hash: Option<String>,
+    /// Approval id supplied by a destructive caller.
+    pub approval_id: Option<String>,
 }
 
 /// Runs `provider_plan` (observe + plan, no apply).
@@ -371,6 +387,8 @@ pub async fn provider_plan(
         protect: Vec::new(),
         max_deletions: None,
         env: Vec::new(),
+        plan_hash: None,
+        approval_id: None,
     };
     let (output, error) = reconcile_provider(ctx, request).await?;
     match (output, error) {
@@ -405,6 +423,8 @@ pub async fn provider_apply(
         protect: Vec::new(),
         max_deletions: None,
         env: Vec::new(),
+        plan_hash: input.plan_hash,
+        approval_id: input.approval_id,
     };
     let (output, error) = reconcile_provider(ctx, request).await?;
     match (output, error) {
@@ -436,6 +456,14 @@ pub async fn reconcile_provider(
     ctx: &OperationsContext,
     request: ReconcileRequest,
 ) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
+    let capability = if request.apply || request.rollback {
+        "provider_apply"
+    } else {
+        "provider_plan"
+    };
+    let now = now();
+    let permit = ctx.authorize(capability, &[], now)?;
+    let run_id = RunId::generate();
     let app = ctx.app()?;
     let declarations_port = app.provider_declarations()?;
     let state_port = app.provider_state()?;
@@ -502,6 +530,26 @@ pub async fn reconcile_provider(
     let started = Instant::now();
 
     if request.rollback {
+        if request.plan_hash.is_some() {
+            return Err(ApiError::plan_unsupported(
+                "provider rollback cannot be bound to a plan hash",
+            ));
+        }
+        crate::application::governance::enforce_destructive(
+            crate::application::governance::DestructiveCheck {
+                capability: "provider_apply".to_string(),
+                permit,
+                approvers: ctx.approvers(),
+                computed_plan_hash: None,
+                provided_plan_hash: None,
+                approval_id: request.approval_id.clone(),
+                plan_supported: false,
+                now,
+                approvals: ctx.approvals(),
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
         let name = request
             .provider
             .as_deref()
@@ -540,7 +588,9 @@ pub async fn reconcile_provider(
             None
         };
         let mut entry = AuditEntry::new(&report.provider, AuditOperation::Reconcile, outcome)
-            .with_duration_ms(duration_ms);
+            .with_duration_ms(duration_ms)
+            .with_actor(Some(ctx.actor()))
+            .with_run_id(Some(run_id.clone()));
         if let Some(detail) = detail {
             entry = entry.with_detail(detail);
         }
@@ -586,7 +636,19 @@ pub async fn reconcile_provider(
         state: state_port.as_ref(),
         state_dir: &request.state_dir,
     };
-    let report = reconcile::execute(
+    let guard = if request.apply {
+        Some(ReconcileGuard {
+            permit,
+            approvers: ctx.approvers(),
+            provided_plan_hash: request.plan_hash.clone(),
+            approval_id: request.approval_id.clone(),
+            now,
+            approvals: ctx.approvals(),
+        })
+    } else {
+        None
+    };
+    let report = reconcile::execute_guarded(
         &command_path,
         &settings,
         &desired,
@@ -598,6 +660,7 @@ pub async fn reconcile_provider(
         &policy,
         &environment,
         timeout,
+        guard.as_ref(),
     )
     .await?;
 
@@ -638,7 +701,9 @@ pub async fn reconcile_provider(
         None
     };
     let mut entry = AuditEntry::new(&report.provider, AuditOperation::Reconcile, outcome)
-        .with_duration_ms(duration_ms);
+        .with_duration_ms(duration_ms)
+        .with_actor(Some(ctx.actor()))
+        .with_run_id(Some(run_id.clone()));
     if let Some(detail) = detail {
         entry = entry.with_detail(detail);
     }
@@ -647,6 +712,7 @@ pub async fn reconcile_provider(
     let output = ProviderReconcileOutput {
         provider: report.provider.clone(),
         version: report.version,
+        plan_hash: report.plan_hash.clone(),
         observed: report.observed,
         unowned: report.unowned,
         desired: report.desired,
@@ -699,8 +765,10 @@ fn _policy_marker(_: &Policy) {}
 mod tests {
     use super::*;
     use crate::application::context::AppContext;
+    use crate::domain::actor::Actor;
     use crate::domain::desired::{Desired, DesiredSource};
     use crate::domain::errors::NodError;
+    use crate::domain::governance::PolicyDocument;
     use crate::domain::host::{BuilderHost, HostEntity};
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
@@ -878,5 +946,73 @@ mod tests {
             crate::application::contract::ErrorKind::Config
         );
         assert!(error.to_string().contains("not declared"));
+    }
+    #[tokio::test]
+    async fn provider_operations_are_denied_by_policy() {
+        let policy =
+            Arc::new(PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap());
+        let ctx = ctx_with(vec![declaration("example", None)])
+            .with_actor(Actor {
+                uid: 1000,
+                user: "alice".to_string(),
+                groups: Vec::new(),
+            })
+            .with_policy(Some(policy));
+        let error = provider_plan(
+            &ctx,
+            ProviderPlanInput {
+                provider: "example".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.denied");
+        assert_eq!(error.exit_code(), 3);
+    }
+    #[tokio::test]
+    async fn provider_rollback_requires_approval_when_policy_requires_it() {
+        let policy = Arc::new(
+            PolicyDocument::from_toml_str(
+                r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "approve-provider"
+actors = ["*"]
+capabilities = ["provider_apply"]
+effect = "require_approval"
+"#,
+            )
+            .unwrap(),
+        );
+        let ctx = ctx_with(vec![declaration("example", None)])
+            .with_actor(Actor {
+                uid: 1000,
+                user: "alice".to_string(),
+                groups: Vec::new(),
+            })
+            .with_policy(Some(policy));
+        let error = reconcile_provider(
+            &ctx,
+            ReconcileRequest {
+                provider: Some("example".to_string()),
+                command: None,
+                settings: None,
+                desired: None,
+                apply: false,
+                rollback: true,
+                state_dir: PathBuf::from("/tmp/nod-provider-test"),
+                config: None,
+                protect: Vec::new(),
+                max_deletions: None,
+                env: Vec::new(),
+                plan_hash: None,
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
+        assert_eq!(error.exit_code(), 3);
     }
 }

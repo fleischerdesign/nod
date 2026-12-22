@@ -3,6 +3,7 @@
 //! Domain must never import from Application, Infrastructure or
 //! Presentation (ADR-001).
 
+pub mod actor;
 pub mod adoption;
 pub mod audit;
 pub mod cache;
@@ -15,6 +16,7 @@ pub mod eval;
 pub mod event;
 pub mod flake;
 pub mod generation;
+pub mod governance;
 pub mod health;
 pub mod host;
 pub mod info;
