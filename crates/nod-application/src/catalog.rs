@@ -28,6 +28,7 @@ use crate::operations::provider::{
     ProviderRollbackOutput, ProviderStatusInput, ProviderStatusOutput,
 };
 use crate::operations::sync::SyncStatusInput;
+use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
 use nod_domain::event::EventsPage;
 use nod_domain::ports::approval_store::ApprovalRequest;
@@ -236,6 +237,8 @@ pub struct CapabilitySpec {
     pub streaming_events: bool,
     /// Exposed as an MCP tool.
     pub mcp_exposed: bool,
+    /// Node capabilities required to execute this operation.
+    pub required_node_capabilities: &'static [&'static str],
     /// Input JSON Schema generator.
     pub input_schema: fn() -> Value,
     /// Output envelope JSON Schema generator.
@@ -267,6 +270,14 @@ impl CapabilitySpec {
             long_running: self.long_running,
             streaming_events: self.streaming_events,
             mcp_exposed: self.mcp_exposed,
+            required_node_capabilities: self
+                .required_node_capabilities
+                .iter()
+                .map(|id| {
+                    NodeCapabilityId::parse(id)
+                        .expect("catalog required capability must be a valid node capability id")
+                })
+                .collect(),
             annotations: self.annotations(),
             input_schema: (self.input_schema)(),
             output_schema: (self.output_schema)(),
@@ -299,6 +310,8 @@ pub struct CapabilityDescriptor {
     pub streaming_events: bool,
     /// Exposed as an MCP tool.
     pub mcp_exposed: bool,
+    /// Node capabilities required to execute this operation.
+    pub required_node_capabilities: Vec<NodeCapabilityId>,
     /// Derived annotation hints.
     pub annotations: CapabilityAnnotations,
     /// JSON Schema of the operation input.
@@ -329,6 +342,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: false,
+        required_node_capabilities: &["exec.status"],
         input_schema: || schema_of::<CapabilitiesListInput>(),
         output_schema: || envelope_schema::<CapabilitiesListOutput>(),
     },
@@ -344,6 +358,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.status", "exec.probe"],
         input_schema: || schema_of::<FleetStatusInput>(),
         output_schema: || envelope_schema::<FleetStatusOutput>(),
     },
@@ -360,6 +375,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build"],
         input_schema: || schema_of::<FleetPlanInput>(),
         output_schema: || envelope_schema::<FleetPlanOutput>(),
     },
@@ -375,6 +391,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
         input_schema: || schema_of::<FleetDiffInput>(),
         output_schema: || envelope_schema::<FleetDiffOutput>(),
     },
@@ -390,6 +407,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
         input_schema: || schema_of::<FleetDriftInput>(),
         output_schema: || envelope_schema::<FleetDriftOutput>(),
     },
@@ -405,6 +423,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.activate", "exec.health"],
         input_schema: || schema_of::<DeployApplyInput>(),
         output_schema: || envelope_schema::<DeploymentOutput>(),
     },
@@ -420,6 +439,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.rollback", "exec.health"],
         input_schema: || schema_of::<RollbackApplyInput>(),
         output_schema: || envelope_schema::<RollbackOutput>(),
     },
@@ -435,6 +455,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.status"],
         input_schema: || schema_of::<SyncStatusInput>(),
         output_schema: || envelope_schema::<SyncStatus>(),
     },
@@ -450,6 +471,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.status"],
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     },
@@ -465,6 +487,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     },
@@ -480,6 +503,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonStatusOutput>(),
     },
@@ -495,6 +519,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonMetricsOutput>(),
     },
@@ -511,6 +536,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.status", "exec.probe"],
         input_schema: || schema_of::<DaemonFleetStatusInput>(),
         output_schema: || envelope_schema::<DaemonFleetStatusOutput>(),
     },
@@ -526,6 +552,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
         input_schema: || schema_of::<DaemonOwnershipInput>(),
         output_schema: || envelope_schema::<DaemonOwnershipOutput>(),
     },
@@ -541,6 +568,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["exec.events"],
         input_schema: || schema_of::<DaemonEventsInput>(),
         output_schema: || envelope_schema::<EventsPage>(),
     },
@@ -556,6 +584,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonTriggerOutput>(),
     },
@@ -571,6 +600,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonPauseOutput>(),
     },
@@ -586,6 +616,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonResumeOutput>(),
     },
@@ -601,6 +632,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonReloadOutput>(),
     },
@@ -616,6 +648,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonDrainOutput>(),
     },
@@ -631,6 +664,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
         input_schema: || schema_of::<ProviderStatusInput>(),
         output_schema: || envelope_schema::<ProviderStatusOutput>(),
     },
@@ -646,6 +680,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
         input_schema: || schema_of::<ProviderPlanInput>(),
         output_schema: || envelope_schema::<ProviderReconcileOutput>(),
     },
@@ -661,6 +696,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: true,
         mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
         input_schema: || schema_of::<ProviderApplyInput>(),
         output_schema: || envelope_schema::<ProviderReconcileOutput>(),
     },
@@ -676,6 +712,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: true,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
         input_schema: || schema_of::<ProviderRollbackInput>(),
         output_schema: || envelope_schema::<ProviderRollbackOutput>(),
     },
@@ -691,6 +728,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["sign.audit"],
         input_schema: || schema_of::<AuditListInput>(),
         output_schema: || envelope_schema::<AuditListOutput>(),
     },
@@ -707,6 +745,7 @@ static CATALOG: [CapabilitySpec; 26] = [
         long_running: false,
         streaming_events: false,
         mcp_exposed: true,
+        required_node_capabilities: &["approvals.mediate"],
         input_schema: || schema_of::<ApprovalRequestInput>(),
         output_schema: || envelope_schema::<ApprovalRequest>(),
     },
@@ -981,6 +1020,46 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn every_operation_maps_to_registered_node_capabilities() {
+        let registry = nod_domain::capability::NodeCapabilitySet::builtin();
+        for entry in catalog() {
+            assert!(
+                !entry.required_node_capabilities.is_empty(),
+                "{} must map to at least one node capability",
+                entry.id
+            );
+            let descriptor = entry.descriptor();
+            assert_eq!(
+                descriptor.required_node_capabilities.len(),
+                entry.required_node_capabilities.len()
+            );
+            for id in &descriptor.required_node_capabilities {
+                assert!(
+                    registry.contains(id),
+                    "{} requires unknown node capability {id}",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn node_capability_mapping_covers_the_fleet_operations() {
+        let required = |id| {
+            descriptor(id)
+                .required_node_capabilities
+                .into_iter()
+                .map(|cap| cap.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(required(CapabilityId::FleetPlan).contains(&"exec.eval".to_string()));
+        assert!(required(CapabilityId::DeployApply).contains(&"exec.activate".to_string()));
+        assert!(required(CapabilityId::ProviderApply).contains(&"provider.run".to_string()));
+        assert!(required(CapabilityId::AuditList).contains(&"sign.audit".to_string()));
+        assert!(required(CapabilityId::ApprovalRequest).contains(&"approvals.mediate".to_string()));
     }
 
     #[test]

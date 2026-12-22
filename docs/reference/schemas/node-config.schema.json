@@ -1,0 +1,838 @@
+{
+  "$defs": {
+    "AuthorityConfig": {
+      "additionalProperties": false,
+      "description": "Desired-state authority configuration.",
+      "properties": {
+        "coordinator_node_id": {
+          "default": null,
+          "description": "Coordinator node id when `kind = coordinator`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/AuthorityKind",
+          "description": "Authority kind."
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding for platform authority.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "AuthorityKind": {
+      "description": "Desired-state authority kind.",
+      "oneOf": [
+        {
+          "const": "platform",
+          "description": "Platform tenant is the authority.",
+          "type": "string"
+        },
+        {
+          "const": "coordinator",
+          "description": "A designated coordinator node is the authority.",
+          "type": "string"
+        },
+        {
+          "const": "local_gitops",
+          "description": "Local GitOps is the authority.",
+          "type": "string"
+        }
+      ]
+    },
+    "CapabilitiesConfig": {
+      "additionalProperties": false,
+      "description": "Enabled capabilities configuration.",
+      "properties": {
+        "enabled": {
+          "default": [],
+          "description": "Explicitly enabled capability ids. Empty means no capabilities.",
+          "items": {
+            "description": "Namespaced node capability identifier (for example `exec.build`).",
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CoordinatorConfig": {
+      "additionalProperties": false,
+      "description": "Coordinator peer configuration.",
+      "properties": {
+        "addresses": {
+          "default": [],
+          "description": "Coordinator addresses/tickets.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the coordinator role is enabled.",
+          "type": "boolean"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Coordinator node id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_anchor": {
+          "default": null,
+          "description": "Pinned coordinator trust anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EnrollmentConfig": {
+      "additionalProperties": false,
+      "description": "Enrollment placeholders.",
+      "properties": {
+        "coordinator_addresses": {
+          "default": [],
+          "description": "Coordinator addresses/tickets.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "coordinator_node_id": {
+          "default": null,
+          "description": "Coordinator node id to enroll with.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_file": {
+          "default": null,
+          "description": "File containing a one-time enrollment token (never inline).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_anchor": {
+          "default": null,
+          "description": "Pinned coordinator trust anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ExecCommandConfig": {
+      "additionalProperties": false,
+      "description": "`exec.command` settings (disabled by default).",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether the optional argv-only command capability may exist.",
+          "type": "boolean"
+        },
+        "timeout_secs": {
+          "default": null,
+          "description": "Per-command timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ExecConfig": {
+      "additionalProperties": false,
+      "description": "Optional command execution configuration.",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/ExecCommandConfig",
+          "default": {
+            "enabled": false,
+            "timeout_secs": null
+          },
+          "description": "`exec.command` settings."
+        }
+      },
+      "type": "object"
+    },
+    "GitOpsConfig": {
+      "additionalProperties": false,
+      "description": "Local GitOps loop configuration.",
+      "properties": {
+        "branch": {
+          "description": "Git branch to reconcile.",
+          "type": "string"
+        },
+        "flake_path": {
+          "default": null,
+          "description": "Optional flake root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interval_secs": {
+          "default": 60,
+          "description": "Poll interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remote": {
+          "description": "Git remote name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "remote",
+        "branch"
+      ],
+      "type": "object"
+    },
+    "IdentityConfig": {
+      "additionalProperties": false,
+      "description": "Identity key path and pinned node id placeholder.",
+      "properties": {
+        "key_path": {
+          "default": null,
+          "description": "Path to the node Ed25519 key (placeholder until I2).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node_id": {
+          "default": null,
+          "description": "Pinned/advertised node id placeholder.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IrohDiscoveryConfig": {
+      "additionalProperties": false,
+      "description": "Iroh discovery settings.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Enable discovery (off by default; no mandatory public discovery).",
+          "type": "boolean"
+        },
+        "urls": {
+          "default": [],
+          "description": "Optional discovery service URLs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "IrohRelayMode": {
+      "description": "Iroh relay selection mode.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "Relay use disabled.",
+          "type": "string"
+        },
+        {
+          "const": "direct_only",
+          "description": "Direct connections only, no relay fallback.",
+          "type": "string"
+        },
+        {
+          "const": "configured",
+          "description": "Use the configured `relay_urls`.",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "description": "Explicit opt-in to default/public relays.",
+          "type": "string"
+        }
+      ]
+    },
+    "IrohTransportConfig": {
+      "additionalProperties": false,
+      "description": "Iroh transport configuration.",
+      "properties": {
+        "alpn": {
+          "default": null,
+          "description": "ALPN/protocol identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bind_addr": {
+          "default": null,
+          "description": "Bind address/IPv4/IPv6 options.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "discovery": {
+          "$ref": "#/$defs/IrohDiscoveryConfig",
+          "default": {
+            "enabled": false,
+            "urls": []
+          },
+          "description": "Discovery configuration."
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the Iroh endpoint is enabled.",
+          "type": "boolean"
+        },
+        "idle_timeout_secs": {
+          "default": null,
+          "description": "Idle connection timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ipv4": {
+          "default": true,
+          "description": "Bind IPv4.",
+          "type": "boolean"
+        },
+        "ipv6": {
+          "default": true,
+          "description": "Bind IPv6.",
+          "type": "boolean"
+        },
+        "keepalive_interval_secs": {
+          "default": null,
+          "description": "Keepalive interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_connections": {
+          "default": null,
+          "description": "Maximum concurrent connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_streams": {
+          "default": null,
+          "description": "Maximum concurrent streams per connection.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "port": {
+          "default": 0,
+          "description": "UDP port (`0` selects an ephemeral port).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relay_mode": {
+          "$ref": "#/$defs/IrohRelayMode",
+          "default": "direct_only",
+          "description": "Relay mode."
+        },
+        "relay_urls": {
+          "default": [],
+          "description": "Configured relay URLs (required for `relay_mode = \"configured\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "LeaseConfig": {
+      "additionalProperties": false,
+      "description": "Desired-state lease configuration.",
+      "properties": {
+        "renew_interval_secs": {
+          "default": 20,
+          "description": "Renew interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl_secs": {
+          "default": 60,
+          "description": "Lease lifetime in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PolicyConfig": {
+      "additionalProperties": false,
+      "description": "Policy paths and trust anchors.",
+      "properties": {
+        "local_path": {
+          "default": null,
+          "description": "Local policy path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "system_path": {
+          "default": null,
+          "description": "Mandatory system policy path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_anchors": {
+          "default": [],
+          "description": "Trusted policy signer anchors.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ProviderNodeConfig": {
+      "additionalProperties": false,
+      "description": "One provider runner configured on the node.",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "description": "Capabilities this provider offers (for example `provider.run.cloudflare`).",
+          "items": {
+            "description": "Namespaced node capability identifier (for example `exec.build`).",
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": null,
+          "description": "Provider executable path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Provider name.",
+          "type": "string"
+        },
+        "settings_file": {
+          "default": null,
+          "description": "Provider settings file path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProvidersConfig": {
+      "additionalProperties": false,
+      "description": "Provider runner configuration.",
+      "properties": {
+        "config_dir": {
+          "default": null,
+          "description": "Directory holding provider manifests/configurations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": [],
+          "description": "Explicitly enabled provider runners.",
+          "items": {
+            "$ref": "#/$defs/ProviderNodeConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "StateConfig": {
+      "additionalProperties": false,
+      "description": "State directory layout.",
+      "properties": {
+        "private_dir": {
+          "default": null,
+          "description": "Private state directory (defaults to `<root>/private`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "default": "/var/lib/nod",
+          "description": "Root state directory.",
+          "type": "string"
+        },
+        "shared_dir": {
+          "default": null,
+          "description": "Shared state directory (defaults to `<root>/shared`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TlsFallbackConfig": {
+      "additionalProperties": false,
+      "description": "Optional TLS gateway fallback transport (same node protocol; validated\nhere and unused until I3).",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether the fallback is enabled.",
+          "type": "boolean"
+        },
+        "endpoint": {
+          "default": null,
+          "description": "Outbound mTLS endpoint URL (`https://...`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server_name": {
+          "default": null,
+          "description": "Expected server name/SNI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "default": null,
+          "description": "Connect/operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trust_anchor": {
+          "default": null,
+          "description": "Pinned trust anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TransportConfig": {
+      "additionalProperties": false,
+      "description": "Transport configuration.",
+      "properties": {
+        "iroh": {
+          "$ref": "#/$defs/IrohTransportConfig",
+          "default": {
+            "alpn": null,
+            "bind_addr": null,
+            "discovery": {
+              "enabled": false,
+              "urls": []
+            },
+            "enabled": false,
+            "idle_timeout_secs": null,
+            "ipv4": true,
+            "ipv6": true,
+            "keepalive_interval_secs": null,
+            "max_connections": null,
+            "max_streams": null,
+            "port": 0,
+            "relay_mode": "direct_only",
+            "relay_urls": []
+          },
+          "description": "Iroh transport settings (inactive until I3, schema fixed here)."
+        },
+        "tls_fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsFallbackConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional TLS gateway fallback transport."
+        }
+      },
+      "type": "object"
+    },
+    "TrustConfig": {
+      "additionalProperties": false,
+      "description": "Tenant/trust-domain and trust-anchor placeholders.",
+      "properties": {
+        "revocation_file": {
+          "default": null,
+          "description": "Optional revocation list path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding advertised when connected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_anchors": {
+          "default": [],
+          "description": "Trusted Ed25519 public keys/anchors.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust domain advertised when connected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Complete node configuration document (`node.toml`).",
+  "properties": {
+    "authority": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AuthorityConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional desired-state authority configuration."
+    },
+    "capabilities": {
+      "$ref": "#/$defs/CapabilitiesConfig",
+      "default": {
+        "enabled": []
+      },
+      "description": "Enabled capabilities."
+    },
+    "coordinator": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CoordinatorConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional coordinator peer configuration."
+    },
+    "enrollment": {
+      "$ref": "#/$defs/EnrollmentConfig",
+      "default": {
+        "coordinator_addresses": [],
+        "coordinator_node_id": null,
+        "token_file": null,
+        "trust_anchor": null
+      },
+      "description": "Enrollment placeholders."
+    },
+    "exec": {
+      "$ref": "#/$defs/ExecConfig",
+      "default": {
+        "command": {
+          "enabled": false,
+          "timeout_secs": null
+        }
+      },
+      "description": "Optional command execution capability (disabled by default)."
+    },
+    "gitops": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GitOpsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional local GitOps loop."
+    },
+    "identity": {
+      "$ref": "#/$defs/IdentityConfig",
+      "default": {
+        "key_path": null,
+        "node_id": null
+      },
+      "description": "Identity key path and pinned node id placeholder."
+    },
+    "labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Node labels advertised in the node descriptor.",
+      "type": "object"
+    },
+    "lease": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LeaseConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional desired-state lease configuration."
+    },
+    "policy": {
+      "$ref": "#/$defs/PolicyConfig",
+      "default": {
+        "local_path": null,
+        "system_path": null,
+        "trust_anchors": []
+      },
+      "description": "Policy file paths and trust anchors."
+    },
+    "providers": {
+      "$ref": "#/$defs/ProvidersConfig",
+      "default": {
+        "config_dir": null,
+        "enabled": []
+      },
+      "description": "Provider runner configuration."
+    },
+    "roles": {
+      "default": [],
+      "description": "Role presets advertised in the node descriptor.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "state": {
+      "$ref": "#/$defs/StateConfig",
+      "default": {
+        "private_dir": null,
+        "root": "/var/lib/nod",
+        "shared_dir": null
+      },
+      "description": "State directory layout."
+    },
+    "tags": {
+      "default": [],
+      "description": "Operator tags advertised in the node descriptor.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "transport": {
+      "$ref": "#/$defs/TransportConfig",
+      "default": {
+        "iroh": {
+          "alpn": null,
+          "bind_addr": null,
+          "discovery": {
+            "enabled": false,
+            "urls": []
+          },
+          "enabled": false,
+          "idle_timeout_secs": null,
+          "ipv4": true,
+          "ipv6": true,
+          "keepalive_interval_secs": null,
+          "max_connections": null,
+          "max_streams": null,
+          "port": 0,
+          "relay_mode": "direct_only",
+          "relay_urls": []
+        },
+        "tls_fallback": null
+      },
+      "description": "Transport configuration."
+    },
+    "trust": {
+      "$ref": "#/$defs/TrustConfig",
+      "default": {
+        "revocation_file": null,
+        "tenant": null,
+        "trust_anchors": [],
+        "trust_domain": null
+      },
+      "description": "Tenant/trust-domain and trust-anchor placeholders."
+    }
+  },
+  "title": "NodeConfig",
+  "type": "object"
+}

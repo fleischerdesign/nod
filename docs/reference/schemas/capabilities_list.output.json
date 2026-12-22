@@ -89,6 +89,16 @@
         "output_schema": {
           "description": "JSON Schema of the `Envelope<Output>` result."
         },
+        "required_node_capabilities": {
+          "description": "Node capabilities required to execute this operation.",
+          "items": {
+            "description": "Namespaced node capability identifier (for example `exec.build`).",
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "scope": {
           "$ref": "#/$defs/ScopeRequirement",
           "description": "Scope requirement."
@@ -114,6 +124,7 @@
         "long_running",
         "streaming_events",
         "mcp_exposed",
+        "required_node_capabilities",
         "annotations",
         "input_schema",
         "output_schema"

@@ -1,0 +1,1300 @@
+//! Strict node configuration model shared by the TOML file and the generated
+//! NixOS module options.
+//!
+//! The document is intentionally strict (`deny_unknown_fields` at every
+//! level) and validated in pure Rust. Paths that define durable state must be
+//! absolute; identity/enrollment/trust fields are placeholders for I2 while
+//! their shape and validation are fixed here.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::capability::{
+    builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet, NodeDescriptor, NodeLimits,
+};
+use crate::errors::NodError;
+
+/// Complete node configuration document (`node.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Node labels advertised in the node descriptor.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Operator tags advertised in the node descriptor.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Role presets advertised in the node descriptor.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Identity key path and pinned node id placeholder.
+    #[serde(default)]
+    pub identity: IdentityConfig,
+    /// Enrollment placeholders.
+    #[serde(default)]
+    pub enrollment: EnrollmentConfig,
+    /// Tenant/trust-domain and trust-anchor placeholders.
+    #[serde(default)]
+    pub trust: TrustConfig,
+    /// Enabled capabilities.
+    #[serde(default)]
+    pub capabilities: CapabilitiesConfig,
+    /// Transport configuration.
+    #[serde(default)]
+    pub transport: TransportConfig,
+    /// State directory layout.
+    #[serde(default)]
+    pub state: StateConfig,
+    /// Policy file paths and trust anchors.
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    /// Provider runner configuration.
+    #[serde(default)]
+    pub providers: ProvidersConfig,
+    /// Optional local GitOps loop.
+    #[serde(default)]
+    pub gitops: Option<GitOpsConfig>,
+    /// Optional coordinator peer configuration.
+    #[serde(default)]
+    pub coordinator: Option<CoordinatorConfig>,
+    /// Optional desired-state authority configuration.
+    #[serde(default)]
+    pub authority: Option<AuthorityConfig>,
+    /// Optional desired-state lease configuration.
+    #[serde(default)]
+    pub lease: Option<LeaseConfig>,
+    /// Optional command execution capability (disabled by default).
+    #[serde(default)]
+    pub exec: ExecConfig,
+}
+
+impl NodeConfig {
+    /// Parses and validates a node configuration document from TOML text.
+    pub fn parse(raw: &str) -> Result<Self, NodError> {
+        let config: Self = toml::from_str(raw)
+            .map_err(|error| NodError::config(format!("invalid node config: {error}")))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validates cross-field and value constraints.
+    pub fn validate(&self) -> Result<(), NodError> {
+        for key in self.labels.keys() {
+            if key.trim().is_empty() {
+                return Err(NodError::config("node config label keys must not be empty"));
+            }
+        }
+        validate_non_empty_list("node config tags", &self.tags)?;
+        validate_non_empty_list("node config roles", &self.roles)?;
+
+        self.identity.validate()?;
+        self.enrollment.validate()?;
+        self.trust.validate()?;
+        self.capabilities.validate()?;
+        self.transport.validate()?;
+        self.state.validate()?;
+        self.policy.validate()?;
+        self.providers.validate()?;
+        if let Some(gitops) = &self.gitops {
+            gitops.validate()?;
+        }
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.validate()?;
+        }
+        if let Some(authority) = &self.authority {
+            authority.validate()?;
+        }
+        if let Some(lease) = &self.lease {
+            lease.validate()?;
+        }
+        self.exec.validate()?;
+
+        let enabled: Vec<&str> = self
+            .capabilities
+            .enabled
+            .iter()
+            .map(NodeCapabilityId::as_str)
+            .collect();
+        if enabled.contains(&builtin::EXEC_COMMAND) && !self.exec.command.enabled {
+            return Err(NodError::config(
+                "capability `exec.command` requires [exec.command] enabled = true",
+            ));
+        }
+        if enabled.contains(&builtin::TRANSPORT_IROH) && !self.transport.iroh.enabled {
+            return Err(NodError::config(
+                "capability `transport.iroh` requires [transport.iroh] enabled = true",
+            ));
+        }
+        if enabled.contains(&builtin::TRANSPORT_TLS)
+            && !self
+                .transport
+                .tls_fallback
+                .as_ref()
+                .is_some_and(|tls| tls.enabled)
+        {
+            return Err(NodError::config(
+                "capability `transport.tls` requires [transport.tls_fallback] enabled = true",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds the advertised node descriptor from this config, the capability
+    /// registry and the locally verified runtime environment.
+    pub fn descriptor(
+        &self,
+        agent_version: impl Into<String>,
+        protocol_versions: Vec<String>,
+        registry: &NodeCapabilitySet,
+        environment: &CapabilityEnvironment,
+    ) -> NodeDescriptor {
+        let mut configured = self.capabilities.enabled.clone();
+        if !self.exec.command.enabled {
+            configured.retain(|id| id.as_str() != builtin::EXEC_COMMAND);
+        }
+        if !self.transport.iroh.enabled {
+            configured.retain(|id| id.as_str() != builtin::TRANSPORT_IROH);
+        }
+        if !self
+            .transport
+            .tls_fallback
+            .as_ref()
+            .is_some_and(|tls| tls.enabled)
+        {
+            configured.retain(|id| id.as_str() != builtin::TRANSPORT_TLS);
+        }
+        NodeDescriptor {
+            node_id: self.identity.node_id.clone().unwrap_or_default(),
+            tenant: self.trust.tenant.clone(),
+            trust_domain: self.trust.trust_domain.clone(),
+            labels: self.labels.clone(),
+            tags: self.tags.clone(),
+            roles: self.roles.clone(),
+            agent_version: agent_version.into(),
+            protocol_versions,
+            capabilities: registry.effective_capabilities(&configured, environment),
+            limits: NodeLimits {
+                max_connections: self.transport.iroh.max_connections,
+                max_streams: self.transport.iroh.max_streams,
+            },
+        }
+    }
+}
+
+/// Identity key path and pinned node id placeholder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityConfig {
+    /// Path to the node Ed25519 key (placeholder until I2).
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Pinned/advertised node id placeholder.
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
+impl IdentityConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(path) = &self.key_path {
+            validate_path("identity.key_path", path)?;
+        }
+        if let Some(node_id) = &self.node_id {
+            validate_token("identity.node_id", node_id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Enrollment placeholders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentConfig {
+    /// File containing a one-time enrollment token (never inline).
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Coordinator node id to enroll with.
+    #[serde(default)]
+    pub coordinator_node_id: Option<String>,
+    /// Coordinator addresses/tickets.
+    #[serde(default)]
+    pub coordinator_addresses: Vec<String>,
+    /// Pinned coordinator trust anchor.
+    #[serde(default)]
+    pub trust_anchor: Option<String>,
+}
+
+impl EnrollmentConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(path) = &self.token_file {
+            validate_path("enrollment.token_file", path)?;
+        }
+        if let Some(node_id) = &self.coordinator_node_id {
+            validate_token("enrollment.coordinator_node_id", node_id)?;
+        }
+        validate_non_empty_list(
+            "enrollment.coordinator_addresses",
+            &self.coordinator_addresses,
+        )?;
+        if let Some(anchor) = &self.trust_anchor {
+            validate_token("enrollment.trust_anchor", anchor)?;
+        }
+        Ok(())
+    }
+}
+
+/// Tenant/trust-domain and trust-anchor placeholders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrustConfig {
+    /// Tenant binding advertised when connected.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust domain advertised when connected.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Trusted Ed25519 public keys/anchors.
+    #[serde(default)]
+    pub trust_anchors: Vec<String>,
+    /// Optional revocation list path.
+    #[serde(default)]
+    pub revocation_file: Option<PathBuf>,
+}
+
+impl TrustConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(tenant) = &self.tenant {
+            validate_token("trust.tenant", tenant)?;
+        }
+        if let Some(domain) = &self.trust_domain {
+            validate_token("trust.trust_domain", domain)?;
+        }
+        validate_unique_non_empty("trust.trust_anchors", &self.trust_anchors)?;
+        if let Some(path) = &self.revocation_file {
+            validate_path("trust.revocation_file", path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Enabled capabilities configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesConfig {
+    /// Explicitly enabled capability ids. Empty means no capabilities.
+    #[serde(default)]
+    pub enabled: Vec<NodeCapabilityId>,
+}
+
+impl CapabilitiesConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &self.enabled {
+            if !seen.insert(id.clone()) {
+                return Err(NodError::config(format!(
+                    "duplicate enabled capability `{id}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Transport configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransportConfig {
+    /// Iroh transport settings (inactive until I3, schema fixed here).
+    #[serde(default)]
+    pub iroh: IrohTransportConfig,
+    /// Optional TLS gateway fallback transport.
+    #[serde(default)]
+    pub tls_fallback: Option<TlsFallbackConfig>,
+}
+
+impl TransportConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        self.iroh.validate()?;
+        if let Some(tls) = &self.tls_fallback {
+            tls.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Iroh relay selection mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IrohRelayMode {
+    /// Relay use disabled.
+    Disabled,
+    /// Direct connections only, no relay fallback.
+    #[default]
+    DirectOnly,
+    /// Use the configured `relay_urls`.
+    Configured,
+    /// Explicit opt-in to default/public relays.
+    Default,
+}
+
+/// Iroh discovery settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IrohDiscoveryConfig {
+    /// Enable discovery (off by default; no mandatory public discovery).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional discovery service URLs.
+    #[serde(default)]
+    pub urls: Vec<String>,
+}
+
+impl IrohDiscoveryConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        validate_url_list("transport.iroh.discovery.urls", &self.urls, false)?;
+        Ok(())
+    }
+}
+
+/// Iroh transport configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IrohTransportConfig {
+    /// Whether the Iroh endpoint is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Relay mode.
+    #[serde(default)]
+    pub relay_mode: IrohRelayMode,
+    /// Configured relay URLs (required for `relay_mode = "configured"`).
+    #[serde(default)]
+    pub relay_urls: Vec<String>,
+    /// Discovery configuration.
+    #[serde(default)]
+    pub discovery: IrohDiscoveryConfig,
+    /// Bind address/IPv4/IPv6 options.
+    #[serde(default)]
+    pub bind_addr: Option<String>,
+    /// Bind IPv4.
+    #[serde(default = "default_true")]
+    pub ipv4: bool,
+    /// Bind IPv6.
+    #[serde(default = "default_true")]
+    pub ipv6: bool,
+    /// UDP port (`0` selects an ephemeral port).
+    #[serde(default)]
+    pub port: u16,
+    /// Maximum concurrent connections.
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+    /// Maximum concurrent streams per connection.
+    #[serde(default)]
+    pub max_streams: Option<u32>,
+    /// Idle connection timeout in seconds.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+    /// Keepalive interval in seconds.
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u64>,
+    /// ALPN/protocol identifier.
+    #[serde(default)]
+    pub alpn: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for IrohTransportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay_mode: IrohRelayMode::DirectOnly,
+            relay_urls: Vec::new(),
+            discovery: IrohDiscoveryConfig::default(),
+            bind_addr: None,
+            ipv4: true,
+            ipv6: true,
+            port: 0,
+            max_connections: None,
+            max_streams: None,
+            idle_timeout_secs: None,
+            keepalive_interval_secs: None,
+            alpn: None,
+        }
+    }
+}
+
+impl IrohTransportConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.relay_mode == IrohRelayMode::Configured {
+            if self.relay_urls.is_empty() {
+                return Err(NodError::config(
+                    "transport.iroh.relay_mode = configured requires non-empty relay_urls",
+                ));
+            }
+            validate_url_list("transport.iroh.relay_urls", &self.relay_urls, true)?;
+        } else if !self.relay_urls.is_empty() {
+            return Err(NodError::config(
+                "transport.iroh.relay_urls requires relay_mode = configured",
+            ));
+        }
+        self.discovery.validate()?;
+        if !self.ipv4 && !self.ipv6 {
+            return Err(NodError::config(
+                "transport.iroh must enable at least one of ipv4 or ipv6",
+            ));
+        }
+        if let Some(bind_addr) = &self.bind_addr {
+            bind_addr.parse::<IpAddr>().map_err(|_| {
+                NodError::config(format!(
+                    "transport.iroh.bind_addr `{bind_addr}` is not a valid IP address"
+                ))
+            })?;
+        }
+        if let Some(max) = self.max_connections {
+            if max == 0 {
+                return Err(NodError::config(
+                    "transport.iroh.max_connections must be greater than zero",
+                ));
+            }
+        }
+        if let Some(max) = self.max_streams {
+            if max == 0 {
+                return Err(NodError::config(
+                    "transport.iroh.max_streams must be greater than zero",
+                ));
+            }
+        }
+        if let Some(secs) = self.idle_timeout_secs {
+            if secs == 0 {
+                return Err(NodError::config(
+                    "transport.iroh.idle_timeout_secs must be greater than zero",
+                ));
+            }
+        }
+        if let Some(secs) = self.keepalive_interval_secs {
+            if secs == 0 {
+                return Err(NodError::config(
+                    "transport.iroh.keepalive_interval_secs must be greater than zero",
+                ));
+            }
+        }
+        if let Some(alpn) = &self.alpn {
+            validate_alpn(alpn)?;
+        }
+        Ok(())
+    }
+}
+
+/// Optional TLS gateway fallback transport (same node protocol; validated
+/// here and unused until I3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFallbackConfig {
+    /// Whether the fallback is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Outbound mTLS endpoint URL (`https://...`).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Expected server name/SNI.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Pinned trust anchor.
+    #[serde(default)]
+    pub trust_anchor: Option<String>,
+    /// Connect/operation timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl TlsFallbackConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.enabled {
+            let endpoint = self.endpoint.as_deref().ok_or_else(|| {
+                NodError::config(
+                    "transport.tls_fallback.enabled requires transport.tls_fallback.endpoint",
+                )
+            })?;
+            validate_https_url("transport.tls_fallback.endpoint", endpoint)?;
+        } else if let Some(endpoint) = &self.endpoint {
+            validate_https_url("transport.tls_fallback.endpoint", endpoint)?;
+        }
+        if let Some(name) = &self.server_name {
+            validate_token("transport.tls_fallback.server_name", name)?;
+        }
+        if let Some(anchor) = &self.trust_anchor {
+            validate_token("transport.tls_fallback.trust_anchor", anchor)?;
+        }
+        if let Some(secs) = self.timeout_secs {
+            if secs == 0 {
+                return Err(NodError::config(
+                    "transport.tls_fallback.timeout_secs must be greater than zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// State directory layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateConfig {
+    /// Root state directory.
+    #[serde(default = "default_state_root")]
+    pub root: PathBuf,
+    /// Private state directory (defaults to `<root>/private`).
+    #[serde(default)]
+    pub private_dir: Option<PathBuf>,
+    /// Shared state directory (defaults to `<root>/shared`).
+    #[serde(default)]
+    pub shared_dir: Option<PathBuf>,
+}
+
+fn default_state_root() -> PathBuf {
+    PathBuf::from("/var/lib/nod")
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self {
+            root: default_state_root(),
+            private_dir: None,
+            shared_dir: None,
+        }
+    }
+}
+
+impl StateConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        validate_absolute_path("state.root", &self.root)?;
+        if let Some(path) = &self.private_dir {
+            validate_absolute_path("state.private_dir", path)?;
+        }
+        if let Some(path) = &self.shared_dir {
+            validate_absolute_path("state.shared_dir", path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Policy paths and trust anchors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Mandatory system policy path.
+    #[serde(default)]
+    pub system_path: Option<PathBuf>,
+    /// Local policy path.
+    #[serde(default)]
+    pub local_path: Option<PathBuf>,
+    /// Trusted policy signer anchors.
+    #[serde(default)]
+    pub trust_anchors: Vec<String>,
+}
+
+impl PolicyConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(path) = &self.system_path {
+            validate_absolute_path("policy.system_path", path)?;
+        }
+        if let Some(path) = &self.local_path {
+            validate_absolute_path("policy.local_path", path)?;
+        }
+        validate_unique_non_empty("policy.trust_anchors", &self.trust_anchors)?;
+        Ok(())
+    }
+}
+
+/// Provider runner configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidersConfig {
+    /// Directory holding provider manifests/configurations.
+    #[serde(default)]
+    pub config_dir: Option<PathBuf>,
+    /// Explicitly enabled provider runners.
+    #[serde(default)]
+    pub enabled: Vec<ProviderNodeConfig>,
+}
+
+impl ProvidersConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(path) = &self.config_dir {
+            validate_path("providers.config_dir", path)?;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for provider in &self.enabled {
+            provider.validate()?;
+            if !names.insert(provider.name.as_str()) {
+                return Err(NodError::config(format!(
+                    "duplicate provider config `{}`",
+                    provider.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One provider runner configured on the node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderNodeConfig {
+    /// Provider name.
+    pub name: String,
+    /// Provider executable path.
+    #[serde(default)]
+    pub command: Option<PathBuf>,
+    /// Provider settings file path.
+    #[serde(default)]
+    pub settings_file: Option<PathBuf>,
+    /// Capabilities this provider offers (for example `provider.run.cloudflare`).
+    #[serde(default)]
+    pub capabilities: Vec<NodeCapabilityId>,
+}
+
+impl ProviderNodeConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        validate_token("providers.enabled.name", &self.name)?;
+        if let Some(path) = &self.command {
+            validate_path("providers.enabled.command", path)?;
+        }
+        if let Some(path) = &self.settings_file {
+            validate_path("providers.enabled.settings_file", path)?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for capability in &self.capabilities {
+            if !seen.insert(capability.clone()) {
+                return Err(NodError::config(format!(
+                    "duplicate capability `{capability}` for provider `{}`",
+                    self.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local GitOps loop configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitOpsConfig {
+    /// Git remote name.
+    pub remote: String,
+    /// Git branch to reconcile.
+    pub branch: String,
+    /// Poll interval in seconds.
+    #[serde(default = "default_gitops_interval")]
+    pub interval_secs: u64,
+    /// Optional flake root.
+    #[serde(default)]
+    pub flake_path: Option<PathBuf>,
+}
+
+fn default_gitops_interval() -> u64 {
+    60
+}
+
+impl GitOpsConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        validate_token("gitops.remote", &self.remote)?;
+        validate_token("gitops.branch", &self.branch)?;
+        if self.interval_secs == 0 {
+            return Err(NodError::config(
+                "gitops.interval_secs must be greater than zero",
+            ));
+        }
+        if let Some(path) = &self.flake_path {
+            validate_path("gitops.flake_path", path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Coordinator peer configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorConfig {
+    /// Whether the coordinator role is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Coordinator node id.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Coordinator addresses/tickets.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Pinned coordinator trust anchor.
+    #[serde(default)]
+    pub trust_anchor: Option<String>,
+}
+
+impl CoordinatorConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.enabled {
+            let node_id = self.node_id.as_deref().ok_or_else(|| {
+                NodError::config("coordinator.enabled requires coordinator.node_id")
+            })?;
+            validate_token("coordinator.node_id", node_id)?;
+        } else if let Some(node_id) = &self.node_id {
+            validate_token("coordinator.node_id", node_id)?;
+        }
+        validate_non_empty_list("coordinator.addresses", &self.addresses)?;
+        if let Some(anchor) = &self.trust_anchor {
+            validate_token("coordinator.trust_anchor", anchor)?;
+        }
+        Ok(())
+    }
+}
+
+/// Desired-state authority kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorityKind {
+    /// Platform tenant is the authority.
+    Platform,
+    /// A designated coordinator node is the authority.
+    Coordinator,
+    /// Local GitOps is the authority.
+    LocalGitops,
+}
+
+/// Desired-state authority configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityConfig {
+    /// Authority kind.
+    pub kind: AuthorityKind,
+    /// Coordinator node id when `kind = coordinator`.
+    #[serde(default)]
+    pub coordinator_node_id: Option<String>,
+    /// Tenant binding for platform authority.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+impl AuthorityConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.kind == AuthorityKind::Coordinator {
+            let node_id = self.coordinator_node_id.as_deref().ok_or_else(|| {
+                NodError::config(
+                    "authority.kind = coordinator requires authority.coordinator_node_id",
+                )
+            })?;
+            validate_token("authority.coordinator_node_id", node_id)?;
+        } else if let Some(node_id) = &self.coordinator_node_id {
+            validate_token("authority.coordinator_node_id", node_id)?;
+        }
+        if let Some(tenant) = &self.tenant {
+            validate_token("authority.tenant", tenant)?;
+        }
+        Ok(())
+    }
+}
+
+/// Desired-state lease configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseConfig {
+    /// Lease lifetime in seconds.
+    #[serde(default = "default_lease_ttl")]
+    pub ttl_secs: u64,
+    /// Renew interval in seconds.
+    #[serde(default = "default_lease_renew")]
+    pub renew_interval_secs: u64,
+}
+
+fn default_lease_ttl() -> u64 {
+    60
+}
+
+fn default_lease_renew() -> u64 {
+    20
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: default_lease_ttl(),
+            renew_interval_secs: default_lease_renew(),
+        }
+    }
+}
+
+impl LeaseConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.ttl_secs == 0 {
+            return Err(NodError::config("lease.ttl_secs must be greater than zero"));
+        }
+        if self.renew_interval_secs == 0 {
+            return Err(NodError::config(
+                "lease.renew_interval_secs must be greater than zero",
+            ));
+        }
+        if self.renew_interval_secs >= self.ttl_secs {
+            return Err(NodError::config(
+                "lease.renew_interval_secs must be less than lease.ttl_secs",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Optional command execution configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecConfig {
+    /// `exec.command` settings.
+    #[serde(default)]
+    pub command: ExecCommandConfig,
+}
+
+impl ExecConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        self.command.validate()
+    }
+}
+
+/// `exec.command` settings (disabled by default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecCommandConfig {
+    /// Whether the optional argv-only command capability may exist.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Per-command timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ExecCommandConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if let Some(secs) = self.timeout_secs {
+            if secs == 0 {
+                return Err(NodError::config(
+                    "exec.command.timeout_secs must be greater than zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_token(field: &str, value: &str) -> Result<(), NodError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(NodError::config(format!("{field} must not be empty")));
+    }
+    if trimmed != value || value.chars().any(char::is_whitespace) {
+        return Err(NodError::config(format!(
+            "{field} must not contain whitespace"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(NodError::config(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_path(field: &str, path: &std::path::Path) -> Result<(), NodError> {
+    if path.as_os_str().is_empty() {
+        return Err(NodError::config(format!("{field} must not be empty")));
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err(NodError::config(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_absolute_path(field: &str, path: &std::path::Path) -> Result<(), NodError> {
+    validate_path(field, path)?;
+    if !path.is_absolute() {
+        return Err(NodError::config(format!(
+            "{field} must be an absolute path"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_list(field: &str, values: &[String]) -> Result<(), NodError> {
+    for value in values {
+        validate_token(field, value)?;
+    }
+    Ok(())
+}
+
+fn validate_unique_non_empty(field: &str, values: &[String]) -> Result<(), NodError> {
+    validate_non_empty_list(field, values)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        if !seen.insert(value.as_str()) {
+            return Err(NodError::config(format!(
+                "{field} contains duplicate value `{value}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_url_list(field: &str, urls: &[String], require_https: bool) -> Result<(), NodError> {
+    validate_unique_non_empty(field, urls)?;
+    for url in urls {
+        if require_https {
+            validate_https_url(field, url)?;
+        } else {
+            validate_http_url(field, url)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_url(field: &str, url: &str) -> Result<(), NodError> {
+    validate_url_scheme(field, url, &["http://", "https://"])
+}
+
+fn validate_https_url(field: &str, url: &str) -> Result<(), NodError> {
+    validate_url_scheme(field, url, &["https://"])
+}
+
+fn validate_url_scheme(field: &str, url: &str, schemes: &[&str]) -> Result<(), NodError> {
+    let rest = schemes
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+        .ok_or_else(|| {
+            NodError::config(format!(
+                "{field} `{url}` must use one of: {}",
+                schemes.join(", ")
+            ))
+        })?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') || url.chars().any(char::is_whitespace) {
+        return Err(NodError::config(format!(
+            "{field} `{url}` is not a valid URL"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_alpn(value: &str) -> Result<(), NodError> {
+    if value.is_empty() {
+        return Err(NodError::config("transport.iroh.alpn must not be empty"));
+    }
+    if value.len() > 128 {
+        return Err(NodError::config(
+            "transport.iroh.alpn must be at most 128 bytes",
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii_graphic())
+    {
+        return Err(NodError::config(
+            "transport.iroh.alpn must be ASCII without whitespace",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> CapabilityEnvironment {
+        let mut transports = std::collections::BTreeSet::new();
+        transports.insert("iroh".to_string());
+        transports.insert("tls".to_string());
+        CapabilityEnvironment {
+            nix: true,
+            systemd: true,
+            root: true,
+            network: true,
+            arch: "x86_64".to_string(),
+            provider_binaries: std::collections::BTreeSet::new(),
+            provider_versions: BTreeMap::new(),
+            transports,
+            policy_allowed: None,
+        }
+    }
+
+    #[test]
+    fn default_config_is_strict_and_has_no_enabled_capabilities() {
+        let config = NodeConfig::default();
+        config.validate().unwrap();
+        assert!(config.capabilities.enabled.is_empty());
+        assert!(!config.exec.command.enabled);
+        assert!(!config.transport.iroh.enabled);
+        assert_eq!(config.state.root, PathBuf::from("/var/lib/nod"));
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &env(),
+        );
+        assert!(descriptor.capabilities.is_empty());
+        assert_eq!(descriptor.agent_version, "3.0.0");
+    }
+
+    #[test]
+    fn full_config_parses_and_validates() {
+        let raw = r#"
+labels = { region = "eu" }
+tags = ["prod"]
+roles = ["executor"]
+
+[identity]
+key_path = "/var/lib/nod/private/node.key"
+node_id = "node-placeholder"
+
+[enrollment]
+token_file = "/run/secrets/enroll-token"
+coordinator_node_id = "coord-node"
+coordinator_addresses = ["https://coord.example.org"]
+trust_anchor = "coord-public-key"
+
+[trust]
+tenant = "acme"
+trust_domain = "acme.example"
+trust_anchors = ["anchor-a", "anchor-b"]
+revocation_file = "/etc/nod/revocations.json"
+
+[capabilities]
+enabled = ["exec.eval", "exec.status", "transport.iroh"]
+
+[transport.iroh]
+enabled = true
+relay_mode = "configured"
+relay_urls = ["https://relay.example.org"]
+discovery = { enabled = true, urls = ["https://discovery.example.org"] }
+bind_addr = "0.0.0.0"
+ipv4 = true
+ipv6 = false
+port = 0
+max_connections = 64
+max_streams = 128
+idle_timeout_secs = 60
+keepalive_interval_secs = 15
+alpn = "nod-node/1"
+
+[transport.tls_fallback]
+enabled = true
+endpoint = "https://gateway.example.org/nod"
+server_name = "gateway.example.org"
+trust_anchor = "gateway-ca"
+timeout_secs = 10
+
+[state]
+root = "/var/lib/nod"
+private_dir = "/var/lib/nod/private"
+shared_dir = "/var/lib/nod/shared"
+
+[policy]
+system_path = "/etc/nod/policy.toml"
+local_path = "/etc/nod/local-policy.toml"
+trust_anchors = ["policy-key"]
+
+[providers]
+config_dir = "/etc/nod/providers"
+
+[[providers.enabled]]
+name = "cloudflare"
+command = "/run/current-system/sw/bin/nod-provider-cloudflare"
+settings_file = "/etc/nod/cloudflare.json"
+capabilities = ["provider.run.cloudflare"]
+
+[gitops]
+remote = "origin"
+branch = "main"
+interval_secs = 60
+flake_path = "/srv/nod"
+
+[coordinator]
+enabled = true
+node_id = "coord-node"
+addresses = ["https://coord.example.org"]
+trust_anchor = "coord-public-key"
+
+[authority]
+kind = "coordinator"
+coordinator_node_id = "coord-node"
+tenant = "acme"
+
+[lease]
+ttl_secs = 60
+renew_interval_secs = 20
+
+[exec.command]
+enabled = false
+timeout_secs = 30
+"#;
+        let config = NodeConfig::parse(raw).unwrap();
+        assert_eq!(config.capabilities.enabled.len(), 3);
+        assert_eq!(config.transport.iroh.relay_mode, IrohRelayMode::Configured);
+        assert_eq!(config.labels.get("region").map(String::as_str), Some("eu"));
+        assert_eq!(config.providers.enabled.len(), 1);
+        assert!(config.transport.tls_fallback.as_ref().unwrap().enabled);
+        assert_eq!(config.lease.as_ref().unwrap().ttl_secs, 60);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_at_every_level() {
+        for raw in [
+            "bogus = true",
+            "[identity]\nbogus = 1",
+            "[transport.iroh]\nbogus = 1",
+            "[transport.tls_fallback]\nbogus = 1",
+            "[exec.command]\nbogus = 1",
+            "[capabilities]\nenabled = [\"exec.eval\"]\nbogus = 1",
+        ] {
+            assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
+        }
+    }
+
+    #[test]
+    fn invalid_capability_ids_and_duplicates_are_rejected() {
+        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"exec\"]").is_err());
+        assert!(
+            NodeConfig::parse("[capabilities]\nenabled = [\"exec.eval\", \"exec.eval\"]").is_err()
+        );
+    }
+
+    #[test]
+    fn exec_command_is_disabled_by_default_and_requires_explicit_enablement() {
+        let config = NodeConfig::parse("").unwrap();
+        assert!(!config.exec.command.enabled);
+        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"exec.command\"]\n").is_err());
+        let config = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"exec.command\"]\n[exec.command]\nenabled = true\n",
+        )
+        .unwrap();
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &env(),
+        );
+        assert!(descriptor.has_capability(&NodeCapabilityId::parse("exec.command").unwrap()));
+    }
+
+    #[test]
+    fn transport_capabilities_require_transport_enablement() {
+        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"transport.iroh\"]\n").is_err());
+        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"transport.tls\"]\n").is_err());
+        let config = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"transport.iroh\"]\n[transport.iroh]\nenabled = true\n",
+        )
+        .unwrap();
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &env(),
+        );
+        assert!(descriptor.has_capability(&NodeCapabilityId::parse("transport.iroh").unwrap()));
+    }
+
+    #[test]
+    fn relay_and_tls_validation_is_strict() {
+        assert!(NodeConfig::parse("[transport.iroh]\nrelay_mode = \"configured\"\n").is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nrelay_mode = \"configured\"\nrelay_urls = [\"http://relay\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nrelay_mode = \"direct_only\"\nrelay_urls = [\"https://relay\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.tls_fallback]\nenabled = true\nendpoint = \"http://gateway\"\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.tls_fallback]\nenabled = true\nendpoint = \"https://gateway\"\n"
+        )
+        .is_ok());
+        assert!(NodeConfig::parse("[transport.iroh]\nbind_addr = \"not-an-ip\"\n").is_err());
+        assert!(NodeConfig::parse("[transport.iroh]\nipv4 = false\nipv6 = false\n").is_err());
+    }
+
+    #[test]
+    fn state_paths_must_be_absolute() {
+        assert!(NodeConfig::parse("[state]\nroot = \"relative/state\"\n").is_err());
+        assert!(
+            NodeConfig::parse("[state]\nroot = \"/var/lib/nod\"\nprivate_dir = \"private\"\n")
+                .is_err()
+        );
+        assert!(NodeConfig::parse("[policy]\nsystem_path = \"policy.toml\"\n").is_err());
+    }
+
+    #[test]
+    fn lease_authority_and_coordinator_constraints_are_checked() {
+        assert!(NodeConfig::parse("[lease]\nttl_secs = 10\nrenew_interval_secs = 10\n").is_err());
+        assert!(NodeConfig::parse("[authority]\nkind = \"coordinator\"\n").is_err());
+        assert!(NodeConfig::parse("[coordinator]\nenabled = true\n").is_err());
+        assert!(NodeConfig::parse("[authority]\nkind = \"local_gitops\"\n").is_ok());
+        assert!(NodeConfig::parse(
+            "[authority]\nkind = \"coordinator\"\ncoordinator_node_id = \"node-a\"\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn descriptor_reflects_config_labels_trust_and_effective_capabilities() {
+        let config = NodeConfig::parse(
+            r#"
+labels = { region = "eu" }
+tags = ["prod"]
+roles = ["executor"]
+
+[identity]
+node_id = "node-1"
+
+[trust]
+tenant = "acme"
+trust_domain = "default"
+
+[capabilities]
+enabled = ["exec.status", "exec.build", "exec.activate"]
+
+[transport.iroh]
+max_connections = 32
+max_streams = 64
+"#,
+        )
+        .unwrap();
+        let mut environment = env();
+        environment.root = false;
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        assert_eq!(descriptor.node_id, "node-1");
+        assert_eq!(descriptor.tenant.as_deref(), Some("acme"));
+        assert_eq!(descriptor.trust_domain.as_deref(), Some("default"));
+        assert_eq!(
+            descriptor.labels.get("region").map(String::as_str),
+            Some("eu")
+        );
+        assert_eq!(descriptor.tags, vec!["prod"]);
+        assert_eq!(descriptor.roles, vec!["executor"]);
+        assert_eq!(descriptor.limits.max_connections, Some(32));
+        assert_eq!(descriptor.limits.max_streams, Some(64));
+        let ids: Vec<&str> = descriptor
+            .capabilities
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["exec.build", "exec.status"]);
+    }
+}
