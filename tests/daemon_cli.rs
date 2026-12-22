@@ -15,6 +15,10 @@ use nod::infrastructure::control::protocol::{
     IncomingMessage, OutgoingMessage, MAX_FRAME_BYTES,
 };
 
+/// Serialises the run-mode daemon tests: spawning several daemons in parallel
+/// makes startup/drain timing contend on a loaded test host.
+static RUN_DAEMON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone, Copy)]
 enum FakeFollow {
     Shutdown,
@@ -556,6 +560,7 @@ async fn wait_run_daemon_ready(socket: &Path, flake: &Path) {
 
 #[tokio::test]
 async fn cli_run_mode_node_config_advertises_node_descriptor() {
+    let _guard = RUN_DAEMON_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let node_config = dir.path().join("node.toml");
     std::fs::write(
@@ -635,6 +640,7 @@ enabled = true
 
 #[tokio::test]
 async fn cli_run_mode_serves_control_and_removes_socket_on_drain() {
+    let _guard = RUN_DAEMON_LOCK.lock().await;
     let (_dir, socket, flake, mut child) = spawn_run_daemon().await;
     wait_run_daemon_ready(&socket, &flake).await;
 
@@ -663,6 +669,7 @@ async fn cli_run_mode_serves_control_and_removes_socket_on_drain() {
 
 #[tokio::test]
 async fn cli_run_mode_event_notify_captures_event_records() {
+    let _guard = RUN_DAEMON_LOCK.lock().await;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().unwrap();
@@ -785,6 +792,7 @@ async fn cli_run_mode_event_notify_captures_event_records() {
 
 #[tokio::test]
 async fn cli_run_mode_drains_on_sigterm() {
+    let _guard = RUN_DAEMON_LOCK.lock().await;
     let (_dir, socket, flake, mut child) = spawn_run_daemon().await;
     wait_run_daemon_ready(&socket, &flake).await;
     let pid = child.id().expect("daemon pid") as i32;
@@ -1201,6 +1209,7 @@ async fn cli_daemon_ownership_reports_declarations_and_conflicts() {
 
 #[tokio::test]
 async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
+    let _guard = RUN_DAEMON_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let socket = dir.path().join("run.sock");
     let state_dir = dir.path().join("state");
