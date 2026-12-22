@@ -13,6 +13,109 @@
         inherit system;
         config.allowUnfree = true;
       };
+      lib = nixpkgs-unstable.lib;
+      nod = self.packages.${system}.default;
+
+      mkModuleConfig = extra: lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+          })
+          extra
+        ];
+      };
+      moduleEnabled = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+          configFile = "/etc/nod/config.toml";
+          policyFile = "/etc/nod/policy.toml";
+          stateDir = "/var/lib/nod";
+          socket = "/run/nod/test.sock";
+          remote = "upstream";
+          branch = "prod";
+          interval = 30;
+          gateInterval = 10;
+          targets = [ "target" ];
+          all = false;
+          tag = "prod";
+          role = "server";
+          strategy = "canary";
+          batchSize = 2;
+          concurrency = 3;
+          failFast = true;
+          autoRollback = false;
+          allowDowngrade = true;
+          requireSignature = true;
+          lastHosts = [ "target" ];
+          reconcileProviders = true;
+          user = "nodsvc";
+          group = "nodsvc";
+          timeoutStopSec = 45;
+          extraArgs = [ "--verbose" ];
+        };
+      });
+      moduleDisabled = mkModuleConfig ({ ... }: { });
+      moduleMissing = mkModuleConfig ({ ... }: {
+        nod.daemon.enable = true;
+      });
+      enabledService = moduleEnabled.config.systemd.services.nod-daemon;
+      moduleExecStart = pkgs.writeText "nod-module-execstart"
+        enabledService.serviceConfig.ExecStart;
+      moduleCheck =
+        assert moduleEnabled.config.nod.daemon.enable;
+        assert moduleEnabled.config.nod.daemon.socket == "/run/nod/test.sock";
+        assert enabledService.serviceConfig.WorkingDirectory == "/srv/nod";
+        assert enabledService.serviceConfig.RuntimeDirectory == "nod";
+        assert enabledService.serviceConfig.RuntimeDirectoryMode == "0750";
+        assert enabledService.serviceConfig.StateDirectory == "nod";
+        assert enabledService.serviceConfig.User == "nodsvc";
+        assert enabledService.serviceConfig.Group == "nodsvc";
+        assert enabledService.serviceConfig.Restart == "on-failure";
+        assert enabledService.serviceConfig.KillSignal == "SIGTERM";
+        assert enabledService.serviceConfig.TimeoutStopSec == 45;
+        assert builtins.length enabledService.path >= 6;
+        assert !(moduleDisabled.config.systemd.services ? nod-daemon);
+        assert
+          builtins.length
+            (builtins.filter (a: !a.assertion) moduleMissing.config.assertions)
+          >= builtins.length
+            (builtins.filter (a: !a.assertion) moduleDisabled.config.assertions)
+            + 2;
+        pkgs.runCommand "nod-module-eval" { } ''
+          grep -qF '${nod}/bin/nod daemon' ${moduleExecStart}
+          grep -qF -- '--socket /run/nod/test.sock' ${moduleExecStart}
+          grep -qF -- '--flake /srv/nod' ${moduleExecStart}
+          grep -qF -- '--config /etc/nod/config.toml' ${moduleExecStart}
+          grep -qF -- '--policy /etc/nod/policy.toml' ${moduleExecStart}
+          grep -qF -- '--state-dir /var/lib/nod' ${moduleExecStart}
+          grep -qF -- '--remote upstream' ${moduleExecStart}
+          grep -qF -- '--branch prod' ${moduleExecStart}
+          grep -qF -- '--interval 30' ${moduleExecStart}
+          grep -qF -- '--gate-interval 10' ${moduleExecStart}
+          grep -qF -- '--target target' ${moduleExecStart}
+          grep -qF -- '--tag prod' ${moduleExecStart}
+          grep -qF -- '--role server' ${moduleExecStart}
+          grep -qF -- '--strategy canary' ${moduleExecStart}
+          grep -qF -- '--batch-size 2' ${moduleExecStart}
+          grep -qF -- '--concurrency 3' ${moduleExecStart}
+          grep -qF -- '--fail-fast' ${moduleExecStart}
+          grep -qF -- '--no-auto-rollback' ${moduleExecStart}
+          grep -qF -- '--allow-downgrade' ${moduleExecStart}
+          grep -qF -- '--require-signature' ${moduleExecStart}
+          grep -qF -- '--last-host target' ${moduleExecStart}
+          grep -qF -- '--reconcile-providers' ${moduleExecStart}
+          grep -qF -- '--verbose' ${moduleExecStart}
+          touch $out
+        '';
     in
     {
       nixosModules.default = import ./modules/nixos/default.nix;
@@ -86,14 +189,28 @@
 
       # Building the providers is part of the gate: a provider that does not
       # build is not a provider.
-      checks.${system}.providers = pkgs.runCommand "nod-providers-check" { } ''
-        test -x ${self.packages.${system}.nod-provider-cloudflare}/bin/nod-provider-cloudflare
-        test -f ${self.packages.${system}.nod-provider-cloudflare}/bin/provider.json
-        test -x ${self.packages.${system}.nod-provider-authentik}/bin/nod-provider-authentik
-        test -f ${self.packages.${system}.nod-provider-authentik}/bin/provider.json
-        test -x ${self.packages.${system}.nod-provider-example}/bin/nod-provider-example
-        touch $out
-      '';
+      checks.${system} = {
+        providers = pkgs.runCommand "nod-providers-check" { } ''
+          test -x ${self.packages.${system}.nod-provider-cloudflare}/bin/nod-provider-cloudflare
+          test -f ${self.packages.${system}.nod-provider-cloudflare}/bin/provider.json
+          test -x ${self.packages.${system}.nod-provider-authentik}/bin/nod-provider-authentik
+          test -f ${self.packages.${system}.nod-provider-authentik}/bin/provider.json
+          test -x ${self.packages.${system}.nod-provider-example}/bin/nod-provider-example
+          touch $out
+        '';
+
+        module-eval = moduleCheck;
+
+        vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
+
+        vm-fleet = pkgs.testers.nixosTest (import ./tests/nixos/vm-fleet.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
+      };
 
       apps.${system}.default = {
         type = "app";

@@ -301,16 +301,16 @@ impl DeployerPort for SshCliDeployer {
             profile,
             &host.target_host,
             false,
-            &["/nix/var/nix/profiles".to_string()],
+            &["ls -1 /nix/var/nix/profiles".to_string()],
         );
-        let query = run_ssh_inherited("ssh", &query_args, || {
+        let query = run_ssh("ssh", &query_args, || {
             NodError::rollback_failure(format!(
                 "failed to query remote generations for {}",
                 host.name
             ))
         })
         .await?;
-        if !query.success() {
+        if !query.status.success() {
             return Err(NodError::rollback_failure(format!(
                 "remote generation query failed for {}",
                 host.name

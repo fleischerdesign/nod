@@ -11,7 +11,7 @@
 # rollout / healthChecks / hooks values deserialize directly onto the
 # `HostEntity.nod_config`.
 
-{ lib, config, ... }:
+{ lib, config, pkgs, ... }:
 let
   cfg = config.nod.daemon;
 
@@ -817,6 +817,14 @@ in
       // lib.optionalAttrs (cfg.environmentFiles != [ ]) {
         EnvironmentFile = map escapeArg cfg.environmentFiles;
       };
+      path = [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.gawk
+        pkgs.git
+        pkgs.nix
+        pkgs.openssh
+      ];
     };
   };
 }
