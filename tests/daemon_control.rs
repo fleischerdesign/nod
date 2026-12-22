@@ -294,6 +294,14 @@ struct RunningDaemon {
     task: tokio::task::JoinHandle<Result<(), NodError>>,
 }
 
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        // Tests that panic before calling `stop` must not leave the runtime
+        // task running in the test's Tokio runtime.
+        self.task.abort();
+    }
+}
+
 impl RunningDaemon {
     async fn start() -> Self {
         let dir = tempdir().unwrap();
@@ -339,7 +347,17 @@ impl RunningDaemon {
     async fn stop(mut self) {
         let client = DaemonClient::new();
         let _ = client.drain(&self.target()).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.task).await;
+        match tokio::time::timeout(Duration::from_secs(5), &mut self.task).await {
+            Ok(result) => {
+                result
+                    .expect("daemon task panicked")
+                    .expect("daemon failed");
+            }
+            Err(_) => {
+                self.task.abort();
+                panic!("daemon did not stop after drain");
+            }
+        }
         if let Some(server) = self.server.take() {
             server.shutdown().await;
         }
@@ -660,7 +678,11 @@ effect = "allow"
     }
 
     client.drain(&target).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+    tokio::time::timeout(Duration::from_secs(5), &mut task)
+        .await
+        .expect("daemon did not stop after drain")
+        .expect("daemon task panicked")
+        .expect("daemon failed");
     server.shutdown().await;
 }
 
@@ -954,7 +976,11 @@ async fn status_events_controls_follow_and_drain_roundtrip() {
     assert_eq!(client.reload(&target).await.unwrap(), 0);
 
     client.drain(&target).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), &mut daemon.task).await;
+    tokio::time::timeout(Duration::from_secs(5), &mut daemon.task)
+        .await
+        .expect("daemon did not stop after drain")
+        .expect("daemon task panicked")
+        .expect("daemon failed");
 
     let mut followed = Vec::new();
     let mut closed = None;

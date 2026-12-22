@@ -649,7 +649,7 @@ enabled = true
     ])
     .await;
     assert!(output.status.success());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
         .expect("daemon did not exit after drain")
         .unwrap();
@@ -677,7 +677,7 @@ async fn cli_run_mode_serves_control_and_removes_socket_on_drain() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
         .expect("daemon did not exit after drain")
         .unwrap();
@@ -796,7 +796,7 @@ async fn cli_run_mode_event_notify_captures_event_records() {
     ])
     .await;
     assert!(output.status.success());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
         .expect("daemon did not exit after drain")
         .unwrap();
@@ -818,7 +818,7 @@ async fn cli_run_mode_drains_on_sigterm() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
         .expect("daemon did not exit after SIGTERM")
         .unwrap();

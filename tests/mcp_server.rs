@@ -320,6 +320,8 @@ async fn mcp_agent_token_resolves_per_tool_call_and_fails_closed() {
     assert_eq!(envelope["error"]["kind"], "auth");
     assert_eq!(envelope["error"]["code"], "auth.invalid_token");
 
+    client.cancel().await.unwrap();
+    bad.cancel().await.unwrap();
     daemon.abort();
 }
 

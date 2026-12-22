@@ -504,15 +504,14 @@ mod tests {
     }
 
     /// Writes an executable double into its own temporary directory.
-    fn shim(name: &str, body: &str) -> std::path::PathBuf {
+    fn shim(name: &str, body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("nod-probe-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+        let dir = tempfile::tempdir().expect("temporary shim directory");
+        let path = dir.path().join(name);
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        dir
+        (dir, path)
     }
 
     /// The probe's `PATH` with `dir` in front, so a double wins over the host.
@@ -532,7 +531,7 @@ mod tests {
     /// state, and name a missing unit instead of passing it silently.
     #[tokio::test]
     async fn the_generated_loop_separates_missing_from_failed() {
-        let dir = shim(
+        let (_shim_dir, systemctl) = shim(
             "systemctl",
             r#"#!/bin/sh
 unit=$2
@@ -562,7 +561,7 @@ esac
 
         let output = tokio::process::Command::new("sh")
             .args(["-c", &command])
-            .env("PATH", path_with(&dir))
+            .env("PATH", path_with(systemctl.parent().unwrap()))
             .output()
             .await
             .expect("the probe shell should run");
@@ -581,8 +580,6 @@ esac
         );
         assert!(!stdout.contains("restart app.socket"), "got: {stdout}");
         assert!(!stdout.contains("unit web.service"), "got: {stdout}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -602,7 +599,7 @@ esac
     /// not, and only the silent one becomes a problem line.
     #[tokio::test]
     async fn the_port_probe_reports_only_the_closed_port() {
-        let dir = shim(
+        let (_shim_dir, ss) = shim(
             "ss",
             r#"#!/bin/sh
 case "$*" in
@@ -618,7 +615,7 @@ esac
 
         let output = tokio::process::Command::new("sh")
             .args(["-c", &command])
-            .env("PATH", path_with(&dir))
+            .env("PATH", path_with(ss.parent().unwrap()))
             .output()
             .await
             .expect("the probe shell should run");
@@ -629,8 +626,6 @@ esac
             "got: {stdout}"
         );
         assert!(!stdout.contains("tcp port 443"), "got: {stdout}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

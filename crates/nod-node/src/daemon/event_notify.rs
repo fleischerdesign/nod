@@ -154,15 +154,10 @@ mod tests {
                 hosts: vec!["atlas".to_string()],
             },
         ));
-
-        let mut contents = String::new();
-        for _ in 0..200 {
-            contents = std::fs::read_to_string(&capture).unwrap_or_default();
-            if contents.lines().count() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Shutdown closes the queue and waits for every queued event to be
+        // delivered, so no polling or fixed sleep is needed.
+        notifier.shutdown().await;
+        let contents = std::fs::read_to_string(&capture).unwrap_or_default();
         let lines: Vec<EventRecord> = contents
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -178,6 +173,6 @@ mod tests {
     async fn failing_hook_does_not_panic_the_dispatcher() {
         let notifier = EventNotifier::spawn("exit 1");
         notifier.enqueue(record(1, Event::DaemonPaused {}));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        notifier.shutdown().await;
     }
 }
