@@ -49,6 +49,8 @@ pub async fn execute(
         out_link: out_link.map(|p| p.to_path_buf()),
         builder: None,
         run_id: None,
+        canary_hold_secs: 0,
+        require_canary_healthy: false,
     };
 
     let hosts = evaluator

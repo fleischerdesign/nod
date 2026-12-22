@@ -294,6 +294,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             action,
             plan_hash,
             approval_id,
+            canary_hold_secs,
+            require_canary_healthy,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
@@ -318,6 +320,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
                 &action,
                 plan_hash.as_deref(),
                 approval_id.as_deref(),
+                canary_hold_secs,
+                require_canary_healthy,
                 output,
             )
             .await?;
@@ -339,6 +343,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             auto_rollback,
             plan_hash,
             approval_id,
+            canary_hold_secs,
+            require_canary_healthy,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(
@@ -363,6 +369,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
                 auto_rollback,
                 plan_hash.as_deref(),
                 approval_id.as_deref(),
+                canary_hold_secs,
+                require_canary_healthy,
                 output,
             )
             .await?;
@@ -384,6 +392,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
             auto_rollback,
             plan_hash,
             approval_id,
+            canary_hold_secs,
+            require_canary_healthy,
         } => {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(
@@ -408,6 +418,8 @@ async fn run(cli: Cli, output: &OutputOptions, governance: &Governance) -> Resul
                 auto_rollback,
                 plan_hash.as_deref(),
                 approval_id.as_deref(),
+                canary_hold_secs,
+                require_canary_healthy,
                 output,
             )
             .await?;
@@ -1155,6 +1167,8 @@ fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
         concurrency: args.concurrency,
         fail_fast: args.fail_fast,
         auto_rollback: !args.no_auto_rollback,
+        canary_hold_secs: args.canary_hold_secs,
+        require_canary_healthy: args.require_canary_healthy,
         allow_downgrade: args.allow_downgrade,
         require_signature: args.require_signature,
         last_hosts: args.last_hosts,
@@ -1164,5 +1178,30 @@ fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
         dry_run: args.dry_run || args.plan,
         plan: args.plan,
         once,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_options_maps_canary_gate_flags() {
+        let cli = Cli::try_parse_from([
+            "nod",
+            "sync",
+            "--canary-hold-secs",
+            "12",
+            "--require-canary-healthy",
+            "--once",
+        ])
+        .expect("sync flags parse");
+        let Commands::Sync { sync, .. } = cli.command else {
+            panic!("expected sync");
+        };
+        let options = sync_options(sync, true);
+        assert_eq!(options.canary_hold_secs, 12);
+        assert!(options.require_canary_healthy);
+        assert!(options.once);
     }
 }

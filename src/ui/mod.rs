@@ -204,11 +204,15 @@ fn spawn_action(
                 )
                 .await
                 .map(|summary| {
-                    format!(
-                        "switch complete ({} succeeded, {} failed)",
-                        summary.succeeded(),
-                        summary.failed()
-                    )
+                    if let Some(reason) = summary.abort_reason {
+                        format!("switch aborted: {reason}")
+                    } else {
+                        format!(
+                            "switch complete ({} succeeded, {} failed)",
+                            summary.succeeded(),
+                            summary.failed()
+                        )
+                    }
                 }),
             DashboardAction::Rollback => RollbackUseCase::new(ctx)
                 .execute(&host)

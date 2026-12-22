@@ -153,6 +153,12 @@ pub struct SyncRunInput {
     /// Approval id for a policy that requires approval.
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// Seconds to hold the canary before promoting remaining waves.
+    #[serde(default)]
+    pub canary_hold_secs: u64,
+    /// Require the canary host to be healthy before promoting remaining waves.
+    #[serde(default)]
+    pub require_canary_healthy: bool,
 }
 
 impl SyncRunInput {
@@ -220,6 +226,8 @@ impl SyncRunInput {
         if let Some(jitter) = self.jitter_percent {
             options.jitter_percent = jitter;
         }
+        options.canary_hold_secs = options.canary_hold_secs.max(self.canary_hold_secs);
+        options.require_canary_healthy |= self.require_canary_healthy;
         Ok(options)
     }
 }
@@ -245,6 +253,44 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+
+    #[test]
+    fn sync_run_input_canary_fields_overlay_as_minimum_and_requirement() {
+        let defaults = SyncOptions {
+            canary_hold_secs: 5,
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        let input = SyncRunInput {
+            scope: TargetScope {
+                all: true,
+                ..Default::default()
+            },
+            canary_hold_secs: 20,
+            require_canary_healthy: false,
+            ..Default::default()
+        };
+        let options = input.to_sync_options(&defaults).unwrap();
+        assert_eq!(options.canary_hold_secs, 20);
+        assert!(options.require_canary_healthy);
+
+        let defaults = SyncOptions {
+            canary_hold_secs: 60,
+            ..Default::default()
+        };
+        let input = SyncRunInput {
+            scope: TargetScope {
+                all: true,
+                ..Default::default()
+            },
+            canary_hold_secs: 10,
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        let options = input.to_sync_options(&defaults).unwrap();
+        assert_eq!(options.canary_hold_secs, 60);
+        assert!(options.require_canary_healthy);
     }
 
     #[test]

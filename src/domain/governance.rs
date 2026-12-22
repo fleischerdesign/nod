@@ -234,10 +234,10 @@ pub struct PolicyRule {
     /// Maintenance windows; empty means always open.
     #[serde(default)]
     pub windows: Vec<WindowRule>,
-    /// Reserved for the canary hold gate (P5).
+    /// Minimum canary hold time in seconds before promoting remaining waves.
     #[serde(default)]
     pub canary_hold_secs: Option<u64>,
-    /// Reserved for the canary health gate (P5).
+    /// Require the canary host to remain healthy before promoting remaining waves.
     #[serde(default)]
     pub require_canary_healthy: bool,
 }
@@ -285,12 +285,29 @@ pub struct PolicyConstraints {
     /// Maximum allowed resolved host count.
     #[serde(default)]
     pub max_hosts: Option<u32>,
-    /// Reserved canary hold seconds (P5).
+    /// Minimum canary hold seconds required by policy.
     #[serde(default)]
     pub canary_hold_secs: Option<u64>,
-    /// Reserved canary health requirement (P5).
+    /// Whether policy requires the canary host to be healthy before promotion.
     #[serde(default)]
     pub require_canary_healthy: bool,
+}
+
+impl PolicyConstraints {
+    /// Combines caller-supplied canary gate options with policy constraints.
+    ///
+    /// The hold is a minimum (`max`), and the health requirement is additive
+    /// (`||`): policy may tighten a rollout but never weaken it.
+    pub fn effective_canary_gate(
+        &self,
+        cli_hold_secs: u64,
+        cli_require_healthy: bool,
+    ) -> (u64, bool) {
+        (
+            cli_hold_secs.max(self.canary_hold_secs.unwrap_or(0)),
+            cli_require_healthy || self.require_canary_healthy,
+        )
+    }
 }
 
 /// Request evaluated against a policy document.
@@ -883,6 +900,44 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             }
             other => panic!("unexpected decision: {other:?}"),
         }
+    }
+
+    #[test]
+    fn open_window_allows_the_request() {
+        let doc = policy(
+            r#"
+[[rules]]
+id = "maintenance"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/Berlin" }]
+"#,
+        );
+        let now = Utc.with_ymd_and_hms(2023, 11, 13, 1, 30, 0).unwrap();
+        let decision = doc.evaluate(&PolicyRequest {
+            actor: actor(1, "a", &[]),
+            capability: "deploy_apply".to_string(),
+            hosts: vec![],
+            now,
+        });
+        assert!(matches!(decision, PolicyDecision::Allow { .. }));
+    }
+
+    #[test]
+    fn canary_constraints_combine_as_minimum_and_requirement() {
+        let constraints = PolicyConstraints {
+            canary_hold_secs: Some(30),
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        assert_eq!(constraints.effective_canary_gate(10, false), (30, true));
+        assert_eq!(constraints.effective_canary_gate(60, false), (60, true));
+        assert_eq!(constraints.effective_canary_gate(10, true), (30, true));
+
+        let empty = PolicyConstraints::default();
+        assert_eq!(empty.effective_canary_gate(0, false), (0, false));
+        assert_eq!(empty.effective_canary_gate(5, true), (5, true));
     }
 
     #[test]

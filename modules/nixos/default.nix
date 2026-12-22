@@ -67,6 +67,8 @@ let
   ++ lib.optionals (roleArg != null) [ "--role" roleArg ]
   ++ lib.optional cfg.failFast "--fail-fast"
   ++ lib.optional (!cfg.autoRollback) "--no-auto-rollback"
+  ++ [ "--canary-hold-secs" (toString cfg.canaryHoldSecs) ]
+  ++ lib.optional cfg.requireCanaryHealthy "--require-canary-healthy"
   ++ lib.optional cfg.allowDowngrade "--allow-downgrade"
   ++ lib.optional cfg.requireSignature "--require-signature"
   ++ lib.concatMap (host: [ "--last-host" (escapeArg host) ]) cfg.lastHosts
@@ -711,6 +713,22 @@ in
             default = true;
             description = ''
               Roll an unhealthy host back to its previous generation.
+            '';
+          };
+          canaryHoldSecs = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 0;
+            description = ''
+              Seconds to hold the canary before promoting remaining waves;
+              passed as `--canary-hold-secs`.
+            '';
+          };
+          requireCanaryHealthy = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Require the canary host to be healthy before promoting
+              remaining waves; passed as `--require-canary-healthy`.
             '';
           };
           allowDowngrade = lib.mkOption {

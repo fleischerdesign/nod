@@ -180,6 +180,8 @@ async fn build_deploy_plan(
         out_link: None,
         builder: None,
         run_id: None,
+        canary_hold_secs: 0,
+        require_canary_healthy: false,
     };
     let plan = GeneratePlanUseCase::new(app.clone())
         .plan(hosts, options, ctx.flake_path())
@@ -221,6 +223,8 @@ pub async fn fleet_plan(
         out_link: None,
         builder: None,
         run_id: None,
+        canary_hold_secs: 0,
+        require_canary_healthy: false,
     };
     let events = OperationEvents::start(
         &app,
@@ -539,6 +543,12 @@ pub struct DeployApplyInput {
     /// Approval id for a policy that requires approval.
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// Seconds to hold the canary before promoting remaining waves.
+    #[serde(default)]
+    pub canary_hold_secs: u64,
+    /// Require the canary host to be healthy before promoting remaining waves.
+    #[serde(default)]
+    pub require_canary_healthy: bool,
 }
 
 /// Output for `deploy_apply`.
@@ -548,6 +558,9 @@ pub struct DeploymentOutput {
     pub run_id: RunId,
     /// Whether the rollout aborted early.
     pub aborted: bool,
+    /// Why the rollout aborted early, when known.
+    #[serde(default)]
+    pub abort_reason: Option<String>,
     /// Per-host outcomes.
     pub outcomes: Vec<HostOutcomeDto>,
 }
@@ -615,6 +628,9 @@ pub async fn deploy_apply_inner(
         .map_err(ApiError::from)?;
     }
 
+    let (canary_hold_secs, require_canary_healthy) = permit
+        .constraints
+        .effective_canary_gate(input.canary_hold_secs, input.require_canary_healthy);
     let strategy_name = input.strategy.as_deref().unwrap_or("batch");
     let strategy = RolloutStrategy::parse(strategy_name).ok_or_else(|| {
         ApiError::from(NodError::config(format!(
@@ -641,6 +657,8 @@ pub async fn deploy_apply_inner(
         out_link: None,
         builder: None,
         run_id: Some(run_id.clone()),
+        canary_hold_secs,
+        require_canary_healthy,
     };
     let started = Instant::now();
     let summary = DeployFleetUseCase::new(app)
@@ -676,10 +694,14 @@ pub async fn deploy_apply_inner(
     let output = DeploymentOutput {
         run_id,
         aborted: summary.aborted,
+        abort_reason: summary.abort_reason.clone(),
         outcomes,
     };
     let unsuccessful = output.outcomes.iter().filter(|outcome| !outcome.ok).count();
-    let error = if unsuccessful > 0 {
+    let error = if let Some(reason) = summary.abort_reason.clone() {
+        let details = serde_json::to_value(&output).unwrap_or(serde_json::Value::Null);
+        Some(ApiError::from(NodError::deployment(reason)).with_details(details))
+    } else if unsuccessful > 0 {
         let details = serde_json::to_value(&output).unwrap_or(serde_json::Value::Null);
         if let Some(busy) = summary.outcomes.iter().find_map(|outcome| {
             matches!(outcome.error, Some(NodError::Busy { .. }))
@@ -688,11 +710,14 @@ pub async fn deploy_apply_inner(
         }) {
             Some(ApiError::from(busy).with_details(details))
         } else {
-            Some(ApiError::from(NodError::deployment(format!(
-                "{} of {} host(s) did not complete successfully",
-                unsuccessful,
-                output.outcomes.len()
-            ))))
+            Some(
+                ApiError::from(NodError::deployment(format!(
+                    "{} of {} host(s) did not complete successfully",
+                    unsuccessful,
+                    output.outcomes.len()
+                )))
+                .with_details(details),
+            )
         }
     } else {
         None
@@ -804,7 +829,7 @@ mod tests {
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::errors::NodError;
     use crate::domain::governance::PolicyDocument;
-    use crate::domain::health::DeploymentReport;
+    use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::approval_store::{
         validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
@@ -827,6 +852,7 @@ mod tests {
             async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
             async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
             async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn observe_health(&self, host: &HostEntity, profile: &SshProfile) -> Result<HealthVerdict, NodError>;
         }
     }
 
@@ -1126,6 +1152,8 @@ mod tests {
                 auto_rollback: Some(false),
                 plan_hash: None,
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1174,6 +1202,8 @@ mod tests {
                 auto_rollback: Some(false),
                 plan_hash: None,
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1223,6 +1253,8 @@ mod tests {
                 auto_rollback: Some(true),
                 plan_hash: None,
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1490,6 +1522,8 @@ require_plan = true
                 auto_rollback: Some(false),
                 plan_hash: None,
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1509,6 +1543,8 @@ require_plan = true
                 auto_rollback: Some(false),
                 plan_hash: Some("sha256:stale".to_string()),
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1581,6 +1617,8 @@ require_plan = true
                 auto_rollback: Some(false),
                 plan_hash: Some(plan.plan_hash.clone()),
                 approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1602,6 +1640,8 @@ require_plan = true
                 auto_rollback: Some(false),
                 plan_hash: Some(plan.plan_hash),
                 approval_id: Some(approval_id),
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
             },
         )
         .await
@@ -1704,5 +1744,150 @@ effect = "require_approval"
         .unwrap();
         assert!(output.rolled_back);
         assert!(approvals.list().await.unwrap()[0].used_at.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deploy_apply_policy_canary_constraints_are_minimums() {
+        let canary_policy = policy(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "canary-gate"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+canary_hold_secs = 3
+require_canary_healthy = true
+"#,
+        );
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts().returning(|_, _| {
+            Ok(vec![
+                HostEntity::new("canary", "canary-host", true),
+                HostEntity::new("rest", "rest-host", true),
+            ])
+        });
+        eval.expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_resolve()
+            .returning(|host| Ok(SshProfile::for_host(host)));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(2)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+        local
+            .expect_observe_health()
+            .times(1)
+            .returning(|_, _| Ok(HealthVerdict::Healthy));
+
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store));
+        let op_ctx = ctx(app)
+            .with_actor(test_actor())
+            .with_policy(Some(canary_policy));
+
+        let started = tokio::time::Instant::now();
+        let output = deploy_apply(
+            &op_ctx,
+            DeployApplyInput {
+                scope: TargetScope {
+                    all: true,
+                    ..Default::default()
+                },
+                action: Some(FleetAction::Switch),
+                strategy: Some("canary".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
+                canary_hold_secs: 1,
+                require_canary_healthy: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(3),
+            "policy hold (3s) must override the shorter CLI hold (1s)"
+        );
+        assert!(!output.aborted);
+        assert!(output.abort_reason.is_none());
+        assert_eq!(output.outcomes.len(), 2);
+        assert!(output.outcomes.iter().all(|outcome| outcome.ok));
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_canary_gate_failure_returns_error_with_details() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts().returning(|_, _| {
+            Ok(vec![
+                HostEntity::new("canary", "canary-host", true),
+                HostEntity::new("rest", "rest-host", true),
+            ])
+        });
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_resolve()
+            .returning(|host| Ok(SshProfile::for_host(host)));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("no probes")));
+        local.expect_observe_health().times(0);
+
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store));
+        let error = deploy_apply(
+            &ctx(app),
+            DeployApplyInput {
+                scope: TargetScope {
+                    all: true,
+                    ..Default::default()
+                },
+                action: Some(FleetAction::Switch),
+                strategy: Some("canary".to_string()),
+                batch_size: Some(0),
+                concurrency: Some(1),
+                fail_fast: Some(false),
+                auto_rollback: Some(false),
+                plan_hash: None,
+                approval_id: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.body.kind,
+            crate::application::contract::ErrorKind::Deployment
+        );
+        let details = error.body.details.unwrap();
+        assert_eq!(details["aborted"], true);
+        let reason = details["abort_reason"].as_str().unwrap();
+        assert!(reason.starts_with("canary gate failed:"), "{reason}");
+        assert_eq!(details["outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(details["outcomes"][0]["host"], "canary");
+        assert_eq!(details["outcomes"][0]["ok"], true);
     }
 }

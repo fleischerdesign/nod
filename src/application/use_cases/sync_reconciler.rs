@@ -32,7 +32,7 @@ use crate::application::use_cases::verify_fleet::VerifyFleetUseCase;
 use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
 use crate::domain::event::{CycleId, Event, RunId};
-use crate::domain::governance::{plan_hash, PlanHostDigest, SyncPlanDigest};
+use crate::domain::governance::{plan_hash, PlanHostDigest, PolicyConstraints, SyncPlanDigest};
 use crate::domain::health::HealthVerdict;
 use crate::domain::host::HostEntity;
 use crate::domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
@@ -672,6 +672,7 @@ impl SyncReconcilerUseCase {
             options.auto_rollback,
         );
         let computed_plan_hash = plan_hash(&digest);
+        let policy_constraints = permit.constraints.clone();
         enforce_destructive(DestructiveCheck {
             capability: "sync_apply".to_string(),
             permit,
@@ -740,18 +741,39 @@ impl SyncReconcilerUseCase {
         );
         state_store.save(&state).await?;
 
-        let deployment = Self::deployment_options(options, cycle_id)?;
+        let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
+        let changed_hosts: Vec<String> = changed.iter().map(|host| host.name.clone()).collect();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
             .execute(changed, deployment, flake_path)
             .await?;
 
         let mut failed = false;
+        let mut gate_failure: Option<String> = None;
         for outcome in &summary.outcomes {
             let mapped = Self::map_outcome(outcome);
             if mapped.result.is_failure() {
                 failed = true;
             }
             reports.push(mapped);
+        }
+        // A failed canary gate aborts promotion: the canary outcome stays
+        // reported as deployed (it is deliberately not rolled back), while
+        // every remaining changed host is reported as skipped.
+        if let Some(reason) = &summary.abort_reason {
+            failed = true;
+            gate_failure = Some(reason.clone());
+            for host in &changed_hosts {
+                if !summary
+                    .outcomes
+                    .iter()
+                    .any(|outcome| outcome.host_name == *host)
+                {
+                    reports.push(
+                        SyncHostReport::new(host.clone(), SyncHostResult::Skipped)
+                            .with_detail(format!("not promoted: {reason}")),
+                    );
+                }
+            }
         }
 
         let settled = reports.iter().all(|host| host.result.is_settled());
@@ -787,14 +809,16 @@ impl SyncReconcilerUseCase {
 
         if failed {
             report.backoff_secs = state.record_failure(now_secs(), head.clone());
-            report.error = Some(format!(
-                "{} host(s) failed",
-                report
-                    .hosts
-                    .iter()
-                    .filter(|h| h.result.is_failure())
-                    .count()
-            ));
+            report.error = Some(gate_failure.unwrap_or_else(|| {
+                format!(
+                    "{} host(s) failed",
+                    report
+                        .hosts
+                        .iter()
+                        .filter(|h| h.result.is_failure())
+                        .count()
+                )
+            }));
         } else {
             // A host that did not answer is not a failed cycle: the revision
             // reached every host that answered. `record_deployed` keeps that
@@ -815,16 +839,20 @@ impl SyncReconcilerUseCase {
         Ok(report)
     }
 
-    /// Builds the deployment policy from the sync options.
+    /// Builds the deployment policy from the sync options and policy
+    /// constraints (canary hold is a minimum, health requirement additive).
     fn deployment_options(
         options: &SyncOptions,
         cycle_id: &CycleId,
+        constraints: &PolicyConstraints,
     ) -> Result<DeploymentOptions, NodError> {
         let strategy = RolloutStrategy::parse(&options.strategy)
             .ok_or_else(|| NodError::config(format!("unknown strategy '{}'", options.strategy)))?;
         if options.concurrency == 0 {
             return Err(NodError::config("--concurrency must be at least 1"));
         }
+        let (canary_hold_secs, require_canary_healthy) = constraints
+            .effective_canary_gate(options.canary_hold_secs, options.require_canary_healthy);
         Ok(DeploymentOptions {
             concurrency: options.concurrency,
             strategy,
@@ -837,6 +865,8 @@ impl SyncReconcilerUseCase {
             out_link: None,
             builder: None,
             run_id: Some(RunId(cycle_id.as_str().to_string())),
+            canary_hold_secs,
+            require_canary_healthy,
         })
     }
 
@@ -1101,7 +1131,12 @@ mod tests {
             strategy: "nope".to_string(),
             ..Default::default()
         };
-        assert!(SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate()).is_err());
+        assert!(SyncReconcilerUseCase::deployment_options(
+            &options,
+            &CycleId::generate(),
+            &PolicyConstraints::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1110,7 +1145,12 @@ mod tests {
             concurrency: 0,
             ..Default::default()
         };
-        assert!(SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate()).is_err());
+        assert!(SyncReconcilerUseCase::deployment_options(
+            &options,
+            &CycleId::generate(),
+            &PolicyConstraints::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -2068,5 +2108,123 @@ effect = "deny"
             NodError::Policy { code, .. } => assert_eq!(code, "policy.denied"),
             other => panic!("expected policy denial, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn deployment_options_combines_policy_canary_constraints() {
+        let options = SyncOptions {
+            strategy: "canary".to_string(),
+            canary_hold_secs: 45,
+            require_canary_healthy: false,
+            ..Default::default()
+        };
+        let constraints = PolicyConstraints {
+            canary_hold_secs: Some(30),
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        let deployment =
+            SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate(), &constraints)
+                .unwrap();
+        assert_eq!(deployment.canary_hold_secs, 45);
+        assert!(deployment.require_canary_healthy);
+
+        let options = SyncOptions {
+            strategy: "canary".to_string(),
+            canary_hold_secs: 5,
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        let constraints = PolicyConstraints {
+            canary_hold_secs: Some(90),
+            require_canary_healthy: false,
+            ..Default::default()
+        };
+        let deployment =
+            SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate(), &constraints)
+                .unwrap();
+        assert_eq!(deployment.canary_hold_secs, 90);
+        assert!(deployment.require_canary_healthy);
+    }
+
+    #[tokio::test]
+    async fn sync_canary_gate_failure_reports_error_and_skips_remaining_hosts() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
+        deployer.expect_rollback().times(0);
+
+        let ctx = context(git, store, evaluator, deployer);
+        let options = SyncOptions {
+            targets: vec!["atlas".to_string(), "boreas".to_string()],
+            strategy: "canary".to_string(),
+            require_canary_healthy: true,
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![
+                    HostEntity::new("atlas", "10.0.0.8", true),
+                    HostEntity::new("boreas", "10.0.0.9", true),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied);
+        let error = report
+            .error
+            .as_deref()
+            .expect("gate failure is a cycle error");
+        assert!(error.starts_with("canary gate failed:"), "{error}");
+        let atlas = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "atlas")
+            .unwrap();
+        assert_eq!(atlas.result, SyncHostResult::Deployed);
+        assert!(matches!(
+            atlas.health,
+            Some(HealthVerdict::Unverified { .. })
+        ));
+        let boreas = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "boreas")
+            .unwrap();
+        assert_eq!(boreas.result, SyncHostResult::Skipped);
+        assert!(boreas
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("not promoted")));
     }
 }

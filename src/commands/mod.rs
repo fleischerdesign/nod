@@ -121,6 +121,7 @@ mod tests {
                 .map(|(index, state)| HostOutcome::new(format!("host-{index}"), state.clone()))
                 .collect(),
             aborted: false,
+            abort_reason: None,
         }
     }
 

@@ -2315,6 +2315,28 @@ mod tests {
         }
     }
 
+    fn closed_window_policy(capability: &str) -> PolicyDocument {
+        use chrono::Datelike;
+        let closed_day = if chrono::Utc::now().weekday() == chrono::Weekday::Mon {
+            "Tue"
+        } else {
+            "Mon"
+        };
+        PolicyDocument::from_toml_str(&format!(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "window"
+actors = ["*"]
+capabilities = ["{capability}"]
+effect = "allow"
+windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone = "UTC" }}]
+"#
+        ))
+        .unwrap()
+    }
+
     fn runtime_for(
         ports: &Ports,
         options: SyncOptions,
@@ -3062,6 +3084,88 @@ mod tests {
         assert!(followed.contains(&"daemon_stopped"));
     }
     #[tokio::test]
+    async fn window_closed_sweep_is_deferred_to_next_open_and_snapshot_reflects_it() {
+        let ports = ports();
+        let policy = Arc::new(closed_window_policy("sync_apply"));
+        let expected = policy.rules[0].windows[0].next_open(now()).unwrap();
+        let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| ports.log.count("cycle_deferred") >= 1, "cycle deferred").await;
+
+        assert_eq!(ports.log.count("cycle_started"), 0);
+        let (reason, until) = ports
+            .log
+            .records()
+            .into_iter()
+            .find_map(|record| match record.event {
+                Event::CycleDeferred { reason, until } => Some((reason, until)),
+                _ => None,
+            })
+            .expect("cycle_deferred emitted");
+        assert!(reason.contains("policy.window_closed"), "reason: {reason}");
+        let until = until.expect("deferred until next open");
+        assert!(
+            (until - expected).num_seconds().abs() <= 1,
+            "until {until} should match next_open {expected}"
+        );
+        let snapshot = handle.snapshot();
+        let next_sweep = snapshot
+            .schedule
+            .next_sweep_at
+            .expect("next_sweep_at is set");
+        assert!(next_sweep > snapshot.started_at);
+        assert!(
+            (next_sweep - until).num_seconds().abs() <= 1,
+            "next_sweep_at {next_sweep} should reflect deferral until {until}"
+        );
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn window_closed_provider_run_is_deferred_to_next_open() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::Independent,
+        )]));
+        let policy = Arc::new(closed_window_policy("provider_apply"));
+        let expected = policy.rules[0].windows[0].next_open(now()).unwrap();
+        let (runtime, handle) = runtime_for_policy(&ports, options(), true, Some(policy));
+        let task = tokio::spawn(runtime.run());
+        wait_until(
+            || ports.log.count("cycle_deferred") >= 1,
+            "provider cycle deferred",
+        )
+        .await;
+
+        assert_eq!(ports.log.count("provider_started"), 0);
+        let (reason, until) = ports
+            .log
+            .records()
+            .into_iter()
+            .find_map(|record| match record.event {
+                Event::CycleDeferred { reason, until } => Some((reason, until)),
+                _ => None,
+            })
+            .expect("cycle_deferred emitted");
+        assert!(reason.contains("policy.window_closed"), "reason: {reason}");
+        let until = until.expect("deferred until next open");
+        assert!((until - expected).num_seconds().abs() <= 1);
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.providers.len(), 1);
+        let next_run = snapshot.providers[0].next_run_at;
+        assert!(
+            (next_run - until).num_seconds().abs() <= 1,
+            "provider next_run_at {next_run} should reflect deferral until {until}"
+        );
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn policy_denied_sweep_is_deferred_and_emits_cycle_deferred() {
         let ports = ports();
         let policy = Arc::new(
@@ -3133,23 +3237,14 @@ effect = "require_approval"
         let deferral = daemon_policy_deferral(&ctx, &config, "provider_apply", 30).unwrap();
         assert!(deferral.reason.contains("policy.approval_required"));
 
-        let window_policy = PolicyDocument::from_toml_str(
-            r#"version = 1
-default = "allow"
-
-[[rules]]
-id = "window"
-actors = ["*"]
-capabilities = ["sync_apply"]
-effect = "allow"
-windows = [{ days = ["Mon"], start = "00:00", end = "00:01", timezone = "UTC" }]
-"#,
-        )
-        .unwrap();
+        let window_policy = closed_window_policy("sync_apply");
+        let expected = window_policy.rules[0].windows[0].next_open(now()).unwrap();
         let config =
             DaemonConfig::new("/flake", options()).with_policy(Some(Arc::new(window_policy)));
         let deferral = daemon_policy_deferral(&ctx, &config, "sync_apply", 30).unwrap();
         assert!(deferral.reason.contains("policy.window_closed"));
+        assert_eq!(deferral.until, expected);
+        assert!(deferral.delay > Duration::ZERO);
     }
 }
 

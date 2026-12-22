@@ -55,6 +55,10 @@ pub struct SyncOptions {
     pub fail_fast: bool,
     /// Roll an unhealthy host back to its previous generation.
     pub auto_rollback: bool,
+    /// Seconds to hold the canary before promoting remaining waves.
+    pub canary_hold_secs: u64,
+    /// Require the canary host to be healthy before promoting remaining waves.
+    pub require_canary_healthy: bool,
     /// Allow integrating a revision that is not a descendant of the applied one.
     pub allow_downgrade: bool,
     /// Require a verified signature on the integrated revision.
@@ -100,6 +104,8 @@ impl Default for SyncOptions {
             concurrency: 4,
             fail_fast: false,
             auto_rollback: true,
+            canary_hold_secs: 0,
+            require_canary_healthy: false,
             allow_downgrade: false,
             require_signature: false,
             last_hosts: Vec::new(),

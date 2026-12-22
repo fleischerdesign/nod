@@ -362,3 +362,88 @@ fn audit_human_output_shows_actor_and_run_id() {
     assert!(stdout.contains("run-123"), "stdout: {stdout}");
     assert!(stdout.contains("1000"), "stdout: {stdout}");
 }
+
+#[test]
+fn policy_window_closed_includes_next_open_in_json_and_human_output() {
+    use chrono::Datelike;
+    let dir = tempfile::tempdir().unwrap();
+    let today = chrono::Utc::now().weekday();
+    let closed_day = if today == chrono::Weekday::Mon {
+        "Tue"
+    } else {
+        "Mon"
+    };
+    let policy_path = dir.path().join("window.toml");
+    std::fs::write(
+        &policy_path,
+        format!(
+            r#"version = 1
+default = "allow"
+
+[[rules]]
+id = "closed"
+actors = ["*"]
+capabilities = ["capabilities_list"]
+effect = "allow"
+windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone = "UTC" }}]
+"#
+        ),
+    )
+    .unwrap();
+
+    let json_output = nod()
+        .args([
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "capabilities",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_output.status.code(), Some(3));
+    let value = stdout_json(&json_output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "policy.window_closed");
+    assert_eq!(value["error"]["retryable"], true);
+    let next_open = value["error"]["details"]["next_open"]
+        .as_str()
+        .expect("JSON error carries next_open");
+    assert!(next_open.ends_with('Z'), "next_open: {next_open}");
+
+    let human_output = nod()
+        .args(["--policy", policy_path.to_str().unwrap(), "capabilities"])
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(human_output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&human_output.stderr);
+    assert!(
+        stderr.contains("next_open"),
+        "human error must include next_open: {stderr}"
+    );
+    assert!(
+        stderr.contains(next_open),
+        "human error must include the next_open timestamp: {stderr}"
+    );
+}
+
+#[test]
+fn canary_gate_flags_are_documented_on_lifecycle_sync_and_daemon_help() {
+    for command in ["switch", "test", "boot", "sync", "daemon"] {
+        let output = run(&[command, "--help"]);
+        assert!(
+            output.status.success(),
+            "{command} --help failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("--canary-hold-secs"),
+            "{command} help missing --canary-hold-secs: {text}"
+        );
+        assert!(
+            text.contains("--require-canary-healthy"),
+            "{command} help missing --require-canary-healthy: {text}"
+        );
+    }
+}

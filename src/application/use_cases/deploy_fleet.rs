@@ -8,6 +8,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -18,8 +19,9 @@ use crate::application::pipeline::state_machine::{
 use crate::domain::deployment::HostOutcomeDto;
 use crate::domain::errors::NodError;
 use crate::domain::event::{Event, RunId};
+use crate::domain::health::HealthVerdict;
 use crate::domain::host::HostEntity;
-use crate::domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan};
+use crate::domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -89,8 +91,11 @@ pub struct FleetSummary {
     pub run_id: RunId,
     /// Per-host outcomes in wave order.
     pub outcomes: Vec<HostOutcome>,
-    /// True when a `--fail-fast` run aborted before other waves completed.
+    /// True when a `--fail-fast` run aborted before other waves completed, or
+    /// when the canary promotion gate failed.
     pub aborted: bool,
+    /// Why the rollout stopped before all waves completed, when known.
+    pub abort_reason: Option<String>,
 }
 
 impl FleetSummary {
@@ -180,11 +185,15 @@ impl DeployFleetUseCase {
             run_id: run_id.clone(),
             outcomes: Vec::new(),
             aborted: false,
+            abort_reason: None,
         };
 
-        for wave in wave_indices {
+        // Staged promotion is composed from existing primitives: DAG
+        // `dependsOn`/wave ordering, the canary promotion gate below, and
+        // policy approvals/windows. No separate environment registry is needed.
+        for (wave_index, wave) in wave_indices.iter().enumerate() {
             let wave_outcomes = self
-                .run_wave(&hosts, &wave, options.clone(), flake_path, run_id.clone())
+                .run_wave(&hosts, wave, options.clone(), flake_path, run_id.clone())
                 .await;
             let mut failed = false;
             for outcome in wave_outcomes {
@@ -193,6 +202,20 @@ impl DeployFleetUseCase {
                 }
                 summary.outcomes.push(outcome);
             }
+            if wave_index == 0
+                && options.strategy == RolloutStrategy::Canary
+                && !failed
+                && !summary.aborted
+            {
+                if let Some(reason) = self
+                    .evaluate_canary_gate(&hosts, wave, &summary.outcomes, &options, &run_id)
+                    .await
+                {
+                    summary.aborted = true;
+                    summary.abort_reason = Some(reason);
+                    break;
+                }
+            }
             if failed && options.fail_fast {
                 summary.aborted = true;
                 break;
@@ -200,6 +223,85 @@ impl DeployFleetUseCase {
         }
         emit_finished(&self.ctx, &run_id, &summary);
         Ok(summary)
+    }
+
+    /// Evaluates the canary promotion gate after the first wave deployed
+    /// successfully.
+    ///
+    /// The gate emits `gate_evaluated { gate: "canary" }` with the final
+    /// verdict. When a hold is configured the canary is observed again after
+    /// the hold; a failed gate stops promotion but deliberately leaves the
+    /// canary deployed so an operator can inspect it (no automatic rollback).
+    /// Returns the abort reason when the gate fails.
+    async fn evaluate_canary_gate(
+        &self,
+        hosts: &[HostEntity],
+        wave: &[usize],
+        outcomes: &[HostOutcome],
+        options: &DeploymentOptions,
+        run_id: &RunId,
+    ) -> Option<String> {
+        let canary_index = *wave.first()?;
+        let host = &hosts[canary_index];
+        let outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.host_name == host.name)?;
+
+        let mut verdict = outcome.health_verdict.clone();
+        let mut hold_note = String::new();
+        if options.canary_hold_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(options.canary_hold_secs)).await;
+            let observed = match self.ctx.resolved_profile(host).await {
+                Ok(profile) => {
+                    self.ctx
+                        .deployer_for(host)
+                        .observe_health(host, &profile)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            verdict = Some(match observed {
+                Ok(verdict) => verdict,
+                Err(error) => HealthVerdict::Unverified {
+                    reason: format!("health re-observation failed: {error}"),
+                },
+            });
+            hold_note = format!(" after {}s hold", options.canary_hold_secs);
+        }
+
+        let passed = if options.require_canary_healthy {
+            matches!(verdict, Some(HealthVerdict::Healthy))
+        } else {
+            true
+        };
+        let detail = match (&verdict, passed) {
+            (Some(HealthVerdict::Healthy), true) => {
+                format!("canary {} healthy{hold_note}", host.name)
+            }
+            (Some(verdict), true) => {
+                format!(
+                    "canary {} gate passed{hold_note} (health: {})",
+                    host.name,
+                    health_verdict_label(verdict)
+                )
+            }
+            (None, true) => format!("canary {} gate passed{hold_note}", host.name),
+            (Some(verdict), false) => format!(
+                "canary {} is not healthy{hold_note}: {}",
+                host.name,
+                health_verdict_label(verdict)
+            ),
+            (None, false) => format!(
+                "canary {} is not healthy{hold_note}: no health verdict recorded",
+                host.name
+            ),
+        };
+        emit_gate_evaluated(&self.ctx, run_id, passed, &detail);
+        if passed {
+            None
+        } else {
+            Some(format!("canary gate failed: {detail}"))
+        }
     }
 
     /// Runs one rollout wave; each host drives a state machine concurrently,
@@ -283,6 +385,7 @@ impl DeployFleetUseCase {
             run_id,
             outcomes,
             aborted: false,
+            abort_reason: None,
         }
     }
 
@@ -306,6 +409,7 @@ impl DeployFleetUseCase {
             run_id,
             outcomes,
             aborted: false,
+            abort_reason: None,
         }
     }
 
@@ -350,6 +454,29 @@ fn emit_finished(ctx: &Arc<AppContext>, run_id: &RunId, summary: &FleetSummary) 
             aborted: summary.aborted,
             outcomes: summary.outcomes.iter().map(HostOutcome::to_dto).collect(),
         });
+    }
+}
+
+fn emit_gate_evaluated(ctx: &Arc<AppContext>, run_id: &RunId, passed: bool, detail: &str) {
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::GateEvaluated {
+            run_id: run_id.clone(),
+            gate: "canary".to_string(),
+            passed,
+            detail: Some(detail.to_string()),
+        });
+    }
+}
+
+fn health_verdict_label(verdict: &HealthVerdict) -> String {
+    match verdict {
+        HealthVerdict::Healthy => "healthy".to_string(),
+        HealthVerdict::Degraded { units } => format!("degraded ({})", units.join(", ")),
+        HealthVerdict::DegradedPreExisting { units } => {
+            format!("degraded pre-existing ({})", units.join(", "))
+        }
+        HealthVerdict::Unverified { reason } => format!("unverified ({reason})"),
+        HealthVerdict::PendingReboot => "pending reboot".to_string(),
     }
 }
 
@@ -638,7 +765,7 @@ async fn end_host(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::health::DeploymentReport;
+    use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
@@ -654,6 +781,7 @@ mod tests {
             async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
             async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
             async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn observe_health(&self, host: &HostEntity, profile: &SshProfile) -> Result<HealthVerdict, NodError>;
         }
     }
 
@@ -1268,5 +1396,264 @@ mod tests {
             Event::DeploymentStarted { dry_run, .. } => assert!(dry_run),
             other => panic!("unexpected first event: {other:?}"),
         }
+    }
+
+    fn canary_options() -> DeploymentOptions {
+        let mut options = options_with(DeploymentAction::Switch);
+        options.strategy = RolloutStrategy::Canary;
+        options
+    }
+
+    #[tokio::test]
+    async fn canary_gate_passes_and_emits_event_between_waves() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(2)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-canary")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(2)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+        local.expect_observe_health().times(0);
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(eval),
+                Arc::new(local),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_event_sink(sink.clone()),
+        );
+        let hosts = vec![
+            HostEntity::new("canary", "canary-host", true),
+            HostEntity::new("rest", "rest-host", true),
+        ];
+        let mut options = canary_options();
+        options.require_canary_healthy = true;
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(hosts, options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.outcomes.len(), 2);
+        assert!(summary.outcomes.iter().all(|outcome| outcome.ok));
+        assert!(!summary.aborted);
+        assert!(summary.abort_reason.is_none());
+
+        let events = sink.events.lock().unwrap();
+        let gate_index = events
+            .iter()
+            .position(|event| matches!(event, Event::GateEvaluated { .. }))
+            .expect("canary gate event emitted");
+        match &events[gate_index] {
+            Event::GateEvaluated {
+                run_id,
+                gate,
+                passed,
+                detail,
+            } => {
+                assert_eq!(run_id, &summary.run_id);
+                assert_eq!(gate, "canary");
+                assert!(*passed);
+                assert!(detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("canary")));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let canary_done = events
+            .iter()
+            .rposition(|event| {
+                matches!(
+                    event,
+                    Event::HostStateChanged { host, state, .. }
+                        if host == "canary" && *state == DeploymentState::Completed
+                )
+            })
+            .unwrap();
+        let rest_start = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    Event::HostStateChanged { host, .. } if host == "rest"
+                )
+            })
+            .unwrap();
+        assert!(canary_done < gate_index);
+        assert!(gate_index < rest_start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canary_gate_holds_then_reobserves_health_before_promoting() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(2)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-hold")));
+        let deploy_order = order.clone();
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(2)
+            .returning(move |_, _, _, _, _| {
+                deploy_order.lock().unwrap().push("deploy");
+                Ok(DeploymentReport::healthy())
+            });
+        let observe_order = order.clone();
+        local
+            .expect_observe_health()
+            .times(1)
+            .returning(move |_, _| {
+                observe_order.lock().unwrap().push("observe");
+                Ok(HealthVerdict::Healthy)
+            });
+
+        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let hosts = vec![
+            HostEntity::new("canary", "canary-host", true),
+            HostEntity::new("rest", "rest-host", true),
+        ];
+        let mut options = canary_options();
+        options.canary_hold_secs = 5;
+        options.require_canary_healthy = true;
+
+        let started = tokio::time::Instant::now();
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(hosts, options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "the canary hold must elapse before promotion"
+        );
+        assert_eq!(summary.outcomes.len(), 2);
+        assert!(!summary.aborted);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["deploy", "observe", "deploy"],
+            "the canary is re-observed after the hold and before the next wave"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canary_gate_failure_aborts_promotion_without_rolling_back_canary() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-gate-fail")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+        local.expect_rollback().times(0);
+        local.expect_observe_health().times(1).returning(|_, _| {
+            Ok(HealthVerdict::DegradedPreExisting {
+                units: vec!["old.service".to_string()],
+            })
+        });
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(eval),
+                Arc::new(local),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_event_sink(sink.clone()),
+        );
+        let mut base = HostEntity::new("base", "base-host", true);
+        base.nod_config.depends_on = Vec::new();
+        let mut api = HostEntity::new("api", "api-host", true);
+        api.nod_config.depends_on = vec!["base".to_string()];
+        let mut edge = HostEntity::new("edge", "edge-host", true);
+        edge.nod_config.depends_on = vec!["api".to_string()];
+        let mut options = canary_options();
+        options.canary_hold_secs = 2;
+        options.require_canary_healthy = true;
+        options.auto_rollback = true;
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![base, api, edge], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+
+        assert!(summary.aborted);
+        let reason = summary.abort_reason.as_deref().unwrap();
+        assert!(reason.starts_with("canary gate failed:"), "{reason}");
+        assert!(reason.contains("pre-existing"), "{reason}");
+        assert_eq!(summary.outcomes.len(), 1);
+        assert_eq!(summary.outcomes[0].host_name, "base");
+        assert_eq!(summary.outcomes[0].state, DeploymentState::Completed);
+        assert!(summary.outcomes[0].ok);
+        assert!(!summary.outcomes[0].rolled_back);
+
+        let events = sink.events.lock().unwrap();
+        let gate = events
+            .iter()
+            .find_map(|event| match event {
+                Event::GateEvaluated {
+                    run_id,
+                    gate,
+                    passed,
+                    detail,
+                } => Some((run_id, gate, passed, detail)),
+                _ => None,
+            })
+            .expect("gate_evaluated emitted");
+        assert_eq!(gate.0, &summary.run_id);
+        assert_eq!(gate.1, "canary");
+        assert!(!gate.2);
+        assert!(gate
+            .3
+            .as_deref()
+            .is_some_and(|detail| detail.contains("pre-existing")));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::DeploymentFinished { aborted: true, .. })));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            Event::HostStateChanged { host, .. } if host == "api" || host == "edge"
+        )));
+    }
+
+    #[tokio::test]
+    async fn canary_gate_checks_initial_verdict_when_no_hold_is_configured() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-unverified")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
+        local.expect_observe_health().times(0);
+
+        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let hosts = vec![
+            HostEntity::new("canary", "canary-host", true),
+            HostEntity::new("rest", "rest-host", true),
+        ];
+        let mut options = canary_options();
+        options.require_canary_healthy = true;
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(hosts, options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+        assert!(summary.aborted);
+        assert!(summary
+            .abort_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("unverified")));
+        assert_eq!(summary.outcomes.len(), 1);
+        assert!(summary.outcomes[0].ok);
     }
 }

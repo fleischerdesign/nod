@@ -83,6 +83,13 @@
         "null"
       ]
     },
+    "canary_hold_secs": {
+      "default": 0,
+      "description": "Seconds to hold the canary before promoting remaining waves.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "concurrency": {
       "default": null,
       "description": "Maximum in-flight hosts.",
@@ -168,6 +175,11 @@
         "string",
         "null"
       ]
+    },
+    "require_canary_healthy": {
+      "default": false,
+      "description": "Require the canary host to be healthy before promoting remaining waves.",
+      "type": "boolean"
     },
     "require_signature": {
       "default": null,

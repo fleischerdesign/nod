@@ -121,6 +121,14 @@ pub struct SyncArgs {
     #[arg(long)]
     pub no_auto_rollback: bool,
 
+    /// Seconds to hold the canary before promoting remaining waves
+    #[arg(long, value_name = "SECS", default_value_t = 0)]
+    pub canary_hold_secs: u64,
+
+    /// Require the canary host to be healthy before promoting remaining waves
+    #[arg(long)]
+    pub require_canary_healthy: bool,
+
     /// Allow integrating a revision that is not a descendant of the applied one
     #[arg(long)]
     pub allow_downgrade: bool,
@@ -268,6 +276,14 @@ pub enum Commands {
         /// Approval id for a policy that requires approval
         #[arg(long, value_name = "ID")]
         approval_id: Option<String>,
+
+        /// Seconds to hold the canary before promoting remaining waves
+        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        canary_hold_secs: u64,
+
+        /// Require the canary host to be healthy before promoting remaining waves
+        #[arg(long)]
+        require_canary_healthy: bool,
     },
 
     /// Run `switch-to-configuration test` on one host or a fleet
@@ -309,6 +325,14 @@ pub enum Commands {
         /// Approval id for a policy that requires approval
         #[arg(long, value_name = "ID")]
         approval_id: Option<String>,
+
+        /// Seconds to hold the canary before promoting remaining waves
+        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        canary_hold_secs: u64,
+
+        /// Require the canary host to be healthy before promoting remaining waves
+        #[arg(long)]
+        require_canary_healthy: bool,
     },
 
     /// Run `switch-to-configuration boot` on one host or a fleet
@@ -350,6 +374,14 @@ pub enum Commands {
         /// Approval id for a policy that requires approval
         #[arg(long, value_name = "ID")]
         approval_id: Option<String>,
+
+        /// Seconds to hold the canary before promoting remaining waves
+        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        canary_hold_secs: u64,
+
+        /// Require the canary host to be healthy before promoting remaining waves
+        #[arg(long)]
+        require_canary_healthy: bool,
     },
 
     /// Build a host or fleet's toplevel closure without transferring it
@@ -1325,6 +1357,8 @@ mod tests {
                 action,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, "/tmp/flake");
@@ -1376,6 +1410,8 @@ mod tests {
                 action,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(target, None);
                 assert_eq!(tag, None);
@@ -1443,6 +1479,8 @@ mod tests {
                 action,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert!(dry_run);
                 assert_eq!(concurrency, 2);
@@ -1488,6 +1526,8 @@ mod tests {
                 action,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(on_error, Some("continue".to_string()));
                 assert!(!all);
@@ -1939,6 +1979,8 @@ mod tests {
                 auto_rollback,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, Some(PathBuf::from("/tmp/flake")));
@@ -1984,6 +2026,8 @@ mod tests {
                 auto_rollback,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(target, None);
                 assert_eq!(flake, None);
@@ -2041,6 +2085,8 @@ mod tests {
                 auto_rollback,
                 plan_hash: _,
                 approval_id: _,
+                canary_hold_secs: _,
+                require_canary_healthy: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(flake, Some(PathBuf::from("/tmp/flake")));
@@ -2316,6 +2362,104 @@ mod tests {
                 assert!(!drift);
             }
             _ => panic!("expected sync status"),
+        }
+    }
+
+    #[test]
+    fn parses_canary_gate_flags_on_lifecycle_sync_and_daemon_commands() {
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "switch",
+            "--strategy",
+            "canary",
+            "--canary-hold-secs",
+            "30",
+            "--require-canary-healthy",
+        ])
+        .expect("switch canary flags parse");
+        match cli.command {
+            Commands::Switch {
+                canary_hold_secs,
+                require_canary_healthy,
+                ..
+            } => {
+                assert_eq!(canary_hold_secs, 30);
+                assert!(require_canary_healthy);
+            }
+            _ => panic!("expected switch"),
+        }
+
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "test",
+            "--canary-hold-secs",
+            "5",
+            "--require-canary-healthy",
+        ])
+        .expect("test canary flags parse");
+        match cli.command {
+            Commands::Test {
+                canary_hold_secs,
+                require_canary_healthy,
+                ..
+            } => {
+                assert_eq!(canary_hold_secs, 5);
+                assert!(require_canary_healthy);
+            }
+            _ => panic!("expected test"),
+        }
+
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "boot",
+            "--canary-hold-secs",
+            "7",
+            "--require-canary-healthy",
+        ])
+        .expect("boot canary flags parse");
+        match cli.command {
+            Commands::Boot {
+                canary_hold_secs,
+                require_canary_healthy,
+                ..
+            } => {
+                assert_eq!(canary_hold_secs, 7);
+                assert!(require_canary_healthy);
+            }
+            _ => panic!("expected boot"),
+        }
+
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "sync",
+            "--canary-hold-secs",
+            "12",
+            "--require-canary-healthy",
+            "--once",
+        ])
+        .expect("sync canary flags parse");
+        match cli.command {
+            Commands::Sync { sync, .. } => {
+                assert_eq!(sync.canary_hold_secs, 12);
+                assert!(sync.require_canary_healthy);
+            }
+            _ => panic!("expected sync"),
+        }
+
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "daemon",
+            "--canary-hold-secs",
+            "9",
+            "--require-canary-healthy",
+        ])
+        .expect("daemon canary flags parse");
+        match cli.command {
+            Commands::Daemon { sync, .. } => {
+                assert_eq!(sync.canary_hold_secs, 9);
+                assert!(sync.require_canary_healthy);
+            }
+            _ => panic!("expected daemon"),
         }
     }
 }

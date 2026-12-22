@@ -387,6 +387,13 @@ impl EventBus {
                     head: head.clone(),
                 });
             }
+            Event::GateEvaluated { passed, .. } => {
+                snapshot.metrics.gate_checks = snapshot.metrics.gate_checks.saturating_add(1);
+                if !passed {
+                    snapshot.metrics.gate_failures =
+                        snapshot.metrics.gate_failures.saturating_add(1);
+                }
+            }
             Event::ProviderFinished { outcome, .. } => {
                 snapshot.metrics.provider_runs = snapshot.metrics.provider_runs.saturating_add(1);
                 if *outcome == crate::domain::control::ProviderRunOutcome::Failed {
@@ -829,9 +836,21 @@ mod tests {
             outcome: crate::domain::control::ProviderRunOutcome::Applied,
             detail: None,
         });
+        bus.emit(Event::GateEvaluated {
+            run_id: RunId("run-gate".to_string()),
+            gate: "canary".to_string(),
+            passed: true,
+            detail: Some("healthy".to_string()),
+        });
+        bus.emit(Event::GateEvaluated {
+            run_id: RunId("run-gate".to_string()),
+            gate: "canary".to_string(),
+            passed: false,
+            detail: Some("degraded".to_string()),
+        });
         let current = snapshot.read().unwrap();
         let metrics = &current.metrics;
-        assert_eq!(metrics.events_emitted, 4);
+        assert_eq!(metrics.events_emitted, 6);
         assert_eq!(metrics.cycles_started, 1);
         assert_eq!(metrics.cycles_finished, 1);
         assert_eq!(metrics.cycles_failed, 1);
@@ -841,6 +860,8 @@ mod tests {
         assert_eq!(metrics.hosts_unreachable, 1);
         assert_eq!(metrics.provider_runs, 2);
         assert_eq!(metrics.provider_failures, 1);
+        assert_eq!(metrics.gate_checks, 2);
+        assert_eq!(metrics.gate_failures, 1);
     }
 
     #[tokio::test]

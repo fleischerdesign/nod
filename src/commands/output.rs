@@ -146,6 +146,15 @@ impl OutputOptions {
             OutputMode::Human => {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "Error: {error}");
+                if let Some(next_open) = error
+                    .body
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("next_open"))
+                    .and_then(|value| value.as_str())
+                {
+                    let _ = writeln!(stderr, "  next_open: {next_open}");
+                }
                 Ok(())
             }
             OutputMode::Json => {

@@ -29,6 +29,8 @@ pub struct LifecycleParams<'a> {
     pub auto_rollback: bool,
     pub plan_hash: Option<&'a str>,
     pub approval_id: Option<&'a str>,
+    pub canary_hold_secs: u64,
+    pub require_canary_healthy: bool,
     pub verbose: bool,
     pub quiet: bool,
 }
@@ -79,6 +81,8 @@ pub async fn execute_lifecycle(
         auto_rollback: Some(params.auto_rollback),
         plan_hash: params.plan_hash.map(str::to_string),
         approval_id: params.approval_id.map(str::to_string),
+        canary_hold_secs: params.canary_hold_secs,
+        require_canary_healthy: params.require_canary_healthy,
     };
     let (result, error) = deploy_apply_inner(&op_ctx, input, params.dry_run).await?;
 
@@ -205,6 +209,8 @@ mod tests {
             auto_rollback: false,
             plan_hash: None,
             approval_id: None,
+            canary_hold_secs: 0,
+            require_canary_healthy: false,
             verbose: false,
             quiet: true,
         }

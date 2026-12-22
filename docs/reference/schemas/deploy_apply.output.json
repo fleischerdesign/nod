@@ -3,6 +3,14 @@
     "DeploymentOutput": {
       "description": "Output for `deploy_apply`.",
       "properties": {
+        "abort_reason": {
+          "default": null,
+          "description": "Why the rollout aborted early, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "aborted": {
           "description": "Whether the rollout aborted early.",
           "type": "boolean"

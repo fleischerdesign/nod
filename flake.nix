@@ -54,6 +54,8 @@
           concurrency = 3;
           failFast = true;
           autoRollback = false;
+          canaryHoldSecs = 45;
+          requireCanaryHealthy = true;
           allowDowngrade = true;
           requireSignature = true;
           lastHosts = [ "target" ];
@@ -111,6 +113,8 @@
           grep -qF -- '--concurrency 3' ${moduleExecStart}
           grep -qF -- '--fail-fast' ${moduleExecStart}
           grep -qF -- '--no-auto-rollback' ${moduleExecStart}
+          grep -qF -- '--canary-hold-secs 45' ${moduleExecStart}
+          grep -qF -- '--require-canary-healthy' ${moduleExecStart}
           grep -qF -- '--allow-downgrade' ${moduleExecStart}
           grep -qF -- '--require-signature' ${moduleExecStart}
           grep -qF -- '--last-host target' ${moduleExecStart}

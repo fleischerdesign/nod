@@ -27,6 +27,8 @@ pub async fn execute(
     auto_rollback: bool,
     plan_hash: Option<&str>,
     approval_id: Option<&str>,
+    canary_hold_secs: u64,
+    require_canary_healthy: bool,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let flake_path = flake_path.unwrap_or_else(|| Path::new("."));
@@ -51,6 +53,8 @@ pub async fn execute(
             auto_rollback,
             plan_hash,
             approval_id,
+            canary_hold_secs,
+            require_canary_healthy,
             verbose,
             quiet,
         },
