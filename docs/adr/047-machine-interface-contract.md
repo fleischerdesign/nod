@@ -4,7 +4,7 @@
 - **Date:** 2026-12-21
 - **Deciders:** maintainers
 - **Refines:** ADR-027 (lifecycle exit status), ADR-028 (GitOps reconciler semantics), ADR-030 (provider protocol)
-- **Related:** ADR-048 (daemon runtime and control protocol), ADR-049 (MCP adapter), ADR-050 (fleet ownership and deployment locks), [machine-interface.spec.md](../spec/machine-interface.spec.md)
+- **Related:** ADR-048 (daemon runtime and control protocol), ADR-049 (MCP adapter), ADR-050 (fleet ownership and deployment locks), ADR-051 (governance policy and actor audit), ADR-052 (enforceable daemon ownership), ADR-053 (observability and metrics), ADR-054 (rollout gates), ADR-055 (provider settings), ADR-056 (performance), ADR-057 (VM verification), [machine-interface.spec.md](../spec/machine-interface.spec.md)
 
 ## Context
 
@@ -88,30 +88,40 @@ control codes `scope.required` and `scope.unknown_host`.
 
 ### 3. Capability catalog v1
 
+> **Amended 2026-12-22 (ADRs 051–057):** the catalog now contains 24
+> operations. `daemon_metrics` (ADR-053) and `daemon_ownership` (ADR-052) were
+> added; `fleet_plan`, `fleet_diff`, `fleet_drift`, `provider_plan` and
+> `provider_apply` now stream operation events; destructive inputs gained
+> plan/approval/canary fields (ADR-051, ADR-054); and error codes gained
+> `policy.*`, `plan.*` and `ownership.*`. The table and details below reflect
+> the extended catalog.
+
 | # | Operation | Effect | Scope | Idempotency | `open_world` | `long_running` | `streaming_events` | `mcp_exposed` |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `capabilities_list` | read_only | none | pure | no | no | no | no |
 | 2 | `fleet_status` | read_only | optional | pure | yes | no | no | yes |
-| 3 | `fleet_plan` | read_only | required | pure | yes | yes | no | yes |
-| 4 | `fleet_diff` | read_only | required | pure | yes | yes | no | yes |
-| 5 | `fleet_drift` | read_only | required | pure | yes | yes | no | yes |
+| 3 | `fleet_plan` | read_only | required | pure | yes | yes | yes | yes |
+| 4 | `fleet_diff` | read_only | required | pure | yes | yes | yes | yes |
+| 5 | `fleet_drift` | read_only | required | pure | yes | yes | yes | yes |
 | 6 | `deploy_apply` | destructive | required | non_idempotent | yes | yes | yes | yes |
 | 7 | `rollback_apply` | destructive | single_host | non_idempotent | yes | yes | yes | yes |
 | 8 | `sync_status` | read_only | optional | pure | yes | no | no | yes |
 | 9 | `sync_plan` | read_only | required | pure | yes | yes | yes | yes |
 | 10 | `sync_apply` | destructive | required | idempotent | yes | yes | yes | yes |
 | 11 | `daemon_status` | read_only | none | pure | yes | no | no | yes |
-| 12 | `daemon_fleet_status` | read_only | none | pure | yes | no | no | yes |
-| 13 | `daemon_events` | read_only | none | pure | yes | no | no | yes |
-| 14 | `daemon_trigger` | destructive | none | non_idempotent | yes | no | no | yes |
-| 15 | `daemon_pause` | state_changing | none | idempotent | yes | no | no | yes |
-| 16 | `daemon_resume` | state_changing | none | idempotent | yes | no | no | yes |
-| 17 | `daemon_reload` | state_changing | none | idempotent | yes | no | no | yes |
-| 18 | `daemon_drain` | state_changing | none | idempotent | yes | no | no | yes |
-| 19 | `provider_status` | read_only | none | pure | yes | no | no | yes |
-| 20 | `provider_plan` | read_only | none | pure | yes | yes | no | yes |
-| 21 | `provider_apply` | destructive | none | idempotent | yes | yes | no | yes |
-| 22 | `audit_list` | read_only | none | pure | no | no | no | yes |
+| 12 | `daemon_metrics` | read_only | none | pure | yes | no | no | yes |
+| 13 | `daemon_fleet_status` | read_only | none | pure | yes | no | no | yes |
+| 14 | `daemon_ownership` | read_only | none | pure | yes | no | no | yes |
+| 15 | `daemon_events` | read_only | none | pure | yes | no | no | yes |
+| 16 | `daemon_trigger` | destructive | none | non_idempotent | yes | no | no | yes |
+| 17 | `daemon_pause` | state_changing | none | idempotent | yes | no | no | yes |
+| 18 | `daemon_resume` | state_changing | none | idempotent | yes | no | no | yes |
+| 19 | `daemon_reload` | state_changing | none | idempotent | yes | no | no | yes |
+| 20 | `daemon_drain` | state_changing | none | idempotent | yes | no | no | yes |
+| 21 | `provider_status` | read_only | none | pure | yes | no | no | yes |
+| 22 | `provider_plan` | read_only | none | pure | yes | yes | yes | yes |
+| 23 | `provider_apply` | destructive | none | idempotent | yes | yes | yes | yes |
+| 24 | `audit_list` | read_only | none | pure | no | no | no | yes |
 
 `open_world` is true for every operation that reaches hosts, builds closures,
 calls provider APIs or can target a remote daemon; only `capabilities_list`
@@ -124,17 +134,19 @@ Operation details:
 - `fleet_plan` takes `{ scope, action?: "switch" | "test" | "boot" }` and returns the typed plan per host.
 - `fleet_diff` returns the typed package/unit diff per host.
 - `fleet_drift` returns `{ rows: Vec<DriftRow> }`.
-- `deploy_apply` takes `{ scope, action?: "switch" | "test" | "boot" (default switch), strategy?, batch_size?, concurrency?, fail_fast?, auto_rollback? }` and returns `DeploymentOutput { run_id, aborted, outcomes: Vec<HostOutcomeDto> }`.
-- `rollback_apply` takes `{ host: String }` and returns `RollbackOutput`; its streaming `deployment_started` event uses `DeploymentAction::Rollback`, which is internal/event-only. CLI `--action` parsing accepts only `switch`, `test` and `boot`.
+- `deploy_apply` takes `{ scope, action?: "switch" | "test" | "boot" (default switch), strategy?, batch_size?, concurrency?, fail_fast?, auto_rollback?, plan_hash?, approval_id?, canary_hold_secs?, require_canary_healthy? }` and returns `DeploymentOutput { run_id, aborted, abort_reason, outcomes: Vec<HostOutcomeDto> }`; `abort_reason` is `null` when absent.
+- `rollback_apply` takes `{ host: String, approval_id? }` and returns `RollbackOutput`; its streaming `deployment_started` event uses `DeploymentAction::Rollback`, which is internal/event-only. CLI `--action` parsing accepts only `switch`, `test` and `boot`.
 - `sync_status` takes `{ scope?: TargetScope, drift?: bool, offline?: bool }` and returns `SyncStatus`; `offline = true` skips the remote head check (`remote_revision: None`, `behind: None`).
-- `sync_plan` takes `SyncRunInput`, runs one dry-run cycle and returns `SyncReport`.
-- `sync_apply` takes `SyncRunInput`, runs one real cycle and returns `SyncReport`; the same head is a no-op.
+- `sync_plan` takes `SyncRunInput`, runs one dry-run cycle and returns `SyncReport` (including `plan_hash`).
+- `sync_apply` takes `SyncRunInput` (including optional `plan_hash`, `approval_id`, `canary_hold_secs`, `require_canary_healthy`), runs one real cycle and returns `SyncReport`; the same head is a no-op.
 - `daemon_status` takes `DaemonTarget` and returns `{ snapshot: RuntimeSnapshot }`.
+- `daemon_metrics` takes `DaemonTarget` and returns `{ metrics: RuntimeMetrics }`.
+- `daemon_ownership` takes `{}` and returns `{ daemons: Vec<DeclaredDaemonInfo>, conflicts: Vec<OwnershipConflict> }` (ADR-052).
 - `daemon_fleet_status` takes `{}` and returns `{ daemons: Vec<DaemonEndpointStatus { host, socket, result: DaemonStatusResult }>, warnings: Vec<String> }`; it queries all inventory hosts whose host `nod_config` has `daemon.enable == true` concurrently and connects to each host's configured `daemon.socket`. A per-host error is data and the command exits 0 if the query ran; warnings report overlapping scope ownership.
 - `daemon_events` takes `{ target?: DaemonTarget, after?: EventCursor, tail?: u32, limit?: u32 }`; omitted `target` defaults to the local `DaemonTarget` (local default socket); `after` and `tail` are mutually exclusive, `tail` defaults to 100, `limit` defaults to 100 with a maximum of 1000; it returns `EventsPage { records: Vec<EventRecord>, next_cursor: Option<EventCursor>, latest_cursor: Option<EventCursor>, truncated: bool }`. The catalog entry has `streaming_events: false`; `--follow` is a CLI-only mode and is not exposed in MCP.
 - `daemon_trigger` takes `DaemonTarget` and returns `{ outcome: "started" | "queued" }`; it can fail with `daemon.paused`, `daemon.draining` or `daemon.starting`.
 - `daemon_pause` returns `{ paused: true }`; `daemon_resume` returns `{ paused: false }`; `daemon_reload` returns `{ providers: u32 }` and fails with `daemon.busy` while an activity is active; `daemon_drain` returns `{ draining: true }`.
-- `provider_status` returns the existing provider status rows; `provider_plan` takes `{ provider: String }` and returns the reconcile report from observe + plan without apply; `provider_apply` takes `{ provider: String }` and returns the reconcile report from apply.
+- `provider_status` returns the existing provider status rows; `provider_plan` takes `{ provider: String }` and returns the reconcile report from observe + plan without apply (including `plan_hash`); `provider_apply` takes `{ provider: String, plan_hash?, approval_id? }` and returns the reconcile report from apply.
 - `audit_list` takes `{ host?: String, limit?: u32 }` and returns `{ entries: Vec<AuditEntry> }`.
 
 CLI mapping:
@@ -152,7 +164,9 @@ CLI mapping:
 | `sync_plan` | `nod sync --once --dry-run` / `--plan` |
 | `sync_apply` | `nod sync --once` |
 | `daemon_status` | `nod daemon status` |
+| `daemon_metrics` | `nod daemon metrics` |
 | `daemon_fleet_status` | `nod daemon status --all` |
+| `daemon_ownership` | `nod daemon ownership` |
 | `daemon_events` | `nod daemon events` |
 | `daemon_trigger` | `nod daemon trigger` |
 | `daemon_pause` | `nod daemon pause` |
@@ -240,6 +254,21 @@ Control codes and their error mapping:
 | `host.busy` | `busy` | yes | 4 |
 | `scope.required` | `invalid_input` | no | 2 |
 | `scope.unknown_host` | `not_found` | no | 2 |
+| `ownership.scope_mismatch` | `refused` | no | 3 |
+| `ownership.overlap` | `refused` | no | 3 |
+| `policy.denied` | `refused` | no | 3 |
+| `policy.window_closed` | `refused` | yes | 3 |
+| `policy.max_hosts` | `refused` | no | 3 |
+| `policy.approval_required` | `refused` | no | 3 |
+| `policy.approval_invalid` | `refused` | no | 3 |
+| `plan.required` | `refused` | no | 3 |
+| `plan.mismatch` | `refused` | no | 3 |
+| `plan.unsupported` | `refused` | no | 3 |
+
+`policy.window_closed` carries `details.next_open` and is retryable;
+`policy.approval_invalid` carries `details.reason`; ownership refusals carry
+`details.hosts` for `ownership.overlap`. The policy/plan/ownership codes and
+their input fields are defined in ADRs 051 and 052.
 
 `daemon.subscription_lagged` is the error form of the `lagged` follow-stream
 close reason (ADR-048); it is not returned by a unary operation. `mcp.read_only`
@@ -290,7 +319,7 @@ and no result line, while a `lagged` close writes a final `result` error line
 (`daemon.subscription_lagged`, exit 4). `--json` and `--tail`/`--limit` cannot
 be combined with `--follow` (invalid input).
 
-### 7. Timestamps, audit v2 and versioning
+### 7. Timestamps, audit v3 and versioning
 
 `domain/time.rs` defines `pub type Timestamp = chrono::DateTime<chrono::Utc>`
 and `now()`. All public and machine-facing timestamps are RFC 3339 UTC strings
@@ -298,12 +327,13 @@ with JSON Schema `format: date-time`. Internal state persistence may keep Unix
 seconds at the storage boundary; public DTOs use `Timestamp`.
 
 `SyncStatus` migrates `verified_at`, `observed_at`, `HostStateEntry.since` and
-`SyncHostStatus.health_at` to `Timestamp`. `AuditEntry` v2 has fields `at:
-Timestamp`, `host`, `operation` (`deploy | rollback | sync | provider |
-reconcile`), `outcome`, `revision: Option<String>`, `duration_ms:
-Option<u64>`, `detail: Option<String>`. The audit store format is versioned;
-v1 files are not migrated. `nod audit --json` returns entries in the
-`audit_list` envelope.
+`SyncHostStatus.health_at` to `Timestamp`. `AuditEntry` (v3, ADR-051) has
+fields `at: Timestamp`, `host`, `operation` (`deploy | rollback | sync |
+provider | reconcile`), `outcome`, `revision: Option<String>`, `duration_ms:
+Option<u64>`, `detail: Option<String>`, `actor: Option<Actor>` and
+`run_id: Option<RunId>`. The audit store format is version 3; version 2 files
+remain readable with the new fields defaulting to null, and v1 files are not
+migrated. `nod audit --json` returns entries in the `audit_list` envelope.
 
 Public schema version is 1. A breaking change bumps it; the control protocol
 version is negotiated separately in the handshake (ADR-048), and the MCP
@@ -344,9 +374,9 @@ compatibility layer, dual code path or deprecation period.
 
 ## Implementation
 
-Phase A of the control-plane work delivers the contract: dependencies
-(`chrono`, `uuid`, `schemars`, `tracing-subscriber` JSON), domain time and
-error additions, `application/contract.rs`, `application/catalog.rs`,
-`application/operations/`, the CLI output refactor with global flags and
-stderr logging, `nod capabilities`, audit v2, schema snapshots and contract
-tests. See [machine-interface.spec.md](../spec/machine-interface.spec.md).
+Phase A of the control-plane work delivered the initial contract. Subsequent
+phases added governance/approvals (ADR-051), daemon ownership (ADR-052),
+observability/metrics (ADR-053), rollout gates (ADR-054), provider settings
+and HTTP provider (ADR-055), performance instrumentation (ADR-056) and VM
+verification (ADR-057). See
+[machine-interface.spec.md](../spec/machine-interface.spec.md).

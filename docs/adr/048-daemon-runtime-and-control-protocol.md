@@ -4,7 +4,7 @@
 - **Date:** 2026-12-21
 - **Deciders:** maintainers
 - **Refines:** ADR-028 (GitOps reconciler semantics), ADR-030 (provider protocol)
-- **Related:** ADR-047 (machine interface contract), ADR-049 (MCP adapter), ADR-050 (fleet ownership and deployment locks), [daemon-control.spec.md](../spec/daemon-control.spec.md)
+- **Related:** ADR-047 (machine interface contract), ADR-049 (MCP adapter), ADR-050 (fleet ownership and deployment locks), ADR-051 (governance policy), ADR-052 (enforceable daemon ownership), ADR-053 (observability and metrics), ADR-054 (rollout gates), [daemon-control.spec.md](../spec/daemon-control.spec.md)
 
 ## Context
 
@@ -67,10 +67,16 @@ Startup order is fixed:
 2. acquire the sync lock;
 3. bind the UDS;
 4. serve control with lifecycle `starting`;
-5. run the local self-check;
-6. load providers;
-7. set lifecycle `running` and emit `daemon_started`;
-8. enter the loop.
+5. run the ownership preflight (ADR-052);
+6. run the local self-check;
+7. load providers;
+8. set lifecycle `running` and emit `daemon_started`;
+9. enter the loop.
+
+A preflight refusal emits `daemon_stopped` (not `daemon_started`), flushes the
+journal, removes the socket and releases the lock. Policy deferrals
+(`cycle_deferred`, ADR-051/054) and event notify hooks (ADR-053) extend the
+loop without changing the one-activity-at-a-time rule.
 
 Scheduling keeps ADR-028 semantics: sweep cadence (`interval`, jitter,
 backoff), gate cadence (`gate_interval`, jitter), and provider schedules. The
@@ -139,6 +145,12 @@ providers: Vec<ProviderRuntimeSnapshot {
 last_cycle?,
 pending_trigger,
 last_gate? { observed_at, head },
+metrics: RuntimeMetrics {
+  cycles_started, cycles_finished, cycles_failed,
+  hosts_deployed, hosts_rolled_back, hosts_failed, hosts_unreachable,
+  provider_runs, provider_failures, gate_checks, gate_failures,
+  events_emitted, last_cycle_duration_ms, uptime_secs
+},
 scope: ScopeSummary { targets, all, tag, role },
 repo, branch, flake_path, state_dir
 ```
@@ -167,12 +179,17 @@ at 1.
 | `daemon_resumed` | `{}` |
 | `daemon_draining` | `{}` |
 | `daemon_stopped` | `{}` |
+| `cycle_deferred` | `{ reason, until: Option<Timestamp> }` (ADR-051/054) |
 | `gate_head_changed` | `{ previous: Option<String>, head: String }` |
+| `gate_evaluated` | `{ run_id, gate, passed, detail: Option<String> }` (ADR-054) |
+| `operation_started` | `{ run_id, operation, hosts: Vec<String> }` (ADR-053) |
+| `operation_progress` | `{ run_id, operation, host: Option<String>, step, message: Option<String> }` |
+| `operation_finished` | `{ run_id, operation, ok: bool, error: Option<String> }` |
 | `cycle_started` | `{ cycle_id, trigger: "schedule" \| "gate" \| "manual" }` |
 | `cycle_finished` | `{ cycle_id, report: SyncReport }` |
 | `deployment_started` | `{ run_id, action, dry_run, hosts: Vec<String> }` |
 | `host_state_changed` | `{ run_id, host, state: DeploymentState }` |
-| `deployment_finished` | `{ run_id, aborted, outcomes: Vec<HostOutcomeDto> }` |
+| `deployment_finished` | `{ run_id, aborted, outcomes: Vec<HostOutcomeDto>, duration_ms: Option<u64> }` |
 | `provider_started` | `{ provider }` |
 | `provider_finished` | `{ provider, outcome: ProviderRunOutcome ("unchanged" \| "planned" \| "applied" \| "refused" \| "failed" \| "deferred"), detail: Option<String> }` |
 
@@ -288,12 +305,23 @@ command-specific flags.
 
 ```text
 nod daemon status   [--host HOST | --all] [--socket PATH]
+nod daemon metrics  [--host HOST] [--socket PATH] [--format prometheus|json]
+nod daemon ownership [--flake PATH]
 nod daemon events   [--host HOST] [--socket PATH] [--after CURSOR] [--tail N]
                     [--limit N] [--follow]
 nod daemon trigger | pause | resume | reload | drain [--host HOST] [--socket PATH]
 nod daemon          [run mode; same flags as sync without --once] [--socket PATH]
+                    [--policy PATH] [--event-notify COMMAND]
 nod daemon bridge   --socket PATH   (hidden)
 ```
+
+The NixOS module exposes `policyFile` (`--policy`), `eventNotify`
+(`--event-notify`), `canaryHoldSecs` (`--canary-hold-secs`),
+`requireCanaryHealthy` (`--require-canary-healthy`) and the declared daemon
+scope in `config.nod.daemon` (ADR-050/052/053/054). Runtime metrics are served
+through `daemon_metrics` and rendered as Prometheus counters `nod_*_total` plus
+gauges `nod_last_cycle_duration_ms` and `nod_uptime_seconds`; there is no
+metrics listener.
 
 Control subcommands also accept `--flake PATH` (default `.`) to resolve remote
 host profiles. `--socket` is optional: a named host falls back to its

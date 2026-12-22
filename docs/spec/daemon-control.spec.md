@@ -21,9 +21,17 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     Then it validates options before acquiring the sync lock
     And it acquires the sync lock before binding the UDS
     And it binds the UDS and serves control with lifecycle `starting`
+    And it runs the ownership preflight before the local self-check
     And it runs the local self-check before loading providers
     And it sets lifecycle `running` and emits `daemon_started`
     And it enters the event loop
+
+  Scenario: a refused ownership preflight aborts startup cleanly
+    Given the ownership preflight refuses the runtime scope
+    When the daemon starts
+    Then startup returns a refused error
+    And `daemon_stopped` is emitted and `daemon_started` is not
+    And the socket is removed and the lock released
 
   Scenario: the status snapshot carries the runtime identity and schedule
     Given a running daemon
@@ -37,6 +45,7 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `providers` lists each configured provider with `name`, `order`,
       `apply`, `interval_secs`, `next_run_at` and `failures`
     And `scope` has `targets`, `all`, `tag` and `role`
+    And `metrics` has cycle, host, provider, gate, event and uptime counters
     And it has `repo`, `branch`, `flake_path` and `state_dir`
 
   Scenario: snapshot deadlines are wall-clock timestamps
@@ -755,8 +764,52 @@ Feature: options.nod.daemon renders the daemon unit and endpoint metadata
     Then `WorkingDirectory` is `/srv/fleet`
 
   Scenario: endpoint metadata is emitted in config.nod.daemon
-    Given `options.nod.daemon.enable` and `socket` are configured
-    Then `config.nod.daemon` carries `enable` and `socket`
+    Given `options.nod.daemon` configures enable, socket, targets, all, tag and role
+    Then `config.nod.daemon` carries enable, socket, targets, all, tag and role
+
+  Scenario: governance, canary and notify options render flags
+    Given `policyFile`, `eventNotify`, `canaryHoldSecs` and `requireCanaryHealthy`
+    When the unit is rendered
+    Then ExecStart contains `--policy`, `--event-notify`, `--canary-hold-secs`
+      and `--require-canary-healthy` with the configured values
+
+  Scenario: the service path includes the runtime tools
+    When the unit is rendered
+    Then its path includes bash, coreutils, gawk, git, nix and openssh
+```
+
+---
+
+## Feature: Metrics, ownership and event notify
+
+```gherkin
+@daemon @metrics @ownership @adr-053 @adr-052
+Feature: Daemon metrics, declared ownership and event notify are exposed
+
+  Scenario: daemon metrics returns runtime counters
+    When `nod daemon metrics --json` runs
+    Then stdout is an envelope with operation `daemon_metrics`
+    And `data.metrics` contains the snapshot counters
+
+  Scenario: Prometheus output renders counters and gauges
+    When `nod daemon metrics --format prometheus` runs
+    Then stdout contains `nod_*_total` counters
+    And `nod_last_cycle_duration_ms` and `nod_uptime_seconds` gauges
+
+  Scenario: daemon ownership reports declarations and conflicts
+    When `nod daemon ownership --json` runs
+    Then stdout is an envelope with operation `daemon_ownership`
+    And `data.daemons` is sorted by host and `data.conflicts` lists pairwise overlaps
+
+  Scenario: event notify receives serialized records
+    Given `--event-notify` is configured
+    When daemon events are emitted
+    Then each record is written as one JSON line to the hook's stdin
+    And hook failures are logged without stopping the daemon
+
+  Scenario: policy deferral emits cycle_deferred
+    Given a daemon policy defers a sweep or provider run
+    Then `cycle_deferred` is emitted with reason and optional until
 ```
 
 ---

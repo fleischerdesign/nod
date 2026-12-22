@@ -3,7 +3,7 @@
 > Gherkin feature specification for ADR-047
 > (`../adr/047-machine-interface-contract.md`): the capability catalog, JSON
 > envelope, error taxonomy, exit codes, stdout/stderr discipline, global
-> output flags, schema snapshots, audit v2 and offline sync status. Scenarios
+> output flags, schema snapshots, audit v3 and offline sync status. Scenarios
 > are observable against the operation functions and mock adapters; no real
 > Nix/SSH/network is required.
 
@@ -88,6 +88,16 @@ Feature: Every machine-facing operation returns one envelope shape
       | host.busy                 | busy        | true      |
       | scope.required            | invalid_input | false   |
       | scope.unknown_host        | not_found   | false     |
+      | ownership.scope_mismatch  | refused     | false     |
+      | ownership.overlap         | refused     | false     |
+      | policy.denied             | refused     | false     |
+      | policy.window_closed      | refused     | true      |
+      | policy.max_hosts          | refused     | false     |
+      | policy.approval_required  | refused     | false     |
+      | policy.approval_invalid   | refused     | false     |
+      | plan.required             | refused     | false     |
+      | plan.mismatch             | refused     | false     |
+      | plan.unsupported          | refused     | false     |
 
   Scenario: mcp.read_only is refused with exit 3
     Given a mutating tool is called on `nod mcp --read-only`
@@ -247,6 +257,16 @@ Feature: Global output flags replace per-command JSON flags
     And `rollback` is internal/event-only and not accepted by CLI `--action` parsing
     And CLI `--action` accepts only `switch`, `test` and `boot`
 
+  Scenario: streaming operations include query and provider operations
+    Given the catalog entries `fleet_plan`, `fleet_diff`, `fleet_drift`,
+      `deploy_apply`, `rollback_apply`, `sync_plan`, `sync_apply`,
+      `provider_plan` and `provider_apply`
+    Then all nine declare `streaming_events: true`
+    And query/provider operations emit operation_started, operation_progress
+      and operation_finished events
+    And deploy/rollback/sync keep their deployment/cycle events
+    And `daemon_events` declares `streaming_events: false`
+
   Scenario: streaming event records use the event contract
     Given an event record is emitted in a CLI one-shot stream
     Then the record has a generated stream id
@@ -265,7 +285,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 22 operations
+    And the data contains 24 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags
@@ -280,15 +300,27 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | operation          | effect         | scope       | idempotency     | open_world | streaming |
       | capabilities_list  | read_only      | none        | pure            | false      | false     |
       | fleet_status       | read_only      | optional    | pure            | true       | false     |
-      | fleet_plan         | read_only      | required    | pure            | true       | false     |
+      | fleet_plan         | read_only      | required    | pure            | true       | true      |
+      | fleet_diff         | read_only      | required    | pure            | true       | true      |
+      | fleet_drift        | read_only      | required    | pure            | true       | true      |
       | deploy_apply       | destructive    | required    | non_idempotent  | true       | true      |
       | rollback_apply     | destructive    | single_host | non_idempotent  | true       | true      |
+      | sync_status        | read_only      | optional    | pure            | true       | false     |
       | sync_plan          | read_only      | required    | pure            | true       | true      |
       | sync_apply         | destructive    | required    | idempotent      | true       | true      |
+      | daemon_status      | read_only      | none        | pure            | true       | false     |
+      | daemon_metrics     | read_only      | none        | pure            | true       | false     |
+      | daemon_fleet_status| read_only      | none        | pure            | true       | false     |
+      | daemon_ownership   | read_only      | none        | pure            | true       | false     |
       | daemon_events      | read_only      | none        | pure            | true       | false     |
       | daemon_trigger     | destructive    | none        | non_idempotent  | true       | false     |
       | daemon_pause       | state_changing | none        | idempotent      | true       | false     |
+      | daemon_resume      | state_changing | none        | idempotent      | true       | false     |
+      | daemon_reload      | state_changing | none        | idempotent      | true       | false     |
+      | daemon_drain       | state_changing | none        | idempotent      | true       | false     |
       | provider_status    | read_only      | none        | pure            | true       | false     |
+      | provider_plan      | read_only      | none        | pure            | true       | true      |
+      | provider_apply     | destructive    | none        | idempotent      | true       | true      |
       | audit_list         | read_only      | none        | pure            | false      | false     |
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
@@ -395,13 +427,13 @@ Feature: Target scope is validated in one place for CLI and MCP
 
 ---
 
-## Feature: Audit v2
+## Feature: Audit v3
 
 ```gherkin
-@audit @adr-047
-Feature: The audit store records v2 entries with RFC 3339 timestamps
+@audit @adr-047 @adr-051
+Feature: The audit store records v3 entries with RFC 3339 timestamps and actor identity
 
-  Scenario: an audit entry carries the v2 fields
+  Scenario: an audit entry carries the v3 fields
     Given a deployment outcome is recorded for host `atlas`
     When the entry is serialized
     Then it has `at` as an RFC 3339 UTC timestamp
@@ -411,16 +443,20 @@ Feature: The audit store records v2 entries with RFC 3339 timestamps
     And `revision` is optional
     And `duration_ms` is optional
     And `detail` is optional
+    And `actor` is an optional object with `uid`, `user` and `groups`
+    And `run_id` is optional
 
   Scenario: audit entries round-trip through the versioned store
-    Given an audit store with v2 entries
+    Given an audit store with v3 entries
     When the store is reopened
     Then the entries deserialize unchanged
     And the store format declares its version
+    Given an audit store with v2 entries
+    Then it remains readable and the actor/run_id fields default to null
 
   Scenario: a v1 audit file is not silently accepted
     Given a store file written in v1 format
-    When the v2 store reads it
+    When the v3 store reads it
     Then it reports a configuration error rather than guessing fields
 
   Scenario: nod audit --json returns the audit list envelope

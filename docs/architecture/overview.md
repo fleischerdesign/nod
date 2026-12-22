@@ -1,6 +1,6 @@
 # nod — Architecture Overview
 
-> **Status:** Foundation (target-state) — this document describes the Hexagonal / Clean Architecture layout that `nod` v2 is being transformed toward. Some layers are already present; others (Application, typed errors, configuration hierarchy, state machine, fleet concurrency) are landing incrementally. See the ADRs under [`../adr`](../adr) for individual decisions.
+> **Status:** Current — this document describes the Hexagonal / Clean Architecture layout implemented by `nod` v2/v3. See the ADRs under [`../adr`](../adr) for individual decisions and [`../spec`](../spec) for behavior specifications.
 
 ## Purpose
 
@@ -19,12 +19,15 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │                         APPLICATION                                  │
 │                                                                     │
-│   Use Cases (SwitchUseCase, StatusUseCase, CheckUseCase,             │
-│              DiffUseCase, RollbackUseCase)                           │
-│   AppContext   ← dependency-injection container resolving           │
-│                  AppServices & Ports                                 │
-│   DeploymentStateMachine (see ADR-003)                               │
-│   FleetRollout / RolloutStrategy (see ADR-005)                       │
+│   Use Cases (deploy, rollback, sync, provider reconcile, health, audit) │
+│   Typed operations (application/operations) shared by CLI/MCP/daemon    │
+│   Governance (policy, approvals, plan digests) & observability events   │
+│   AppContext   ← dependency-injection container resolving               │
+│                  AppServices & Ports                                    │
+│   DeploymentStateMachine (see ADR-003)                                  │
+│   FleetRollout / RolloutStrategy (see ADR-005)                          │
+│   Bounded concurrency helper (application/concurrency.rs)               │
+│   Daemon runtime, event bus, metrics, ownership preflight (ADR-048+)    │
 └──────────────────┬───────────────────────┬──────────────────────────┘
                    │ (port)               │ (port)
                    ▼                       ▼
@@ -32,10 +35,12 @@
 │                         DOMAIN CORE                                  │
 │                                                                     │
 │   Entities & Value Objects                                          │
-│     Host, SshProfile, DeploymentState, FlakeReference...            │
+│     Host, SshProfile, DeploymentState, FlakeReference, Actor,        │
+│     PolicyDocument, PlanDigest, Event, RuntimeSnapshot, ScopeSummary │
 │   Ports (interfaces)                                                │
-│     EvaluatorPort,   DeployerPort, ConfigSource,                   │
-│     HealthCheckPort, MachineClock                                  │
+│     EvaluatorPort, DeployerPort, ConfigSource, ApprovalStorePort,   │
+│     AuditStorePort, EventSink/EventLogPort, DaemonControlPort,      │
+│     HealthCheckPort, MachineClock                                   │
 │                                                                     │
 │        ↻ NO dependencies: pure Rust types + thiserror domain errors │
 └──────────────────┬───────────────────────┬──────────────────────────┘
@@ -89,7 +94,7 @@ The Application layer is where **orchestration lives**: it owns the *policy* (wh
 - **Effective flake root** — every command resolves the flake path for the run through the single `effective_flake` cascade in `src/infrastructure/config/toml_config.rs`: explicit CLI `--flake` > `[defaults].flake` of the nearest `.nod.toml` (walked up from the invocation cwd; relative values resolve against the config file's directory) > the working directory. `drift`/`audit`/`ssh` expose `--flake` like all other flake-scoped commands. No `flake` option exists in `config.nod` — the flake location is a Nix-side input, so the NixOS module deliberately stays out of that chicken-egg.
 - **Effective profile flow** — the resolved `SshProfile` is an explicit argument to the deploy port (ADR-007). The caller obtains it via `ConfigStorePort::resolve(host)` / `AppContext::resolved_profile(host)`; the transport adapters are dumb transports that consume only the passed profile instead of re-deriving a primitive one. `ssh`/`exec` now bind a config store, so resolved connection settings are honoured on those paths.
 - **Centralized target resolution** — `resolve_targets` + `DefaultScope` in `application/selection.rs` implement the shared ADR-006 target-selection idiom at one call site per command (ADR-008): deploy/exec default to `DefaultScope::Local`, `status` to `DefaultScope::All`, and `select_exact_one` stays the single-host gate for `rollback`/`ssh`.
-- **Use cases** — one per command: `switch`, `check`, `status`, `diff`, `rollback`, `dashboard`. Each expresses *"what should happen"* and delegates mechanical steps to the resolved port implementations.
+- **Use cases** — application use cases under `application/use_cases/` express *"what should happen"* and delegate mechanical steps to the resolved port implementations. The catalog operations in `application/operations/` compose those use cases for the CLI, MCP and daemon adapters; governance (`application/governance.rs`), observability (`application/observability.rs`) and bounded concurrency (`application/concurrency.rs`) are shared application services.
 
 Application depends on Domain Core *only through ports*, and is independent of any concrete adapter.
 
@@ -140,33 +145,34 @@ Development/diagnostic output via Presentation + structured telemetry
 - Infrastructure **implements** the outward-facing ports defined by Domain; it is *depended on* by the Application only through those ports.
 - The rule: **"no source dependency may cross a layer boundary toward the center."** Enforcement is manual today (module discipline) and is reinforced by the typed error seam (every adapter returns port-shaped `NodError`).
 
-## Module Layout (target)
+## Module Layout
 
 ```
 src/
 ├── domain/               # Domain core — pure
-│   ├── entities/         # Host, HostType
-│   ├── values/           # SshHost, ActiveClosure, DeploymentConfig
-│   ├── ports/            # HostPort, Deployer, ConfigSource, HealthCheck
-│   └── errors/           # NodError (variant hierarchy)
+│   ├── *.rs              # entities, value objects, governance, events, errors
+│   └── ports/            # EvaluatorPort, DeployerPort, ConfigSource,
+│                         # ApprovalStorePort, EventSink, DaemonControlPort, ...
 ├── application/
 │   ├── context.rs        # AppContext (DI container)
-│   └── use_cases/        # switch, check, status, diff, rollback
-├── infrastructure/
-│   ├── adapters/
-│   │   ├── cli_evaluator.rs
-│   │   ├── ssh_deployer.rs
-│   │   ├── local_deployer.rs
-│   │   ├── config.rs
-│   │   └── health.rs
-│   └── (transport, storage)
-├── presentation/
-│   ├── cli.rs
-│   └── tui.rs
+│   ├── catalog.rs        # single capability catalog
+│   ├── contract.rs       # envelopes, errors, stream lines
+│   ├── governance.rs     # policy/plan/approval enforcement
+│   ├── observability.rs  # operation events
+│   ├── concurrency.rs    # bounded parallel map
+│   ├── operations/       # typed operations shared by CLI/MCP/daemon
+│   ├── daemon/           # runtime, event bus, notify, ownership preflight
+│   └── use_cases/        # deploy, rollback, sync, reconcile, health, audit, ...
+├── infrastructure/       # adapters: nix, deployment, control, config, state,
+│                         # provider, git, identity, storage, health
+├── config/options.rs     # clap CLI surface
+├── commands/             # presentation glue (CLI commands)
+├── ui/                   # Ratatui dashboard
 └── main.rs
 ```
 
-> During the transformation the flat `src/domain/`, `src/config/`, `src/infrastructure/`, `src/commands/`, `src/ui/` tree is migrated to this layout incrementally; each ADR lists the concrete next step.
+The flat top-level module tree (`domain/`, `application/`,
+`infrastructure/`, `config/`, `commands/`, `ui/`) is the current layout.
 
 ## Related Documents
 
@@ -178,4 +184,15 @@ src/
 - ADR-006 — Unified Target Selection (`../adr/006-unified-target-selection.md`)
 - ADR-007 — Effective Connection Profile (`../adr/007-effective-connection-profile.md`)
 - ADR-008 — Single Composition Root & Centralized Target Resolution (`../adr/008-composition-root.md`)
+- ADR-047 — Machine Interface Contract (`../adr/047-machine-interface-contract.md`)
+- ADR-048 — Daemon Runtime and Control Protocol (`../adr/048-daemon-runtime-and-control-protocol.md`)
+- ADR-049 — MCP Adapter (`../adr/049-mcp-adapter.md`)
+- ADR-050 — Fleet Ownership and Deployment Locks (`../adr/050-fleet-ownership-and-deployment-locks.md`)
+- ADR-051 — Governance Policy, Approvals and Actor Audit (`../adr/051-governance-policy-approvals-and-actor-audit.md`)
+- ADR-052 — Enforceable Daemon Ownership (`../adr/052-enforceable-daemon-ownership.md`)
+- ADR-053 — Observability, Streaming, Metrics and Event Notify (`../adr/053-observability-streaming-metrics-and-event-notify.md`)
+- ADR-054 — Rollout Gates, Maintenance Windows and Canary (`../adr/054-rollout-gates-maintenance-windows-and-canary.md`)
+- ADR-055 — Provider Settings Validation and HTTP Provider (`../adr/055-provider-settings-validation-and-http-provider.md`)
+- ADR-056 — Performance Instrumentation and Bounded Parallel Queries (`../adr/056-performance-instrumentation-and-bounded-parallel-queries.md`)
+- ADR-057 — Real NixOS VM Verification (`../adr/057-real-nixos-vm-verification.md`)
 - Gherkin / foundation spec (`../spec/foundation.spec.md`)

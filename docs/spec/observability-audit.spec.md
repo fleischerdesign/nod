@@ -85,7 +85,7 @@ Feature: A host exposes drift when its live closure differs from the flake
 
 ```gherkin
 @audit
-Feature: `nod audit` reads back recorded deployment outcomes
+Feature: `nod audit` reads back recorded deployment outcomes (v3 audit entries)
 
   Scenario: a deployment outcome is recorded
     Given an audit store bound to a writable path
@@ -111,6 +111,12 @@ Feature: `nod audit` reads back recorded deployment outcomes
     Given an audit store whose backing file does not exist
     When `entries` is called
     Then an empty audit is returned (no error)
+
+  Scenario: audit entries carry actor and run identity
+    Given a recorded deployment outcome with an actor and run id
+    When the audit entry is read back
+    Then the entry retains the actor (uid, user, groups) and run id
+    And entries without them default those fields to null
 ```
 
 ---

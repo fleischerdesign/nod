@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-21
 - **Deciders:** maintainers
-- **Related:** ADR-047 (machine interface contract), ADR-048 (daemon runtime and control protocol), ADR-050 (fleet ownership and deployment locks), [mcp-server.spec.md](../spec/mcp-server.spec.md)
+- **Related:** ADR-047 (machine interface contract), ADR-048 (daemon runtime and control protocol), ADR-050 (fleet ownership and deployment locks), ADR-051 (governance policy), ADR-053 (observability and MCP progress), [mcp-server.spec.md](../spec/mcp-server.spec.md)
 
 ## Context
 
@@ -64,13 +64,13 @@ MCP annotations derive mechanically from catalog fields:
 | `idempotentHint` | `idempotency != non_idempotent` |
 | `openWorldHint` | `open_world` (true when the operation may interact with external entities such as SSH hosts, Nix builds/store, provider APIs or remote daemon endpoints; false only for purely local metadata, audit or catalog operations) |
 
-All catalog entries are exposed except `capabilities_list`: 21 tools.
+All catalog entries are exposed except `capabilities_list`: 23 tools.
 `capabilities_list` is not a tool; calling it returns an unknown-tool JSON-RPC
 invalid params error. Among the exposed tools, `openWorldHint` is true for
-every tool except `audit_list`. With `--read-only`, the 12 tools whose effect
-is `read_only` remain (including `daemon_fleet_status`). `exec`, `ssh`, `repl`,
-`dashboard` and other CLI-only commands are never tools; there is no
-interactive or shell tool.
+every tool except `audit_list`. With `--read-only`, the 14 tools whose effect
+is `read_only` remain (including `daemon_metrics`, `daemon_ownership` and
+`daemon_fleet_status`). `exec`, `ssh`, `repl`, `dashboard` and other CLI-only
+commands are never tools; there is no interactive or shell tool.
 
 The server info carries short server instructions pointing at `nod://guide`
 and `nod://capabilities` in addition to per-tool descriptions.
@@ -121,12 +121,16 @@ There are no resource subscriptions in v1 and no prompts in v1.
 
 ### 7. Long-running tools, progress and tasks
 
-Long-running tools execute synchronously and return the final envelope.
-Progress notifications are not wired in v1. The MCP Tasks extension is out of
-scope for v1: the asynchronous path is `daemon_trigger` plus `daemon_events`,
-not a task protocol. `daemon_events` is a non-streaming tool (`streaming_events:
-false`); MCP never follows the event stream, and `nod daemon events --follow
---json-stream` is CLI-only.
+Long-running tools execute synchronously and return the final envelope. When
+the client supplies a progress token, the server forwards emitted events as
+MCP `notifications/progress` messages with that token, a strictly increasing
+numeric progress value and a message summarizing the event; the final result
+is unchanged and a failed notification is logged at debug level (ADR-053).
+Without a progress token no progress notification is emitted. The MCP Tasks
+extension is out of scope for v1: the asynchronous path is `daemon_trigger`
+plus `daemon_events`, not a task protocol. `daemon_events` is a non-streaming
+tool (`streaming_events: false`); MCP never follows the event stream, and `nod
+daemon events --follow --json-stream` is CLI-only.
 
 ### 8. Testing strategy
 
@@ -139,6 +143,7 @@ verify:
 - success envelopes, operation-error envelopes and input-validation errors;
 - unknown tool handling and JSON-RPC protocol errors;
 - `--read-only` filtering and rejection of mutating calls with `mcp.read_only`;
+- progress notifications when a progress token is supplied (and none without);
 - resources `nod://guide` and `nod://capabilities`;
 - daemon tools against an in-process daemon on a temporary socket;
 - stdout purity (no log or human text on stdout);
@@ -177,6 +182,8 @@ Large outputs are bounded by the capability limits (for example
 
 ## Implementation
 
-Phase C adds `rmcp`, the catalog-driven `ServerHandler` in
-`commands/mcp.rs`, resources, `--read-only`, the embedded agent guide, and the
-stdio contract tests. See [mcp-server.spec.md](../spec/mcp-server.spec.md).
+Phase C added `rmcp`, the catalog-driven `ServerHandler` in `commands/mcp.rs`,
+resources, `--read-only`, the embedded agent guide, and the stdio contract
+tests. ADR-053 later added progress forwarding and ADR-051/052 added
+governance-bound tool contexts and the new daemon operations. See
+[mcp-server.spec.md](../spec/mcp-server.spec.md).

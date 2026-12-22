@@ -163,6 +163,31 @@ Feature: Options resolve with CLI > .nod.toml > Nix module > compiled defaults
 
 ---
 
+## Feature: Daemon module options
+
+```gherkin
+@daemon @module @adr-050 @adr-052 @adr-053 @adr-054
+Feature: Daemon options round-trip and render into the systemd unit
+
+  Scenario: declared daemon scope is emitted in config.nod.daemon
+    Given the module declares nod.daemon.enable, socket, targets, all, tag and role
+    When the host nod config is deserialized
+    Then NodConfig.daemon carries enable, socket, targets, all, tag and role
+    And its scope matches the declared ScopeSummary
+
+  Scenario: governance, notify and canary options render flags
+    Given policyFile, eventNotify, canaryHoldSecs and requireCanaryHealthy are set
+    When nod-daemon ExecStart is rendered
+    Then it contains --policy, --event-notify, --canary-hold-secs and --require-canary-healthy
+    And StateDirectory is derived from stateDir under /var/lib
+
+  Scenario: the daemon service path carries runtime tools
+    When the unit is rendered
+    Then its path includes bash, coreutils, gawk, git, nix and openssh
+```
+
+---
+
 > **Conventions:** the four tiers are merged per option with a fixed
 > precedence (CLI > `.nod.toml` > Nix module `config.nod` > compiled
 > defaults). Within the TOML tier, `[hosts.<name>]` beats `[fleet]` which

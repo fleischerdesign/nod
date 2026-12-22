@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 21 tools
+    Then there are 23 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -73,6 +73,8 @@ Feature: Tools are derived from the capability catalog
       | rollback_apply      | false     | true        | false      | true       |
       | sync_apply          | false     | true        | true       | true       |
       | daemon_fleet_status | true      | false       | true       | true       |
+      | daemon_metrics      | true      | false       | true       | true       |
+      | daemon_ownership    | true      | false       | true       | true       |
       | daemon_trigger      | false     | true        | false      | true       |
       | daemon_pause        | false     | false       | true       | true       |
       | daemon_events       | true      | false       | true       | true       |
@@ -163,13 +165,14 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 12 tools
+    And there are 14 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
       `daemon_trigger`, `daemon_pause`, `daemon_resume`, `daemon_reload` and
       `daemon_drain` are absent
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
-      `sync_status`, `sync_plan`, `daemon_status`, `daemon_fleet_status`,
-      `daemon_events`, `provider_status`, `provider_plan` and `audit_list`
+      `sync_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
+      `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
+      `provider_status`, `provider_plan` and `audit_list`
       are present
 
   Scenario: read-only mode rejects a call to a filtered tool
@@ -205,7 +208,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 22 catalog operations in deterministic order
+    And it lists the 24 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts
@@ -295,9 +298,16 @@ Feature: The server stays protocol-clean and bounded
     Then at most 100 records are returned by default
     And a limit above 1000 is rejected or capped
 
-  Scenario: progress notifications are not wired in v1
-    Given a long-running tool with a progress token
-    When the client calls the tool
+  Scenario: progress notifications are forwarded when a progress token is supplied
+    Given a long-running tool called with a progress token
+    When operation/deployment/cycle events are emitted
+    Then the server emits `notifications/progress` messages with that token
+    And progress values strictly increase
+    And messages summarize the operation events
+    And the tool returns the final envelope synchronously
+
+  Scenario: no progress notifications are emitted without a progress token
+    Given a long-running tool called without a progress token
     Then the server emits no `notifications/progress`
     And the tool returns the final envelope synchronously
 

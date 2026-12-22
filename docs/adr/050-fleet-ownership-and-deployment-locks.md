@@ -4,7 +4,7 @@
 - **Date:** 2026-12-21
 - **Deciders:** maintainers
 - **Refines:** ADR-028 (GitOps reconciler semantics), ADR-029 (health verdicts), ADR-042 (configuration surface)
-- **Related:** ADR-047 (machine interface contract), ADR-048 (daemon runtime and control protocol), ADR-049 (MCP adapter), [daemon-control.spec.md](../spec/daemon-control.spec.md)
+- **Related:** ADR-047 (machine interface contract), ADR-048 (daemon runtime and control protocol), ADR-049 (MCP adapter), ADR-051 (governance policy), ADR-052 (enforceable daemon ownership), ADR-053 (observability), ADR-054 (rollout gates), ADR-057 (VM verification), [daemon-control.spec.md](../spec/daemon-control.spec.md)
 
 ## Context
 
@@ -51,8 +51,11 @@ per host.
 ### 2. Single-writer scope ownership
 
 One daemon instance is the single writer for one `(repo, branch, scope)` tuple.
-This remains an operator invariant, not an enforced global registry. To make
-violations visible:
+ADR-052 later made the declaration enforceable at startup: a daemon refuses to
+start when its runtime scope differs from its own declared scope or
+conservatively overlaps another enabled declared daemon. The live warning
+below remains for daemons that are already running or whose configuration
+changed underneath them. To make violations visible:
 
 - `RuntimeSnapshot` exposes `repo`, `branch` and `scope` (`ScopeSummary {
   targets, all, tag, role }`) for every running daemon (ADR-048).
@@ -75,6 +78,8 @@ same convention as the rest of `options.nod`):
 | `package` | nullOr package | `null` (asserted when enabled) | `nod` package providing the binary |
 | `flakePath` | nullOr str | `null` (asserted when enabled) | Flake root; also `WorkingDirectory` when non-null |
 | `configFile` | nullOr str | `null` | Passed as `--config` |
+| `policyFile` | nullOr str | `null` | Passed as `--policy` (ADR-051) |
+| `eventNotify` | nullOr str | `null` | Passed as `--event-notify` (ADR-053) |
 | `stateDir` | str | `/var/lib/nod` | Passed as `--state-dir` |
 | `remote` | str | `"origin"` | Passed as `--remote` |
 | `branch` | str | `"main"` | Passed as `--branch` |
@@ -89,6 +94,8 @@ same convention as the rest of `options.nod`):
 | `concurrency` | int | sync CLI default (ADR-028) | Passed as `--concurrency` |
 | `failFast` | bool | `false` | Passed as `--fail-fast` |
 | `autoRollback` | bool | `true` | `--no-auto-rollback` when false |
+| `canaryHoldSecs` | int | `0` | Passed as `--canary-hold-secs` (ADR-054) |
+| `requireCanaryHealthy` | bool | `false` | Passed as `--require-canary-healthy` (ADR-054) |
 | `allowDowngrade` | bool | `false` | Passed as `--allow-downgrade` |
 | `requireSignature` | bool | `false` | Passed as `--require-signature` |
 | `lastHosts` | listOf str | `[]` | Repeated `--last-host` |
@@ -113,6 +120,9 @@ When `enable` is true the module renders `systemd.services.nod-daemon`:
 - `KillSignal = "SIGTERM"`.
 - `EnvironmentFile=` entries from `environmentFiles` (paths or strings).
 - `User` and `Group` from `user` and `group`.
+- `path` includes bash, coreutils, gawk, git, nix and openssh (added in ADR-057
+  so the service can run git, Nix, SSH and shell hooks without an ambient
+  PATH).
 
 `package` and `flakePath` are required when the daemon is enabled. The module
 asserts those two options only; no other daemon option is asserted. Target
@@ -124,10 +134,11 @@ an implicit fleet-wide deploy).
 ### 4. NodConfig daemon endpoint discovery and multi-instance sockets
 
 The host `NodConfig` type in `src/domain/config.rs` (emitted as `nod_config`)
-deserializes an optional `daemon: DaemonEndpointConfig { enable: bool, socket:
-String }` with serde camelCase and defaults (`enable = false`, `socket =
-"/run/nod/daemon.sock"`). `RuntimeConfig` in `src/domain/runtime_config.rs` is
-the operational process configuration and does not carry the daemon endpoint.
+deserializes an optional `daemon: DaemonEndpointConfig` with serde camelCase
+and defaults (`enable = false`, `socket = "/run/nod/daemon.sock"`, `targets =
+[]`, `all = false`, `tag = null`, `role = null`; ADR-052 added the scope
+fields). `RuntimeConfig` in `src/domain/runtime_config.rs` is the operational
+process configuration and does not carry the daemon endpoint.
 
 - `nod daemon status --all` uses inventory hosts with `daemon.enable == true`
   and queries each host's configured `daemon.socket` through the local socket
@@ -150,8 +161,9 @@ the operational process configuration and does not carry the daemon endpoint.
   retryable `host.busy` instead of corrupting each other's activation.
 - Health verification during a deployment reports `Unverified` rather than a
   false verdict; rollback decisions never act on a busy lock.
-- Overlapping daemon scopes become visible in fleet status instead of silent
-  double writers; enforcement remains the operator's responsibility.
+- Overlapping daemon scopes become visible in fleet status; ADR-052 adds the
+  startup preflight that refuses a mismatched or conservatively overlapping
+  scope before the daemon runs.
 - A NixOS fleet can declare the reconciler unit from the core module instead
   of carrying a copy in every consuming repository.
 - `nod daemon status --all` discovers endpoints from the host `NodConfig`, so
@@ -172,7 +184,9 @@ the operational process configuration and does not carry the daemon endpoint.
   verdict meaningful.
 - **Enforcing single-writer ownership in the daemon** — requires a global
   registry; the invariant plus observable overlap warnings fits the existing
-  operational model.
+  operational model. *(Superseded by ADR-052: startup preflight enforces
+  declaration equality and conservative overlap using the fleet declaration,
+  without a global registry.)*
 - **A second `.nod.toml [daemon]` configuration tier** — the systemd unit
   rendered from the module is the persistent configuration (ADR-028 §9);
   endpoint metadata in `nod_config` only tells clients where to connect.
@@ -181,10 +195,11 @@ the operational process configuration and does not carry the daemon endpoint.
 
 ## Implementation
 
-Phase D delivers the target-side deployment lock in the local and SSH
+Phase D delivered the target-side deployment lock in the local and SSH
 deployers, lock-aware health verification, `options.nod.daemon` and unit
 rendering in `modules/nixos/default.nix`, `DaemonEndpointConfig` in the host
 `NodConfig`, `nod daemon status --all` aggregation and overlap warnings, and
-the lock-contention and module-evaluation tests. See
+the lock-contention and module-evaluation tests. ADR-052 added the enforceable
+preflight and `daemon_ownership`; ADR-057 added the real VM checks. See
 [daemon-control.spec.md](../spec/daemon-control.spec.md) and
 [machine-interface.spec.md](../spec/machine-interface.spec.md).

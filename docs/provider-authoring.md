@@ -66,9 +66,14 @@ The first exchange, before anything is observed:
 - `operations` lists optional operations. Today only `adopt` exists. An old
   core ignores the field, an old provider omits it; this is additive.
 - `ownership` is `marker`, `namespace` or `none`.
-- `settings_schema` describes `config`. The core checks its **shape** and that
-  the provided settings contain the required keys; the provider remains the
-  authority on types and semantics.
+- `settings_schema` describes `config` as a JSON Schema 2020-12 object
+  schema. The core validates the provided settings against it before
+  observe/plan/apply using the `jsonschema` crate. A missing (`null`) or empty
+  (`{}`) schema allows any settings; otherwise the schema must be an object
+  (and `type`, when present, must be `"object"`). Validation failures are
+  provider errors with the instance path prefixed by `settings`, for example
+  `settings/baseUrl: ...`. The provider remains the authority on semantics
+  beyond what the schema declares.
 
 ## The manifest
 
@@ -98,7 +103,13 @@ handshake.
 ```
 
 A manifest that names an operation the handshake does not offer is an error.
-`nod provider list` must work without a token or a network.
+`nod provider test` also compares name, protocol, required permissions and
+ownership mode. Capability equality between `provider.json` and the handshake
+is **not** enforced: `providers/authentik/provider.json` lists only
+`authentik.group` and `authentik.user` while its handshake lists eight kinds,
+and that observed discrepancy is left unenforced. Runtime capability
+enforcement still uses the handshake. `nod provider list` must work without a
+token or a network.
 
 ## Resources
 
@@ -149,7 +160,13 @@ fleet does not own is a configuration error rather than a silent no-op.
 
 With `marker`, a resource without the marker is foreign. `plan` may propose an
 `update` with `owned=false` for a foreign resource so the core reports the
-conflict; it must never propose a `delete` for one.
+conflict. The core refuses every change with `owned=false` (create, update and
+delete alike) and `nod provider test` rejects a destructive change on an
+unowned resource. A provider must report ownership honestly; it must never
+claim `owned=true` for a foreign resource. (The generic HTTP provider marks
+observed resources from its configured `ownedField` and emits deletes with the
+observed `owned` flag; an unconfigured `ownedField` therefore yields
+`owned=false` and the core refuses those changes.)
 
 Adoption is an optional operation. It stamps the marker on resources the core
 deemed eligible (declared and matching); it changes nothing else. The provider
@@ -174,8 +191,10 @@ Pure: no writes, no side effects. Compare `desired` with `observed` and emit:
 {"kind": "delete", "owned": true, "destructive": true, "resource": {...}}
 ```
 
-`owned` and `destructive` are mandatory. A `delete` is always destructive. A
-plan that would delete a foreign resource is wrong at the source.
+`owned` and `destructive` are mandatory. A `delete` is always destructive.
+Ownership must be reported honestly: the core refuses every change with
+`owned=false`, and a destructive change on an unowned resource is rejected by
+`nod provider test`.
 
 ### `apply`
 
@@ -218,10 +237,19 @@ An operation may fail, and a failure is its own answer:
 Never answer an error with an empty result: `resources: []` reads as an empty
 world, and an unobserved world is not a healthy one.
 
+A provider may also return `conditions` alongside resources, changes or
+applied entries. A condition is `{ "kind": "...", "message": "..." }`; it has
+no `retry_after_secs` field. The retry hint belongs on `ProviderError` (the
+`error` object of a failed change or a top-level error), where the core maps
+it to its rate-limit retry hint.
+
 ## Settings and secrets
 
-`config` is opaque to the core. Validate it against `settings_schema`; return a
-`config` error for a missing or invalid key.
+The core validates `config` against the handshake `settings_schema` (JSON
+Schema 2020-12) before observe/plan/apply; a missing/null/empty schema allows
+any settings. Failures are reported as provider errors with a path such as
+`settings/baseUrl`. A provider should still return a `config` error for a
+missing or invalid key if the schema does not express it.
 
 Secrets travel by **name**, never by value in argv or logs:
 
@@ -231,6 +259,63 @@ Secrets travel by **name**, never by value in argv or logs:
 
 The core forwards the declared environment variables from its own environment.
 A provider never writes a token to stdout, stderr, a plan or a resource.
+
+## Generic HTTP provider
+
+`providers/http/` is a manifest-driven REST CRUD provider written in Python 3
+(standard library only, no nod imports). The flake package `nod-provider-http`
+installs the executable and its `provider.json` (name `http`, version `0.1.0`,
+protocol `1`, capabilities `[]`, ownership `marker`, sandbox fixture
+`http.item` `conformance`). Capabilities `[]` means any resource kind is
+accepted.
+
+Settings require `baseUrl` and `resources`, with optional `tokenEnv` (bearer
+token read from that environment variable) and `headers` (literal string
+headers). Each `resources.<kind>` entry configures:
+
+| Field | Meaning |
+|---|---|
+| `list`, `create`, `update`, `delete` | Each `{ "method", "path" }`; required |
+| `idField` | Field carrying the resource id (default `id`) |
+| `listField` | Optional dot path to the list array in the list response |
+| `ownedField` | Optional dot path to the ownership marker |
+| `ownedValue` | Marker value meaning owned (default `nod`) |
+| `includeIdInBody` | Include the id field in create/update JSON (default `true`) |
+
+`{id}` in a path is replaced with the URL-encoded resource id. A list response
+is an array, or an object containing an array at `listField`. Observed
+attributes are the item object without `idField` and without `ownedField` when
+configured. Create/update bodies are the attributes, plus the id field when
+`includeIdInBody` is true and the marker field when `ownedField` is configured.
+An observed item is owned when its `ownedField` value equals `ownedValue`; when
+`ownedField` is not configured every observed resource is `owned: false`.
+
+`plan` emits creates (`owned: true`, not destructive), updates (observed
+`owned`, not destructive) and deletes for observed resources outside the
+desired list (`owned` as observed, `destructive: true`). A desired kind absent
+from `settings.resources` is a `config` error. The core refuses every
+`owned=false` change and `nod provider test` rejects destructive unowned
+changes; `apply` also refuses an unowned change per entry with a `config`
+error.
+
+HTTP failures map as follows:
+
+| HTTP result | Error kind | Notes |
+|---|---|---|
+| 401, 403 | `auth` | `apply` also records an `auth` condition |
+| 429 | `rate-limited` | integer `Retry-After` becomes `retry_after_secs`; `apply` records a `rate-limited` condition |
+| 5xx, transport error, invalid JSON response | `transient` | retryable failure |
+| Other non-2xx status | `config` | configuration error |
+| Malformed response shape | `protocol` | protocol error |
+
+Top-level errors use `{"error": {"kind", "message", "retry_after_secs"?}}`;
+`apply` reports per-change `{id, ok, message, error?}` entries and deduplicated
+conditions by kind and message. The core computes rollback inverses from the
+approved changes and the post-apply observation; the provider protocol has no
+inverse field. The HTTP provider is covered by contract tests that run a local
+Python stdlib HTTP server and copy the script with a `/bin/sh` wrapper because
+`/usr/bin/env` is absent in the Nix build sandbox. See ADR-055 and
+[provider-settings-http.spec.md](spec/provider-settings-http.spec.md).
 
 ## Limits
 
@@ -257,16 +342,19 @@ means "do not change", never "reset to defaults". See ADR-033.
 ## Conformance
 
 ```
+nod provider schema /path/to/provider
 nod provider test /path/to/provider [--settings settings.json] [--env NAME]
 nod provider test /path/to/provider --write
 ```
 
-The suite proves: the handshake, the manifest agreement, a valid observe, a
-plan that obeys ownership, a declared `adopt` that answers an empty request,
-that no declared secret env value appears in any response, and — with `--write`
-— create, idempotency and cleanup in a **sandbox**. After apply the fixture
-must be visible in the next observe: a provider that reports `ok` without
-writing anything fails there, not only at the next plan.
+The suite proves: the handshake, the manifest agreement (name, protocol,
+operations, required permissions and ownership; capability equality is not
+enforced), JSON Schema validation of settings, a valid observe, a plan that
+obeys ownership, a declared `adopt` that answers an empty request, that no
+declared secret env value appears in any response, and — with `--write` —
+create, idempotency and cleanup in a **sandbox**. After apply the fixture must
+be visible in the next observe: a provider that reports `ok` without writing
+anything fails there, not only at the next plan.
 
 `--write` requires a `sandbox` fixture in the manifest: a namespace the test is
 allowed to destroy. Cleanup deletes exactly the fixture ids, never the whole
@@ -291,8 +379,9 @@ gain an HTTP client because one provider needs one.
 ## Checklist
 
 - [ ] Handshake matches `provider.json`; both declare the same protocol.
+- [ ] `settings_schema` describes `config`; invalid settings fail with a path.
 - [ ] `observe` returns the complete world or an error.
-- [ ] `plan` is pure and never proposes a delete for a foreign resource.
+- [ ] `plan` is pure and reports `owned` honestly; the core refuses unowned changes.
 - [ ] Every change carries `owned` and `destructive`.
 - [ ] `apply` reports `ok:false` for a change that did not happen.
 - [ ] The same declaration produces an empty plan after apply (idempotent).
@@ -307,7 +396,11 @@ gain an HTTP client because one provider needs one.
 ## Reference implementations
 
 - `providers/example` — a minimal Python provider with a JSON file as its world.
+- `providers/http` — a manifest-driven generic REST CRUD provider packaged as
+  `nod-provider-http`.
 - `providers/cloudflare` — a real API adapter: marker ownership, `adopt`, and a
   `zone.settings` singleton.
-- `providers/authentik` — a read-only Authentik groups adapter: marker in
-  `attributes`, pagination, plan-only; `apply` refuses a non-empty change set.
+- `providers/authentik` — an Authentik directory adapter with marker ownership,
+  `adopt`, groups/users/applications/providers/outposts and scope mappings;
+  its manifest lists fewer capabilities than its handshake (observed, not
+  enforced by the manifest check).

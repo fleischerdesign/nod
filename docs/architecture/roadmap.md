@@ -1,10 +1,10 @@
 # nod — Architecture Roadmap
 
-> **Status:** Active — tracks `nod` v2 capabilities against the ADRs under [`../adr`](../adr) and the specs under [`../spec`](../spec). Entries marked **✅ shipped** are fully implemented, tested, and shipped; the rest are planned capabilities.
+> **Status:** Current — tracks `nod` v2/v3 capabilities against the ADRs under [`../adr`](../adr) and the specs under [`../spec`](../spec). Entries marked **✅ shipped** are fully implemented, tested, and shipped; the rest are planned capabilities.
 
 ## Overview & Purpose
 
-`nod` is the **Universal Nix Orchestration & Deployment Engine v2**: it discovers
+`nod` is the **Universal Nix Orchestration & Deployment Engine v3**: it discovers
 `nixosConfigurations`, evaluates them to store closures, transfers and switches
 system configurations on local or remote machines (with or without bootloader
 registration), manages Nix profiles & flake lockfiles, verifies health, and reports diagnostics.
@@ -22,7 +22,7 @@ The engine is built on robust architectural foundations:
 - **Centralized target resolution** — `resolve_targets` + `DefaultScope` in
   `application/selection.rs` is the single ADR-006 selection idiom used by every
   command (ADR-008).
-- **Quality Gates** — strict CI quality gates (`cargo test` 100%, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `deadnix`, `statix`, `nixfmt`).
+- **Quality Gates** — strict CI quality gates (`cargo test` 100%, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `nix flake check` including module-eval and VM checks, `deadnix`, `statix`, `nixfmt`).
 
 ---
 
@@ -140,8 +140,14 @@ Machine-facing contract, daemon observation/control, MCP adapter and target-side
 
 | Feature / Command | Behavior | Status | Architectural fit |
 |---|---|---|---|
-| Machine interface & capability catalog (`nod capabilities`, global `--json`/`--json-stream`, exit codes 0–4) | One catalog for CLI/MCP schemas, metadata and annotations; JSON envelopes, deterministic exit codes, schema snapshots and audit v2. | ✅ shipped | `application/catalog.rs` + `application/contract.rs` + `application/operations/` + `commands/output.rs` (ADR-047). |
-| Daemon runtime & control protocol (`nod daemon status/events/trigger/pause/resume/reload/drain`) | Runtime snapshot, durable cursor-addressed event journal, pause/trigger/reload/drain semantics, local UDS JSON-RPC 2.0 with peer credentials and SSH bridge. | ✅ shipped | `application/daemon/` + `infrastructure/control/` + `infrastructure/state/event_journal.rs` (ADR-048). |
-| MCP adapter (`nod mcp [--flake PATH] [--read-only]`) | Catalog-driven stdio MCP server exposing 21 tools (12 read-only), resources `nod://guide` and `nod://capabilities`, synchronous long-running tools, no shell/exec tools. | ✅ shipped | `commands/mcp.rs` + `rmcp` adapter over shared operations (ADR-049). |
-| Fleet ownership & target-side deployment locks | `/run/nod/deploy.lock` serializes activation, rollback and health verification across manual, agent and daemon deployments; `host.busy` on contention; overlapping daemon scope warnings. | ✅ shipped | `infrastructure/deployment/host_lock.rs` + lock-aware health + `DaemonRuntime` scope summary (ADR-050). |
-| NixOS `nod.daemon` module & endpoint discovery | `options.nod.daemon` renders `systemd.services.nod-daemon` and emits `config.nod.daemon` (`enable`, `socket`) for inventory queries. | ✅ shipped | `modules/nixos/default.nix` + `DaemonEndpointConfig` in `domain/config.rs` (ADR-050). |
+| Machine interface & capability catalog (`nod capabilities`, global `--json`/`--json-stream`, exit codes 0–4) | One catalog for CLI/MCP schemas, metadata and annotations; 24 operations, JSON envelopes, deterministic exit codes, schema snapshots and audit v3 (actor/run_id). | ✅ shipped | `application/catalog.rs` + `application/contract.rs` + `application/operations/` + `commands/output.rs` (ADR-047, ADR-051). |
+| Daemon runtime & control protocol (`nod daemon status/events/trigger/pause/resume/reload/drain`) | Runtime snapshot with metrics, durable cursor-addressed event journal, pause/trigger/reload/drain semantics, local UDS JSON-RPC 2.0 with peer credentials and SSH bridge. | ✅ shipped | `application/daemon/` + `infrastructure/control/` + `infrastructure/state/event_journal.rs` (ADR-048, ADR-053). |
+| MCP adapter (`nod mcp [--flake PATH] [--read-only]`) | Catalog-driven stdio MCP server exposing 23 tools (14 read-only), resources `nod://guide` and `nod://capabilities`, synchronous long-running tools with progress notifications for supplied tokens, no shell/exec tools. | ✅ shipped | `commands/mcp.rs` + `rmcp` adapter over shared operations (ADR-049, ADR-053). |
+| Fleet ownership & target-side deployment locks | `/run/nod/deploy.lock` serializes activation, rollback and health verification across manual, agent and daemon deployments; `host.busy` on contention; startup ownership preflight and `daemon_ownership` report. | ✅ shipped | `infrastructure/deployment/host_lock.rs` + lock-aware health + `application/daemon/ownership.rs` (ADR-050, ADR-052). |
+| NixOS `nod.daemon` module & endpoint discovery | `options.nod.daemon` renders `systemd.services.nod-daemon` and emits `config.nod.daemon` (`enable`, `socket`, scope, policy/notify/canary options) for inventory queries. | ✅ shipped | `modules/nixos/default.nix` + `DaemonEndpointConfig` in `domain/config.rs` (ADR-050, ADR-052, ADR-053, ADR-054). |
+| Governance policy, approvals & plan binding | TOML policy over actors/capabilities/scopes/windows/blast radius; deterministic plan hashes; single-use approvals; actor/run audit v3; daemon policy deferral. | ✅ shipped | `domain/actor.rs`, `domain/governance.rs`, `application/governance.rs`, `infrastructure/state/approval_store.rs`, `commands/approve.rs` (ADR-051). |
+| Observability, streaming, metrics & event notify | Operation events, MCP progress, runtime metrics/Prometheus output, dashboard Daemon pane, asynchronous `--event-notify` hook. | ✅ shipped | `application/observability.rs`, `application/daemon/event_bus.rs`, `application/daemon/event_notify.rs`, `src/ui/` (ADR-053). |
+| Rollout gates, windows & canary | Policy windows enforced for operations/daemon; canary hold/health promotion gate; abort reason and sync skipped-host mapping; staged promotion from existing primitives. | ✅ shipped | `application/use_cases/deploy_fleet.rs`, `application/use_cases/sync_reconciler.rs` (ADR-054). |
+| Provider settings validation & HTTP provider | Core JSON Schema 2020-12 validation; manifest-driven generic HTTP provider package; settings/error/condition mapping and contract tests. | ✅ shipped | `application/provider_settings.rs`, `providers/http/`, `tests/http_provider_contract.rs` (ADR-055). |
+| Performance instrumentation & bounded queries | Optional per-host/cycle timing fields; shared bounded map (default 4); parallel fleet status/plan/diff/drift with deterministic order. | ✅ shipped | `application/concurrency.rs`, `application/operations/fleet.rs`, `application/use_cases/generate_plan.rs` (ADR-056). |
+| Real NixOS VM verification | `module-eval`, `vm-daemon`, `vm-fleet` and `providers` checks using `pkgs.testers.nixosTest`; real systemd/socket/SSH/Nix path with documented simulated parts and limits. | ✅ shipped | `tests/nixos/`, `flake.nix` (ADR-057). |

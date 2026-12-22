@@ -22,6 +22,7 @@ Feature: The dashboard starts from the discovered host fleet and a clean termina
     And the first host is selected
     And the header shows the total host count and online/offline split
     And the footer presents the keybinding help
+    And the daemon pane is populated from the local daemon socket when reachable
 
   Scenario: booting with zero hosts
     Given Nix host discovery returns no hosts
@@ -78,12 +79,13 @@ Feature: The operator moves between hosts with j/k and the arrow keys
 @dashboard @view @Feature
 Feature: The operator switches the active pane with Tab
 
-  Scenario: Tab cycles Matrix → Details → Logs
+  Scenario: Tab cycles Matrix → Details → Logs → Daemon
     Given the active pane is Matrix
     When the operator presses Tab
     Then the active pane is Details
     And pressing Tab again makes the active pane Logs
-    And pressing Tab a third time returns the active pane to Matrix
+    And pressing Tab again makes the active pane Daemon
+    And pressing Tab a fourth time returns the active pane to Matrix
 
   Scenario: the selected host persists across pane switches
     Given atlas is selected
