@@ -31,8 +31,9 @@ use crate::domain::control::{
 };
 use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
+use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::{DaemonClient, DaemonServer};
 use crate::infrastructure::state::{
@@ -49,7 +50,8 @@ pub async fn execute(
     config: Option<&Path>,
     socket: &str,
     event_notify: Option<String>,
-    policy: Option<Arc<PolicyDocument>>,
+    policy: Option<Arc<PolicySet>>,
+    policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 ) -> Result<(), NodError> {
     // ADR-048 startup order: validate options, acquire the sync lock, bind
     // and serve the UDS with lifecycle `starting`, then self-check/providers.
@@ -64,6 +66,7 @@ pub async fn execute(
         .with_config_path(config.map(Path::to_path_buf))
         .with_event_notify(event_notify)
         .with_policy(policy)
+        .with_policy_loader(policy_loader)
         .with_agent_service(agent_service);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));

@@ -15,7 +15,7 @@ use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
 use crate::domain::event::{CycleId, RunId};
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::host::{HostEntity, TargetKind};
 use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::sync::{SyncHostResult, SyncReport};
@@ -27,7 +27,7 @@ pub struct SyncAuthorization {
     /// Authenticated actor invoking the operation.
     pub actor: Actor,
     /// Active policy document, when loaded.
-    pub policy: Option<Arc<PolicyDocument>>,
+    pub policy: Option<Arc<PolicySet>>,
     /// Approval store, when bound.
     pub approvals: Option<Arc<dyn ApprovalStorePort>>,
     /// Shared state directory for approvals.

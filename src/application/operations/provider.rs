@@ -816,7 +816,7 @@ mod tests {
     use crate::domain::actor::Actor;
     use crate::domain::desired::{Desired, DesiredSource};
     use crate::domain::errors::NodError;
-    use crate::domain::governance::PolicyDocument;
+    use crate::domain::governance::{PolicyDocument, PolicySet};
     use crate::domain::host::{BuilderHost, HostEntity};
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
@@ -997,8 +997,9 @@ mod tests {
     }
     #[tokio::test]
     async fn provider_operations_are_denied_by_policy() {
-        let policy =
-            Arc::new(PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap());
+        let policy = Arc::new(PolicySet::from_document(
+            PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap(),
+        ));
         let ctx = ctx_with(vec![declaration("example", None)])
             .with_actor(Actor {
                 uid: 1000,
@@ -1021,7 +1022,7 @@ mod tests {
     }
     #[tokio::test]
     async fn provider_rollback_requires_approval_when_policy_requires_it() {
-        let policy = Arc::new(
+        let policy = Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str(
                 r#"version = 1
 default = "allow"
@@ -1034,7 +1035,7 @@ effect = "require_approval"
 "#,
             )
             .unwrap(),
-        );
+        ));
         let ctx = ctx_with(vec![declaration("example", None)])
             .with_actor(Actor {
                 uid: 1000,

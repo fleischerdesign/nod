@@ -33,11 +33,12 @@ use crate::domain::control::{
 };
 use crate::domain::errors::NodError;
 use crate::domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::ownership::{Ownership, OwnershipSink};
 use crate::domain::policy::Policy;
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
+use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::ports::provider_runtime::ProviderStatePort;
 use crate::domain::ports::sync_lock::LockGuard;
 use crate::domain::provider::{ProviderOrder, RollbackPlan};
@@ -57,13 +58,15 @@ pub struct DaemonConfig {
     /// Explicit configuration file override.
     pub config_path: Option<PathBuf>,
     /// Governance policy loaded for unattended sweeps and provider runs.
-    pub policy: Option<Arc<PolicyDocument>>,
+    pub policy: Option<Arc<PolicySet>>,
     /// Optional command invoked with each event record JSON line on stdin.
     pub event_notify: Option<String>,
     /// Binary version reported in the snapshot and `daemon_started`.
     pub version: String,
     /// Agent credential service used by control requests.
     pub agent_service: Option<Arc<AgentService>>,
+    /// Policy loader used to reload the effective policy set.
+    pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 }
 
 impl DaemonConfig {
@@ -78,7 +81,14 @@ impl DaemonConfig {
             event_notify: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             agent_service: None,
+            policy_loader: None,
         }
+    }
+
+    /// Binds the policy loader used by reload/SIGHUP.
+    pub fn with_policy_loader(mut self, loader: Option<Arc<dyn PolicyLoaderPort>>) -> Self {
+        self.policy_loader = loader;
+        self
     }
 
     /// Binds the agent credential service used by control requests.
@@ -100,7 +110,7 @@ impl DaemonConfig {
     }
 
     /// Binds the governance policy used for unattended daemon activities.
-    pub fn with_policy(mut self, policy: impl Into<Option<Arc<PolicyDocument>>>) -> Self {
+    pub fn with_policy(mut self, policy: impl Into<Option<Arc<PolicySet>>>) -> Self {
         self.policy = policy.into();
         self
     }
@@ -118,17 +128,39 @@ struct PolicyDeferral {
     delay: Duration,
 }
 
-fn daemon_policy_deferral(
+fn read_policy(slot: &Arc<RwLock<Option<Arc<PolicySet>>>>) -> Option<Arc<PolicySet>> {
+    slot.read().ok().and_then(|current| current.clone())
+}
+
+fn daemon_policy_deferral_current(
     ctx: &AppContext,
     config: &DaemonConfig,
+    slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
     capability: &str,
     default_interval_secs: u64,
 ) -> Option<PolicyDeferral> {
-    let policy = config.policy.clone().or_else(|| ctx.policy())?;
+    let policy = read_policy(slot);
+    daemon_policy_deferral(
+        ctx,
+        config,
+        capability,
+        default_interval_secs,
+        policy.as_deref(),
+    )
+}
+
+fn daemon_policy_deferral(
+    ctx: &AppContext,
+    _config: &DaemonConfig,
+    capability: &str,
+    default_interval_secs: u64,
+    policy: Option<&PolicySet>,
+) -> Option<PolicyDeferral> {
+    let policy = policy?;
     let actor = ctx.actor().unwrap_or_default();
     let now_ts = now();
     let interval = Duration::from_secs(default_interval_secs.max(1));
-    match evaluate_policy(&actor, Some(policy.as_ref()), capability, &[], now_ts) {
+    match evaluate_policy(&actor, Some(policy), capability, &[], now_ts) {
         Ok(permit) => {
             if permit.requires_approval {
                 return Some(PolicyDeferral {
@@ -203,7 +235,7 @@ pub struct RuntimeHandle {
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     control: mpsc::UnboundedSender<ControlCommand>,
     event_bus: Arc<EventBus>,
-    control_policy: Option<Arc<PolicyDocument>>,
+    policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
     agent_service: Option<Arc<AgentService>>,
 }
 
@@ -224,8 +256,11 @@ fn nod_control_error(error: NodError) -> DaemonControlError {
 
 impl RuntimeHandle {
     /// Governance policy used to authorize non-root control-socket peers.
-    pub fn control_policy(&self) -> Option<Arc<PolicyDocument>> {
-        self.control_policy.clone()
+    pub fn control_policy(&self) -> Option<Arc<PolicySet>> {
+        self.policy_slot
+            .read()
+            .ok()
+            .and_then(|current| current.clone())
     }
 
     /// Resolves the effective actor for a peer and optional agent token.
@@ -402,6 +437,7 @@ pub struct DaemonRuntime {
     event_bus: Arc<EventBus>,
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     handle: RuntimeHandle,
+    policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
 }
 
 impl DaemonRuntime {
@@ -417,7 +453,8 @@ impl DaemonRuntime {
     ) -> Self {
         let instance_id = new_instance_id();
         let started_at = now();
-        let control_policy = config.policy.clone().or_else(|| ctx.policy());
+        let initial_policy = config.policy.clone().or_else(|| ctx.policy());
+        let policy_slot = Arc::new(RwLock::new(initial_policy));
         let agent_service = config.agent_service.clone();
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -466,7 +503,7 @@ impl DaemonRuntime {
             snapshot: snapshot.clone(),
             control: control_tx,
             event_bus: event_bus.clone(),
-            control_policy,
+            policy_slot: policy_slot.clone(),
             agent_service,
         };
         Self {
@@ -476,6 +513,7 @@ impl DaemonRuntime {
             event_bus,
             control_rx,
             handle,
+            policy_slot,
         }
     }
 
@@ -505,6 +543,7 @@ impl DaemonRuntime {
             event_bus,
             mut control_rx,
             handle: _,
+            policy_slot,
         } = self;
 
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
@@ -637,7 +676,14 @@ impl DaemonRuntime {
             if active.is_none() && lifecycle == Lifecycle::Running && !draining {
                 if reload_pending {
                     reload_pending = false;
-                    active = Some(spawn_reload(&ctx, &config, &snapshot, &activity_tx, None));
+                    active = Some(spawn_reload(
+                        &ctx,
+                        &config,
+                        &snapshot,
+                        &activity_tx,
+                        None,
+                        &policy_slot,
+                    ));
                     continue;
                 }
                 if !paused {
@@ -646,9 +692,10 @@ impl DaemonRuntime {
                         update_snapshot_runtime(&snapshot, |current| {
                             current.pending_trigger = None;
                         });
-                        if let Some(deferral) = daemon_policy_deferral(
+                        if let Some(deferral) = daemon_policy_deferral_current(
                             &ctx,
                             &config,
+                            &policy_slot,
                             "sync_apply",
                             config.options.interval_secs,
                         ) {
@@ -670,7 +717,14 @@ impl DaemonRuntime {
                             continue;
                         }
                         next_sweep_trigger = TriggerKind::Schedule;
-                        active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
+                        active = Some(spawn_sweep(
+                            &ctx,
+                            &config,
+                            &snapshot,
+                            &activity_tx,
+                            trigger,
+                            read_policy(&policy_slot),
+                        ));
                         continue;
                     }
                     if after_hosts_pending {
@@ -679,9 +733,10 @@ impl DaemonRuntime {
                             entry.order == ProviderOrder::AfterHosts
                                 && entry.schedule.due(now_instant)
                         }) {
-                            if let Some(deferral) = daemon_policy_deferral(
+                            if let Some(deferral) = daemon_policy_deferral_current(
                                 &ctx,
                                 &config,
+                                &policy_slot,
                                 "provider_apply",
                                 providers[index].interval_secs,
                             ) {
@@ -714,9 +769,10 @@ impl DaemonRuntime {
                     if let Some(index) = providers.iter().position(|entry| {
                         entry.order == ProviderOrder::Independent && entry.schedule.due(now_instant)
                     }) {
-                        if let Some(deferral) = daemon_policy_deferral(
+                        if let Some(deferral) = daemon_policy_deferral_current(
                             &ctx,
                             &config,
+                            &policy_slot,
                             "provider_apply",
                             providers[index].interval_secs,
                         ) {
@@ -758,9 +814,10 @@ impl DaemonRuntime {
                     if let Some(index) = providers.iter().position(|entry| {
                         entry.order == ProviderOrder::BeforeHosts && entry.schedule.due(now_instant)
                     }) {
-                        if let Some(deferral) = daemon_policy_deferral(
+                        if let Some(deferral) = daemon_policy_deferral_current(
                             &ctx,
                             &config,
+                            &policy_slot,
                             "provider_apply",
                             providers[index].interval_secs,
                         ) {
@@ -788,9 +845,10 @@ impl DaemonRuntime {
                         continue;
                     }
                     if next_sweep <= now_instant {
-                        if let Some(deferral) = daemon_policy_deferral(
+                        if let Some(deferral) = daemon_policy_deferral_current(
                             &ctx,
                             &config,
+                            &policy_slot,
                             "sync_apply",
                             config.options.interval_secs,
                         ) {
@@ -813,7 +871,14 @@ impl DaemonRuntime {
                         }
                         let trigger = next_sweep_trigger;
                         next_sweep_trigger = TriggerKind::Schedule;
-                        active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
+                        active = Some(spawn_sweep(
+                            &ctx,
+                            &config,
+                            &snapshot,
+                            &activity_tx,
+                            trigger,
+                            read_policy(&policy_slot),
+                        ));
                         continue;
                     }
                 }
@@ -881,6 +946,7 @@ impl DaemonRuntime {
                         &mut pending_trigger,
                         &mut active,
                         &mut next_sweep_trigger,
+                        &policy_slot,
                     );
                     continue;
                 }
@@ -1099,7 +1165,10 @@ impl DaemonRuntime {
                             };
                             match result {
                                 Ok(loaded) => {
-                                    providers = loaded;
+                                    providers = loaded.providers;
+                                    if let Ok(mut slot) = policy_slot.write() {
+                                        *slot = loaded.policy;
+                                    }
                                     let count = u32::try_from(providers.len()).unwrap_or(u32::MAX);
                                     update_snapshot_runtime(&snapshot, |current| {
                                         current.activity = Activity::Idle;
@@ -1135,6 +1204,12 @@ impl DaemonRuntime {
         }
         Ok(())
     }
+}
+
+#[derive(Clone)]
+struct ReloadOutcome {
+    providers: Vec<ProviderEntry>,
+    policy: Option<Arc<PolicySet>>,
 }
 
 #[derive(Clone)]
@@ -1231,7 +1306,7 @@ enum ActivityResult {
         result: Result<String, NodError>,
     },
     Reload {
-        result: Result<Vec<ProviderEntry>, NodError>,
+        result: Result<ReloadOutcome, NodError>,
     },
 }
 
@@ -1351,6 +1426,7 @@ fn handle_control(
     pending_trigger: &mut Option<TriggerKind>,
     active: &mut Option<ActiveActivity>,
     next_sweep_trigger: &mut TriggerKind,
+    policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
 ) {
     match command {
         ControlCommand::Trigger { respond } => {
@@ -1378,6 +1454,7 @@ fn handle_control(
                     snapshot,
                     activity_tx,
                     TriggerKind::Manual,
+                    read_policy(policy_slot),
                 ));
                 let _ = respond.send(Ok(TriggerOutcome::Started));
             }
@@ -1422,6 +1499,7 @@ fn handle_control(
                     snapshot,
                     activity_tx,
                     Some(respond),
+                    policy_slot,
                 ));
             }
         }
@@ -1433,7 +1511,14 @@ fn handle_control(
                 *reload_pending = true;
             } else {
                 *reload_pending = false;
-                *active = Some(spawn_reload(ctx, config, snapshot, activity_tx, None));
+                *active = Some(spawn_reload(
+                    ctx,
+                    config,
+                    snapshot,
+                    activity_tx,
+                    None,
+                    policy_slot,
+                ));
             }
         }
         ControlCommand::Drain { respond } => {
@@ -1456,6 +1541,7 @@ fn spawn_sweep(
     snapshot: &Arc<RwLock<RuntimeSnapshot>>,
     activity_tx: &mpsc::UnboundedSender<ActivityResult>,
     trigger: TriggerKind,
+    policy: Option<Arc<PolicySet>>,
 ) -> ActiveActivity {
     let cycle_id = CycleId::generate();
     let started_at = now();
@@ -1469,7 +1555,8 @@ fn spawn_sweep(
         };
     });
     let activity_tx = activity_tx.clone();
-    let ctx = ctx.clone();
+    let base: AppContext = (**ctx).clone();
+    let ctx = Arc::new(base.with_policy(policy));
     let flake_path = config.flake_path.clone();
     let options = config.options.clone();
     let cycle_for_task = cycle_id.clone();
@@ -1525,6 +1612,7 @@ fn spawn_reload(
     snapshot: &Arc<RwLock<RuntimeSnapshot>>,
     activity_tx: &mpsc::UnboundedSender<ActivityResult>,
     responder: Option<oneshot::Sender<ControlResult<u32>>>,
+    policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
 ) -> ActiveActivity {
     let started_at = now();
     update_snapshot_runtime(snapshot, |current| {
@@ -1535,12 +1623,29 @@ fn spawn_reload(
     let flake_path = config.flake_path.clone();
     let config_path = config.config_path.clone();
     let reconcile_providers = config.reconcile_providers;
+    let policy_loader = config.policy_loader.clone();
+    let current_policy = read_policy(policy_slot);
     tokio::spawn(async move {
-        let result = if reconcile_providers {
-            load_provider_entries(&ctx, &flake_path, config_path.as_deref()).await
-        } else {
-            Ok(Vec::new())
-        };
+        let result = async {
+            let providers = if reconcile_providers {
+                load_provider_entries(&ctx, &flake_path, config_path.as_deref()).await?
+            } else {
+                Vec::new()
+            };
+            let policy = match policy_loader {
+                Some(loader) => {
+                    let loaded = loader.load()?;
+                    if loaded.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(loaded))
+                    }
+                }
+                None => current_policy,
+            };
+            Ok(ReloadOutcome { providers, policy })
+        }
+        .await;
         let _ = activity_tx.send(ActivityResult::Reload { result });
     });
     ActiveActivity::Reload { responder }
@@ -1901,7 +2006,7 @@ mod tests {
     use crate::domain::control::{Lifecycle, TriggerOutcome};
     use crate::domain::desired::{Desired, DesiredSource};
     use crate::domain::event::EventRecord;
-    use crate::domain::governance::PolicyDocument;
+    use crate::domain::governance::{PolicyDocument, PolicySet};
     use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -2372,6 +2477,36 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct TestPolicyLoader {
+        state: Mutex<Result<PolicySet, String>>,
+    }
+
+    impl TestPolicyLoader {
+        fn new(policy: PolicySet) -> Self {
+            Self {
+                state: Mutex::new(Ok(policy)),
+            }
+        }
+
+        fn set_policy(&self, policy: PolicySet) {
+            *self.state.lock().unwrap() = Ok(policy);
+        }
+
+        fn set_error(&self, message: &str) {
+            *self.state.lock().unwrap() = Err(message.to_string());
+        }
+    }
+
+    impl PolicyLoaderPort for TestPolicyLoader {
+        fn load(&self) -> Result<PolicySet, NodError> {
+            match &*self.state.lock().unwrap() {
+                Ok(policy) => Ok(policy.clone()),
+                Err(message) => Err(NodError::config(message.clone())),
+            }
+        }
+    }
+
     struct Ports {
         log: Arc<TestLog>,
         broadcast: Arc<TestBroadcast>,
@@ -2453,7 +2588,17 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         ports: &Ports,
         options: SyncOptions,
         reconcile_providers: bool,
-        policy: Option<Arc<PolicyDocument>>,
+        policy: Option<Arc<PolicySet>>,
+    ) -> (DaemonRuntime, RuntimeHandle) {
+        runtime_for_policy_loader(ports, options, reconcile_providers, policy, None)
+    }
+
+    fn runtime_for_policy_loader(
+        ports: &Ports,
+        options: SyncOptions,
+        reconcile_providers: bool,
+        policy: Option<Arc<PolicySet>>,
+        policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
     ) -> (DaemonRuntime, RuntimeHandle) {
         let ctx = AppContext::new(
             ports.evaluator.clone(),
@@ -2467,7 +2612,8 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         .with_provider_state(ports.provider_state.clone());
         let config = DaemonConfig::new("/flake", options)
             .with_reconcile_providers(reconcile_providers)
-            .with_policy(policy);
+            .with_policy(policy)
+            .with_policy_loader(policy_loader);
         let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
         let handle = runtime.handle();
         (runtime, handle)
@@ -2517,12 +2663,12 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
     #[tokio::test]
     async fn control_policy_is_exposed_from_daemon_config() {
         let ports = ports();
-        let policy = Arc::new(
+        let policy = Arc::new(PolicySet::from(
             PolicyDocument::from_toml_str(
                 "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"t\"\nactors = [\"user:philipp\"]\ncapabilities = [\"daemon_trigger\"]\neffect = \"allow\"\n",
             )
             .unwrap(),
-        );
+        ));
         let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
         assert!(handle.control_policy().is_some());
         drop(runtime);
@@ -2858,6 +3004,95 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
             "sweep starts after backoff",
         )
         .await;
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_updates_policy_atomically_and_invalid_policy_keeps_last_known_good() {
+        let ports = ports();
+        let allow = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                r#"version = 1
+default = "deny"
+
+[[rules]]
+id = "allow-sync"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "allow"
+"#,
+            )
+            .unwrap(),
+        );
+        let deny = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                r#"version = 1
+default = "deny"
+
+[[rules]]
+id = "deny-sync"
+actors = ["*"]
+capabilities = ["sync_apply"]
+effect = "deny"
+"#,
+            )
+            .unwrap(),
+        );
+        let loader = Arc::new(TestPolicyLoader::new(allow.clone()));
+        let (runtime, handle) = runtime_for_policy_loader(
+            &ports,
+            options(),
+            false,
+            Some(Arc::new(allow.clone())),
+            Some(loader.clone()),
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_running_idle(&handle, &ports.log).await;
+
+        let actor = Actor::default();
+        let allowed = |handle: &RuntimeHandle| {
+            evaluate_policy(
+                &actor,
+                handle.control_policy().as_deref(),
+                "sync_apply",
+                &[],
+                now(),
+            )
+            .is_ok()
+        };
+        assert!(allowed(&handle));
+
+        loader.set_policy(deny.clone());
+        handle.reload().await.unwrap();
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "daemon_reloaded after policy reload",
+        )
+        .await;
+        assert!(!allowed(&handle));
+
+        loader.set_error("invalid system policy");
+        let error = handle.reload().await.unwrap_err();
+        assert!(matches!(error, DaemonControlError::Config(_)));
+        wait_until(
+            || ports.log.count("daemon_reload_failed") == 1,
+            "daemon_reload_failed for invalid policy",
+        )
+        .await;
+        // Last-known-good policy remains active after a failed reload.
+        assert!(!allowed(&handle));
+        assert!(handle.control_policy().is_some());
+
+        loader.set_policy(allow);
+        handle.reload().await.unwrap();
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 2,
+            "daemon_reloaded after fixed policy",
+        )
+        .await;
+        assert!(allowed(&handle));
 
         handle.drain().await.unwrap();
         task.await.unwrap().unwrap();
@@ -3204,8 +3439,9 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
     #[tokio::test]
     async fn window_closed_sweep_is_deferred_to_next_open_and_snapshot_reflects_it() {
         let ports = ports();
-        let policy = Arc::new(closed_window_policy("sync_apply"));
-        let expected = policy.rules[0].windows[0].next_open(now()).unwrap();
+        let policy_doc = closed_window_policy("sync_apply");
+        let expected = policy_doc.rules[0].windows[0].next_open(now()).unwrap();
+        let policy = Arc::new(PolicySet::from(policy_doc));
         let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
         let task = tokio::spawn(runtime.run());
         wait_until(|| ports.log.count("cycle_deferred") >= 1, "cycle deferred").await;
@@ -3248,8 +3484,9 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
             "example",
             ProviderOrder::Independent,
         )]));
-        let policy = Arc::new(closed_window_policy("provider_apply"));
-        let expected = policy.rules[0].windows[0].next_open(now()).unwrap();
+        let policy_doc = closed_window_policy("provider_apply");
+        let expected = policy_doc.rules[0].windows[0].next_open(now()).unwrap();
+        let policy = Arc::new(PolicySet::from(policy_doc));
         let (runtime, handle) = runtime_for_policy(&ports, options(), true, Some(policy));
         let task = tokio::spawn(runtime.run());
         wait_until(
@@ -3286,7 +3523,7 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
     #[tokio::test]
     async fn policy_denied_sweep_is_deferred_and_emits_cycle_deferred() {
         let ports = ports();
-        let policy = Arc::new(
+        let policy = Arc::new(PolicySet::from(
             PolicyDocument::from_toml_str(
                 r#"version = 1
 default = "allow"
@@ -3299,7 +3536,7 @@ effect = "deny"
 "#,
             )
             .unwrap(),
-        );
+        ));
         let (runtime, handle) = runtime_for_policy(&ports, options(), false, Some(policy));
         let task = tokio::spawn(runtime.run());
         wait_running_idle(&handle, &ports.log).await;
@@ -3340,8 +3577,9 @@ effect = "deny"
 
             agent: None,
         });
-        let approval_policy = PolicyDocument::from_toml_str(
-            r#"version = 1
+        let approval_policy = PolicySet::from(
+            PolicyDocument::from_toml_str(
+                r#"version = 1
 default = "allow"
 
 [[rules]]
@@ -3350,18 +3588,30 @@ actors = ["*"]
 capabilities = ["provider_apply"]
 effect = "require_approval"
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap(),
+        );
         let config =
             DaemonConfig::new("/flake", options()).with_policy(Some(Arc::new(approval_policy)));
-        let deferral = daemon_policy_deferral(&ctx, &config, "provider_apply", 30).unwrap();
+        let deferral = daemon_policy_deferral(
+            &ctx,
+            &config,
+            "provider_apply",
+            30,
+            config.policy.as_deref(),
+        )
+        .unwrap();
         assert!(deferral.reason.contains("policy.approval_required"));
 
-        let window_policy = closed_window_policy("sync_apply");
-        let expected = window_policy.rules[0].windows[0].next_open(now()).unwrap();
+        let window_policy = PolicySet::from(closed_window_policy("sync_apply"));
+        let expected = window_policy.local.as_ref().unwrap().rules[0].windows[0]
+            .next_open(now())
+            .unwrap();
         let config =
             DaemonConfig::new("/flake", options()).with_policy(Some(Arc::new(window_policy)));
-        let deferral = daemon_policy_deferral(&ctx, &config, "sync_apply", 30).unwrap();
+        let deferral =
+            daemon_policy_deferral(&ctx, &config, "sync_apply", 30, config.policy.as_deref())
+                .unwrap();
         assert!(deferral.reason.contains("policy.window_closed"));
         assert_eq!(deferral.until, expected);
         assert!(deferral.delay > Duration::ZERO);

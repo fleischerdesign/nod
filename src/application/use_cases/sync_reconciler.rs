@@ -731,7 +731,7 @@ impl SyncReconcilerUseCase {
             approvers: authorization
                 .policy
                 .as_ref()
-                .map(|policy| policy.approvers.clone())
+                .map(|policy| policy.approvers().to_vec())
                 .unwrap_or_default(),
             computed_plan_hash: Some(computed_plan_hash.clone()),
             provided_plan_hash: authorization.plan_hash.clone(),
@@ -2026,7 +2026,9 @@ mod tests {
 
                 agent: None,
             },
-            policy: Some(Arc::new(PolicyDocument::from_toml_str(policy).unwrap())),
+            policy: Some(Arc::new(
+                PolicyDocument::from_toml_str(policy).unwrap().into(),
+            )),
             approvals: None,
             state_dir: PathBuf::from("/tmp/nod-sync-policy-test"),
             plan_hash: plan_hash.map(str::to_string),

@@ -13,7 +13,7 @@
 //! `require_approval` maps to the stable `control.unauthorized` error.
 
 use crate::domain::actor::Actor;
-use crate::domain::governance::{PolicyDecision, PolicyDocument};
+use crate::domain::governance::{PolicyDecision, PolicySet};
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::domain::time::now;
 use crate::infrastructure::control::protocol::is_mutating_method;
@@ -36,7 +36,7 @@ pub fn control_capability(method: &str) -> Option<&'static str> {
 /// Read-only methods are allowed to any peer permitted by the socket.
 /// Mutating methods allow root (`peer_uid == 0`) and the daemon's own UID
 /// always. Any other peer is allowed only when a policy is configured and
-/// [`PolicyDocument::evaluate_unscoped`] returns `Allow` for the mapped
+/// [`PolicySet::evaluate_unscoped`] returns `Allow` for the mapped
 /// capability; denial, a closed window or `require_approval` is unauthorized.
 /// `peer_uid == None` only occurs on platforms without peer credentials, where
 /// socket permissions are relied upon.
@@ -45,7 +45,7 @@ pub fn authorize_method(
     peer_uid: Option<u32>,
     daemon_uid: u32,
     peer_actor: Option<&Actor>,
-    policy: Option<&PolicyDocument>,
+    policy: Option<&PolicySet>,
 ) -> Result<(), DaemonControlError> {
     if !is_mutating_method(method) {
         return Ok(());
@@ -123,7 +123,7 @@ pub fn peer_uid(_stream: &tokio::net::UnixStream) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::application::contract::ApiError;
-    use crate::domain::governance::PolicyDocument;
+    use crate::domain::governance::{PolicyDocument, PolicySet};
     use crate::domain::time::from_unix_secs;
 
     fn actor(uid: u32, user: &str, groups: &[&str]) -> Actor {
@@ -135,8 +135,8 @@ mod tests {
         }
     }
 
-    fn policy(raw: &str) -> PolicyDocument {
-        PolicyDocument::from_toml_str(raw).unwrap()
+    fn policy(raw: &str) -> PolicySet {
+        PolicySet::from(PolicyDocument::from_toml_str(raw).unwrap())
     }
 
     #[test]
@@ -228,8 +228,9 @@ effect = "allow"
         } else {
             "Mon"
         };
-        let closed = PolicyDocument::from_toml_str(&format!(
-            r#"
+        let closed = PolicySet::from(
+            PolicyDocument::from_toml_str(&format!(
+                r#"
 version = 1
 default = "deny"
 [[rules]]
@@ -239,8 +240,9 @@ capabilities = ["daemon_trigger"]
 effect = "allow"
 windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone = "UTC" }}]
 "#
-        ))
-        .unwrap();
+            ))
+            .unwrap(),
+        );
         let error = authorize_method("trigger", Some(1000), 2000, Some(&philipp), Some(&closed))
             .unwrap_err();
         assert!(matches!(error, DaemonControlError::Unauthorized(_)));

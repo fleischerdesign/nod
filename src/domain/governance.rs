@@ -583,6 +583,166 @@ impl PolicyDocument {
     }
 }
 
+/// A mandatory system policy combined with an optional local policy (H2).
+///
+/// Evaluation is a strict conjunction: every document must allow. Hard denies
+/// win in document order (system first); if no hard deny applies but one or
+/// more maintenance windows are closed, the request is refused with the
+/// latest `next_open` across the closed windows. Constraints combine as
+/// tightenings, and approver authority always comes from the highest
+/// precedence document present (system when present, else local).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicySet {
+    /// Mandatory system policy (`/etc/nod/policy.toml`).
+    pub system: Option<PolicyDocument>,
+    /// Local policy (`--policy`/`NOD_POLICY`/`.nod.toml`).
+    pub local: Option<PolicyDocument>,
+}
+
+impl PolicySet {
+    /// Builds a policy set from optional system and local documents.
+    pub fn new(system: Option<PolicyDocument>, local: Option<PolicyDocument>) -> Self {
+        Self { system, local }
+    }
+
+    /// Wraps a single document as the local layer.
+    pub fn from_document(document: PolicyDocument) -> Self {
+        Self {
+            system: None,
+            local: Some(document),
+        }
+    }
+
+    /// Whether neither layer is configured.
+    pub fn is_empty(&self) -> bool {
+        self.system.is_none() && self.local.is_none()
+    }
+
+    /// Whether a mandatory system policy is present.
+    pub fn has_system(&self) -> bool {
+        self.system.is_some()
+    }
+
+    /// Documents in evaluation order (system first).
+    pub fn documents(&self) -> impl Iterator<Item = &PolicyDocument> {
+        self.system.iter().chain(self.local.iter())
+    }
+
+    /// Approver patterns from the highest-precedence document.
+    pub fn approvers(&self) -> &[String] {
+        if let Some(system) = &self.system {
+            &system.approvers
+        } else if let Some(local) = &self.local {
+            &local.approvers
+        } else {
+            &[]
+        }
+    }
+
+    /// Evaluates the request across all documents.
+    pub fn evaluate(&self, request: &PolicyRequest) -> PolicyDecision {
+        self.evaluate_with_scope(request, true)
+    }
+
+    /// Evaluates actor, capability and windows while ignoring host scope.
+    pub fn evaluate_unscoped(
+        &self,
+        actor: &Actor,
+        capability: &str,
+        now: Timestamp,
+    ) -> PolicyDecision {
+        let request = PolicyRequest {
+            actor: actor.clone(),
+            capability: capability.to_string(),
+            hosts: Vec::new(),
+            now,
+        };
+        self.evaluate_with_scope(&request, false)
+    }
+
+    fn evaluate_with_scope(&self, request: &PolicyRequest, check_scope: bool) -> PolicyDecision {
+        let mut constraints = PolicyConstraints::default();
+        let mut requires_approval = false;
+        let mut closed_windows: Vec<Option<Timestamp>> = Vec::new();
+        let mut first_window_reason: Option<String> = None;
+
+        for document in self.documents() {
+            match document.evaluate_with_scope(request, check_scope) {
+                PolicyDecision::Deny {
+                    code,
+                    reason,
+                    retry_at,
+                } if code == "policy.window_closed" => {
+                    if first_window_reason.is_none() {
+                        first_window_reason = Some(reason);
+                    }
+                    closed_windows.push(retry_at);
+                }
+                PolicyDecision::Deny {
+                    code,
+                    reason,
+                    retry_at,
+                } => {
+                    return PolicyDecision::Deny {
+                        code,
+                        reason,
+                        retry_at,
+                    };
+                }
+                PolicyDecision::Allow {
+                    constraints: current,
+                } => {
+                    merge_constraints(&mut constraints, &current);
+                }
+                PolicyDecision::RequireApproval {
+                    constraints: current,
+                } => {
+                    requires_approval = true;
+                    merge_constraints(&mut constraints, &current);
+                }
+            }
+        }
+
+        if !closed_windows.is_empty() {
+            let latest = closed_windows.into_iter().flatten().max();
+            return PolicyDecision::Deny {
+                code: "policy.window_closed".to_string(),
+                reason: first_window_reason.unwrap_or_else(|| {
+                    "request is outside a policy maintenance window".to_string()
+                }),
+                retry_at: latest,
+            };
+        }
+
+        if requires_approval {
+            PolicyDecision::RequireApproval { constraints }
+        } else {
+            PolicyDecision::Allow { constraints }
+        }
+    }
+}
+
+impl From<PolicyDocument> for PolicySet {
+    fn from(document: PolicyDocument) -> Self {
+        Self::from_document(document)
+    }
+}
+
+fn merge_constraints(target: &mut PolicyConstraints, current: &PolicyConstraints) {
+    target.plan_required |= current.plan_required;
+    target.max_hosts = match (target.max_hosts, current.max_hosts) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    target.canary_hold_secs = match (target.canary_hold_secs, current.canary_hold_secs) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    target.require_canary_healthy |= current.require_canary_healthy;
+}
+
 fn decision_for_effect(
     effect: PolicyEffect,
     constraints: PolicyConstraints,
@@ -1140,6 +1300,210 @@ effect = "allow"
             "[[rules]]\nid = \"bad\"\nactors = [\"agent:\"]\ncapabilities = [\"a\"]\neffect = \"allow\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn policy_set_is_a_strict_conjunction_with_merged_constraints() {
+        let system = policy(
+            r#"
+version = 1
+default = "allow"
+approvers = ["user:sysadmin"]
+
+[[rules]]
+id = "system-deploy"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+require_plan = true
+max_hosts = 3
+canary_hold_secs = 30
+"#,
+        );
+        let local = policy(
+            r#"
+version = 1
+default = "allow"
+approvers = ["user:local"]
+
+[[rules]]
+id = "local-deploy"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "require_approval"
+max_hosts = 2
+canary_hold_secs = 60
+require_canary_healthy = true
+"#,
+        );
+        let set = PolicySet::new(Some(system), Some(local));
+        let actor = actor(1, "a", &[]);
+        let decision = set.evaluate(&request(actor, "deploy_apply", vec![]));
+        match decision {
+            PolicyDecision::RequireApproval { constraints } => {
+                assert!(constraints.plan_required);
+                assert_eq!(constraints.max_hosts, Some(2));
+                assert_eq!(constraints.canary_hold_secs, Some(60));
+                assert!(constraints.require_canary_healthy);
+            }
+            other => panic!("expected RequireApproval, got {other:?}"),
+        }
+        assert_eq!(set.approvers(), ["user:sysadmin".to_string()]);
+    }
+
+    #[test]
+    fn policy_set_hard_deny_wins_and_window_closed_uses_latest_next_open() {
+        let system = policy(
+            r#"
+version = 1
+default = "allow"
+[[rules]]
+id = "system-deny"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "deny"
+"#,
+        );
+        let local = policy("version = 1\ndefault = \"allow\"\n");
+        let set = PolicySet::new(Some(system), Some(local));
+        assert!(matches!(
+            set.evaluate(&request(actor(1, "a", &[]), "deploy_apply", vec![])),
+            PolicyDecision::Deny { code, .. } if code == "policy.denied"
+        ));
+
+        let now = Utc.with_ymd_and_hms(2023, 11, 13, 0, 30, 0).unwrap();
+        let system = policy(
+            r#"
+[[rules]]
+id = "sys-window"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/Berlin" }]
+"#,
+        );
+        let local = policy(
+            r#"
+[[rules]]
+id = "local-window"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "03:00", end = "05:00", timezone = "Europe/Berlin" }]
+"#,
+        );
+        let set = PolicySet::new(Some(system), Some(local));
+        let decision = set.evaluate(&PolicyRequest {
+            actor: actor(1, "a", &[]),
+            capability: "deploy_apply".into(),
+            hosts: vec![],
+            now,
+        });
+        match decision {
+            PolicyDecision::Deny {
+                code,
+                retry_at: Some(retry_at),
+                ..
+            } => {
+                assert_eq!(code, "policy.window_closed");
+                // Both windows are closed at 00:30 UTC (01:30 Europe/Berlin).
+                // The system window opens at 02:00 Berlin (01:00 UTC); the
+                // local window opens at 03:00 Berlin (02:00 UTC). The request
+                // must wait for the latest opening across closed windows.
+                assert_eq!(
+                    retry_at,
+                    Utc.with_ymd_and_hms(2023, 11, 13, 2, 0, 0).unwrap()
+                );
+            }
+            other => panic!("expected window_closed with latest retry_at, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_set_every_document_must_allow() {
+        let allow = policy("version = 1\ndefault = \"allow\"\n");
+        let deny = policy("version = 1\ndefault = \"deny\"\n");
+        let actor = actor(1, "a", &[]);
+        assert!(matches!(
+            PolicySet::new(Some(deny.clone()), Some(allow.clone())).evaluate(&request(
+                actor.clone(),
+                "deploy_apply",
+                vec![]
+            )),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            PolicySet::new(Some(allow.clone()), Some(deny)).evaluate(&request(
+                actor.clone(),
+                "deploy_apply",
+                vec![]
+            )),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            PolicySet::new(None, Some(allow.clone())).evaluate(&request(
+                actor.clone(),
+                "deploy_apply",
+                vec![]
+            )),
+            PolicyDecision::Allow { .. }
+        ));
+        assert!(matches!(
+            PolicySet::new(Some(allow), None).evaluate(&request(actor, "deploy_apply", vec![])),
+            PolicyDecision::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn policy_set_hard_deny_wins_over_a_closed_window() {
+        let now = Utc.with_ymd_and_hms(2023, 11, 13, 0, 30, 0).unwrap();
+        let window = policy(
+            r#"
+[[rules]]
+id = "window"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "allow"
+windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/Berlin" }]
+"#,
+        );
+        let deny = policy(
+            r#"
+[[rules]]
+id = "hard-deny"
+actors = ["*"]
+capabilities = ["deploy_apply"]
+effect = "deny"
+"#,
+        );
+        let actor = actor(1, "a", &[]);
+        for set in [
+            PolicySet::new(Some(window.clone()), Some(deny.clone())),
+            PolicySet::new(Some(deny), Some(window)),
+        ] {
+            match set.evaluate(&PolicyRequest {
+                actor: actor.clone(),
+                capability: "deploy_apply".into(),
+                hosts: vec![],
+                now,
+            }) {
+                PolicyDecision::Deny { code, .. } => assert_eq!(code, "policy.denied"),
+                other => panic!("expected hard deny, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_set_approver_authority_falls_back_to_local_without_system() {
+        let local = policy("version = 1\napprovers = [\"user:local\"]\n");
+        let set = PolicySet::new(None, Some(local));
+        assert_eq!(set.approvers(), ["user:local".to_string()]);
+        let system = policy("version = 1\napprovers = [\"user:system\"]\n");
+        let set = PolicySet::new(
+            Some(system),
+            Some(policy("version = 1\napprovers = [\"user:local\"]\n")),
+        );
+        assert_eq!(set.approvers(), ["user:system".to_string()]);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::application::catalog::CapabilityId;
 use crate::application::contract::ApiError;
 use crate::application::operations::default_state_dir;
 use crate::commands::output::OutputOptions;
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::{Approval, ApprovalStorePort};
 use crate::domain::time::now;
 use crate::infrastructure::identity;
@@ -60,7 +60,7 @@ fn parse_ttl(raw: &str) -> Result<Duration, ApiError> {
 /// Creates an approval bound to a capability and plan hash.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_approve(
-    policy: Option<Arc<PolicyDocument>>,
+    policy: Option<Arc<PolicySet>>,
     capability: String,
     plan_hash: Option<String>,
     ttl: String,
@@ -74,7 +74,7 @@ pub async fn execute_approve(
         ));
     };
     let actor = identity::current_actor();
-    if !actor.matches_any(&policy.approvers) {
+    if !actor.matches_any(policy.approvers()) {
         return Err(ApiError::policy_approval_invalid(
             format!(
                 "actor '{}' is not listed in the policy approvers",

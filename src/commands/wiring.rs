@@ -17,12 +17,13 @@ use crate::domain::actor::Actor;
 use crate::domain::config::CliOverrides;
 use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::errors::NodError;
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::ports::daemon_control::DaemonControlError;
-use crate::infrastructure::config::policy::load_policy;
+use crate::domain::ports::policy_loader::PolicyLoaderPort;
+use crate::infrastructure::config::policy::FilePolicyLoader;
 use crate::infrastructure::config::provider_declarations::FleetProviderDeclarations;
-use crate::infrastructure::config::toml_config::{effective_policy, TomlConfigStore};
+use crate::infrastructure::config::toml_config::TomlConfigStore;
 use crate::infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 use crate::infrastructure::deployment::local_deployer::LocalDeployer;
 use crate::infrastructure::deployment::ssh_cli_deployer::SshCliDeployer;
@@ -72,11 +73,13 @@ pub struct Governance {
     /// Authenticated actor of this process.
     pub actor: Actor,
     /// Parsed governance policy, when one was configured.
-    pub policy: Option<Arc<PolicyDocument>>,
+    pub policy: Option<Arc<PolicySet>>,
     /// Approval store in the shared state directory.
     pub approvals: Option<Arc<dyn ApprovalStorePort>>,
     /// Shared state directory for approvals and reconciler state.
     pub state_dir: std::path::PathBuf,
+    /// Policy loader used to reload the system+local policy set.
+    pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 }
 
 impl Governance {
@@ -95,12 +98,14 @@ impl Governance {
     /// config cannot affect (or break) MCP startup. Explicit `--policy` /
     /// `NOD_POLICY` still wins over `[defaults].policy`.
     pub fn load_from(cli_policy: Option<&Path>, search_start: &Path) -> Result<Self, NodError> {
-        let policy_path = effective_policy(cli_policy, search_start)?;
-        let policy = policy_path
-            .as_deref()
-            .map(load_policy)
-            .transpose()?
-            .map(Arc::new);
+        let loader: Arc<dyn PolicyLoaderPort> =
+            Arc::new(FilePolicyLoader::new(cli_policy, search_start));
+        let policy_set = loader.load()?;
+        let policy = if policy_set.is_empty() {
+            None
+        } else {
+            Some(Arc::new(policy_set))
+        };
         let state_dir = default_state_dir();
         let approvals: Arc<dyn ApprovalStorePort> = Arc::new(FileApprovalStore::new(&state_dir));
         Ok(Self {
@@ -108,7 +113,24 @@ impl Governance {
             policy,
             approvals: Some(approvals),
             state_dir,
+            policy_loader: Some(loader),
         })
+    }
+
+    /// Reloads the effective system+local policy set using the configured
+    /// loader. Invalid policy fails closed and leaves the caller's copy intact.
+    pub fn reload_policy(&self) -> Result<Self, NodError> {
+        let Some(loader) = &self.policy_loader else {
+            return Ok(self.clone());
+        };
+        let policy_set = loader.load()?;
+        let mut next = self.clone();
+        next.policy = if policy_set.is_empty() {
+            None
+        } else {
+            Some(Arc::new(policy_set))
+        };
+        Ok(next)
     }
 
     /// Applies this governance state to an application context.
@@ -257,7 +279,9 @@ mod tests {
 
         let governance = Governance::load_from(None, &flake).unwrap();
         let policy = governance.policy.expect("policy from flake config");
-        assert_eq!(policy.rules.len(), 1);
-        assert_eq!(policy.rules[0].id, "deny");
+        assert!(policy.approvers().is_empty());
+        let local = policy.local.as_ref().expect("local policy layer");
+        assert_eq!(local.rules.len(), 1);
+        assert_eq!(local.rules[0].id, "deny");
     }
 }

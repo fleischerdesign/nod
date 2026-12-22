@@ -22,6 +22,65 @@ let
       }
     '';
   };
+  policyFile = pkgs.writeText "nod-vm-policy.toml" ''
+    version = 1
+    default = "deny"
+    approvers = ["user:operator"]
+
+    [[rules]]
+    id = "root-cli"
+    actors = ["user:root"]
+    capabilities = ["*"]
+    effect = "allow"
+
+    [[rules]]
+    id = "daemon-service"
+    actors = ["user:nod"]
+    capabilities = ["sync_apply", "provider_apply"]
+    effect = "allow"
+
+    [[rules]]
+    id = "operator-agents"
+    actors = ["user:operator"]
+    capabilities = ["agents_manage", "audit_list"]
+    effect = "allow"
+
+    [[rules]]
+    id = "operator-trigger"
+    actors = ["user:operator"]
+    capabilities = ["daemon_trigger"]
+    effect = "allow"
+
+    [[rules]]
+    id = "ci-trigger"
+    actors = ["agent:ci"]
+    capabilities = ["daemon_trigger"]
+    effect = "allow"
+
+    [[rules]]
+    id = "reader-read"
+    actors = ["user:reader"]
+    capabilities = ["daemon_status", "daemon_events"]
+    effect = "allow"
+
+    [[rules]]
+    id = "reader-trigger-denied"
+    actors = ["user:reader"]
+    capabilities = ["daemon_trigger"]
+    effect = "deny"
+
+    [[rules]]
+    id = "reader-provider-plan"
+    actors = ["user:reader"]
+    capabilities = ["provider_plan"]
+    effect = "allow"
+
+    [[rules]]
+    id = "reader-provider-approval"
+    actors = ["user:reader"]
+    capabilities = ["provider_apply"]
+    effect = "require_approval"
+  '';
 in
 {
   name = "nod-vm-daemon";
@@ -58,54 +117,6 @@ in
       extraGroups = [ "nod" ];
     };
 
-    environment.etc."nod/policy.toml".text = ''
-      version = 1
-      default = "deny"
-      approvers = ["user:operator"]
-
-      [[rules]]
-      id = "daemon-service"
-      actors = ["user:nod"]
-      capabilities = ["sync_apply", "provider_apply"]
-      effect = "allow"
-
-      [[rules]]
-      id = "operator-agents"
-      actors = ["user:operator"]
-      capabilities = ["agents_manage"]
-      effect = "allow"
-
-      [[rules]]
-      id = "operator-trigger"
-      actors = ["user:operator"]
-      capabilities = ["daemon_trigger"]
-      effect = "allow"
-
-      [[rules]]
-      id = "ci-trigger"
-      actors = ["agent:ci"]
-      capabilities = ["daemon_trigger"]
-      effect = "allow"
-
-      [[rules]]
-      id = "reader-trigger-denied"
-      actors = ["user:reader"]
-      capabilities = ["daemon_trigger"]
-      effect = "deny"
-
-      [[rules]]
-      id = "reader-provider-plan"
-      actors = ["user:reader"]
-      capabilities = ["provider_plan"]
-      effect = "allow"
-
-      [[rules]]
-      id = "reader-provider-approval"
-      actors = ["user:reader"]
-      capabilities = ["provider_apply"]
-      effect = "require_approval"
-    '';
-
     nod = {
       enable = true;
       targetHost = "machine";
@@ -115,7 +126,7 @@ in
         enable = true;
         package = nod;
         flakePath = "${minimalFlake}";
-        policyFile = "/etc/nod/policy.toml";
+        policyFile = "${policyFile}";
         stateDir = "/var/lib/nod";
         socket = "/run/nod/daemon.sock";
         interval = 60;
@@ -328,11 +339,11 @@ in
     status_code, out = machine.execute(
         f"{runuser} -u reader -- {nod} --json daemon trigger"
     )
-    assert status_code == 1, f"unauthorized trigger exit {status_code}: {out}"
+    assert status_code == 3, f"policy-denied trigger exit {status_code}: {out}"
     value = parse_json(out)
     assert value["ok"] is False
-    assert value["error"]["kind"] == "auth", value["error"]
-    assert value["error"]["code"] == "control.unauthorized", value["error"]
+    assert value["error"]["kind"] == "refused", value["error"]
+    assert value["error"]["code"] == "policy.denied", value["error"]
 
     operator_trigger = run_json(
         f"{runuser} -u operator -- {nod} --json daemon trigger"

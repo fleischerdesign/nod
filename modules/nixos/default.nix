@@ -815,6 +815,16 @@ in
   };
 
   config = {
+    # When policyFile is set, install it as the mandatory system policy path
+    # unless it already points there. The daemon's --policy flag remains the
+    # local layer; the loader deduplicates identical canonical paths.
+    environment.etc."nod/policy.toml" = lib.mkIf (
+      cfg.enable && cfg.policyFile != null && cfg.policyFile != "/etc/nod/policy.toml"
+    ) {
+      source = cfg.policyFile;
+      mode = "0644";
+    };
+
     # One service user + one service group by default. Operators that override
     # `daemon.user` / `daemon.group` manage those accounts themselves.
     users.groups = lib.mkIf (cfg.enable && cfg.group == "nod") {

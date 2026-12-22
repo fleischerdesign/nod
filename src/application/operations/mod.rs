@@ -16,7 +16,7 @@ use crate::application::selection::{
 };
 use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
-use crate::domain::governance::{PolicyDocument, PolicyHost};
+use crate::domain::governance::{PolicyHost, PolicySet};
 use crate::domain::host::HostEntity;
 use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::ports::daemon_control::DaemonControlPort;
@@ -46,7 +46,7 @@ pub struct OperationsContext {
     provider_config: Option<PathBuf>,
     provider_state_dir: PathBuf,
     actor: Option<Actor>,
-    policy: Option<Arc<PolicyDocument>>,
+    policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     state_dir: PathBuf,
 }
@@ -199,13 +199,13 @@ impl OperationsContext {
     }
 
     /// Sets the governance policy document.
-    pub fn with_policy(mut self, policy: Option<Arc<PolicyDocument>>) -> Self {
+    pub fn with_policy(mut self, policy: Option<Arc<PolicySet>>) -> Self {
         self.policy = policy;
         self
     }
 
     /// The active policy document, when loaded.
-    pub fn policy(&self) -> Option<Arc<PolicyDocument>> {
+    pub fn policy(&self) -> Option<Arc<PolicySet>> {
         self.policy.clone()
     }
 
@@ -240,7 +240,7 @@ impl OperationsContext {
     pub fn approvers(&self) -> Vec<String> {
         self.policy
             .as_ref()
-            .map(|policy| policy.approvers.clone())
+            .map(|policy| policy.approvers().to_vec())
             .unwrap_or_default()
     }
 

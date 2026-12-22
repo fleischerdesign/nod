@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
-use crate::domain::governance::PolicyDocument;
+use crate::domain::governance::PolicySet;
 use crate::domain::host::{HostEntity, SshProfile};
 use crate::domain::ports::approval_store::ApprovalStorePort;
 use crate::domain::ports::audit_store::AuditStorePort;
@@ -28,6 +28,7 @@ use crate::domain::ports::sync_lock::SyncLockPort;
 use crate::domain::ports::sync_state::SyncStatePort;
 
 /// Resolves every port a use case may need from one seeded container.
+#[derive(Clone)]
 pub struct AppContext {
     evaluator: Arc<dyn EvaluatorPort>,
     local_deployer: Arc<dyn DeployerPort>,
@@ -48,7 +49,7 @@ pub struct AppContext {
     provider_declarations: Option<Arc<dyn ProviderDeclarationPort>>,
     provider_state: Option<Arc<dyn ProviderStatePort>>,
     actor: Option<Actor>,
-    policy: Option<Arc<PolicyDocument>>,
+    policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     state_dir: Option<std::path::PathBuf>,
 }
@@ -326,13 +327,13 @@ impl AppContext {
     }
 
     /// Binds a governance policy document.
-    pub fn with_policy(mut self, policy: Option<Arc<PolicyDocument>>) -> Self {
+    pub fn with_policy(mut self, policy: Option<Arc<PolicySet>>) -> Self {
         self.policy = policy;
         self
     }
 
     /// The bound policy document, when one was loaded.
-    pub fn policy(&self) -> Option<Arc<PolicyDocument>> {
+    pub fn policy(&self) -> Option<Arc<PolicySet>> {
         self.policy.clone()
     }
 

@@ -75,6 +75,9 @@ impl NodMcpServer {
         // MCP always uses the resolved governance/global state directory.
         // Sync input cannot choose the state dir or lock location.
         let mut governance = self.governance.clone();
+        if let Some(governance) = &mut governance {
+            *governance = governance.reload_policy().map_err(ApiError::from)?;
+        }
         let mut resolved_actor: Option<Actor> = None;
         if agent_token_from_env().is_some() {
             let client = DaemonClient::from_env();
@@ -578,6 +581,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_context_reloads_policy_per_tool_call_and_fails_closed() {
+        use crate::application::governance::evaluate_policy;
+        use crate::domain::governance::PolicySet;
+        use crate::infrastructure::config::policy::FilePolicyLoader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flake = dir.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state_dir = dir.path().join("state");
+        let system_path = dir.path().join("system-policy.toml");
+        std::fs::write(
+            &system_path,
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"allow\"\nactors = [\"*\"]\ncapabilities = [\"sync_apply\"]\neffect = \"allow\"\n",
+        )
+        .unwrap();
+        let loader = FilePolicyLoader::with_system_path(None, &flake, &system_path);
+        let governance = wiring::Governance {
+            actor: crate::domain::actor::Actor::default(),
+            policy: None,
+            approvals: None,
+            state_dir: state_dir.clone(),
+            policy_loader: Some(Arc::new(loader)),
+        };
+        let server = NodMcpServer::new(&flake, false).with_governance(governance);
+        let actor = crate::domain::actor::Actor::default();
+
+        let ctx = server
+            .build_context(CapabilityId::SyncApply, &json!({}), None)
+            .await
+            .unwrap();
+        let policy: Arc<PolicySet> = ctx.policy().expect("reloaded policy");
+        assert!(evaluate_policy(
+            &actor,
+            Some(policy.as_ref()),
+            "sync_apply",
+            &[],
+            crate::domain::time::now()
+        )
+        .is_ok());
+
+        // Invalid policy fails closed before the operation runs.
+        std::fs::write(&system_path, "version = 99\n").unwrap();
+        let error = match server
+            .build_context(CapabilityId::SyncApply, &json!({}), None)
+            .await
+        {
+            Ok(_) => panic!("invalid policy must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.body.message.contains("policy"), "{:?}", error.body);
+
+        // A valid change applies on the next tool call without restart.
+        std::fs::write(
+            &system_path,
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"deny\"\nactors = [\"*\"]\ncapabilities = [\"sync_apply\"]\neffect = \"deny\"\n",
+        )
+        .unwrap();
+        let ctx = server
+            .build_context(CapabilityId::SyncApply, &json!({}), None)
+            .await
+            .unwrap();
+        let policy: Arc<PolicySet> = ctx.policy().expect("reloaded policy");
+        assert!(evaluate_policy(
+            &actor,
+            Some(policy.as_ref()),
+            "sync_apply",
+            &[],
+            crate::domain::time::now()
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
     async fn mcp_context_uses_governance_state_dir_and_ignores_args() {
         let dir = tempfile::tempdir().unwrap();
         let flake = dir.path().join("flake");
@@ -588,6 +664,7 @@ mod tests {
             policy: None,
             approvals: None,
             state_dir: shared.clone(),
+            policy_loader: None,
         };
         let server = NodMcpServer::new(&flake, false).with_governance(governance);
         let ctx = server

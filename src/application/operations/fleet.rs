@@ -850,7 +850,7 @@ mod tests {
     use crate::domain::actor::Actor;
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::errors::NodError;
-    use crate::domain::governance::{PolicyDocument, PolicyEffect, PolicyRule};
+    use crate::domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, PolicySet};
     use crate::domain::health::{DeploymentReport, HealthVerdict};
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::approval_store::{
@@ -937,8 +937,10 @@ mod tests {
         }
     }
 
-    fn policy(raw: &str) -> Arc<PolicyDocument> {
-        Arc::new(PolicyDocument::from_toml_str(raw).unwrap())
+    fn policy(raw: &str) -> Arc<PolicySet> {
+        Arc::new(PolicySet::from_document(
+            PolicyDocument::from_toml_str(raw).unwrap(),
+        ))
     }
 
     struct MemoryApprovals {
@@ -1700,7 +1702,7 @@ require_plan = true
         // A policy file with this rule is rejected at load time; build the
         // document directly to keep the operation's defense-in-depth check
         // covered for programmatic policies too.
-        let plan_policy = Arc::new(PolicyDocument {
+        let plan_policy = Arc::new(PolicySet::from_document(PolicyDocument {
             version: 1,
             default: PolicyEffect::Allow,
             approvers: Vec::new(),
@@ -1716,7 +1718,7 @@ require_plan = true
                 canary_hold_secs: None,
                 require_canary_healthy: false,
             }],
-        });
+        }));
         let unsupported = rollback_apply(
             &OperationsContext::new(Arc::new(app), "/flake")
                 .with_actor(test_actor())

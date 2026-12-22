@@ -9,7 +9,7 @@ use crate::application::contract::ApiError;
 use crate::domain::actor::Actor;
 use crate::domain::errors::NodError;
 use crate::domain::governance::{
-    PolicyConstraints, PolicyDecision, PolicyDocument, PolicyHost, PolicyRequest,
+    PolicyConstraints, PolicyDecision, PolicyHost, PolicyRequest, PolicySet,
 };
 use crate::domain::host::HostEntity;
 use crate::domain::ports::approval_store::{ApprovalCheck, ApprovalStorePort};
@@ -170,7 +170,7 @@ pub fn policy_hosts(hosts: &[HostEntity]) -> Vec<PolicyHost> {
 /// Evaluates a policy for one operation.
 pub fn evaluate_policy(
     actor: &Actor,
-    policy: Option<&PolicyDocument>,
+    policy: Option<&PolicySet>,
     capability: &str,
     hosts: &[PolicyHost],
     now: Timestamp,
@@ -319,7 +319,7 @@ pub async fn enforce_destructive(check: DestructiveCheck) -> Result<(), PolicyFa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::governance::{PolicyEffect, PolicyRule};
+    use crate::domain::governance::{PolicyDocument, PolicyEffect, PolicyRule};
     use crate::domain::ports::approval_store::{Approval, ApprovalError};
     use crate::domain::time::from_unix_secs;
     use async_trait::async_trait;
@@ -334,8 +334,8 @@ mod tests {
         }
     }
 
-    fn document(effect: PolicyEffect, require_plan: bool) -> PolicyDocument {
-        PolicyDocument {
+    fn document(effect: PolicyEffect, require_plan: bool) -> PolicySet {
+        PolicySet::from_document(PolicyDocument {
             version: 1,
             default: PolicyEffect::Deny,
             approvers: vec!["user:alice".into()],
@@ -351,7 +351,7 @@ mod tests {
                 canary_hold_secs: None,
                 require_canary_healthy: false,
             }],
-        }
+        })
     }
 
     #[test]

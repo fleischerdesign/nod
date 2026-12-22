@@ -93,6 +93,30 @@ let
       }
     '';
   };
+
+  policyFile = pkgs.writeText "nod-vm-fleet-policy.toml" ''
+    version = 1
+    default = "deny"
+
+    [[rules]]
+    id = "daemon-service"
+    actors = ["user:nod"]
+    capabilities = ["sync_apply", "provider_apply"]
+    effect = "allow"
+
+    [[rules]]
+    id = "reader-trigger"
+    actors = ["user:reader"]
+    capabilities = ["daemon_trigger"]
+    scope = { hosts = ["web-*"] }
+    effect = "allow"
+
+    [[rules]]
+    id = "denied-trigger"
+    actors = ["user:denied"]
+    capabilities = ["daemon_trigger"]
+    effect = "deny"
+  '';
 in
 {
   name = "nod-vm-fleet";
@@ -164,30 +188,6 @@ in
       extraGroups = [ "nod" ];
     };
 
-    environment.etc."nod/policy.toml".text = ''
-      version = 1
-      default = "deny"
-
-      [[rules]]
-      id = "daemon-service"
-      actors = ["user:nod"]
-      capabilities = ["sync_apply", "provider_apply"]
-      effect = "allow"
-
-      [[rules]]
-      id = "reader-trigger"
-      actors = ["user:reader"]
-      capabilities = ["daemon_trigger"]
-      scope = { hosts = ["web-*"] }
-      effect = "allow"
-
-      [[rules]]
-      id = "denied-trigger"
-      actors = ["user:denied"]
-      capabilities = ["daemon_trigger"]
-      effect = "deny"
-    '';
-
     nod = {
       enable = true;
       targetHost = "target";
@@ -197,7 +197,7 @@ in
         enable = true;
         package = nod;
         flakePath = "${fleetFlake}";
-        policyFile = "/etc/nod/policy.toml";
+        policyFile = "${policyFile}";
         stateDir = "/var/lib/nod";
         socket = "/run/nod/daemon.sock";
         interval = 60;

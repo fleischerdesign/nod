@@ -77,6 +77,14 @@
       moduleMissing = mkModuleConfig ({ ... }: {
         nod.daemon.enable = true;
       });
+      modulePolicy = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+          policyFile = "/srv/nod/policy.toml";
+        };
+      });
       enabledService = moduleEnabled.config.systemd.services.nod-daemon;
       defaultService = moduleDefault.config.systemd.services.nod-daemon;
       moduleExecStart = pkgs.writeText "nod-module-execstart"
@@ -119,6 +127,9 @@
         ];
         assert !(moduleEnabled.config.users.users ? nod);
         assert !(moduleEnabled.config.users.groups ? nod);
+        assert
+          modulePolicy.config.environment.etc."nod/policy.toml".source == "/srv/nod/policy.toml";
+        assert modulePolicy.config.environment.etc."nod/policy.toml".mode == "0644";
         assert !(moduleDisabled.config.systemd.services ? nod-daemon);
         assert
           builtins.length

@@ -1185,6 +1185,7 @@ async fn run(
                     &socket,
                     event_notify,
                     governance.policy.clone(),
+                    governance.policy_loader.clone(),
                 )
                 .await?;
             }
