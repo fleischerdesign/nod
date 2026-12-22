@@ -14,18 +14,20 @@ use crate::domain::host::{HostEntity, SshProfile};
 use crate::domain::plan::DeploymentAction;
 use crate::domain::ports::deployer::DeployerPort;
 use crate::domain::ssh_args::{build_ssh_args, build_ssh_opts};
-use crate::infrastructure::deployment::activation;
+use crate::infrastructure::deployment::{activation, host_lock};
 
 /// Deploys remote hosts through store copy over SSH and a remote switch
 /// activation.
-pub struct SshCliDeployer;
+pub struct SshCliDeployer {
+    lock_path: PathBuf,
+}
 
 /// `true` when an SSH failure looks like a credential or host-key problem.
 ///
 /// SSH reports authentication failures only as text, so the classification
 /// lives in one place and turns into a typed error at the boundary. Everything
 /// else is an outage: routed, silent, or refused.
-fn looks_like_auth_failure(stderr: &str) -> bool {
+pub(crate) fn looks_like_auth_failure(stderr: &str) -> bool {
     let lowered = stderr.to_lowercase();
     [
         "permission denied",
@@ -40,7 +42,44 @@ fn looks_like_auth_failure(stderr: &str) -> bool {
 
 impl SshCliDeployer {
     pub fn new() -> Self {
-        Self
+        Self {
+            lock_path: host_lock::default_lock_path(),
+        }
+    }
+
+    /// Builds an SSH deployer using `lock_path` as the target-side lock.
+    pub fn with_lock_path(lock_path: impl Into<PathBuf>) -> Self {
+        Self {
+            lock_path: lock_path.into(),
+        }
+    }
+}
+
+/// Maps an activation exit status to the typed failure it represents.
+fn activation_failure(status: &ExitStatus, host: &str) -> Option<NodError> {
+    if status.success() {
+        None
+    } else if host_lock::is_lock_busy_status(status) {
+        Some(host_lock::host_busy_error(host))
+    } else {
+        Some(NodError::remote_activate(host.to_string()))
+    }
+}
+
+/// Maps a rollback exit status to the typed failure it represents.
+fn rollback_failure(status: &ExitStatus, host: &str) -> Option<NodError> {
+    if status.success() {
+        None
+    } else if host_lock::is_lock_busy_status(status) {
+        Some(host_lock::host_busy_error(host))
+    } else {
+        Some(NodError::rollback_failure(host.to_string()))
+    }
+}
+
+fn deployment_in_progress() -> HealthVerdict {
+    HealthVerdict::Unverified {
+        reason: host_lock::DEPLOYMENT_IN_PROGRESS_REASON.to_string(),
     }
 }
 
@@ -137,6 +176,7 @@ impl DeployerPort for SshCliDeployer {
         // the command boundary (defense-in-depth; the CLI already constrains it).
         let switch_bin = closure.join("bin/switch-to-configuration");
         let remote_cmd = build_remote_command(&switch_bin, action, closure)?;
+        let remote_cmd = host_lock::wrap_remote_command_with_lock(&self.lock_path, &remote_cmd);
 
         tracing::info!(
             target_host = %host.target_host,
@@ -171,7 +211,7 @@ impl DeployerPort for SshCliDeployer {
 
         // Observe the host before this activation can change it; an unreadable
         // baseline is ignorance, not evidence of health (ADR-029).
-        let baseline = snapshot_remote(host, profile).await;
+        let baseline = snapshot_remote(host, profile, &self.lock_path).await;
 
         tracing::info!(
             target_host = %host.target_host,
@@ -184,8 +224,8 @@ impl DeployerPort for SshCliDeployer {
         let watched = activation::watch(&mut ssh_command).await.map_err(|_| {
             NodError::remote_activate(format!("failed to launch `ssh` for {}", host.name))
         })?;
-        if !watched.status.success() {
-            return Err(NodError::remote_activate(host.name.clone()));
+        if let Some(error) = activation_failure(&watched.status, &host.name) {
+            return Err(error);
         }
         let touched: Vec<String> = activation::touched_units(&watched.markers)
             .into_iter()
@@ -196,10 +236,27 @@ impl DeployerPort for SshCliDeployer {
                 reason: "health checks are disabled for this host".to_string(),
             }
         } else {
-            match run_remote_probe(host, profile, probe::REBOOT_REQUIRED_COMMAND).await {
+            match run_remote_probe(
+                host,
+                profile,
+                &self.lock_path,
+                probe::REBOOT_REQUIRED_COMMAND,
+            )
+            .await
+            {
                 Ok(output) if probe::reboot_required(&output) => HealthVerdict::PendingReboot,
-                _ => match verify_remote_health(host, profile, baseline.as_ref(), &touched).await {
+                Err(NodError::Busy { .. }) => deployment_in_progress(),
+                _ => match verify_remote_health(
+                    host,
+                    profile,
+                    baseline.as_ref(),
+                    &touched,
+                    &self.lock_path,
+                )
+                .await
+                {
                     Ok(verdict) => verdict,
+                    Err(NodError::Busy { .. }) => deployment_in_progress(),
                     Err(error) => HealthVerdict::Unverified {
                         reason: error.to_string(),
                     },
@@ -230,7 +287,7 @@ impl DeployerPort for SshCliDeployer {
                 reason: "health checks are disabled for this host".to_string(),
             });
         }
-        verify_remote_health(host, profile, None, &[]).await
+        verify_remote_health(host, profile, None, &[], &self.lock_path).await
     }
 
     async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError> {
@@ -263,14 +320,17 @@ impl DeployerPort for SshCliDeployer {
         // Roll back by switching the previous generation directly. A flake
         // reference here would make the rollback depend on `/etc/nixos`
         // existing, which is exactly what fails when it is needed.
-        let remote_cmd = crate::infrastructure::deployment::rollback::ROLLBACK_SCRIPT.to_string();
+        let remote_cmd = host_lock::wrap_remote_command_with_lock(
+            &self.lock_path,
+            crate::infrastructure::deployment::rollback::ROLLBACK_SCRIPT,
+        );
         let rollback_args = build_ssh_args(profile, &host.target_host, false, &[remote_cmd]);
         let rollback_status = run_ssh_inherited("ssh", &rollback_args, || {
             NodError::rollback_failure(format!("failed to launch ssh rollback for {}", host.name))
         })
         .await?;
-        if !rollback_status.success() {
-            return Err(NodError::rollback_failure(host.name.clone()));
+        if let Some(error) = rollback_failure(&rollback_status, &host.name) {
+            return Err(error);
         }
         Ok(())
     }
@@ -492,14 +552,29 @@ async fn verify_remote_health(
     profile: &SshProfile,
     baseline: Option<&HealthSnapshot>,
     touched: &[String],
+    lock_path: &Path,
 ) -> Result<HealthVerdict, NodError> {
     use crate::domain::health::verdict_against;
     use crate::infrastructure::health::probe;
 
-    let failed = run_remote_probe(host, profile, probe::FAILED_UNITS_COMMAND).await?;
-    let restarting = run_remote_probe(host, profile, probe::RESTARTING_UNITS_COMMAND).await?;
+    let failed = match run_remote_probe(host, profile, lock_path, probe::FAILED_UNITS_COMMAND).await
+    {
+        Ok(output) => output,
+        Err(NodError::Busy { .. }) => return Ok(deployment_in_progress()),
+        Err(error) => return Err(error),
+    };
+    let restarting =
+        match run_remote_probe(host, profile, lock_path, probe::RESTARTING_UNITS_COMMAND).await {
+            Ok(output) => output,
+            Err(NodError::Busy { .. }) => return Ok(deployment_in_progress()),
+            Err(error) => return Err(error),
+        };
     let extra = match probe::extra_probe_command(host, touched) {
-        Some(command) => run_remote_probe(host, profile, &command).await?,
+        Some(command) => match run_remote_probe(host, profile, lock_path, &command).await {
+            Ok(output) => output,
+            Err(NodError::Busy { .. }) => return Ok(deployment_in_progress()),
+            Err(error) => return Err(error),
+        },
         None => String::new(),
     };
     let current = probe::snapshot(host, &failed, &restarting, &extra);
@@ -512,21 +587,27 @@ async fn verify_remote_health(
 }
 
 /// Observes the remote host's health inputs, tolerating probe failures.
-async fn snapshot_remote(host: &HostEntity, profile: &SshProfile) -> Option<HealthSnapshot> {
+async fn snapshot_remote(
+    host: &HostEntity,
+    profile: &SshProfile,
+    lock_path: &Path,
+) -> Option<HealthSnapshot> {
     use crate::infrastructure::health::probe;
 
     if !probe::enabled(host) {
         return Some(HealthSnapshot::clean());
     }
 
-    let failed = run_remote_probe(host, profile, probe::FAILED_UNITS_COMMAND)
+    let failed = run_remote_probe(host, profile, lock_path, probe::FAILED_UNITS_COMMAND)
         .await
         .ok()?;
-    let restarting = run_remote_probe(host, profile, probe::RESTARTING_UNITS_COMMAND)
+    let restarting = run_remote_probe(host, profile, lock_path, probe::RESTARTING_UNITS_COMMAND)
         .await
         .ok()?;
     let extra = match probe::extra_probe_command(host, &[]) {
-        Some(command) => run_remote_probe(host, profile, &command).await.ok()?,
+        Some(command) => run_remote_probe(host, profile, lock_path, &command)
+            .await
+            .ok()?,
         None => String::new(),
     };
 
@@ -541,13 +622,16 @@ async fn snapshot_remote(host: &HostEntity, profile: &SshProfile) -> Option<Heal
 async fn run_remote_probe(
     host: &HostEntity,
     profile: &SshProfile,
+    lock_path: &Path,
     command: &str,
 ) -> Result<String, NodError> {
     use crate::infrastructure::health::probe;
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let args = crate::domain::ssh_args::build_ssh_probe_args(profile, &host.target_host, "sh -s");
+    let remote_command = host_lock::wrap_remote_probe_with_lock(lock_path, "sh -s");
+    let args =
+        crate::domain::ssh_args::build_ssh_probe_args(profile, &host.target_host, &remote_command);
     let probe_run = tokio::time::timeout(probe::timeout(host), async {
         let mut child = Command::new("ssh")
             .args(&args)
@@ -557,7 +641,11 @@ async fn run_remote_probe(
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(command.as_bytes()).await?;
+            // The remote wrapper may exit with 75 before reading stdin; keep
+            // the child's exit status instead of turning a broken pipe into a
+            // generic probe error.
+            let _ = stdin.write_all(command.as_bytes()).await;
+            let _ = stdin.shutdown().await;
         }
         child.wait_with_output().await
     })
@@ -566,6 +654,9 @@ async fn run_remote_probe(
     match probe_run {
         Ok(Ok(output)) => {
             if !output.status.success() {
+                if host_lock::is_lock_busy_status(&output.status) {
+                    return Err(host_lock::host_busy_error(&host.name));
+                }
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let reason = stderr.trim();
                 return Err(NodError::health_check(format!(
@@ -653,6 +744,34 @@ fn build_remote_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_exit_75_maps_to_busy_for_activation_and_rollback() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let busy = ExitStatus::from_raw(75 << 8);
+        let failed = ExitStatus::from_raw(1 << 8);
+        let success = ExitStatus::from_raw(0);
+
+        assert!(matches!(
+            activation_failure(&busy, "web-01"),
+            Some(NodError::Busy { .. })
+        ));
+        assert!(matches!(
+            activation_failure(&failed, "web-01"),
+            Some(NodError::Deployment { .. })
+        ));
+        assert!(activation_failure(&success, "web-01").is_none());
+        assert!(matches!(
+            rollback_failure(&busy, "web-01"),
+            Some(NodError::Busy { .. })
+        ));
+        assert!(matches!(
+            rollback_failure(&failed, "web-01"),
+            Some(NodError::Deployment { .. })
+        ));
+        assert!(rollback_failure(&success, "web-01").is_none());
+    }
 
     #[test]
     fn adapter_stays_send_sync() {

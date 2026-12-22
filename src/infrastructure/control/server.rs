@@ -1,0 +1,677 @@
+//! Local Unix-domain-socket JSON-RPC 2.0 control server (ADR-048).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use tokio::io::{AsyncWriteExt, BufReader, WriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::application::daemon::{EventSubscription, FollowCloseReason, FollowItem, RuntimeHandle};
+use crate::domain::errors::NodError;
+use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::infrastructure::control::auth::{authorize_method, current_uid, peer_uid};
+use crate::infrastructure::control::protocol::{
+    closed_notification, control_error_rpc_error, encode_message, event_notification, read_frame,
+    write_frame, EventsFollowParams, EventsReadParams, EventsUnsubscribeParams, IncomingMessage,
+    InitializeParams, InitializeResult, OutgoingMessage, ParseFailure, RequestId, RpcRequest,
+    INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, JSONRPC_VERSION, MAX_FRAME_BYTES, METHODS,
+    METHOD_NOT_FOUND_CODE, PROTOCOL_VERSION,
+};
+
+/// One bound local control server.
+pub struct DaemonServer {
+    socket_path: PathBuf,
+    shutdown: watch::Sender<bool>,
+    join: JoinHandle<()>,
+}
+
+impl DaemonServer {
+    /// Binds the socket (removing a stale socket, refusing a live one) and
+    /// starts accepting control connections.
+    pub async fn bind(
+        socket_path: impl AsRef<Path>,
+        handle: RuntimeHandle,
+    ) -> Result<Self, NodError> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        prepare_socket_path(&socket_path).await?;
+        let listener = UnixListener::bind(&socket_path).map_err(|error| {
+            NodError::config(format!(
+                "cannot bind daemon socket {}: {error}",
+                socket_path.display()
+            ))
+        })?;
+        set_socket_mode(&socket_path, 0o660)?;
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let join = tokio::spawn(accept_loop(listener, handle, shutdown_rx));
+        Ok(Self {
+            socket_path,
+            shutdown,
+            join,
+        })
+    }
+
+    /// Path of the bound socket.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Stops accepting connections, closes active connections (emitting
+    /// `events.closed` with reason `shutdown` for active follows), waits for
+    /// queued responses to flush, and removes the socket file.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
+        match std::fs::remove_file(&self.socket_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %self.socket_path.display(),
+                %error,
+                "cannot remove daemon socket"
+            ),
+        }
+    }
+}
+
+async fn prepare_socket_path(path: &Path) -> Result<(), NodError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                NodError::config(format!(
+                    "cannot create daemon socket directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    if path.exists() {
+        match UnixStream::connect(path).await {
+            Ok(_) => {
+                return Err(NodError::config(format!(
+                    "daemon socket {} is already served by a live daemon",
+                    path.display()
+                )))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path).map_err(|error| {
+                    NodError::config(format!(
+                        "cannot remove stale daemon socket {}: {error}",
+                        path.display()
+                    ))
+                })?;
+            }
+            Err(error) => {
+                return Err(NodError::config(format!(
+                    "cannot probe existing daemon socket {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_socket_mode(path: &Path, mode: u32) -> Result<(), NodError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+            NodError::config(format!(
+                "cannot set permissions on daemon socket {}: {error}",
+                path.display()
+            ))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+async fn accept_loop(
+    listener: UnixListener,
+    handle: RuntimeHandle,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => {
+                    let conn_handle = handle.clone();
+                    let conn_shutdown = shutdown.clone();
+                    connections.spawn(async move {
+                        if let Err(error) = handle_connection(stream, conn_handle, conn_shutdown).await {
+                            tracing::debug!(%error, "control connection ended");
+                        }
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "control accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            },
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "control connection task failed");
+                }
+            }
+        }
+    }
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!(%error, "control connection task failed");
+        }
+    }
+}
+
+struct Outgoing {
+    line: String,
+    ack: Option<oneshot::Sender<()>>,
+}
+
+async fn writer_loop(
+    mut writer: WriteHalf<UnixStream>,
+    mut receiver: mpsc::UnboundedReceiver<Outgoing>,
+) {
+    while let Some(outgoing) = receiver.recv().await {
+        if let Err(error) = write_frame(&mut writer, &outgoing.line).await {
+            tracing::debug!(%error, "control response write failed");
+            break;
+        }
+        if let Some(ack) = outgoing.ack {
+            let _ = ack.send(());
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+#[derive(Debug)]
+enum StopReason {
+    Unsubscribe,
+    Shutdown,
+}
+
+struct SubscriptionEntry {
+    stop: Option<oneshot::Sender<StopReason>>,
+    join: JoinHandle<()>,
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    handle: RuntimeHandle,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), NodError> {
+    let peer = peer_uid(&stream);
+    let daemon_uid = current_uid();
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+    let writer_task = tokio::spawn(writer_loop(write_half, writer_rx));
+    let mut initialized = false;
+    let mut subscriptions: HashMap<String, SubscriptionEntry> = HashMap::new();
+
+    loop {
+        let frame = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            frame = read_frame(&mut reader, MAX_FRAME_BYTES) => frame,
+        };
+
+        match frame {
+            Ok(crate::infrastructure::control::protocol::Frame::Eof) => break,
+            Ok(crate::infrastructure::control::protocol::Frame::Oversized) => {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                let message = OutgoingMessage::error(
+                    RequestId::Null,
+                    INVALID_REQUEST_CODE,
+                    format!("frame exceeds maximum size of {MAX_FRAME_BYTES} bytes"),
+                    None,
+                );
+                if send_message(&writer_tx, message, Some(ack_tx)) {
+                    let _ = ack_rx.await;
+                }
+                break;
+            }
+            Ok(crate::infrastructure::control::protocol::Frame::Line(bytes)) => {
+                let parsed = match String::from_utf8(bytes) {
+                    Ok(line) => crate::infrastructure::control::protocol::parse_message_line(&line),
+                    Err(error) => Err(ParseFailure::Parse(format!("invalid UTF-8: {error}"))),
+                };
+                let message = match parsed {
+                    Ok(message) => message,
+                    Err(failure) => {
+                        let response = failure.into_error_response();
+                        send_message(&writer_tx, OutgoingMessage::Error(response), None);
+                        continue;
+                    }
+                };
+                let request = match message {
+                    IncomingMessage::Request(request) => request,
+                    IncomingMessage::Notification(_) => continue,
+                    IncomingMessage::Success(_) | IncomingMessage::Error(_) => continue,
+                };
+                let outcome = dispatch_request(
+                    &request,
+                    &mut initialized,
+                    &handle,
+                    peer,
+                    daemon_uid,
+                    &mut subscriptions,
+                )
+                .await;
+                match outcome {
+                    Ok(outcome) => {
+                        if let Some(subscription) = outcome.follow {
+                            send_message(
+                                &writer_tx,
+                                OutgoingMessage::success(request.id, outcome.result),
+                                None,
+                            );
+                            spawn_subscription(subscription, writer_tx.clone(), &mut subscriptions);
+                        } else if outcome.flush_before_reply {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            if send_message(
+                                &writer_tx,
+                                OutgoingMessage::success(request.id, outcome.result),
+                                Some(ack_tx),
+                            ) {
+                                let _ = ack_rx.await;
+                            }
+                        } else {
+                            send_message(
+                                &writer_tx,
+                                OutgoingMessage::success(request.id, outcome.result),
+                                None,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let response = match error {
+                            RequestError::InvalidParams(message) => OutgoingMessage::error(
+                                request.id,
+                                INVALID_PARAMS_CODE,
+                                format!("Invalid params: {message}"),
+                                None,
+                            ),
+                            RequestError::MethodNotFound(method) => OutgoingMessage::error(
+                                request.id,
+                                METHOD_NOT_FOUND_CODE,
+                                format!("Method not found: {method}"),
+                                None,
+                            ),
+                            RequestError::Internal(message) => OutgoingMessage::error(
+                                request.id,
+                                crate::infrastructure::control::protocol::INTERNAL_ERROR_CODE,
+                                message,
+                                None,
+                            ),
+                            RequestError::Application(error) => OutgoingMessage::Error(
+                                crate::infrastructure::control::protocol::ErrorResponse {
+                                    jsonrpc: JSONRPC_VERSION.to_string(),
+                                    id: request.id,
+                                    error: control_error_rpc_error(error),
+                                },
+                            ),
+                        };
+                        send_message(&writer_tx, response, None);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "control read failed");
+                break;
+            }
+        }
+    }
+
+    for (_, mut entry) in subscriptions.drain() {
+        if let Some(stop) = entry.stop.take() {
+            let _ = stop.send(StopReason::Shutdown);
+        }
+        let _ = entry.join.await;
+    }
+    drop(writer_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+fn send_message(
+    sender: &mpsc::UnboundedSender<Outgoing>,
+    message: OutgoingMessage,
+    ack: Option<oneshot::Sender<()>>,
+) -> bool {
+    match encode_message(&message) {
+        Ok(line) => sender.send(Outgoing { line, ack }).is_ok(),
+        Err(error) => {
+            tracing::error!(%error, "cannot encode control response");
+            false
+        }
+    }
+}
+
+fn spawn_subscription(
+    subscription: EventSubscription,
+    writer: mpsc::UnboundedSender<Outgoing>,
+    subscriptions: &mut HashMap<String, SubscriptionEntry>,
+) {
+    let id = subscription.subscription_id.clone();
+    let mut receiver = subscription.receiver;
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let task_id = id.clone();
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                stop = &mut stop_rx => {
+                    let reason = stop.unwrap_or(StopReason::Unsubscribe);
+                    if matches!(reason, StopReason::Shutdown) {
+                        let _ = send_message(
+                            &writer,
+                            closed_notification(&task_id, "shutdown"),
+                            None,
+                        );
+                    }
+                    break;
+                }
+                item = receiver.recv() => match item {
+                    Some(FollowItem::Event(record)) => {
+                        if !send_message(&writer, event_notification(&task_id, record), None) {
+                            break;
+                        }
+                    }
+                    Some(FollowItem::Closed(reason)) => {
+                        let reason = match reason {
+                            FollowCloseReason::Lagged => "lagged",
+                            FollowCloseReason::Shutdown => "shutdown",
+                        };
+                        let _ = send_message(
+                            &writer,
+                            closed_notification(&task_id, reason),
+                            None,
+                        );
+                        break;
+                    }
+                    None => {
+                        let _ = send_message(
+                            &writer,
+                            closed_notification(&task_id, "shutdown"),
+                            None,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    subscriptions.insert(
+        id,
+        SubscriptionEntry {
+            stop: Some(stop_tx),
+            join,
+        },
+    );
+}
+
+struct DispatchOutcome {
+    result: Value,
+    follow: Option<EventSubscription>,
+    flush_before_reply: bool,
+}
+
+impl DispatchOutcome {
+    fn value(result: Value) -> Self {
+        Self {
+            result,
+            follow: None,
+            flush_before_reply: false,
+        }
+    }
+}
+
+enum RequestError {
+    InvalidParams(String),
+    MethodNotFound(String),
+    Internal(String),
+    Application(DaemonControlError),
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RequestError> {
+    let params = if params.is_null() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        params
+    };
+    serde_json::from_value(params).map_err(|error| RequestError::InvalidParams(error.to_string()))
+}
+
+fn ensure_no_params(params: Value) -> Result<(), RequestError> {
+    if params.is_null() || params.as_object().is_some_and(|object| object.is_empty()) {
+        Ok(())
+    } else {
+        Err(RequestError::InvalidParams(
+            "this method takes no parameters".to_string(),
+        ))
+    }
+}
+
+fn serialize_result<T: serde::Serialize>(value: T) -> Result<Value, RequestError> {
+    serde_json::to_value(value)
+        .map_err(|error| RequestError::Internal(format!("cannot serialize result: {error}")))
+}
+
+async fn dispatch_request(
+    request: &RpcRequest,
+    initialized: &mut bool,
+    handle: &RuntimeHandle,
+    peer_uid: Option<u32>,
+    daemon_uid: u32,
+    subscriptions: &mut HashMap<String, SubscriptionEntry>,
+) -> Result<DispatchOutcome, RequestError> {
+    if request.method == "initialize" {
+        if *initialized {
+            return Err(RequestError::Application(
+                DaemonControlError::ProtocolError("connection is already initialized".to_string()),
+            ));
+        }
+        let params: InitializeParams = parse_params(request.params.clone())?;
+        if params.protocol_version != PROTOCOL_VERSION {
+            return Err(RequestError::Application(
+                DaemonControlError::VersionMismatch(format!(
+                    "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
+                    params.protocol_version
+                )),
+            ));
+        }
+        let snapshot = handle.snapshot();
+        *initialized = true;
+        let result = InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: snapshot.version,
+            instance_id: snapshot.instance_id,
+            methods: METHODS.iter().map(|method| method.to_string()).collect(),
+        };
+        return Ok(DispatchOutcome::value(serialize_result(result)?));
+    }
+
+    if !*initialized {
+        return Err(RequestError::Application(
+            DaemonControlError::ProtocolError(format!(
+                "method '{}' called before initialize",
+                request.method
+            )),
+        ));
+    }
+
+    if let Err(error) = authorize_method(&request.method, peer_uid, daemon_uid) {
+        return Err(RequestError::Application(error));
+    }
+
+    match request.method.as_str() {
+        "ping" => {
+            ensure_no_params(request.params.clone())?;
+            Ok(DispatchOutcome::value(json!({})))
+        }
+        "status" => {
+            ensure_no_params(request.params.clone())?;
+            Ok(DispatchOutcome::value(serialize_result(handle.snapshot())?))
+        }
+        "events.read" => {
+            let params: EventsReadParams = parse_params(request.params.clone())?;
+            let page = handle
+                .events_read(params.after, params.tail, params.limit)
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(page)?))
+        }
+        "events.follow" => {
+            let params: EventsFollowParams = parse_params(request.params.clone())?;
+            let subscription = handle
+                .events_follow(params.after)
+                .await
+                .map_err(RequestError::Application)?;
+            let result = json!({ "subscription_id": subscription.subscription_id });
+            Ok(DispatchOutcome {
+                result,
+                follow: Some(subscription),
+                flush_before_reply: false,
+            })
+        }
+        "events.unsubscribe" => {
+            let params: EventsUnsubscribeParams = parse_params(request.params.clone())?;
+            if let Some(mut entry) = subscriptions.remove(&params.subscription_id) {
+                if let Some(stop) = entry.stop.take() {
+                    let _ = stop.send(StopReason::Unsubscribe);
+                }
+                let _ = entry.join.await;
+            }
+            Ok(DispatchOutcome::value(json!({})))
+        }
+        "trigger" => {
+            ensure_no_params(request.params.clone())?;
+            let outcome = handle.trigger().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(json!({ "outcome": outcome })))
+        }
+        "pause" => {
+            ensure_no_params(request.params.clone())?;
+            handle.pause().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(json!({ "paused": true })))
+        }
+        "resume" => {
+            ensure_no_params(request.params.clone())?;
+            handle.resume().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(json!({ "paused": false })))
+        }
+        "reload" => {
+            ensure_no_params(request.params.clone())?;
+            let providers = handle.reload().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(json!({ "providers": providers })))
+        }
+        "drain" => {
+            ensure_no_params(request.params.clone())?;
+            handle.drain().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome {
+                result: json!({ "draining": true }),
+                follow: None,
+                flush_before_reply: true,
+            })
+        }
+        other => Err(RequestError::MethodNotFound(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use tokio::sync::mpsc;
+
+    fn subscription_with(items: Vec<FollowItem>) -> EventSubscription {
+        let (tx, rx) = mpsc::channel(8);
+        for item in items {
+            tx.try_send(item).unwrap();
+        }
+        drop(tx);
+        EventSubscription {
+            subscription_id: "sub-1".to_string(),
+            receiver: rx,
+        }
+    }
+
+    fn decode(outgoing: Outgoing) -> Value {
+        serde_json::from_str(&outgoing.line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subscription_closed_lagged_emits_events_closed() {
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
+        let mut subscriptions = HashMap::new();
+        spawn_subscription(
+            subscription_with(vec![FollowItem::Closed(FollowCloseReason::Lagged)]),
+            writer_tx,
+            &mut subscriptions,
+        );
+        let outgoing = writer_rx.recv().await.unwrap();
+        let value = decode(outgoing);
+        assert_eq!(value["method"], "events.closed");
+        assert_eq!(value["params"]["subscription_id"], "sub-1");
+        assert_eq!(value["params"]["reason"], "lagged");
+        let entry = subscriptions.remove("sub-1").unwrap();
+        let _ = entry.join.await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_stops_without_a_closed_notification() {
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
+        let mut subscriptions = HashMap::new();
+        spawn_subscription(subscription_with(Vec::new()), writer_tx, &mut subscriptions);
+        let mut entry = subscriptions.remove("sub-1").unwrap();
+        entry
+            .stop
+            .take()
+            .unwrap()
+            .send(StopReason::Unsubscribe)
+            .unwrap();
+        let _ = entry.join.await;
+        assert!(writer_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_stop_emits_closed_shutdown() {
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
+        let mut subscriptions = HashMap::new();
+        spawn_subscription(subscription_with(Vec::new()), writer_tx, &mut subscriptions);
+        let mut entry = subscriptions.remove("sub-1").unwrap();
+        entry
+            .stop
+            .take()
+            .unwrap()
+            .send(StopReason::Shutdown)
+            .unwrap();
+        let _ = entry.join.await;
+        let value = decode(writer_rx.recv().await.unwrap());
+        assert_eq!(value["method"], "events.closed");
+        assert_eq!(value["params"]["reason"], "shutdown");
+    }
+}

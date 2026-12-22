@@ -5,8 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::optimize_store::OptimizeStoreUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
 use crate::domain::errors::NodError;
@@ -16,8 +18,8 @@ pub async fn execute_optimize(
     flake_path: &Path,
     target_args: &TargetArgs,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -45,14 +47,25 @@ pub async fn execute_optimize(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = OptimizeStoreUseCase::new(Arc::new(ctx));
     let reports = use_case.execute(&targets).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&reports).unwrap());
+    if output.is_machine() {
+        let failed = reports.iter().filter(|r| !r.ok).count();
+        if failed > 0 {
+            let error: ApiError = NodError::deployment(format!(
+                "{} host(s) failed during store optimization",
+                failed
+            ))
+            .into();
+            return Err(error
+                .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
+        }
+        output.emit_success("store_optimize", &reports)?;
         return Ok(());
     }
 
@@ -84,7 +97,8 @@ pub async fn execute_optimize(
         return Err(NodError::deployment(format!(
             "{} host(s) failed during store optimization",
             failed
-        )));
+        ))
+        .into());
     }
 
     Ok(())
@@ -162,7 +176,14 @@ mod tests {
         )
         .with_stores(store_arc.clone(), store_arc);
 
-        let res = execute_optimize(ctx, Path::new("."), &TargetArgs::default(), false, false).await;
+        let res = execute_optimize(
+            ctx,
+            Path::new("."),
+            &TargetArgs::default(),
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

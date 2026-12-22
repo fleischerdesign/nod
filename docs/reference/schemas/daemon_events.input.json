@@ -1,0 +1,71 @@
+{
+  "$defs": {
+    "DaemonTarget": {
+      "additionalProperties": false,
+      "description": "Which daemon instance an operation targets.\n\nAn empty target means the local default socket. `host` selects a remote\nfleet host; `socket` overrides the socket path on that host (or locally).",
+      "properties": {
+        "host": {
+          "default": null,
+          "description": "Remote fleet host name; `None`/`local` means this machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "socket": {
+          "default": null,
+          "description": "Socket path override.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `daemon_events`.",
+  "properties": {
+    "after": {
+      "default": null,
+      "description": "Return records after this cursor (mutually exclusive with `tail`).",
+      "pattern": "^.+:[0-9]+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "default": null,
+      "description": "Maximum records to return (default 100, max 1000).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "tail": {
+      "default": null,
+      "description": "Return the last N records (mutually exclusive with `after`).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "target": {
+      "$ref": "#/$defs/DaemonTarget",
+      "default": {
+        "host": null,
+        "socket": null
+      },
+      "description": "Which daemon instance to query (defaults to the local socket)."
+    }
+  },
+  "title": "DaemonEventsInput",
+  "type": "object"
+}

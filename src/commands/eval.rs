@@ -5,11 +5,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::eval_fleet::EvalFleetUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
-use crate::domain::errors::NodError;
 
 pub async fn execute(
     ctx: AppContext,
@@ -18,8 +19,8 @@ pub async fn execute(
     expr: &str,
     raw: bool,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -47,14 +48,17 @@ pub async fn execute(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = EvalFleetUseCase::new(Arc::new(ctx));
-    let results = use_case.execute(&targets, flake_path, expr, json).await?;
+    let results = use_case
+        .execute(&targets, flake_path, expr, output.is_machine())
+        .await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&results).unwrap());
+    if output.is_machine() {
+        output.emit_success("eval", &results)?;
         return Ok(());
     }
 
@@ -78,6 +82,7 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{HostEntity, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -128,7 +133,7 @@ mod tests {
             "networking.hostName",
             false,
             false,
-            false,
+            &OutputOptions::human(),
         )
         .await;
         assert!(res.is_ok());

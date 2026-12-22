@@ -1,0 +1,190 @@
+{
+  "$defs": {
+    "TargetScope": {
+      "additionalProperties": false,
+      "description": "Host scope selector shared by fleet operations.\n\nSame semantics as the CLI target selector: a name or glob (`target`),\n`all`, or tag/role filters composed by boolean AND. `all` explicitly\nselects every discovered host.",
+      "properties": {
+        "all": {
+          "default": false,
+          "description": "Select every discovered host.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Filter to hosts with this role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Filter to hosts carrying this tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "default": null,
+          "description": "Host name, glob, `local`, or `all`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input shared by `sync_plan` and `sync_apply`.\n\nEvery option defaults from the existing reconciler options; only `scope`\nis required by the operation.",
+  "properties": {
+    "allow_downgrade": {
+      "default": null,
+      "description": "Allow integrating a non-descendant revision.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "auto_rollback": {
+      "default": null,
+      "description": "Attempt a rollback before failing a host.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "batch_size": {
+      "default": null,
+      "description": "Wave size for the batch strategy.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "branch": {
+      "default": null,
+      "description": "Target Git branch.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "concurrency": {
+      "default": null,
+      "description": "Maximum in-flight hosts.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "fail_fast": {
+      "default": null,
+      "description": "Abort on the first failed host.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "gone_after_secs": {
+      "default": null,
+      "description": "Seconds offline after which a host is reported as gone.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "jitter_percent": {
+      "default": null,
+      "description": "Random jitter applied to intervals, in percent (0-50).",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "last_hosts": {
+      "default": null,
+      "description": "Hosts that must be deployed after every other target.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "offline_backoff_max_secs": {
+      "default": null,
+      "description": "Maximum offline retry delay in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offline_backoff_secs": {
+      "default": null,
+      "description": "First offline retry delay in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "remote": {
+      "default": null,
+      "description": "Upstream Git remote name.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "require_signature": {
+      "default": null,
+      "description": "Require a verified signature on the integrated revision.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "scope": {
+      "$ref": "#/$defs/TargetScope",
+      "description": "Host scope to reconcile."
+    },
+    "state_dir": {
+      "default": null,
+      "description": "Directory holding the reconciler state document and lock.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "strategy": {
+      "default": null,
+      "description": "Rollout strategy: `all`, `canary` or `batch`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "scope"
+  ],
+  "title": "SyncRunInput",
+  "type": "object"
+}

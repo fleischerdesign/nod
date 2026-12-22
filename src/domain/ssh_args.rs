@@ -40,6 +40,37 @@ pub fn build_ssh_opts(profile: &SshProfile) -> Vec<String> {
     opts
 }
 
+/// Single-quotes a string for the remote POSIX shell.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Builds the argv for the hidden SSH bridge that carries the JSON-RPC control
+/// protocol over stdin/stdout.
+///
+/// `-T` disables pseudo-terminal allocation (stdout stays byte-clean) and
+/// `BatchMode=yes` prevents prompts; the profile's connection flags (identity,
+/// port, proxy, ControlMaster and extra args) follow. The remote command runs
+/// `nod daemon bridge --socket <shell-quoted path>`.
+pub fn build_ssh_bridge_args(
+    profile: &SshProfile,
+    target_host: &str,
+    socket_path: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+    ];
+    args.extend(build_ssh_opts(profile));
+    args.push(format!("{}@{}", profile.user(), target_host));
+    args.push(format!(
+        "nod daemon bridge --socket {}",
+        shell_quote(socket_path)
+    ));
+    args
+}
+
 /// Builds the argv for a health probe: the profile's connection flags, but a
 /// fresh connection that fails fast.
 ///
@@ -341,5 +372,28 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "ConnectTimeout=10"));
         assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
         assert_eq!(args.last().unwrap(), "systemctl --failed");
+    }
+    #[test]
+    fn bridge_args_are_non_interactive_and_quote_the_socket() {
+        let profile = profile_with("philipp", 2200, Some("/tmp/id"), Some("bastion"), &[]);
+        let args = build_ssh_bridge_args(&profile, "web-01", "/run/nod/daemon.sock");
+        assert_eq!(args[0], "-T");
+        assert_eq!(&args[1..3], ["-o", "BatchMode=yes"]);
+        assert!(args.contains(&"ControlMaster=auto".to_string()));
+        assert!(args.contains(&"philipp@web-01".to_string()));
+        assert_eq!(
+            args.last().unwrap(),
+            "nod daemon bridge --socket '/run/nod/daemon.sock'"
+        );
+    }
+
+    #[test]
+    fn bridge_command_quotes_single_quotes_in_the_socket_path() {
+        let profile = SshProfile::for_host(&HostEntity::new("atlas", "atlas", false));
+        let args = build_ssh_bridge_args(&profile, "atlas", "/tmp/nod's sock");
+        assert_eq!(
+            args.last().unwrap(),
+            "nod daemon bridge --socket '/tmp/nod'\\''s sock'"
+        );
     }
 }

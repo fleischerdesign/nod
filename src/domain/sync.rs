@@ -8,6 +8,7 @@
 //! * [`SyncReport`] is the *outcome* of one cycle, expressed in domain terms so
 //!   presentation never has to know how the deployment pipeline reports.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::domain::health::HealthVerdict;
 use crate::domain::host::HostEntity;
+use crate::domain::time::Timestamp;
 use crate::domain::watch::SyncOptions;
 
 /// Version of the on-disk state document.
@@ -547,7 +549,7 @@ impl SyncState {
 }
 
 /// What happened to one host in a cycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncHostResult {
     /// Activated successfully.
@@ -587,7 +589,7 @@ impl SyncHostResult {
 }
 
 /// One host's result within a cycle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncHostReport {
     /// Host name.
     pub host: String,
@@ -625,7 +627,7 @@ impl SyncHostReport {
 }
 
 /// The outcome of one reconciliation cycle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncReport {
     /// Revision the cycle ended at (the local head after integration).
     pub revision: String,
@@ -651,7 +653,7 @@ pub struct SyncReport {
 }
 
 /// One host's entry in a deployment plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncPlanEntry {
     /// Host name.
     pub host: String,
@@ -666,7 +668,7 @@ pub struct SyncPlanEntry {
 }
 
 /// One host's line in a status report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncHostStatus {
     /// Host name.
     pub host: String,
@@ -683,18 +685,18 @@ pub struct SyncHostStatus {
     pub health: Option<crate::domain::health::HealthVerdict>,
     /// When that verdict was recorded.
     #[serde(default)]
-    pub health_at: Option<u64>,
+    pub health_at: Option<Timestamp>,
 }
 
 /// One host's remembered condition, for status output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HostStateEntry {
     /// Host name.
     pub host: String,
     /// Condition label: `reachable`, `offline`, `misconfigured` or `gone`.
     pub label: String,
-    /// Unix time the condition was first observed, when it is a defect.
-    pub since: Option<u64>,
+    /// When the condition was first observed, when it is a defect.
+    pub since: Option<Timestamp>,
     /// Seconds until the next probe, when the host is deferred.
     pub next_probe_in: Option<u64>,
     /// Operator-facing detail, when the condition carries one.
@@ -703,7 +705,7 @@ pub struct HostStateEntry {
 }
 
 /// Snapshot of the reconciler's view: revisions, state and optional drift.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncStatus {
     /// Commit checked out in the reconciler's repository.
     pub local_revision: String,
@@ -717,7 +719,7 @@ pub struct SyncStatus {
     pub verified_revision: Option<String>,
     /// When the verified revision was recorded.
     #[serde(default)]
-    pub verified_at: Option<u64>,
+    pub verified_at: Option<Timestamp>,
     /// Whether the applied revision differs from the remote one; `None` when
     /// the remote could not be read.
     pub behind: Option<bool>,
@@ -727,7 +729,7 @@ pub struct SyncStatus {
     /// A verdict without an age is a claim without a date, and a claim without
     /// a date is what made "offline" ambiguous.
     #[serde(default)]
-    pub observed_at: Option<u64>,
+    pub observed_at: Option<Timestamp>,
     /// What the state remembers about each host.
     #[serde(default)]
     pub conditions: Vec<HostStateEntry>,

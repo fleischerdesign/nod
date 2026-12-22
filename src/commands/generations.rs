@@ -5,19 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::list_generations::ListGenerationsUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
-use crate::domain::errors::NodError;
 
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
     target_args: &TargetArgs,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -45,14 +46,15 @@ pub async fn execute(
             target_args.target.as_deref().unwrap_or("all"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = ListGenerationsUseCase::new(Arc::new(ctx));
     let host_generations = use_case.execute(&targets).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&host_generations).unwrap());
+    if output.is_machine() {
+        output.emit_success("generations", &host_generations)?;
         return Ok(());
     }
 
@@ -134,6 +136,7 @@ fn format_epoch_utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::generation::{
         CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration,
     };
@@ -200,7 +203,14 @@ mod tests {
         )
         .with_stores(store_arc.clone(), store_arc);
 
-        let res = execute(ctx, Path::new("."), &TargetArgs::default(), false, false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            &TargetArgs::default(),
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

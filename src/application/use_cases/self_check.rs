@@ -6,16 +6,11 @@
 //! restart, so it does exactly that once, before the first cycle.
 
 use std::path::Path;
-use std::time::Duration;
-
-use tokio::process::Command;
 
 use crate::application::context::AppContext;
 use crate::domain::errors::NodError;
-use crate::domain::health::{verdict_against, HealthVerdict};
-use crate::domain::host::HostEntity;
+use crate::domain::health::HealthVerdict;
 use crate::domain::sync::now_secs;
-use crate::infrastructure::health::probe;
 
 /// Probes the local host once and records the verdict in the reconciler state.
 ///
@@ -34,7 +29,20 @@ pub async fn execute(
         return Ok(None);
     };
 
-    let verdict = probe_local(local).await;
+    // Observation goes through the deployer so it uses the same target-side
+    // deployment lock as every other health verification. A probe error or a
+    // busy lock is an unverified host, never a healthy one.
+    let profile = ctx.resolved_profile(local).await?;
+    let verdict = match ctx
+        .deployer_for(local)
+        .observe_health(local, &profile)
+        .await
+    {
+        Ok(verdict) => verdict,
+        Err(error) => HealthVerdict::Unverified {
+            reason: error.to_string(),
+        },
+    };
 
     let store = ctx.sync_state()?;
     let Some(mut state) = store.load().await? else {
@@ -54,56 +62,10 @@ pub async fn execute(
     Ok(Some(verdict))
 }
 
-/// Runs the two local probes with the host's timeout.
-async fn probe_local(host: &HostEntity) -> HealthVerdict {
-    if !probe::enabled(host) {
-        return HealthVerdict::Unverified {
-            reason: "health checks are disabled for this host".to_string(),
-        };
-    }
-
-    let timeout = probe::timeout(host);
-    let failed = run(
-        "systemctl",
-        &["--failed", "--no-legend", "--plain"],
-        timeout,
-    )
-    .await;
-    let restarting = run("sh", &["-c", probe::RESTARTING_UNITS_COMMAND], timeout).await;
-    let extra = match probe::extra_probe_command(host, &[]) {
-        Some(command) => run("sh", &["-c", &command], timeout).await,
-        None => Ok(String::new()),
-    };
-
-    match (failed, restarting, extra) {
-        (Ok(failed), Ok(restarting), Ok(extra)) => {
-            let snapshot = probe::snapshot(host, &failed, &restarting, &extra);
-            // There is no pre-activation baseline after a restart; an existing
-            // problem is reported as this host's state, not attributed to a
-            // deployment. `degraded` is the conservative answer.
-            verdict_against(None, &snapshot, probe::max_restarts(host))
-        }
-        (Err(reason), _, _) | (_, Err(reason), _) | (_, _, Err(reason)) => {
-            HealthVerdict::Unverified { reason }
-        }
-    }
-}
-
-/// Runs one probe command, bounded by the host's timeout.
-async fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let output = tokio::time::timeout(timeout, Command::new(program).args(args).output()).await;
-    match output {
-        Ok(Ok(output)) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-        Ok(Err(error)) => Err(format!("cannot run the local health probe: {error}")),
-        Err(_) => Err(format!(
-            "the local health probe timed out after {timeout:?}"
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::host::HostEntity;
     use crate::domain::sync::SyncState;
 
     fn host(name: &str, is_self: bool) -> HostEntity {

@@ -4,13 +4,18 @@
 //! Infrastructure layer implement them (ADR-001).
 
 pub mod audit_store;
+pub mod closure_diff;
 pub mod config_store;
+pub mod daemon_control;
 pub mod deployer;
 pub mod evaluator;
+pub mod events;
 pub mod flake;
 pub mod git;
 pub mod health_checker;
+pub mod provider_runtime;
 pub mod provisioner;
 pub mod secret;
 pub mod store;
+pub mod sync_lock;
 pub mod sync_state;

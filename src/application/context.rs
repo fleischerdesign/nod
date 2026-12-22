@@ -9,15 +9,19 @@ use std::sync::Arc;
 use crate::domain::errors::NodError;
 use crate::domain::host::{HostEntity, SshProfile};
 use crate::domain::ports::audit_store::AuditStorePort;
+use crate::domain::ports::closure_diff::ClosureDiffPort;
 use crate::domain::ports::config_store::ConfigStorePort;
 use crate::domain::ports::deployer::DeployerPort;
 use crate::domain::ports::evaluator::EvaluatorPort;
+use crate::domain::ports::events::EventSink;
 use crate::domain::ports::flake::FlakePort;
 use crate::domain::ports::git::GitPort;
 use crate::domain::ports::health_checker::HealthCheckerPort;
+use crate::domain::ports::provider_runtime::{ProviderDeclarationPort, ProviderStatePort};
 use crate::domain::ports::provisioner::ProvisionerPort;
 use crate::domain::ports::secret::SecretPort;
 use crate::domain::ports::store::StorePort;
+use crate::domain::ports::sync_lock::SyncLockPort;
 use crate::domain::ports::sync_state::SyncStatePort;
 
 /// Resolves every port a use case may need from one seeded container.
@@ -35,6 +39,11 @@ pub struct AppContext {
     provisioner_port: Option<Arc<dyn ProvisionerPort>>,
     git_port: Option<Arc<dyn GitPort>>,
     sync_state: Option<Arc<dyn SyncStatePort>>,
+    event_sink: Option<Arc<dyn EventSink>>,
+    closure_diff: Option<Arc<dyn ClosureDiffPort>>,
+    sync_lock: Option<Arc<dyn SyncLockPort>>,
+    provider_declarations: Option<Arc<dyn ProviderDeclarationPort>>,
+    provider_state: Option<Arc<dyn ProviderStatePort>>,
 }
 
 impl AppContext {
@@ -59,6 +68,11 @@ impl AppContext {
             provisioner_port: None,
             git_port: None,
             sync_state: None,
+            event_sink: None,
+            closure_diff: None,
+            sync_lock: None,
+            provider_declarations: None,
+            provider_state: None,
         }
     }
 
@@ -225,6 +239,69 @@ impl AppContext {
             .clone()
             .ok_or_else(|| NodError::missing_binding("ProvisionerPort"))
     }
+
+    /// Registers the optional event sink.
+    pub fn with_event_sink(mut self, value: Arc<dyn EventSink>) -> Self {
+        self.event_sink = Some(value);
+        self
+    }
+
+    /// The bound event sink, when one is registered.
+    pub fn event_sink(&self) -> Option<Arc<dyn EventSink>> {
+        self.event_sink.clone()
+    }
+
+    /// Registers the closure diff adapter used by `fleet_diff`.
+    pub fn with_closure_diff(mut self, value: Arc<dyn ClosureDiffPort>) -> Self {
+        self.closure_diff = Some(value);
+        self
+    }
+
+    /// Resolves the closure diff adapter, or raises a config error when missing.
+    pub fn closure_diff(&self) -> Result<Arc<dyn ClosureDiffPort>, NodError> {
+        self.closure_diff
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("ClosureDiffPort"))
+    }
+
+    /// Registers the reconciler lock adapter.
+    pub fn with_sync_lock(mut self, value: Arc<dyn SyncLockPort>) -> Self {
+        self.sync_lock = Some(value);
+        self
+    }
+
+    /// Resolves the reconciler lock adapter, or raises a config error when missing.
+    pub fn sync_lock(&self) -> Result<Arc<dyn SyncLockPort>, NodError> {
+        self.sync_lock
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("SyncLockPort"))
+    }
+
+    /// Registers the provider declaration adapter.
+    pub fn with_provider_declarations(mut self, value: Arc<dyn ProviderDeclarationPort>) -> Self {
+        self.provider_declarations = Some(value);
+        self
+    }
+
+    /// Resolves the provider declaration adapter, or raises a config error when missing.
+    pub fn provider_declarations(&self) -> Result<Arc<dyn ProviderDeclarationPort>, NodError> {
+        self.provider_declarations
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("ProviderDeclarationPort"))
+    }
+
+    /// Registers the provider state adapter.
+    pub fn with_provider_state(mut self, value: Arc<dyn ProviderStatePort>) -> Self {
+        self.provider_state = Some(value);
+        self
+    }
+
+    /// Resolves the provider state adapter, or raises a config error when missing.
+    pub fn provider_state(&self) -> Result<Arc<dyn ProviderStatePort>, NodError> {
+        self.provider_state
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("ProviderStatePort"))
+    }
 }
 
 #[cfg(test)]
@@ -280,7 +357,7 @@ mod tests {
         FakeAuditStore {}
         #[async_trait]
         impl AuditStorePort for FakeAuditStore {
-            async fn record(&self, host_name: &str, outcome: &str) -> Result<(), NodError>;
+            async fn record(&self, entry: crate::domain::audit::AuditEntry) -> Result<(), NodError>;
             async fn entries(&self, host: Option<String>, limit: Option<usize>) -> Result<Vec<crate::domain::audit::AuditEntry>, NodError>;
         }
     }
@@ -453,7 +530,7 @@ mod tests {
             .returning(move |_| Ok(true));
 
         let mut audit = MockFakeAuditStore::new();
-        audit.expect_record().times(1).returning(move |_, _| Ok(()));
+        audit.expect_record().times(1).returning(move |_| Ok(()));
 
         let (eval, local, ssh) = dependencies();
         let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
@@ -477,8 +554,39 @@ mod tests {
         let recorded = ctx
             .audit_store()
             .unwrap()
-            .record(&host.name, "completed")
+            .record(crate::domain::audit::AuditEntry::new(
+                &host.name,
+                crate::domain::audit::AuditOperation::Deploy,
+                "completed",
+            ))
             .await;
         assert!(recorded.is_ok());
+    }
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<crate::domain::event::Event>>,
+    }
+
+    impl crate::domain::ports::events::EventSink for RecordingSink {
+        fn emit(&self, event: crate::domain::event::Event) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn event_sink_is_optional_and_bindable() {
+        let (eval, local, ssh) = dependencies();
+        let bare = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        assert!(bare.event_sink().is_none());
+
+        let (eval, local, ssh) = dependencies();
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
+            .with_event_sink(sink.clone());
+        let bound = ctx.event_sink().expect("sink is bound");
+        bound.emit(crate::domain::event::Event::DaemonPaused {});
+        assert_eq!(sink.events.lock().unwrap().len(), 1);
     }
 }

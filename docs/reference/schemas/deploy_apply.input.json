@@ -1,0 +1,130 @@
+{
+  "$defs": {
+    "FleetAction": {
+      "description": "Deployment action accepted by `fleet_plan` and `deploy_apply`.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Rebuild and activate the configuration.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Run `switch-to-configuration boot`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TargetScope": {
+      "additionalProperties": false,
+      "description": "Host scope selector shared by fleet operations.\n\nSame semantics as the CLI target selector: a name or glob (`target`),\n`all`, or tag/role filters composed by boolean AND. `all` explicitly\nselects every discovered host.",
+      "properties": {
+        "all": {
+          "default": false,
+          "description": "Select every discovered host.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Filter to hosts with this role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Filter to hosts carrying this tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "default": null,
+          "description": "Host name, glob, `local`, or `all`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `deploy_apply`.",
+  "properties": {
+    "action": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FleetAction"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Deployment action; defaults to `switch`."
+    },
+    "auto_rollback": {
+      "default": null,
+      "description": "Attempt a rollback before failing a host.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "batch_size": {
+      "default": null,
+      "description": "Wave size for the batch strategy.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "concurrency": {
+      "default": null,
+      "description": "Maximum in-flight hosts.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "fail_fast": {
+      "default": null,
+      "description": "Abort on the first failed host.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "scope": {
+      "$ref": "#/$defs/TargetScope",
+      "description": "Host scope (required)."
+    },
+    "strategy": {
+      "default": null,
+      "description": "Rollout strategy: `all`, `canary` or `batch`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "scope"
+  ],
+  "title": "DeployApplyInput",
+  "type": "object"
+}

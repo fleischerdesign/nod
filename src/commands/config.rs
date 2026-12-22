@@ -5,8 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::application::contract::ApiError;
+use crate::commands::output::OutputOptions;
 use crate::domain::config::CliOverrides;
-use crate::domain::errors::NodError;
 use crate::domain::runtime_config::RuntimeConfig;
 use crate::infrastructure::config::runtime::{resolve, RuntimeCli};
 use crate::infrastructure::config::toml_config::TomlConfigStore;
@@ -17,8 +18,8 @@ pub async fn execute(
     config: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     log: Option<String>,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let cli = RuntimeCli {
         flake: flake.clone(),
         config_file: config.clone(),
@@ -42,11 +43,8 @@ pub async fn execute(
         store.base_dir(),
     )?;
 
-    if json {
-        let text = serde_json::to_string_pretty(&runtime).map_err(|error| {
-            NodError::config(format!("cannot render the configuration: {error}"))
-        })?;
-        println!("{text}");
+    if output.is_machine() {
+        output.emit_success("config", &runtime)?;
     } else {
         print_table(&runtime);
     }

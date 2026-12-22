@@ -1,28 +1,240 @@
-use anyhow::Result;
-use clap::Parser;
-use nod::config::options::{Cli, Commands, SyncArgs, TargetArgs};
-use nod::domain::config::CliOverrides;
-use nod::domain::watch::SyncOptions;
-use nod::infrastructure::config::toml_config::effective_flake;
 use std::path::Path;
 use std::sync::Arc;
 
+use clap::Parser;
+use nod::application::catalog::{spec as catalog_spec, CapabilityId};
+use nod::application::contract::ApiError;
+use nod::application::operations::TargetScope;
+use nod::commands::output::{resolve_color, OutputOptions};
+use nod::config::options::{
+    Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
+    SyncArgs, SyncCommand, TargetArgs,
+};
+use nod::domain::config::CliOverrides;
+use nod::domain::watch::SyncOptions;
+use nod::infrastructure::config::toml_config::effective_flake;
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    nod::telemetry::init_tracing();
     let cli = Cli::parse();
+    let operation = operation_id(&cli.command);
 
-    match run(cli).await {
+    let color_enabled = resolve_color(cli.color);
+    colored::control::set_override(color_enabled);
+    nod::telemetry::init_tracing_with(cli.log_format == LogFormat::Json, color_enabled);
+
+    let output = match OutputOptions::from_flags(
+        cli.json,
+        cli.json_stream,
+        cli.color,
+        cli.log_format,
+        cli.verbose,
+        cli.quiet,
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            let fallback = OutputOptions::from_flags(
+                cli.json,
+                false,
+                cli.color,
+                cli.log_format,
+                cli.verbose,
+                cli.quiet,
+            )
+            .unwrap_or_else(|_| OutputOptions::human());
+            let _ = fallback.emit_error(operation, &error);
+            return std::process::ExitCode::from(error.exit_code());
+        }
+    };
+
+    if let Err(error) = validate_machine_output(&cli.command, &output, operation) {
+        let _ = output.emit_error(operation, &error);
+        return std::process::ExitCode::from(error.exit_code());
+    }
+
+    tracing::debug!(operation, "running nod command");
+
+    match run(cli, &output).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error}");
-            std::process::ExitCode::from(exit_status(&error))
+            let _ = output.emit_error(operation, &error);
+            std::process::ExitCode::from(error.exit_code())
         }
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+fn validate_machine_output(
+    command: &Commands,
+    output: &OutputOptions,
+    operation: &str,
+) -> Result<(), ApiError> {
+    if !output.is_machine() {
+        return Ok(());
+    }
+    if !command_supports_machine(command) {
+        return Err(ApiError::invalid_input(format!(
+            "command '{}' does not support --json/--json-stream",
+            operation
+        )));
+    }
+    let follow = matches!(
+        command,
+        Commands::Daemon {
+            command: Some(DaemonCommands::Events { follow: true, .. }),
+            ..
+        }
+    );
+    if follow {
+        if output.is_json() {
+            return Err(ApiError::invalid_input(
+                "--json is not supported with daemon events --follow; use --json-stream",
+            ));
+        }
+        if output.is_json_stream() {
+            return Ok(());
+        }
+    }
+    if output.is_json_stream() {
+        let streaming = operation
+            .parse::<CapabilityId>()
+            .map(|id| catalog_spec(id).streaming_events)
+            .unwrap_or(false);
+        if !streaming {
+            return Err(ApiError::invalid_input(format!(
+                "operation '{operation}' does not emit streaming events; --json-stream is not allowed"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn command_supports_machine(command: &Commands) -> bool {
+    match command {
+        Commands::Build { .. }
+        | Commands::Check { .. }
+        | Commands::Ssh { .. }
+        | Commands::Dashboard { .. }
+        | Commands::Repl { .. }
+        | Commands::Reboot { .. }
+        | Commands::Graph { .. }
+        | Commands::Export { .. }
+        | Commands::Init { .. }
+        | Commands::Watch { .. }
+        | Commands::Mcp { .. } => false,
+        Commands::Daemon { command, .. } => matches!(
+            command,
+            Some(command) if !matches!(command, DaemonCommands::Bridge { .. })
+        ),
+        Commands::Provider { command } => matches!(
+            command,
+            ProviderCommands::Status { .. } | ProviderCommands::Adopt { .. }
+        ),
+        _ => true,
+    }
+}
+
+fn operation_id(command: &Commands) -> &'static str {
+    match command {
+        Commands::Capabilities => CapabilityId::CapabilitiesList.as_str(),
+        Commands::Mcp { .. } => "mcp",
+        Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
+            CapabilityId::DeployApply.as_str()
+        }
+        Commands::Status { .. } => CapabilityId::FleetStatus.as_str(),
+        Commands::Diff { .. } => CapabilityId::FleetDiff.as_str(),
+        Commands::Plan { .. } => CapabilityId::FleetPlan.as_str(),
+        Commands::Drift { .. } => CapabilityId::FleetDrift.as_str(),
+        Commands::Rollback { .. } => CapabilityId::RollbackApply.as_str(),
+        Commands::Audit { .. } => CapabilityId::AuditList.as_str(),
+        Commands::Sync { sync, command, .. } => match command {
+            Some(SyncCommand::Status { .. }) => CapabilityId::SyncStatus.as_str(),
+            None => {
+                if sync.dry_run || sync.plan {
+                    CapabilityId::SyncPlan.as_str()
+                } else {
+                    CapabilityId::SyncApply.as_str()
+                }
+            }
+        },
+        Commands::Provider { command } => match command {
+            ProviderCommands::Status { .. } => CapabilityId::ProviderStatus.as_str(),
+            ProviderCommands::Adopt { .. } => "provider_adopt",
+            ProviderCommands::List { .. } => "provider_list",
+            ProviderCommands::Inspect { .. } => "provider_inspect",
+            ProviderCommands::Schema { .. } => "provider_schema",
+            ProviderCommands::Test { .. } => "provider_test",
+        },
+        Commands::Reconcile {
+            apply, rollback, ..
+        } => {
+            if *rollback {
+                "reconcile"
+            } else if *apply {
+                CapabilityId::ProviderApply.as_str()
+            } else {
+                CapabilityId::ProviderPlan.as_str()
+            }
+        }
+        Commands::Exec { .. } => "exec",
+        Commands::Build { .. } => "build",
+        Commands::Check { .. } => "check",
+        Commands::Ssh { .. } => "ssh",
+        Commands::Dashboard { .. } => "dashboard",
+        Commands::Inputs { .. } => "inputs",
+        Commands::Metadata { .. } => "metadata",
+        Commands::Update { .. } => "update",
+        Commands::Generations { .. } => "generations",
+        Commands::Gc { .. } => "gc",
+        Commands::Copy { .. } => "copy",
+        Commands::Eval { .. } => "eval",
+        Commands::Repl { .. } => "repl",
+        Commands::Info { .. } => "info",
+        Commands::Reboot { .. } => "reboot",
+        Commands::Config { .. } => "config",
+        Commands::Secrets { command } => match command {
+            SecretCommands::Check { .. } => "secrets_check",
+            SecretCommands::Rekey { .. } => "secrets_rekey",
+        },
+        Commands::Store { command } => match command {
+            StoreCommands::Optimize { .. } => "store_optimize",
+        },
+        Commands::Cache { command } => match command {
+            nod::config::options::CacheCommands::Push { .. } => "cache_push",
+        },
+        Commands::Graph { .. } => "graph",
+        Commands::Export { .. } => "export",
+        Commands::Bootstrap { .. } => "bootstrap",
+        Commands::Init { .. } => "init",
+        Commands::Iso { .. } => "iso",
+        Commands::Watch { .. } => "watch",
+        Commands::Daemon { command, .. } => match command {
+            None => "daemon",
+            Some(DaemonCommands::Bridge { .. }) => "daemon",
+            Some(DaemonCommands::Status { all: true, .. }) => {
+                CapabilityId::DaemonFleetStatus.as_str()
+            }
+            Some(DaemonCommands::Status { .. }) => CapabilityId::DaemonStatus.as_str(),
+            Some(DaemonCommands::Events { .. }) => CapabilityId::DaemonEvents.as_str(),
+            Some(DaemonCommands::Trigger { .. }) => CapabilityId::DaemonTrigger.as_str(),
+            Some(DaemonCommands::Pause { .. }) => CapabilityId::DaemonPause.as_str(),
+            Some(DaemonCommands::Resume { .. }) => CapabilityId::DaemonResume.as_str(),
+            Some(DaemonCommands::Reload { .. }) => CapabilityId::DaemonReload.as_str(),
+            Some(DaemonCommands::Drain { .. }) => CapabilityId::DaemonDrain.as_str(),
+        },
+    }
+}
+
+async fn run(cli: Cli, output: &OutputOptions) -> Result<(), ApiError> {
+    let verbose = output.verbose;
+    let quiet = output.quiet;
     match cli.command {
+        Commands::Capabilities => {
+            nod::commands::capabilities::execute(output).await?;
+        }
+        Commands::Mcp { flake, read_only } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            nod::commands::mcp::execute(&flake_path, read_only).await?;
+        }
         Commands::Switch {
             target_args:
                 TargetArgs {
@@ -45,12 +257,13 @@ async fn run(cli: Cli) -> Result<()> {
             let overrides = ssh_args.into();
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::switch::execute(
                 ctx,
                 target.as_deref(),
                 &flake_path,
-                cli.verbose,
-                cli.quiet,
+                verbose,
+                quiet,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -62,6 +275,7 @@ async fn run(cli: Cli) -> Result<()> {
                 auto_rollback,
                 on_error.as_deref(),
                 &action,
+                output,
             )
             .await?;
         }
@@ -87,12 +301,13 @@ async fn run(cli: Cli) -> Result<()> {
                 Path::new("."),
             )?;
             let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::test::execute(
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
-                cli.verbose,
-                cli.quiet,
+                verbose,
+                quiet,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -101,6 +316,7 @@ async fn run(cli: Cli) -> Result<()> {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                output,
             )
             .await?;
         }
@@ -126,12 +342,13 @@ async fn run(cli: Cli) -> Result<()> {
                 Path::new("."),
             )?;
             let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::boot::execute(
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
-                cli.verbose,
-                cli.quiet,
+                verbose,
+                quiet,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -140,6 +357,7 @@ async fn run(cli: Cli) -> Result<()> {
                 batch_size,
                 fail_fast,
                 auto_rollback,
+                output,
             )
             .await?;
         }
@@ -165,8 +383,8 @@ async fn run(cli: Cli) -> Result<()> {
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
-                cli.verbose,
-                cli.quiet,
+                verbose,
+                quiet,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -195,7 +413,8 @@ async fn run(cli: Cli) -> Result<()> {
             nod::commands::status::execute(
                 ctx,
                 &flake_path,
-                cli.verbose,
+                output,
+                verbose,
                 tag.as_deref(),
                 role.as_deref(),
                 target.as_deref(),
@@ -221,7 +440,8 @@ async fn run(cli: Cli) -> Result<()> {
                 ctx,
                 target.as_deref(),
                 &flake_path,
-                cli.verbose,
+                output,
+                verbose,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -246,7 +466,8 @@ async fn run(cli: Cli) -> Result<()> {
                 ctx,
                 target.as_deref(),
                 &flake_path,
-                cli.verbose,
+                output,
+                verbose,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -272,11 +493,13 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, overrides)?;
+            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
             nod::commands::rollback::execute(
                 ctx,
                 target.as_deref(),
                 &flake_path,
-                cli.verbose,
+                output,
+                verbose,
                 tag.as_deref(),
                 role.as_deref(),
                 all,
@@ -292,19 +515,18 @@ async fn run(cli: Cli) -> Result<()> {
                     all,
                 },
             flake,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             nod::commands::drift::execute(
                 ctx,
                 &flake_path,
-                cli.verbose,
+                output,
+                verbose,
                 target.as_deref(),
                 tag.as_deref(),
                 role.as_deref(),
                 all,
-                json,
             )
             .await?;
         }
@@ -312,11 +534,11 @@ async fn run(cli: Cli) -> Result<()> {
             flake,
             target,
             limit,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::audit::execute(ctx, target.as_deref(), limit, json).await?;
+            nod::commands::audit::execute(ctx, &flake_path, target.as_deref(), limit, output)
+                .await?;
         }
         Commands::Ssh {
             flake,
@@ -326,10 +548,6 @@ async fn run(cli: Cli) -> Result<()> {
             sudo,
             command,
         } => {
-            // AC3: `ssh` receives a production context with the resolved flake
-            // path (explicit `--flake`, else `[defaults].flake`, else cwd), so
-            // resolved identity/proxy/port from the config store are honoured
-            // instead of the primitive fallback.
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             nod::commands::ssh::execute(
@@ -352,7 +570,6 @@ async fn run(cli: Cli) -> Result<()> {
             sudo,
             concurrency,
             fail_fast,
-            json,
             command,
         } => {
             let flake_path = effective_flake(
@@ -370,7 +587,7 @@ async fn run(cli: Cli) -> Result<()> {
                 sudo,
                 concurrency,
                 fail_fast,
-                json,
+                output,
                 &command,
             )
             .await?;
@@ -380,33 +597,25 @@ async fn run(cli: Cli) -> Result<()> {
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             nod::commands::dashboard::execute(Arc::new(ctx), &flake_path).await?;
         }
-        Commands::Inputs { flake, json } => {
+        Commands::Inputs { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::inputs::execute(ctx, &flake_path, json).await?;
+            nod::commands::inputs::execute(ctx, &flake_path, output).await?;
         }
-        Commands::Metadata { flake, json } => {
+        Commands::Metadata { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::metadata::execute(ctx, &flake_path, json).await?;
+            nod::commands::metadata::execute(ctx, &flake_path, output).await?;
         }
-        Commands::Update {
-            flake,
-            inputs,
-            json,
-        } => {
+        Commands::Update { flake, inputs } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::update::execute(ctx, &flake_path, inputs, json).await?;
+            nod::commands::update::execute(ctx, &flake_path, inputs, output).await?;
         }
-        Commands::Generations {
-            target_args,
-            flake,
-            json,
-        } => {
+        Commands::Generations { target_args, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::generations::execute(ctx, &flake_path, &target_args, cli.verbose, json)
+            nod::commands::generations::execute(ctx, &flake_path, &target_args, verbose, output)
                 .await?;
         }
         Commands::Gc {
@@ -416,7 +625,6 @@ async fn run(cli: Cli) -> Result<()> {
             keep,
             dry_run,
             concurrency,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -426,7 +634,7 @@ async fn run(cli: Cli) -> Result<()> {
                 dry_run,
                 concurrency,
             };
-            nod::commands::gc::execute(ctx, &flake_path, &target_args, options, cli.verbose, json)
+            nod::commands::gc::execute(ctx, &flake_path, &target_args, options, verbose, output)
                 .await?;
         }
         Commands::Copy {
@@ -434,27 +642,18 @@ async fn run(cli: Cli) -> Result<()> {
             flake,
             to,
             from,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             let options = nod::domain::generation::CopyOptions { to, from };
-            nod::commands::copy::execute(
-                ctx,
-                &flake_path,
-                &target_args,
-                options,
-                cli.verbose,
-                json,
-            )
-            .await?;
+            nod::commands::copy::execute(ctx, &flake_path, &target_args, options, verbose, output)
+                .await?;
         }
         Commands::Eval {
             expr,
             target_args,
             flake,
             raw,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -464,24 +663,20 @@ async fn run(cli: Cli) -> Result<()> {
                 &target_args,
                 &expr,
                 raw,
-                cli.verbose,
-                json,
+                verbose,
+                output,
             )
             .await?;
         }
         Commands::Repl { target, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::repl::execute(ctx, &flake_path, target.as_deref(), cli.verbose).await?;
+            nod::commands::repl::execute(ctx, &flake_path, target.as_deref(), verbose).await?;
         }
-        Commands::Info {
-            target_args,
-            flake,
-            json,
-        } => {
+        Commands::Info { target_args, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            nod::commands::info::execute(ctx, &flake_path, &target_args, cli.verbose, json).await?;
+            nod::commands::info::execute(ctx, &flake_path, &target_args, verbose, output).await?;
         }
         Commands::Reboot {
             target_args,
@@ -501,26 +696,24 @@ async fn run(cli: Cli) -> Result<()> {
                 wait: !no_wait,
                 timeout_secs: timeout,
             };
-            nod::commands::reboot::execute(ctx, &flake_path, &target_args, options, cli.verbose)
+            nod::commands::reboot::execute(ctx, &flake_path, &target_args, options, verbose)
                 .await?;
         }
         Commands::Provider { command } => match command {
-            nod::config::options::ProviderCommands::List { dir } => {
-                nod::commands::provider::list(&dir).await?
-            }
-            nod::config::options::ProviderCommands::Inspect { command } => {
+            ProviderCommands::List { dir } => nod::commands::provider::list(&dir).await?,
+            ProviderCommands::Inspect { command } => {
                 nod::commands::provider::inspect(&command).await?
             }
-            nod::config::options::ProviderCommands::Schema { command } => {
+            ProviderCommands::Schema { command } => {
                 nod::commands::provider::schema(&command).await?
             }
-            nod::config::options::ProviderCommands::Test {
+            ProviderCommands::Test {
                 command,
                 settings,
                 write,
                 env,
             } => nod::commands::provider::test(&command, settings.as_deref(), write, &env).await?,
-            nod::config::options::ProviderCommands::Adopt {
+            ProviderCommands::Adopt {
                 provider,
                 command,
                 settings,
@@ -529,7 +722,6 @@ async fn run(cli: Cli) -> Result<()> {
                 apply,
                 env,
                 state_dir,
-                json,
                 flake,
                 config,
             } => {
@@ -542,25 +734,27 @@ async fn run(cli: Cli) -> Result<()> {
                     &force,
                     apply,
                     &env,
-                    json,
+                    output,
                     &flake,
                     config.as_deref(),
                 )
                 .await?
             }
-            nod::config::options::ProviderCommands::Status {
+            ProviderCommands::Status {
                 provider,
                 state_dir,
-                json,
                 flake,
                 config,
             } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
                 nod::commands::provider_status::execute(
+                    ctx,
+                    &flake_path,
                     provider.as_deref(),
                     &state_dir,
-                    json,
-                    &flake,
                     config.as_deref(),
+                    output,
                 )
                 .await?
             }
@@ -570,9 +764,8 @@ async fn run(cli: Cli) -> Result<()> {
             config,
             state_dir,
             log,
-            json,
         } => {
-            nod::commands::config::execute(flake, config, state_dir, log, json).await?;
+            nod::commands::config::execute(flake, config, state_dir, log, output).await?;
         }
         Commands::Reconcile {
             provider,
@@ -585,11 +778,14 @@ async fn run(cli: Cli) -> Result<()> {
             max_deletions,
             env,
             state_dir,
-            json,
             flake,
             config,
         } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             nod::commands::reconcile::execute(
+                ctx,
+                &flake_path,
                 provider.as_deref(),
                 command.as_deref(),
                 settings.as_deref(),
@@ -598,37 +794,31 @@ async fn run(cli: Cli) -> Result<()> {
                 rollback,
                 &state_dir,
                 config.as_deref(),
-                json,
-                &flake,
                 &protect,
                 max_deletions,
                 &env,
+                output,
             )
             .await?;
         }
         Commands::Secrets { command } => match command {
-            nod::config::options::SecretCommands::Check {
-                target_args,
-                flake,
-                json,
-            } => {
+            SecretCommands::Check { target_args, flake } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
                 nod::commands::secret::execute_check(
                     ctx,
                     &flake_path,
                     &target_args,
-                    cli.verbose,
-                    json,
+                    verbose,
+                    output,
                 )
                 .await?;
             }
-            nod::config::options::SecretCommands::Rekey {
+            SecretCommands::Rekey {
                 target_args,
                 flake,
                 dry_run,
                 no_backup,
-                json,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -641,26 +831,22 @@ async fn run(cli: Cli) -> Result<()> {
                     &flake_path,
                     &target_args,
                     options,
-                    cli.verbose,
-                    json,
+                    verbose,
+                    output,
                 )
                 .await?;
             }
         },
         Commands::Store { command } => match command {
-            nod::config::options::StoreCommands::Optimize {
-                target_args,
-                flake,
-                json,
-            } => {
+            StoreCommands::Optimize { target_args, flake } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
                 nod::commands::store::execute_optimize(
                     ctx,
                     &flake_path,
                     &target_args,
-                    cli.verbose,
-                    json,
+                    verbose,
+                    output,
                 )
                 .await?;
             }
@@ -672,7 +858,6 @@ async fn run(cli: Cli) -> Result<()> {
                 cache,
                 concurrency,
                 dry_run,
-                json,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -686,8 +871,8 @@ async fn run(cli: Cli) -> Result<()> {
                     &flake_path,
                     &target_args,
                     options,
-                    cli.verbose,
-                    json,
+                    verbose,
+                    output,
                 )
                 .await?;
             }
@@ -698,7 +883,7 @@ async fn run(cli: Cli) -> Result<()> {
             let parsed_format = format
                 .parse::<nod::domain::topology::GraphFormat>()
                 .map_err(nod::domain::errors::NodError::config)?;
-            nod::commands::graph::execute(ctx, &flake_path, parsed_format, cli.verbose).await?;
+            nod::commands::graph::execute(ctx, &flake_path, parsed_format, verbose).await?;
         }
         Commands::Export { format, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
@@ -706,7 +891,7 @@ async fn run(cli: Cli) -> Result<()> {
             let parsed_format = format
                 .parse::<nod::domain::topology::ExportFormat>()
                 .map_err(nod::domain::errors::NodError::config)?;
-            nod::commands::export::execute(ctx, &flake_path, parsed_format, cli.verbose).await?;
+            nod::commands::export::execute(ctx, &flake_path, parsed_format, verbose).await?;
         }
         Commands::Bootstrap {
             target,
@@ -717,7 +902,6 @@ async fn run(cli: Cli) -> Result<()> {
             no_disko,
             no_kexec,
             debug,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -729,15 +913,8 @@ async fn run(cli: Cli) -> Result<()> {
                 no_kexec,
                 debug,
             };
-            nod::commands::bootstrap::execute(
-                ctx,
-                &flake_path,
-                &target,
-                options,
-                cli.verbose,
-                json,
-            )
-            .await?;
+            nod::commands::bootstrap::execute(ctx, &flake_path, &target, options, verbose, output)
+                .await?;
         }
         Commands::Init {
             dir,
@@ -754,7 +931,6 @@ async fn run(cli: Cli) -> Result<()> {
             target,
             flake,
             format,
-            json,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
@@ -766,8 +942,8 @@ async fn run(cli: Cli) -> Result<()> {
                 &flake_path,
                 target.as_deref(),
                 options,
-                cli.verbose,
-                json,
+                verbose,
+                output,
             )
             .await?;
         }
@@ -782,8 +958,7 @@ async fn run(cli: Cli) -> Result<()> {
                 poll_interval_secs: interval,
                 debounce_ms: 500,
             };
-            nod::commands::watch::execute(ctx, &flake_path, &target_args, options, cli.verbose)
-                .await?;
+            nod::commands::watch::execute(ctx, &flake_path, &target_args, options, verbose).await?;
         }
         Commands::Sync {
             flake,
@@ -792,88 +967,99 @@ async fn run(cli: Cli) -> Result<()> {
             command,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
             match command {
-                Some(nod::config::options::SyncCommand::Status {
+                Some(SyncCommand::Status {
                     target_args,
                     drift,
-                    json,
+                    offline,
                 }) => {
-                    let options = SyncOptions {
+                    let mut options = SyncOptions {
                         remote: sync.remote.clone(),
                         branch: sync.branch.clone(),
                         state_dir: sync.state_dir.clone(),
-                        json,
-                        verbose: cli.verbose,
+                        verbose,
                         ..Default::default()
                     };
-                    let hosts = if drift {
-                        let discovered = ctx
-                            .evaluator()
-                            .discover_hosts_degraded(&flake_path, cli.verbose)
-                            .await?;
-                        let local_hostname = hostname::get()
-                            .map(|host| host.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        let scope = SyncOptions {
-                            targets: target_args.target.into_iter().collect(),
-                            all: target_args.all,
+                    options.targets.clear();
+                    options.all = false;
+                    options.tag = None;
+                    options.role = None;
+                    let ctx =
+                        nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                    let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
+                    let scope = if target_args.target.is_some()
+                        || target_args.tag.is_some()
+                        || target_args.role.is_some()
+                        || target_args.all
+                    {
+                        Some(TargetScope {
+                            target: target_args.target,
                             tag: target_args.tag,
                             role: target_args.role,
-                            ..options.clone()
-                        };
-                        Some(nod::commands::sync::select_hosts(
-                            discovered,
-                            &scope,
-                            &local_hostname,
-                        )?)
+                            all: target_args.all,
+                        })
                     } else {
                         None
                     };
-                    nod::commands::sync_status::execute(ctx, &flake_path, options, hosts).await?;
+                    nod::commands::sync_status::execute(
+                        ctx,
+                        &flake_path,
+                        options,
+                        scope,
+                        drift,
+                        offline,
+                        output,
+                    )
+                    .await?;
                 }
                 None => {
                     let mut options = sync_options(sync, once);
-                    options.verbose = cli.verbose;
-                    nod::commands::sync::execute(ctx, &flake_path, options).await?;
+                    options.verbose = verbose;
+                    let ctx =
+                        nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                    let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
+                    let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
+                    nod::commands::sync::execute(ctx, &flake_path, options, output).await?;
                 }
             }
         }
         Commands::Daemon {
+            command,
             flake,
             sync,
             reconcile_providers,
             config,
-        } => {
-            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
-            let mut options = sync_options(sync, false);
-            options.verbose = cli.verbose;
-            nod::commands::daemon::execute(
-                ctx,
-                &flake_path,
-                options,
-                reconcile_providers,
-                config.as_deref(),
-            )
-            .await?;
-        }
+            socket,
+        } => match command {
+            Some(DaemonCommands::Bridge { socket }) => {
+                nod::commands::daemon::bridge(&socket).await?;
+            }
+            Some(command) => {
+                let flake_str = command.flake().unwrap_or(".").to_string();
+                let flake_path = effective_flake(Path::new(&flake_str), Path::new("."))?;
+                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                nod::commands::daemon::execute_subcommand(ctx, &flake_path, command, output)
+                    .await?;
+            }
+            None => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = nod::commands::wiring::production(&flake_path, CliOverrides::default())?;
+                let mut options = sync_options(sync, false);
+                options.verbose = verbose;
+                nod::commands::daemon::execute(
+                    ctx,
+                    &flake_path,
+                    options,
+                    reconcile_providers,
+                    config.as_deref(),
+                    &socket,
+                )
+                .await?;
+            }
+        },
     }
 
     Ok(())
-}
-
-/// Maps a top-level error to the documented exit status (ADR-028).
-///
-/// 0 is success, 2 a configuration error, 3 a refusal before any host was
-/// touched, and 1 everything that failed while acting.
-fn exit_status(error: &anyhow::Error) -> u8 {
-    use nod::domain::errors::NodError;
-    match error.downcast_ref::<NodError>() {
-        Some(NodError::Refused { .. }) => 3,
-        Some(NodError::Config { .. }) => 2,
-        _ => 1,
-    }
 }
 
 /// Builds the reconciler options from the CLI surface.
@@ -901,7 +1087,7 @@ fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
         require_signature: args.require_signature,
         last_hosts: args.last_hosts,
         notify: args.notify,
-        json: args.json,
+        json: false,
         verbose: false,
         dry_run: args.dry_run || args.plan,
         plan: args.plan,

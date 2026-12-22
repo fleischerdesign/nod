@@ -29,8 +29,10 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [
             pkgs.pkg-config
-            # The adapter tests spawn git; the build sandbox has no host git.
+            # The adapter tests spawn git and flock; the build sandbox has no
+            # host tools on PATH.
             pkgs.git
+            pkgs.util-linux
           ];
           buildInputs = [
             pkgs.openssl

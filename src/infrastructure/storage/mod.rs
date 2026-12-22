@@ -3,3 +3,4 @@
 pub mod json_audit_store;
 pub mod provider_ownership;
 pub mod provider_plan;
+pub mod provider_state;

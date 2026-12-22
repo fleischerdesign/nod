@@ -47,6 +47,28 @@ pub enum NodError {
         /// Seconds the provider asked us to wait, when it said so.
         retry_after_secs: Option<u64>,
     },
+    /// A resource is temporarily busy (for example a host deployment lock).
+    #[error("busy: {detail}")]
+    Busy {
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// A required service or endpoint is temporarily unavailable.
+    #[error("unavailable: {detail}")]
+    Unavailable {
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// An event cursor no longer exists in the journal or its archives.
+    #[error("event cursor expired: {detail}")]
+    CursorExpired {
+        /// Human-readable detail.
+        detail: String,
+        /// Oldest cursor still available, when any.
+        earliest_cursor: Option<String>,
+        /// Newest cursor still available, when any.
+        latest_cursor: Option<String>,
+    },
 }
 
 impl NodError {
@@ -62,6 +84,33 @@ impl NodError {
         NodError::RateLimited {
             detail: detail.into(),
             retry_after_secs,
+        }
+    }
+
+    /// Raised when a resource is temporarily busy (for example a deployment lock).
+    pub fn busy(detail: impl Into<String>) -> Self {
+        NodError::Busy {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raised when a required service or endpoint is temporarily unavailable.
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        NodError::Unavailable {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raised when an event cursor is unknown or has rotated out.
+    pub fn cursor_expired(
+        detail: impl Into<String>,
+        earliest_cursor: Option<String>,
+        latest_cursor: Option<String>,
+    ) -> Self {
+        NodError::CursorExpired {
+            detail: detail.into(),
+            earliest_cursor,
+            latest_cursor,
         }
     }
 
@@ -266,5 +315,17 @@ mod tests {
         assert!(matches!(err, NodError::Deployment { .. }));
         assert!(err.to_string().contains("rollback"));
         assert!(err.to_string().contains("store transfer aborted"));
+    }
+
+    #[test]
+    fn busy_and_unavailable_are_distinct_retryable_classes() {
+        let busy = NodError::busy("deployment in progress");
+        assert!(matches!(busy, NodError::Busy { .. }));
+        assert!(busy.to_string().contains("deployment in progress"));
+        let unavailable = NodError::unavailable("socket missing");
+        assert!(matches!(unavailable, NodError::Unavailable { .. }));
+        assert!(unavailable.to_string().contains("socket missing"));
+        let cursor = NodError::cursor_expired("rotated", Some("i:1".into()), Some("i:9".into()));
+        assert!(matches!(cursor, NodError::CursorExpired { .. }));
     }
 }

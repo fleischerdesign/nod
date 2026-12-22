@@ -1,0 +1,465 @@
+{
+  "$defs": {
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "HealthVerdict": {
+      "description": "What a deployment concludes about one host.",
+      "oneOf": [
+        {
+          "description": "Every problem the snapshot shows is new, and there are none.",
+          "properties": {
+            "verdict": {
+              "const": "healthy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
+          "properties": {
+            "units": {
+              "description": "Units that regressed, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
+          "properties": {
+            "units": {
+              "description": "Units that were already degraded, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded-pre-existing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The deployment could not be observed: checks are disabled, or the probe\nitself failed. Never reported as healthy, never rolled back.",
+          "properties": {
+            "reason": {
+              "description": "Why no observation was possible.",
+              "type": "string"
+            },
+            "verdict": {
+              "const": "unverified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The new configuration needs a reboot before it takes effect.",
+          "properties": {
+            "verdict": {
+              "const": "pending-reboot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SyncReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SyncHostReport": {
+      "description": "One host's result within a cycle.",
+      "properties": {
+        "detail": {
+          "description": "Failure detail, when the outcome is not settled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What health verification concluded, when it ran (ADR-029)."
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/SyncHostResult",
+          "description": "Outcome."
+        }
+      },
+      "required": [
+        "host",
+        "result"
+      ],
+      "type": "object"
+    },
+    "SyncHostResult": {
+      "description": "What happened to one host in a cycle.",
+      "oneOf": [
+        {
+          "const": "deployed",
+          "description": "Activated successfully.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Closure already matched; nothing was activated.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Activation failed and the host returned to its previous generation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Activation failed and the host stayed failed.",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "The host did not answer; retried next cycle.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Selected but not attempted (dry run, or the cycle aborted).",
+          "type": "string"
+        }
+      ]
+    },
+    "SyncPlanEntry": {
+      "description": "One host's entry in a deployment plan.",
+      "properties": {
+        "current": {
+          "description": "Closure the host runs now, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Closure the host would run.",
+          "type": "string"
+        },
+        "units": {
+          "default": null,
+          "description": "Units the activation would start, restart or stop, when the closure is\navailable locally (`switch-to-configuration dry-activate`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "target"
+      ],
+      "type": "object"
+    },
+    "SyncReport": {
+      "description": "The outcome of one reconciliation cycle.",
+      "properties": {
+        "applied": {
+          "description": "`true` only when every selected host is settled and none failed.",
+          "type": "boolean"
+        },
+        "backoff_secs": {
+          "description": "Seconds the reconciler will wait before the next attempt.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Why the cycle failed, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "description": "Per-host outcomes.",
+          "items": {
+            "$ref": "#/$defs/SyncHostReport"
+          },
+          "type": "array"
+        },
+        "plan": {
+          "default": [],
+          "description": "What a plan would do per host; only populated for dry-run and plan mode.",
+          "items": {
+            "$ref": "#/$defs/SyncPlanEntry"
+          },
+          "type": "array"
+        },
+        "previous_revision": {
+          "description": "Revision the cycle started at, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refused": {
+          "description": "Why the cycle refused to act, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Revision the cycle ended at (the local head after integration).",
+          "type": "string"
+        },
+        "verified": {
+          "default": false,
+          "description": "`true` only when every selected host is settled **and** verified\nhealthy. A deployment that merely ran is not a verification.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision",
+        "applied",
+        "hosts",
+        "backoff_secs"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

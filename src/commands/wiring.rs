@@ -10,18 +10,22 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::commands::output::{OutputOptions, OutputStreamSink};
 use crate::domain::config::CliOverrides;
 use crate::domain::errors::NodError;
+use crate::infrastructure::config::provider_declarations::FleetProviderDeclarations;
 use crate::infrastructure::config::toml_config::TomlConfigStore;
 use crate::infrastructure::deployment::local_deployer::LocalDeployer;
 use crate::infrastructure::deployment::ssh_cli_deployer::SshCliDeployer;
 use crate::infrastructure::git::CliGit;
 use crate::infrastructure::nix::cli_evaluator::NixCliEvaluator;
 use crate::infrastructure::nix::cli_flake::NixCliFlakeStore;
+use crate::infrastructure::nix::closure_diff::CliClosureDiff;
 use crate::infrastructure::provision::NixosAnywhereProvisioner;
 use crate::infrastructure::secret::PluggableSecretStore;
-use crate::infrastructure::state::{JsonSyncStateStore, SyncLock};
+use crate::infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
 use crate::infrastructure::storage::json_audit_store::JsonAuditStore;
+use crate::infrastructure::storage::provider_state::FileProviderState;
 
 /// composition root: `main` calls it for every command arm and passes the
 /// resulting context into `execute`.
@@ -42,8 +46,24 @@ pub fn production(flake_path: &Path, cli_overrides: CliOverrides) -> Result<AppC
             .with_flake_port(Arc::new(NixCliFlakeStore::new()))
             .with_secret_port(Arc::new(PluggableSecretStore::new()))
             .with_provisioner_port(Arc::new(NixosAnywhereProvisioner::new()))
-            .with_stores(local, ssh),
+            .with_stores(local, ssh)
+            .with_closure_diff(Arc::new(CliClosureDiff::new()))
+            .with_sync_lock(Arc::new(FileSyncLock::new()))
+            .with_provider_declarations(Arc::new(FleetProviderDeclarations::new()))
+            .with_provider_state(Arc::new(FileProviderState::new())),
     )
+}
+
+/// Binds the CLI stream sink for `--json-stream` operations.
+///
+/// Events emitted by use cases are written as NDJSON event lines; the
+/// command writes the final result line after the operation returns.
+pub fn with_stream_sink(ctx: AppContext, output: &OutputOptions) -> AppContext {
+    if output.is_json_stream() {
+        ctx.with_event_sink(Arc::new(OutputStreamSink::new()))
+    } else {
+        ctx
+    }
 }
 
 /// Binds the reconciler ports on top of the production graph (ADR-028).

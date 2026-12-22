@@ -4,6 +4,7 @@
 //! wire contract: the core owns them, providers implement them. Nothing here
 //! may depend on a concrete provider.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol major version. A provider with another major is rejected before
@@ -70,7 +71,7 @@ impl OwnershipMode {
 }
 
 /// Where a provider runs relative to the host sweep (ADR-030).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderOrder {
     /// Runs whenever its own schedule is due.
@@ -200,7 +201,7 @@ pub struct Change {
 }
 
 /// A condition the provider reports instead of failing.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct Condition {
     /// Condition kind: `auth`, `rate-limited`, `transient`, `conflict`, …
     pub kind: String,

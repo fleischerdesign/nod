@@ -1,51 +1,39 @@
-//! `nod status` use case: live reachability matrix of discovered hosts.
+//! `nod status` command: live reachability matrix of discovered hosts.
 
 use colored::Colorize;
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
-use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement};
-use crate::commands::targets;
-use crate::domain::errors::NodError;
+use crate::application::contract::ApiError;
+use crate::application::operations::fleet::{fleet_status, FleetStatusInput};
+use crate::application::operations::{OperationsContext, TargetScope};
+use crate::commands::output::OutputOptions;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
+    output: &OutputOptions,
     verbose: bool,
     tag: Option<&str>,
     role: Option<&str>,
     target: Option<&str>,
     all: bool,
-) -> Result<(), NodError> {
-    let evaluator = ctx.evaluator();
+) -> Result<(), ApiError> {
+    let scope = TargetScope {
+        target: target.map(str::to_string),
+        tag: tag.map(str::to_string),
+        role: role.map(str::to_string),
+        all,
+    };
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path).with_verbose(verbose);
+    let result = fleet_status(&op_ctx, FleetStatusInput { scope: Some(scope) }).await?;
 
-    let hosts = evaluator
-        .discover_hosts_degraded(flake_path, verbose)
-        .await?;
-
-    let local_hostname = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    // No target and no filters defaults to showing every discovered host.
-    let selected = targets::select(
-        hosts,
-        &local_hostname,
-        TargetAxes {
-            target,
-            tag,
-            role,
-            all,
-            scope: DefaultScope::All,
-        },
-        TargetRequirement::Reachability,
-        "status",
-    );
-
-    if selected.is_empty() {
-        return Err(NodError::config(
-            "no hosts matched the given target/tag/role filters",
-        ));
+    if output.is_machine() {
+        output.emit_success(CapabilityId::FleetStatus.as_str(), &result)?;
+        return Ok(());
     }
 
     println!(
@@ -56,11 +44,8 @@ pub async fn execute(
         "TAGS".bold(),
         "STATUS".bold()
     );
-
-    for host in selected {
-        let deployer = ctx.deployer_for(&host);
-        let is_up = deployer.check_reachability(&host).await.unwrap_or(false);
-        let status_str = if is_up {
+    for host in &result.hosts {
+        let status_str = if host.online {
             "● Online".green()
         } else {
             "○ Offline".red()
@@ -72,13 +57,8 @@ pub async fn execute(
         };
         println!(
             "{:<14} {:<22} {:<10} {:<16} {:<10}",
-            host.name,
-            host.target_host,
-            host.role.to_str(),
-            tags,
-            status_str
+            host.host, host.target, host.role, tags, status_str
         );
     }
-
     Ok(())
 }

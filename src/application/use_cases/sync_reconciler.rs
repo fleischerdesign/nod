@@ -25,7 +25,9 @@ use crate::application::pipeline::state_machine::DeploymentState;
 use crate::application::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
 use crate::application::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::application::use_cases::verify_fleet::VerifyFleetUseCase;
+use crate::domain::control::TriggerKind;
 use crate::domain::errors::NodError;
+use crate::domain::event::{CycleId, Event, RunId};
 use crate::domain::health::HealthVerdict;
 use crate::domain::host::HostEntity;
 use crate::domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
@@ -55,6 +57,76 @@ impl SyncReconcilerUseCase {
         &self,
         flake_path: &Path,
         options: &SyncOptions,
+        select_hosts: F,
+    ) -> Result<SyncReport, NodError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
+    {
+        self.reconcile_once_with_trigger(
+            flake_path,
+            options,
+            TriggerKind::Manual,
+            None,
+            select_hosts,
+        )
+        .await
+    }
+
+    /// Runs one reconciliation cycle with an explicit trigger and cycle id.
+    ///
+    /// Every started cycle emits exactly one `cycle_finished`, including on
+    /// error paths (a synthesized failed report is used when the cycle errors
+    /// before producing a report).
+    pub async fn reconcile_once_with_trigger<F, Fut>(
+        &self,
+        flake_path: &Path,
+        options: &SyncOptions,
+        trigger: TriggerKind,
+        cycle_id: Option<CycleId>,
+        select_hosts: F,
+    ) -> Result<SyncReport, NodError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
+    {
+        let cycle_id = cycle_id.unwrap_or_else(CycleId::generate);
+        let sink = self.ctx.event_sink();
+        if let Some(sink) = &sink {
+            sink.emit(Event::CycleStarted {
+                cycle_id: cycle_id.clone(),
+                trigger,
+            });
+        }
+
+        let result = self
+            .reconcile_inner(flake_path, options, &cycle_id, select_hosts)
+            .await;
+        match result {
+            Ok(report) => {
+                if let Some(sink) = &sink {
+                    sink.emit(Event::CycleFinished {
+                        cycle_id,
+                        report: report.clone(),
+                    });
+                }
+                Ok(report)
+            }
+            Err(error) => {
+                let report = SyncReport::failed("unknown", error.to_string());
+                if let Some(sink) = &sink {
+                    sink.emit(Event::CycleFinished { cycle_id, report });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn reconcile_inner<F, Fut>(
+        &self,
+        flake_path: &Path,
+        options: &SyncOptions,
+        cycle_id: &CycleId,
         select_hosts: F,
     ) -> Result<SyncReport, NodError>
     where
@@ -495,7 +567,7 @@ impl SyncReconcilerUseCase {
         );
         state_store.save(&state).await?;
 
-        let deployment = Self::deployment_options(options)?;
+        let deployment = Self::deployment_options(options, cycle_id)?;
         let summary = DeployFleetUseCase::new(self.ctx.clone())
             .execute(changed, deployment, flake_path)
             .await?;
@@ -570,7 +642,10 @@ impl SyncReconcilerUseCase {
     }
 
     /// Builds the deployment policy from the sync options.
-    fn deployment_options(options: &SyncOptions) -> Result<DeploymentOptions, NodError> {
+    fn deployment_options(
+        options: &SyncOptions,
+        cycle_id: &CycleId,
+    ) -> Result<DeploymentOptions, NodError> {
         let strategy = RolloutStrategy::parse(&options.strategy)
             .ok_or_else(|| NodError::config(format!("unknown strategy '{}'", options.strategy)))?;
         if options.concurrency == 0 {
@@ -587,6 +662,7 @@ impl SyncReconcilerUseCase {
             verbose: options.verbose,
             out_link: None,
             builder: None,
+            run_id: Some(RunId(cycle_id.as_str().to_string())),
         })
     }
 
@@ -849,7 +925,7 @@ mod tests {
             strategy: "nope".to_string(),
             ..Default::default()
         };
-        assert!(SyncReconcilerUseCase::deployment_options(&options).is_err());
+        assert!(SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate()).is_err());
     }
 
     #[test]
@@ -858,7 +934,7 @@ mod tests {
             concurrency: 0,
             ..Default::default()
         };
-        assert!(SyncReconcilerUseCase::deployment_options(&options).is_err());
+        assert!(SyncReconcilerUseCase::deployment_options(&options, &CycleId::generate()).is_err());
     }
 
     #[test]
@@ -1439,5 +1515,221 @@ mod tests {
     #[test]
     fn unit_summary_is_none_without_lifecycle_lines() {
         assert!(SyncReconcilerUseCase::unit_summary("nothing to do here\n").is_none());
+    }
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<Event>>,
+    }
+
+    impl crate::domain::ports::events::EventSink for RecordingSink {
+        fn emit(&self, event: Event) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn ctx_with_sink(
+        git: MockGit,
+        store: MockState,
+        evaluator: MockEvaluator,
+        deployer: MockDeployer,
+        sink: Arc<RecordingSink>,
+    ) -> Arc<AppContext> {
+        Arc::new(
+            AppContext::new(
+                Arc::new(evaluator),
+                Arc::new(deployer),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store))
+            .with_event_sink(sink),
+        )
+    }
+
+    #[tokio::test]
+    async fn cycle_emits_started_and_finished_on_refusal() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(true));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = ctx_with_sink(
+            git,
+            store,
+            MockEvaluator::new(),
+            MockDeployer::new(),
+            sink.clone(),
+        );
+        let cycle_id = CycleId("cycle-refused".to_string());
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once_with_trigger(
+                Path::new("/repo"),
+                &options(),
+                TriggerKind::Schedule,
+                Some(cycle_id.clone()),
+                || async { Ok(vec![host()]) },
+            )
+            .await
+            .unwrap();
+        assert!(report.refused.is_some());
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            Event::CycleStarted {
+                cycle_id: started_id,
+                trigger,
+            } => {
+                assert_eq!(started_id, &cycle_id);
+                assert_eq!(*trigger, TriggerKind::Schedule);
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        match &events[1] {
+            Event::CycleFinished {
+                cycle_id: finished_id,
+                report: finished_report,
+            } => {
+                assert_eq!(finished_id, &cycle_id);
+                assert!(finished_report.refused.is_some());
+            }
+            other => panic!("unexpected last event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_emits_finished_with_synthesized_failed_report_on_error() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty()
+            .returning(|_| Err(NodError::deployment("git failed")));
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = ctx_with_sink(
+            git,
+            store,
+            MockEvaluator::new(),
+            MockDeployer::new(),
+            sink.clone(),
+        );
+        let cycle_id = CycleId("cycle-error".to_string());
+        let result = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once_with_trigger(
+                Path::new("/repo"),
+                &options(),
+                TriggerKind::Gate,
+                Some(cycle_id.clone()),
+                || async { Ok(vec![host()]) },
+            )
+            .await;
+        assert!(result.is_err());
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            Event::CycleStarted {
+                cycle_id: started_id,
+                trigger,
+            } => {
+                assert_eq!(started_id, &cycle_id);
+                assert_eq!(*trigger, TriggerKind::Gate);
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        match &events[1] {
+            Event::CycleFinished {
+                cycle_id: finished_id,
+                report,
+            } => {
+                assert_eq!(finished_id, &cycle_id);
+                assert!(report
+                    .error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("git failed")));
+                assert!(!report.applied);
+            }
+            other => panic!("unexpected last event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_correlates_deployment_events_with_cycle_id() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_build_toplevel()
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = ctx_with_sink(git, store, evaluator, deployer, sink.clone());
+        let cycle_id = CycleId("cycle-deploy".to_string());
+        SyncReconcilerUseCase::new(ctx)
+            .reconcile_once_with_trigger(
+                Path::new("/repo"),
+                &options(),
+                TriggerKind::Manual,
+                Some(cycle_id.clone()),
+                || async { Ok(vec![host()]) },
+            )
+            .await
+            .unwrap();
+
+        let events = sink.events.lock().unwrap();
+        assert!(matches!(
+            events.first(),
+            Some(Event::CycleStarted { cycle_id: first, trigger: TriggerKind::Manual }) if first == &cycle_id
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(Event::CycleFinished { cycle_id: last, .. }) if last == &cycle_id
+        ));
+        let deployment_started = events.iter().find_map(|event| match event {
+            Event::DeploymentStarted { run_id, .. } => Some(run_id.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            deployment_started.as_ref().map(RunId::as_str),
+            Some(cycle_id.as_str())
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::HostStateChanged { run_id, .. } if run_id.as_str() == cycle_id.as_str()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::DeploymentFinished { run_id, .. } if run_id.as_str() == cycle_id.as_str()
+        )));
     }
 }

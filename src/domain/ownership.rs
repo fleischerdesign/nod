@@ -28,7 +28,7 @@ use crate::domain::errors::NodError;
 /// and once with the record a create is about to produce. A failed persist is
 /// a configuration error and aborts the run - continuing would perform writes
 /// the record does not back.
-pub trait OwnershipSink {
+pub trait OwnershipSink: Send + Sync {
     /// Writes `record`, replacing the provider's previous record.
     fn persist(&self, record: &Ownership) -> Result<(), NodError>;
 }
@@ -304,7 +304,10 @@ mod tests {
     #[test]
     fn a_pending_create_is_not_ownership_before_it_is_resolved() {
         let mut record = Ownership::default();
-        record.mark_pending(&[OwnedId::new("authentik.certificate_keypair", "OIDC signing key")]);
+        record.mark_pending(&[OwnedId::new(
+            "authentik.certificate_keypair",
+            "OIDC signing key",
+        )]);
 
         assert!(
             !record.owns("authentik.certificate_keypair", "OIDC signing key"),
@@ -322,7 +325,10 @@ mod tests {
 
         assert!(record.owns("kind", "made"));
         assert_eq!(record.created.len(), 1);
-        assert!(record.pending.is_empty(), "the intent is resolved, not kept");
+        assert!(
+            record.pending.is_empty(),
+            "the intent is resolved, not kept"
+        );
     }
 
     #[test]

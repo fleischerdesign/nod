@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::commands::lifecycle::{execute_lifecycle, LifecycleParams};
-use crate::domain::errors::NodError;
+use crate::commands::output::OutputOptions;
 use crate::domain::plan::DeploymentAction;
 
 #[allow(clippy::too_many_arguments)]
@@ -26,7 +27,8 @@ pub async fn execute(
     auto_rollback: bool,
     on_error: Option<&str>,
     action: &str,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     // `--continue-on-error` is the inverse of `--fail-fast`.
     let continue_on_error = on_error.map(|mode| mode == "continue").unwrap_or(false);
     let effective_fail_fast = !continue_on_error && fail_fast;
@@ -50,6 +52,7 @@ pub async fn execute(
             verbose,
             quiet,
         },
+        output,
     )
     .await
 }

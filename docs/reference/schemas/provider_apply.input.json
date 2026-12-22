@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `provider_apply`.",
+  "properties": {
+    "provider": {
+      "description": "Provider name declared in the fleet.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "provider"
+  ],
+  "title": "ProviderApplyInput",
+  "type": "object"
+}

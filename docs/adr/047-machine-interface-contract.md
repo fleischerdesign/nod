@@ -1,0 +1,352 @@
+# ADR-047: Machine Interface Contract
+
+- **Status:** Accepted
+- **Date:** 2026-12-21
+- **Deciders:** maintainers
+- **Refines:** ADR-027 (lifecycle exit status), ADR-028 (GitOps reconciler semantics), ADR-030 (provider protocol)
+- **Related:** ADR-048 (daemon runtime and control protocol), ADR-049 (MCP adapter), ADR-050 (fleet ownership and deployment locks), [machine-interface.spec.md](../spec/machine-interface.spec.md)
+
+## Context
+
+`nod` exposes a human CLI whose machine-readable surface grew command by
+command. `--json` is declared per subcommand, each command shapes its own JSON
+output, errors are free-form text on stderr, timestamps in reports are Unix
+seconds, and the audit log is a v1 record of `{host_name, outcome, recorded_at}`.
+There is no machine-readable list of what `nod` can do, no shared schema for
+inputs and outputs, and no stable mapping from error classes to process exit
+codes beyond the lifecycle rules in ADR-027 and ADR-028.
+
+Agents and automation need the opposite: one discoverable catalog of
+operations, schemas derived from the actual Rust types, one envelope for
+success and failure, deterministic exit codes, and a strict separation between
+result bytes and logs. The same contract must serve the CLI, the MCP server
+(ADR-049), and contract tests, without forking logic per adapter.
+
+No backward compatibility is required. The per-command `--json` flags, the v1
+audit format and the Unix-seconds public timestamps are replaced, not
+deprecated.
+
+## Decision
+
+### 1. One capability catalog is the source of truth
+
+`application/catalog.rs` defines `CapabilityId`, `CapabilitySpec`,
+`CapabilityDescriptor` and a static catalog of every machine-facing operation.
+Each specification carries:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | capability id | Stable operation name; also the MCP tool name |
+| `title`, `description` | strings | Human-facing text; descriptions state scope requirements and side effects |
+| `group` | string | Grouping for listings |
+| `effect` | `read_only \| state_changing \| destructive` | What the operation may do to the world |
+| `scope` | `none \| optional \| required \| single_host` | How target selection applies |
+| `idempotency` | `pure \| idempotent \| non_idempotent` | Repeat semantics |
+| `open_world` | bool | Whether the operation may interact with an open world of external entities (SSH hosts, Nix builds/store, provider APIs, remote daemon endpoints); false only for purely local metadata, audit or catalog operations |
+| `long_running` | bool | Whether the operation may run for a long time |
+| `streaming_events` | bool | Whether the operation emits `EventRecord` stream lines |
+| `mcp_exposed` | bool | Whether the operation is exposed as an MCP tool |
+| input / output schema functions | functions | JSON Schema generated from the typed DTOs |
+
+The catalog is the single source for `nod capabilities`, MCP tool registration
+and annotations, and the contract tests. There is no second list of operations
+or annotations.
+
+Each operation has one typed input, one typed output and one async function in
+`application/operations/`. Those functions call the existing use cases and are
+the only implementation used by the CLI and MCP. Inputs derive `JsonSchema` and
+use `#[serde(deny_unknown_fields)]`.
+
+Schemas are generated from the Rust DTOs with `schemars` as JSON Schema
+2020-12. `SCHEMA_VERSION` is `1`. The generated schemas for every capability
+input and output, and for the envelopes, are committed under
+`docs/reference/schemas/`; a test asserts equality and a regeneration helper is
+enabled through an environment variable. Catalog and tool ordering is
+deterministic. `Envelope<T>` output schemas keep a root `"type": "object"`
+alongside the success/error branches so legacy MCP clients that require an
+object root accept `outputSchema`.
+
+### 2. Shared input types and scope validation
+
+- `TargetScope { target: Option<String>, tag: Option<String>, role: Option<String>, all: bool }`
+  has the same semantics as the existing target selector (`[TARGET/GLOB]
+  [--tag] [--role] [--all]`); selecting every host requires `all`.
+- `SyncRunInput` carries `scope: TargetScope`, `remote?`, `branch?`,
+  `state_dir?`, `strategy?`, `batch_size?`, `concurrency?`, `fail_fast?`,
+  `auto_rollback?`, `allow_downgrade?`, `require_signature?`,
+  `last_hosts: Vec<String>`, `offline_backoff_secs?`,
+  `offline_backoff_max_secs?`, `gone_after_secs?`, `jitter_percent?`; omitted
+  fields take the existing `SyncOptions` defaults.
+- `DaemonTarget { host: Option<String>, socket: Option<String> }` defaults to
+  the local default socket.
+
+Scope validation is central: `none` rejects a scope, `optional` accepts an
+empty scope (empty means all where the operation says so), `required` refuses
+to run without an explicit selection and never guesses, and `single_host`
+requires exactly one host. Missing scope and unknown hosts map to the typed
+control codes `scope.required` and `scope.unknown_host`.
+
+### 3. Capability catalog v1
+
+| # | Operation | Effect | Scope | Idempotency | `open_world` | `long_running` | `streaming_events` | `mcp_exposed` |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `capabilities_list` | read_only | none | pure | no | no | no | no |
+| 2 | `fleet_status` | read_only | optional | pure | yes | no | no | yes |
+| 3 | `fleet_plan` | read_only | required | pure | yes | yes | no | yes |
+| 4 | `fleet_diff` | read_only | required | pure | yes | yes | no | yes |
+| 5 | `fleet_drift` | read_only | required | pure | yes | yes | no | yes |
+| 6 | `deploy_apply` | destructive | required | non_idempotent | yes | yes | yes | yes |
+| 7 | `rollback_apply` | destructive | single_host | non_idempotent | yes | yes | yes | yes |
+| 8 | `sync_status` | read_only | optional | pure | yes | no | no | yes |
+| 9 | `sync_plan` | read_only | required | pure | yes | yes | yes | yes |
+| 10 | `sync_apply` | destructive | required | idempotent | yes | yes | yes | yes |
+| 11 | `daemon_status` | read_only | none | pure | yes | no | no | yes |
+| 12 | `daemon_fleet_status` | read_only | none | pure | yes | no | no | yes |
+| 13 | `daemon_events` | read_only | none | pure | yes | no | no | yes |
+| 14 | `daemon_trigger` | destructive | none | non_idempotent | yes | no | no | yes |
+| 15 | `daemon_pause` | state_changing | none | idempotent | yes | no | no | yes |
+| 16 | `daemon_resume` | state_changing | none | idempotent | yes | no | no | yes |
+| 17 | `daemon_reload` | state_changing | none | idempotent | yes | no | no | yes |
+| 18 | `daemon_drain` | state_changing | none | idempotent | yes | no | no | yes |
+| 19 | `provider_status` | read_only | none | pure | yes | no | no | yes |
+| 20 | `provider_plan` | read_only | none | pure | yes | yes | no | yes |
+| 21 | `provider_apply` | destructive | none | idempotent | yes | yes | no | yes |
+| 22 | `audit_list` | read_only | none | pure | no | no | no | yes |
+
+`open_world` is true for every operation that reaches hosts, builds closures,
+calls provider APIs or can target a remote daemon; only `capabilities_list`
+and `audit_list` are false.
+
+Operation details:
+
+- `capabilities_list` takes `{}` and returns `{ operations: Vec<CapabilityDescriptor> }`.
+- `fleet_status` returns `FleetStatusOutput { hosts: Vec<FleetHostStatus { host, target, role, tags, online }> }`.
+- `fleet_plan` takes `{ scope, action?: "switch" | "test" | "boot" }` and returns the typed plan per host.
+- `fleet_diff` returns the typed package/unit diff per host.
+- `fleet_drift` returns `{ rows: Vec<DriftRow> }`.
+- `deploy_apply` takes `{ scope, action?: "switch" | "test" | "boot" (default switch), strategy?, batch_size?, concurrency?, fail_fast?, auto_rollback? }` and returns `DeploymentOutput { run_id, aborted, outcomes: Vec<HostOutcomeDto> }`.
+- `rollback_apply` takes `{ host: String }` and returns `RollbackOutput`; its streaming `deployment_started` event uses `DeploymentAction::Rollback`, which is internal/event-only. CLI `--action` parsing accepts only `switch`, `test` and `boot`.
+- `sync_status` takes `{ scope?: TargetScope, drift?: bool, offline?: bool }` and returns `SyncStatus`; `offline = true` skips the remote head check (`remote_revision: None`, `behind: None`).
+- `sync_plan` takes `SyncRunInput`, runs one dry-run cycle and returns `SyncReport`.
+- `sync_apply` takes `SyncRunInput`, runs one real cycle and returns `SyncReport`; the same head is a no-op.
+- `daemon_status` takes `DaemonTarget` and returns `{ snapshot: RuntimeSnapshot }`.
+- `daemon_fleet_status` takes `{}` and returns `{ daemons: Vec<DaemonEndpointStatus { host, socket, result: DaemonStatusResult }>, warnings: Vec<String> }`; it queries all inventory hosts whose host `nod_config` has `daemon.enable == true` concurrently and connects to each host's configured `daemon.socket`. A per-host error is data and the command exits 0 if the query ran; warnings report overlapping scope ownership.
+- `daemon_events` takes `{ target?: DaemonTarget, after?: EventCursor, tail?: u32, limit?: u32 }`; omitted `target` defaults to the local `DaemonTarget` (local default socket); `after` and `tail` are mutually exclusive, `tail` defaults to 100, `limit` defaults to 100 with a maximum of 1000; it returns `EventsPage { records: Vec<EventRecord>, next_cursor: Option<EventCursor>, latest_cursor: Option<EventCursor>, truncated: bool }`. The catalog entry has `streaming_events: false`; `--follow` is a CLI-only mode and is not exposed in MCP.
+- `daemon_trigger` takes `DaemonTarget` and returns `{ outcome: "started" | "queued" }`; it can fail with `daemon.paused`, `daemon.draining` or `daemon.starting`.
+- `daemon_pause` returns `{ paused: true }`; `daemon_resume` returns `{ paused: false }`; `daemon_reload` returns `{ providers: u32 }` and fails with `daemon.busy` while an activity is active; `daemon_drain` returns `{ draining: true }`.
+- `provider_status` returns the existing provider status rows; `provider_plan` takes `{ provider: String }` and returns the reconcile report from observe + plan without apply; `provider_apply` takes `{ provider: String }` and returns the reconcile report from apply.
+- `audit_list` takes `{ host?: String, limit?: u32 }` and returns `{ entries: Vec<AuditEntry> }`.
+
+CLI mapping:
+
+| Capability | CLI |
+|---|---|
+| `capabilities_list` | `nod capabilities` |
+| `fleet_status` | `nod status` |
+| `fleet_plan` | `nod plan` |
+| `fleet_diff` | `nod diff` |
+| `fleet_drift` | `nod drift` |
+| `deploy_apply` | `nod switch`, `nod test`, `nod boot` (action defaults to switch) |
+| `rollback_apply` | `nod rollback` |
+| `sync_status` | `nod sync status` |
+| `sync_plan` | `nod sync --once --dry-run` / `--plan` |
+| `sync_apply` | `nod sync --once` |
+| `daemon_status` | `nod daemon status` |
+| `daemon_fleet_status` | `nod daemon status --all` |
+| `daemon_events` | `nod daemon events` |
+| `daemon_trigger` | `nod daemon trigger` |
+| `daemon_pause` | `nod daemon pause` |
+| `daemon_resume` | `nod daemon resume` |
+| `daemon_reload` | `nod daemon reload` |
+| `daemon_drain` | `nod daemon drain` |
+| `provider_status` | `nod provider status` |
+| `provider_plan` | `nod reconcile <provider>` |
+| `provider_apply` | `nod reconcile <provider> --apply` |
+| `audit_list` | `nod audit` |
+
+Deliberately outside the catalog and never exposed to agents: `exec`, `ssh`,
+`repl`, `dashboard`, `bootstrap`, `iso`, `init`, `gc`, `update`,
+`secrets rekey`. They stay CLI-only. There is no generic shell operation.
+
+### 4. Envelope and error model
+
+`application/contract.rs` defines the machine envelope, `ErrorKind`,
+`ErrorBody`, `ApiError` and `StreamLine`.
+
+Success and error envelopes are untagged variants of `Envelope<T>`:
+
+```json
+{ "schema_version": 1, "ok": true, "operation": "<id>", "data": { } }
+```
+
+```json
+{ "schema_version": 1, "ok": false, "operation": "<id>", "error": {
+  "kind": "unavailable",
+  "code": "daemon.unavailable",
+  "message": "...",
+  "retryable": true,
+  "hint": null,
+  "details": null
+} }
+```
+
+`ErrorBody` fields are `kind: ErrorKind`, `code: String`, `message: String`,
+`retryable: bool`, `hint: Option<String>`, `details: Option<serde_json::Value>`.
+`code` defaults to the kind string; the specific codes below override it.
+
+`ErrorKind` (snake_case) has exactly these values: `invalid_input`, `config`,
+`evaluation`, `deployment`, `health_check`, `auth`, `secret`, `refused`,
+`provider`, `rate_limited`, `unavailable`, `busy`, `not_found`, `protocol`,
+`internal`.
+
+Mapping from `NodError`:
+
+| `NodError` | `ErrorKind` | Default code | Retryable |
+|---|---|---|---|
+| `Evaluation` | `evaluation` | `evaluation` | no |
+| `Deployment` | `deployment` | `deployment` | no |
+| `Config` | `config` | `config` | no |
+| `HealthCheck` | `health_check` | `health_check` | yes |
+| `Auth` | `auth` | `auth` | no |
+| `Secret` | `secret` | `secret` | no |
+| `Refused` | `refused` | `refused` | no |
+| `Internal` | `internal` | `internal` | no |
+| `Provider` | `provider` | `provider` | no |
+| `RateLimited` | `rate_limited` | `rate_limited` | yes |
+| `Busy { detail }` (new) | `busy` | `busy` (host lock: `host.busy`) | yes |
+| `Unavailable { detail }` (new) | `unavailable` | `unavailable` | yes |
+| `CursorExpired { detail, earliest_cursor, latest_cursor }` (new) | `not_found` | `daemon.cursor_expired` | no |
+
+`ApiError` wraps `NodError` and adds `invalid_input`, `not_found` and
+`protocol`, plus the control codes. Retryable is true for `rate_limited`,
+`unavailable`, `busy` and `health_check`; all other kinds are false unless
+explicitly set. `auth` is never retryable.
+
+Control codes and their error mapping:
+
+| Code | `ErrorKind` | Retryable | Exit |
+|---|---|---|---|
+| `daemon.unavailable` | `unavailable` | yes | 4 |
+| `daemon.starting` | `unavailable` | yes | 4 |
+| `daemon.busy` | `busy` | yes | 4 |
+| `daemon.paused` | `refused` | no | 3 |
+| `daemon.draining` | `refused` | no | 3 |
+| `daemon.version_mismatch` | `protocol` | no | 4 |
+| `daemon.protocol_error` | `protocol` | no | 4 |
+| `daemon.cursor_expired` | `not_found` | no | 2 |
+| `daemon.subscription_lagged` | `unavailable` | yes | 4 |
+| `control.unauthorized` | `auth` | no | 1 |
+| `mcp.read_only` | `refused` | no | 3 |
+| `host.busy` | `busy` | yes | 4 |
+| `scope.required` | `invalid_input` | no | 2 |
+| `scope.unknown_host` | `not_found` | no | 2 |
+
+`daemon.subscription_lagged` is the error form of the `lagged` follow-stream
+close reason (ADR-048); it is not returned by a unary operation. `mcp.read_only`
+is returned by the MCP adapter as a tool execution error (`isError: true`) when
+a mutating tool is called on `nod mcp --read-only`; those tools are omitted
+from `tools/list`. Invalid input failures use the `invalid_input` kind and its
+default code `invalid_input` (exit 2).
+
+### 5. Exit codes
+
+| Code | Meaning | `ErrorKind` |
+|---|---|---|
+| 0 | Success | — |
+| 1 | Operation failure | `evaluation`, `deployment`, `health_check`, `auth`, `secret`, `provider`, `rate_limited`, `internal` |
+| 2 | Invalid input or configuration | `invalid_input`, `config`, `not_found` |
+| 3 | Refused before acting | `refused` |
+| 4 | Unavailable, busy or incompatible | `unavailable`, `busy`, `protocol` |
+
+`not_found` maps to 2 because an unknown host or target is input-shaped.
+`protocol` maps to 4 because protocol and version mismatch are connectivity and
+compatibility failures. The mapping lives in one method on `ApiError`; the CLI
+uses it and never re-derives an exit status.
+
+### 6. stdout/stderr discipline and global flags
+
+stdout carries only the machine or human result. Logs always go to stderr,
+including under `--json` and `--json-stream`; logging initialization moves to
+stderr with a JSON option and the color policy. Broken pipe is handled cleanly.
+
+Global flags replace the per-command `json` flags:
+
+| Flag | Behaviour |
+|---|---|
+| `--json` | One `Envelope<T>` on stdout for success and failure; the exit code is still set. Human mode prints errors to stderr |
+| `--json-stream` | NDJSON stream lines on stdout, only for operations with `streaming_events: true` and the CLI-only `nod daemon events --follow` mode (not an MCP streaming tool); each event line is `{"type":"event","record":<EventRecord>}` and the final line is normally `{"type":"result", ...Envelope fields...}` (see the CLI follow exception below) |
+| `--log-format text\|json` | Tracing output format on stderr |
+| `--color auto\|always\|never` | Color policy for human output and logs |
+| `-v` / `-q` | Existing verbosity flags |
+
+Per-command `--json` flags are removed. Human rendering stays in `commands/`;
+JSON and stream serialization is central in `commands/output.rs`.
+
+`StreamLine` in `application/contract.rs` is the tagged union of `event` and
+`result` lines. `event` carries an `EventRecord`; `result` carries the
+envelope fields. `nod daemon events --follow --json-stream` is the one
+exception to the final-result-line rule: a `shutdown` close ends with exit 0
+and no result line, while a `lagged` close writes a final `result` error line
+(`daemon.subscription_lagged`, exit 4). `--json` and `--tail`/`--limit` cannot
+be combined with `--follow` (invalid input).
+
+### 7. Timestamps, audit v2 and versioning
+
+`domain/time.rs` defines `pub type Timestamp = chrono::DateTime<chrono::Utc>`
+and `now()`. All public and machine-facing timestamps are RFC 3339 UTC strings
+with JSON Schema `format: date-time`. Internal state persistence may keep Unix
+seconds at the storage boundary; public DTOs use `Timestamp`.
+
+`SyncStatus` migrates `verified_at`, `observed_at`, `HostStateEntry.since` and
+`SyncHostStatus.health_at` to `Timestamp`. `AuditEntry` v2 has fields `at:
+Timestamp`, `host`, `operation` (`deploy | rollback | sync | provider |
+reconcile`), `outcome`, `revision: Option<String>`, `duration_ms:
+Option<u64>`, `detail: Option<String>`. The audit store format is versioned;
+v1 files are not migrated. `nod audit --json` returns entries in the
+`audit_list` envelope.
+
+Public schema version is 1. A breaking change bumps it; the control protocol
+version is negotiated separately in the handshake (ADR-048), and the MCP
+protocol version is negotiated by `rmcp` (ADR-049). There is no backward
+compatibility layer, dual code path or deprecation period.
+
+## Consequences
+
+- Every machine-facing operation is described once and implemented once;
+  CLI and MCP cannot drift in input shape, scope rules or annotations.
+- JSON consumers get one envelope, one error taxonomy and stable exit codes;
+  logs can never corrupt machine output.
+- Schemas are reviewable artifacts checked against the Rust DTOs in CI; a DTO
+  change without a schema snapshot update fails the test.
+- Public timestamps are unambiguous RFC 3339 UTC strings.
+- Removing per-command `--json` flags and the v1 audit format is a breaking
+  release, accepted because no compatibility contract is owed.
+- `rate_limited` is classified as an operation failure (exit 1); retry
+  decisions use the `retryable` field, not the exit code alone.
+
+## Rejected alternatives
+
+- **Per-command hand-written JSON** — duplicates shape definitions, drifts
+  from the use cases, and cannot drive MCP or schema tests.
+- **A separate MCP tool list** — two catalogs guarantee annotation and scope
+  drift; the catalog is the only list.
+- **Free-form error strings and ad hoc exit codes** — agents cannot branch
+  reliably; the typed mapping is the contract.
+- **Mixed stdout for logs and results** — one stray log line corrupts a JSON
+  stream; logs are stderr-only.
+- **Keeping per-command `--json` flags** — global flags make the envelope and
+  exit-code rules uniform and testable across every command.
+- **Unix seconds in public DTOs** — ambiguous without units and inconsistent
+  with JSON Schema `date-time`; RFC 3339 strings are self-describing.
+- **Backward compatibility for audit v1 or old JSON flags** — the cost of a
+  second format outweighs a one-time migration for the only consumer (the
+  operator).
+
+## Implementation
+
+Phase A of the control-plane work delivers the contract: dependencies
+(`chrono`, `uuid`, `schemars`, `tracing-subscriber` JSON), domain time and
+error additions, `application/contract.rs`, `application/catalog.rs`,
+`application/operations/`, the CLI output refactor with global flags and
+stderr logging, `nod capabilities`, audit v2, schema snapshots and contract
+tests. See [machine-interface.spec.md](../spec/machine-interface.spec.md).

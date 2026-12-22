@@ -2,7 +2,11 @@
 //!
 //! Depends on Domain only through ports (ADR-001).
 
+pub mod catalog;
 pub mod context;
+pub mod contract;
+pub mod daemon;
+pub mod operations;
 pub mod pipeline;
 pub mod selection;
 pub mod spawn;

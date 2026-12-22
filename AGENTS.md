@@ -21,6 +21,14 @@
 3. **Configuration Cascade**: CLI Flags > `.nod.toml` > Flake (`config.nod.*`) > System Defaults.
 4. **Universal Target Selector**: All host commands use `TargetSelection::select` (`[TARGET/GLOB] [--tag] [--role] [--all]`).
 
+## Control Plane & Agent Interface
+- ADRs 047–050 are binding for machine-facing changes: the capability catalog and envelopes/exit codes, daemon runtime and control protocol, MCP adapter, and fleet ownership/deployment locks.
+- `application/catalog.rs` is the single source of truth for CLI/MCP operation metadata, schemas and annotations; change operations there and in `application/operations/`, never in a second tool list.
+- Keep vendor/agent-specific logic out of `domain/` and `application/`; `commands/mcp.rs` is a thin catalog-driven adapter over the same typed operations as the CLI.
+- When contract DTOs change, regenerate schema snapshots with `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` and commit `docs/reference/schemas/`.
+- `docs/agent-guide.md` is embedded in the binary and served as `nod://guide`; keep it self-contained and accurate.
+- MCP exposes no shell/exec/ssh/repl/dashboard tools. SSH is the only remote transport; there is no TCP listener.
+
 ## Commit & PR Conventions
 - Conventional Commits: `feat(...)`, `fix(...)`, `refactor(...)`, `docs(...)`, `test(...)`.
 - Co-locate specifications in `docs/spec/<feature>.spec.md` and ADRs in `docs/adr/`.

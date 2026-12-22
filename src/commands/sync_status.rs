@@ -5,34 +5,55 @@ use std::sync::Arc;
 
 use colored::Colorize;
 
+use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
-use crate::application::use_cases::sync_status::SyncStatusUseCase;
-use crate::commands::wiring;
-use crate::domain::errors::NodError;
-use crate::domain::sync::{now_secs, SyncStatus};
+use crate::application::contract::ApiError;
+use crate::application::operations::sync::{sync_status, SyncStatusInput};
+use crate::application::operations::{OperationsContext, TargetScope};
+use crate::commands::output::OutputOptions;
+use crate::domain::sync::SyncStatus;
 use crate::domain::watch::SyncOptions;
 
 /// Executes the status query and renders it.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
     options: SyncOptions,
-    hosts: Option<Vec<crate::domain::host::HostEntity>>,
-) -> Result<(), NodError> {
-    let ctx = wiring::with_sync(ctx, &options.state_dir)?;
-    let status = SyncStatusUseCase::new(Arc::new(ctx))
-        .execute(flake_path, &options, hosts)
-        .await?;
-    render(&status, options.json);
+    scope: Option<TargetScope>,
+    drift: bool,
+    offline: bool,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path)
+        .with_verbose(options.verbose)
+        .with_sync_defaults(options);
+    let status = sync_status(
+        &op_ctx,
+        SyncStatusInput {
+            scope,
+            drift,
+            offline,
+        },
+    )
+    .await?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::SyncStatus.as_str(), &status)?;
+        return Ok(());
+    }
+    render(&status);
     Ok(())
 }
 
 /// Renders a duration since `since` in the largest useful unit.
-fn age(now: u64, since: Option<u64>) -> String {
+fn age(
+    now: crate::domain::time::Timestamp,
+    since: Option<crate::domain::time::Timestamp>,
+) -> String {
     let Some(since) = since else {
         return "unknown".to_string();
     };
-    let secs = now.saturating_sub(since);
+    let secs = now.signed_duration_since(since).num_seconds().max(0) as u64;
     match secs {
         0..=59 => format!("{secs}s"),
         60..=3599 => format!("{}m", secs / 60),
@@ -41,18 +62,8 @@ fn age(now: u64, since: Option<u64>) -> String {
     }
 }
 
-fn render(status: &SyncStatus, json: bool) {
-    if json {
-        match serde_json::to_string_pretty(status) {
-            Ok(text) => println!("{text}"),
-            Err(error) => eprintln!("cannot serialize status: {error}"),
-        }
-        return;
-    }
-
-    // Every verdict below inherits the age of the state document, so the age is
-    // computed once and printed next to the claim it qualifies.
-    let now = now_secs();
+fn render(status: &SyncStatus) {
+    let now = crate::domain::time::now();
 
     println!("{} checkout {}", "→".cyan(), short(&status.local_revision));
     match &status.remote_revision {
@@ -107,10 +118,6 @@ fn render(status: &SyncStatus, json: bool) {
         println!("  {} state unreadable: {error}", "!".yellow());
     }
 
-    // Host conditions are the reconciler's memory. They are printed even when
-    // this call did not probe anything: "offline for an hour" is the answer to
-    // "why is this host not at the revision", and re-probing would not change
-    // it. A condition that needs no action (`reachable`) stays quiet.
     for entry in status.conditions.iter().filter(|e| e.label != "reachable") {
         let mut line = format!(
             "  {} {} {} for {}",
@@ -122,8 +129,6 @@ fn render(status: &SyncStatus, json: bool) {
         if let Some(detail) = &entry.detail {
             line.push_str(&format!(", {detail}"));
         }
-        // A retry that is already due says nothing useful; printing "in 0s"
-        // on every line would train the reader to ignore the field.
         if let Some(seconds) = entry.next_probe_in.filter(|seconds| *seconds > 0) {
             line.push_str(&format!(", next probe in {seconds}s"));
         }
@@ -169,22 +174,30 @@ fn short(revision: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::time::from_unix_secs;
 
     #[test]
     fn age_picks_the_largest_useful_unit() {
-        assert_eq!(age(1_000, Some(970)), "30s");
-        assert_eq!(age(1_000, Some(700)), "5m");
-        assert_eq!(age(100_000, Some(92_800)), "2h");
-        assert_eq!(age(200_000, Some(27_200)), "2d");
+        let now = from_unix_secs(1_000);
+        assert_eq!(age(now, Some(from_unix_secs(970))), "30s");
+        assert_eq!(age(now, Some(from_unix_secs(700))), "5m");
+        assert_eq!(
+            age(from_unix_secs(100_000), Some(from_unix_secs(92_800))),
+            "2h"
+        );
+        assert_eq!(
+            age(from_unix_secs(200_000), Some(from_unix_secs(27_200))),
+            "2d"
+        );
     }
 
     #[test]
     fn age_never_underflows_on_a_clock_that_jumped_back() {
-        assert_eq!(age(100, Some(500)), "0s");
+        assert_eq!(age(from_unix_secs(100), Some(from_unix_secs(500))), "0s");
     }
 
     #[test]
     fn a_missing_timestamp_is_reported_as_unknown() {
-        assert_eq!(age(100, None), "unknown");
+        assert_eq!(age(from_unix_secs(100), None), "unknown");
     }
 }

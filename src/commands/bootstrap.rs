@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::use_cases::bootstrap_host::BootstrapHostUseCase;
+use crate::commands::output::OutputOptions;
 use crate::domain::errors::NodError;
 use crate::domain::provision::BootstrapOptions;
 
@@ -15,8 +17,8 @@ pub async fn execute(
     target_name: &str,
     options: BootstrapOptions,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator.discover_hosts(flake_path, verbose).await?;
 
@@ -31,7 +33,7 @@ pub async fn execute(
             ))
         })?;
 
-    if !json {
+    if !output.is_machine() {
         println!(
             "Bootstrapping host '{}' onto {} (disko: {}, user: {})...",
             host.name.bold(),
@@ -44,9 +46,16 @@ pub async fn execute(
     let use_case = BootstrapHostUseCase::new(Arc::new(ctx));
     let report = use_case.execute(&host, flake_path, &options).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&report).unwrap());
-        return Ok(());
+    if output.is_machine() {
+        if report.ok {
+            output.emit_success("bootstrap", &report)?;
+            return Ok(());
+        }
+        let error: ApiError =
+            NodError::deployment(format!("failed to bootstrap host '{}'", report.host_name)).into();
+        return Err(
+            error.with_details(serde_json::to_value(&report).unwrap_or(serde_json::Value::Null))
+        );
     }
 
     if report.ok {
@@ -66,7 +75,8 @@ pub async fn execute(
         return Err(NodError::deployment(format!(
             "failed to bootstrap host '{}'",
             report.host_name
-        )));
+        ))
+        .into());
     }
 
     Ok(())
@@ -142,7 +152,15 @@ mod tests {
             ..Default::default()
         };
 
-        let res = execute(ctx, Path::new("."), "selway", opts, false, false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            "selway",
+            opts,
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

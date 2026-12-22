@@ -12,7 +12,10 @@ use crate::domain::errors::NodError;
 use crate::domain::health::{DeploymentReport, HealthSnapshot, HealthVerdict};
 use crate::domain::host::{HostEntity, SshProfile};
 use crate::domain::ports::deployer::DeployerPort;
-use crate::infrastructure::deployment::activation;
+use crate::infrastructure::deployment::{
+    activation,
+    host_lock::{self, LocalHostLock},
+};
 
 /// True when this process already holds root privileges.
 ///
@@ -108,9 +111,27 @@ async fn verify_local_health(
     host: &HostEntity,
     baseline: Option<&HealthSnapshot>,
     touched: &[String],
+    lock_path: &Path,
 ) -> Result<HealthVerdict, NodError> {
     use crate::domain::health::verdict_against;
     use crate::infrastructure::health::probe;
+
+    // Hold the deployment lock for the whole observation so a deployment
+    // cannot start between probes and turn a partial sample into a verdict.
+    let _lock = match host_lock::try_acquire_for_health(lock_path) {
+        Ok(guard) => guard,
+        Err(host_lock::LocalLockError::Busy) => {
+            return Ok(HealthVerdict::Unverified {
+                reason: host_lock::DEPLOYMENT_IN_PROGRESS_REASON.to_string(),
+            });
+        }
+        Err(host_lock::LocalLockError::Io(error)) => {
+            return Err(NodError::config(format!(
+                "cannot acquire deployment lock {}: {error}",
+                lock_path.display()
+            )));
+        }
+    };
 
     let failed =
         run_local_probe(host, "systemctl", &["--failed", "--no-legend", "--plain"]).await?;
@@ -184,18 +205,72 @@ async fn run_local_probe(
     }
 }
 
+/// Whether the activation/rollback lock is held in this process or by a
+/// privileged child wrapper (non-root processes cannot create `/run/nod`).
+enum ActivationLock {
+    Held(LocalHostLock),
+    Elevated,
+}
+
 /// Deploys local hosts through `sudo <closure>/bin/switch-to-configuration`.
-pub struct LocalDeployer;
+pub struct LocalDeployer {
+    lock_path: PathBuf,
+}
 
 impl LocalDeployer {
     pub fn new() -> Self {
-        Self
+        Self {
+            lock_path: host_lock::default_lock_path(),
+        }
+    }
+
+    /// Builds a local deployer using `lock_path` for the target lock.
+    pub fn with_lock_path(lock_path: impl Into<PathBuf>) -> Self {
+        Self {
+            lock_path: lock_path.into(),
+        }
+    }
+
+    fn acquire_activation_lock(&self, host: &str) -> Result<ActivationLock, NodError> {
+        match host_lock::try_acquire_local(&self.lock_path) {
+            Ok(guard) => Ok(ActivationLock::Held(guard)),
+            Err(host_lock::LocalLockError::Busy) => Err(host_lock::host_busy_error(host)),
+            Err(host_lock::LocalLockError::Io(_)) if !running_as_root() => {
+                // A non-root process cannot create `/run/nod`; the activation
+                // wrapper takes the lock as root for the duration of the
+                // command and releases it before health verification.
+                Ok(ActivationLock::Elevated)
+            }
+            Err(host_lock::LocalLockError::Io(error)) => Err(NodError::config(format!(
+                "cannot acquire deployment lock {}: {error}",
+                self.lock_path.display()
+            ))),
+        }
     }
 }
 
 impl Default for LocalDeployer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The shell script a privileged activation wrapper runs under `flock`: the
+/// profile update and the switch stay inside one lock acquisition.
+fn local_activation_script(switch_bin: &Path, action: &str, closure: &Path) -> String {
+    let switch_invocation = format!(
+        "{} {}",
+        host_lock::shell_quote(&switch_bin.display().to_string()),
+        host_lock::shell_word(action)
+    );
+    if matches!(action, "switch" | "boot") {
+        format!(
+            "nix-env -p /nix/var/nix/profiles/system --set {} && {}",
+            host_lock::shell_quote(&closure.display().to_string()),
+            switch_invocation
+        )
+    } else {
+        switch_invocation
     }
 }
 
@@ -239,6 +314,7 @@ impl DeployerPort for LocalDeployer {
             || !closure.join("bin/switch-to-configuration").exists();
 
         let root = running_as_root();
+        let activation_lock = self.acquire_activation_lock(&host.name)?;
 
         // Observe the host as it is, before this activation can change it.
         // Best-effort: an unreadable baseline is a statement of ignorance, not
@@ -247,32 +323,66 @@ impl DeployerPort for LocalDeployer {
 
         let watched = if is_agentless {
             let activate_bin = resolve_activation_binary(closure, &host.name)?;
-            activation::watch(Command::new(&activate_bin).args([action])).await
-        } else {
-            // Register as new system generation for switch and boot (ADR-003, ADR-015).
-            // Without updating the profile link, bootloaders (like systemd-boot) cannot see
-            // the new generation and rebooting reverts to the old configuration.
-            if matches!(action, "switch" | "boot") {
-                let mut profile_cmd = privileged("nix-env", root);
-                let profile_status = profile_cmd
-                    .args([
-                        "-p",
-                        "/nix/var/nix/profiles/system",
-                        "--set",
-                        closure.to_str().unwrap(),
-                    ])
-                    .status()
-                    .await;
-
-                if profile_status.is_err() || !profile_status.unwrap().success() {
-                    return Err(NodError::local_activate(
-                        "failed to update /nix/var/nix/profiles/system generation",
-                    ));
+            match &activation_lock {
+                ActivationLock::Held(_) => {
+                    activation::watch(Command::new(&activate_bin).args([action])).await
+                }
+                ActivationLock::Elevated => {
+                    let script = format!(
+                        "{} {}",
+                        host_lock::shell_quote(&activate_bin.display().to_string()),
+                        host_lock::shell_word(action)
+                    );
+                    let wrapped = host_lock::wrap_local_command_with_lock(
+                        &self.lock_path,
+                        "sh",
+                        &["-c", &script],
+                    );
+                    let mut command = privileged("sh", false);
+                    command.args(["-c", &wrapped]);
+                    activation::watch(&mut command).await
                 }
             }
-
+        } else {
             let switch_bin = closure.join("bin/switch-to-configuration");
-            activate(host, &switch_bin, action, root).await
+            match &activation_lock {
+                ActivationLock::Held(_) => {
+                    // Register as new system generation for switch and boot (ADR-003, ADR-015).
+                    // Without updating the profile link, bootloaders (like systemd-boot) cannot see
+                    // the new generation and rebooting reverts to the old configuration.
+                    if matches!(action, "switch" | "boot") {
+                        let mut profile_cmd = privileged("nix-env", root);
+                        let profile_status = profile_cmd
+                            .args([
+                                "-p",
+                                "/nix/var/nix/profiles/system",
+                                "--set",
+                                closure.to_str().unwrap(),
+                            ])
+                            .status()
+                            .await;
+
+                        if profile_status.is_err() || !profile_status.unwrap().success() {
+                            return Err(NodError::local_activate(
+                                "failed to update /nix/var/nix/profiles/system generation",
+                            ));
+                        }
+                    }
+
+                    activate(host, &switch_bin, action, root).await
+                }
+                ActivationLock::Elevated => {
+                    let script = local_activation_script(&switch_bin, action, closure);
+                    let wrapped = host_lock::wrap_local_command_with_lock(
+                        &self.lock_path,
+                        "sh",
+                        &["-c", &script],
+                    );
+                    let mut command = privileged("sh", false);
+                    command.args(["-c", &wrapped]);
+                    activation::watch(&mut command).await
+                }
+            }
         };
 
         let watched = match watched {
@@ -284,10 +394,18 @@ impl DeployerPort for LocalDeployer {
             }
         };
         if !watched.status.success() {
+            if host_lock::is_lock_busy_status(&watched.status) {
+                return Err(host_lock::host_busy_error(&host.name));
+            }
             return Err(NodError::local_activate(
                 "activation reported non-zero failure exit code",
             ));
         }
+
+        // Release the activation lock before health verification: verification
+        // takes the same lock non-blocking and reports Unverified while a
+        // concurrent deployment holds it.
+        drop(activation_lock);
 
         let touched: Vec<String> = activation::touched_units(&watched.markers)
             .into_iter()
@@ -300,7 +418,7 @@ impl DeployerPort for LocalDeployer {
         } else if reboot_required() {
             HealthVerdict::PendingReboot
         } else {
-            match verify_local_health(host, baseline.as_ref(), &touched).await {
+            match verify_local_health(host, baseline.as_ref(), &touched, &self.lock_path).await {
                 Ok(verdict) => verdict,
                 Err(error) => HealthVerdict::Unverified {
                     reason: error.to_string(),
@@ -330,7 +448,7 @@ impl DeployerPort for LocalDeployer {
                 reason: "health checks are disabled for this host".to_string(),
             });
         }
-        verify_local_health(host, None, &[]).await
+        verify_local_health(host, None, &[], &self.lock_path).await
     }
 
     async fn rollback(&self, host: &HostEntity, _profile: &SshProfile) -> Result<(), NodError> {
@@ -338,20 +456,34 @@ impl DeployerPort for LocalDeployer {
             host = %host.name,
             "Rolling back local host to previous generation..."
         );
+        let activation_lock = self.acquire_activation_lock(&host.name)?;
         // Re-invoke the previous generation's switch directly. Asking
         // `nixos-rebuild --rollback` resolves `/etc/nixos` first and fails
         // before it rolls anything back (see `rollback::ROLLBACK_SCRIPT`).
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(crate::infrastructure::deployment::rollback::ROLLBACK_SCRIPT)
-            .status()
-            .await;
-        if status.is_err() {
-            return Err(NodError::rollback_failure(
-                "failed to launch the rollback script",
-            ));
+        let script = crate::infrastructure::deployment::rollback::ROLLBACK_SCRIPT;
+        let status = match &activation_lock {
+            ActivationLock::Held(_) => Command::new("sh").arg("-c").arg(script).status().await,
+            ActivationLock::Elevated => {
+                let wrapped =
+                    host_lock::wrap_local_command_with_lock(&self.lock_path, "sh", &["-c", script]);
+                let mut command = privileged("sh", false);
+                command.args(["-c", &wrapped]);
+                command.status().await
+            }
+        };
+        drop(activation_lock);
+        let status = match status {
+            Ok(status) => status,
+            Err(_) => {
+                return Err(NodError::rollback_failure(
+                    "failed to launch the rollback script",
+                ))
+            }
+        };
+        if host_lock::is_lock_busy_status(&status) {
+            return Err(host_lock::host_busy_error(&host.name));
         }
-        if !status.unwrap().success() {
+        if !status.success() {
             return Err(NodError::rollback_failure(
                 "the rollback script reported failure",
             ));
@@ -704,6 +836,69 @@ mod tests {
 
         assert_eq!(gens[1].generation, 119);
         assert!(!gens[1].is_current);
+    }
+
+    #[test]
+    fn activation_script_quotes_paths_and_pins_the_profile() {
+        let script = local_activation_script(
+            Path::new("/nix/store/my system/bin/switch-to-configuration"),
+            "switch",
+            Path::new("/nix/store/my system"),
+        );
+        assert!(
+            script.contains("nix-env -p /nix/var/nix/profiles/system --set '/nix/store/my system'")
+        );
+        assert!(script.contains("'/nix/store/my system/bin/switch-to-configuration' switch"));
+    }
+
+    #[tokio::test]
+    async fn deploy_and_activate_fails_busy_when_the_target_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("deploy.lock");
+        let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
+        let deployer = LocalDeployer::with_lock_path(&lock_path);
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let profile = SshProfile::for_host(&host);
+
+        let error = deployer
+            .deploy_and_activate(&host, &profile, Path::new("/nonexistent"), "switch", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodError::Busy { .. }));
+        let api: crate::application::contract::ApiError = error.into();
+        assert_eq!(api.body.code, "host.busy");
+        assert_eq!(api.exit_code(), 4);
+    }
+
+    #[tokio::test]
+    async fn health_observation_is_unverified_while_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("deploy.lock");
+        let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
+        let deployer = LocalDeployer::with_lock_path(&lock_path);
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let profile = SshProfile::for_host(&host);
+
+        let verdict = deployer.observe_health(&host, &profile).await.unwrap();
+        assert_eq!(
+            verdict,
+            HealthVerdict::Unverified {
+                reason: "deployment in progress".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_fails_busy_when_the_target_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("deploy.lock");
+        let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
+        let deployer = LocalDeployer::with_lock_path(&lock_path);
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let profile = SshProfile::for_host(&host);
+
+        let error = deployer.rollback(&host, &profile).await.unwrap_err();
+        assert!(matches!(error, NodError::Busy { .. }));
     }
 
     #[test]

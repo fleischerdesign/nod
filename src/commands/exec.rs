@@ -9,8 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::exec_fleet::{ExecFleetUseCase, ExecResult};
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::domain::errors::NodError;
 
@@ -47,9 +49,9 @@ pub async fn execute(
     sudo: bool,
     concurrency: Option<usize>,
     fail_fast: bool,
-    json: bool,
+    output: &OutputOptions,
     command: &[String],
-) -> Result<(), NodError> {
+) -> Result<(), ApiError> {
     let flake_path = flake.unwrap_or_else(|| Path::new("."));
     let ctx = Arc::new(ctx);
     let concurrency = concurrency.unwrap_or(4);
@@ -75,50 +77,59 @@ pub async fn execute(
     );
 
     if targets.is_empty() {
-        return Err(TargetSelection::unmatched(
-            target.unwrap_or("local"),
-            tag,
-            role,
-        ));
+        return Err(TargetSelection::unmatched(target.unwrap_or("local"), tag, role).into());
     }
 
     let results: Vec<ExecResult> = ExecFleetUseCase::new(ctx)
         .execute(targets, command.to_vec(), concurrency, sudo, fail_fast)
         .await?;
 
-    if json {
-        let rows: Vec<ExecRow> = results.iter().map(ExecRow::from_result).collect();
-        println!("{}", serde_json::to_string(&rows).unwrap());
-    } else {
-        render_text(&results, command);
-    }
-
     let failed: Vec<&ExecResult> = results
         .iter()
         .filter(|r| !r.success && !r.is_skipped())
         .collect();
     let skipped = results.iter().filter(|r| r.is_skipped()).count();
-    if failed.is_empty() && skipped == 0 {
+    let error: Option<ApiError> = if failed.is_empty() && skipped == 0 {
+        None
+    } else if failed.is_empty() {
+        Some(
+            NodError::deployment(format!(
+                "run aborted by --fail-fast: {} of {} hosts were skipped",
+                skipped,
+                results.len()
+            ))
+            .into(),
+        )
+    } else {
+        let names: Vec<String> = failed.iter().map(|r| r.host_name.clone()).collect();
+        let mut message = format!(
+            "{} of {} hosts failed: [{}]",
+            failed.len(),
+            results.len(),
+            names.join(", ")
+        );
+        if skipped > 0 {
+            message = format!("{} ({} skipped)", message, skipped);
+        }
+        Some(NodError::deployment(message).into())
+    };
+
+    if output.is_machine() {
+        let rows: Vec<ExecRow> = results.iter().map(ExecRow::from_result).collect();
+        if let Some(error) = error {
+            return Err(
+                error.with_details(serde_json::to_value(&rows).unwrap_or(serde_json::Value::Null))
+            );
+        }
+        output.emit_success("exec", &rows)?;
         return Ok(());
     }
-    if failed.is_empty() {
-        return Err(NodError::deployment(format!(
-            "run aborted by --fail-fast: {} of {} hosts were skipped",
-            skipped,
-            results.len()
-        )));
+
+    render_text(&results, command);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    let names: Vec<String> = failed.iter().map(|r| r.host_name.clone()).collect();
-    let mut message = format!(
-        "{} of {} hosts failed: [{}]",
-        failed.len(),
-        results.len(),
-        names.join(", ")
-    );
-    if skipped > 0 {
-        message = format!("{} ({} skipped)", message, skipped);
-    }
-    Err(NodError::deployment(message))
 }
 
 /// Renders the fleet result with per-host prefixes (`[host-name] output...`).

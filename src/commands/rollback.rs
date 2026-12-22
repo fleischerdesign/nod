@@ -1,36 +1,34 @@
-//! `nod rollback` command: revert a host to its previous known-good generation
-//! via `RollbackUseCase` (ADR-003).
+//! `nod rollback` command: revert a host to its previous known-good generation.
 
 use colored::Colorize;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
+use crate::application::operations::fleet::rollback_host;
+use crate::application::operations::OperationsContext;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement};
-use crate::application::use_cases::rollback::RollbackUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
-use crate::domain::errors::NodError;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
     target: Option<&str>,
     flake_path: &Path,
+    output: &OutputOptions,
     verbose: bool,
     tag: Option<&str>,
     role: Option<&str>,
     all: bool,
-) -> Result<(), NodError> {
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
-
     let hosts = evaluator.discover_hosts_strict(flake_path, verbose).await?;
     let local_hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_default();
-    // Rollback is single-host (ADR-003 reverts one target via
-    // `nixos-rebuild --rollback switch`). `resolve_targets` applies the
-    // default/filters, then `select_exact_one` rejects both an empty match
-    // and a multi-match instead of silently operating on a subset of the
-    // fleet (audit B3).
     let resolved = targets::select(
         hosts,
         &local_hostname,
@@ -57,36 +55,31 @@ pub async fn execute(
         TargetRequirement::Closure,
         "rollback",
     )?;
-    println!(
-        "{}",
-        format!("> Rolling back {}", host.name).bold().yellow()
-    );
 
-    let audit_store_res = ctx.audit_store();
-    let use_case = RollbackUseCase::new(Arc::new(ctx));
-    use_case.execute(&host).await?;
-
-    if let Ok(audit_store) = audit_store_res {
-        if let Err(e) = audit_store.record(&host.name, "rolled_back").await {
-            tracing::warn!(
-                "Failed to record rollback audit entry for {}: {}",
-                host.name,
-                e
-            );
-        }
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path).with_verbose(verbose);
+    if !output.is_machine() {
+        println!(
+            "{}",
+            format!("> Rolling back {}", host.name).bold().yellow()
+        );
     }
-
-    println!(
-        "  {}",
-        format!("✓ Rollback of {} completed successfully.", host.name).green()
-    );
-
+    let result = rollback_host(&op_ctx, &host).await?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::RollbackApply.as_str(), &result)?;
+    } else {
+        println!(
+            "  {}",
+            format!("✓ Rollback of {} completed successfully.", result.host).green()
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::options::{ColorChoice, LogFormat};
+    use crate::domain::errors::NodError;
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -115,6 +108,18 @@ mod tests {
         }
     }
 
+    fn output() -> OutputOptions {
+        OutputOptions::from_flags(
+            false,
+            false,
+            ColorChoice::Never,
+            LogFormat::Text,
+            false,
+            true,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn rollback_rejects_multi_match_fleet() {
         let mut eval = MockFakeEvaluator::new();
@@ -131,19 +136,22 @@ mod tests {
             Arc::new(MockFakeDeployer::new()),
         );
 
-        let err = execute(ctx, Some("web-*"), Path::new("."), false, None, None, false)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodError::Config { .. }));
-    }
-
-    mock! {
-        FakeAuditStore {}
-        #[async_trait]
-        impl crate::domain::ports::audit_store::AuditStorePort for FakeAuditStore {
-            async fn record(&self, host_name: &str, outcome: &str) -> Result<(), NodError>;
-            async fn entries(&self, host: Option<String>, limit: Option<usize>) -> Result<Vec<crate::domain::audit::AuditEntry>, NodError>;
-        }
+        let err = execute(
+            ctx,
+            Some("web-*"),
+            Path::new("."),
+            &output(),
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.body.kind,
+            crate::application::contract::ErrorKind::Config
+        );
     }
 
     #[tokio::test]
@@ -155,27 +163,17 @@ mod tests {
         let mut local = MockFakeDeployer::new();
         local.expect_rollback().returning(|_, _| Ok(()));
 
-        let mut audit = MockFakeAuditStore::new();
-        audit
-            .expect_record()
-            .with(
-                mockall::predicate::eq("rollins"),
-                mockall::predicate::eq("rolled_back"),
-            )
-            .times(1)
-            .returning(|_, _| Ok(()));
-
         let ctx = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
             Arc::new(MockFakeDeployer::new()),
-        )
-        .with_audit_store(Arc::new(audit));
+        );
 
         let res = execute(
             ctx,
             Some("rollins"),
             Path::new("."),
+            &output(),
             false,
             None,
             None,

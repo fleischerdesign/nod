@@ -1,0 +1,69 @@
+{
+  "$defs": {
+    "TargetScope": {
+      "additionalProperties": false,
+      "description": "Host scope selector shared by fleet operations.\n\nSame semantics as the CLI target selector: a name or glob (`target`),\n`all`, or tag/role filters composed by boolean AND. `all` explicitly\nselects every discovered host.",
+      "properties": {
+        "all": {
+          "default": false,
+          "description": "Select every discovered host.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Filter to hosts with this role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Filter to hosts carrying this tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "default": null,
+          "description": "Host name, glob, `local`, or `all`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `sync_status`.",
+  "properties": {
+    "drift": {
+      "default": false,
+      "description": "Compare every selected host's closure (builds them).",
+      "type": "boolean"
+    },
+    "offline": {
+      "default": false,
+      "description": "Skip the remote-head check (`remote_revision` and `behind` become `None`).",
+      "type": "boolean"
+    },
+    "scope": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TargetScope"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional host scope (used when `drift` is true)."
+    }
+  },
+  "title": "SyncStatusInput",
+  "type": "object"
+}

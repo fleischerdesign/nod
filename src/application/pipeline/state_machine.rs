@@ -7,30 +7,7 @@
 
 use crate::domain::errors::NodError;
 
-/// The lifecycle stages a host may occupy during deployment (ADR-003).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeploymentState {
-    /// Constructed but not yet started.
-    Prepared,
-    /// Host discovery / closure resolution.
-    Evaluating,
-    /// Building the toplevel closure.
-    Building,
-    /// Copying the closure into the (remote) store.
-    Transferring,
-    /// Activating `switch-to-configuration`.
-    Switching,
-    /// Post-activation health / closure probing.
-    Verifying,
-    /// Successful activation and verification.
-    Completed,
-    /// A stage failed; rollback recovery is underway.
-    RollbackTriggered,
-    /// Rollback completed; the host is on its previous known-good state.
-    RolledBack,
-    /// An irreversible failure (including failed rollback).
-    Failed,
-}
+pub use crate::domain::deployment::DeploymentState;
 
 /// Advances the machine. Carry the human-readable stage oldertyped message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,24 +183,6 @@ impl DeploymentStateMachine {
             Some(DeploymentState::RollbackTriggered)
         } else {
             None
-        }
-    }
-}
-
-impl DeploymentState {
-    /// Stable lower-case label used by observability and persistence.
-    pub fn to_str(&self) -> String {
-        match self {
-            DeploymentState::Prepared => String::from("prepared"),
-            DeploymentState::Evaluating => String::from("evaluating"),
-            DeploymentState::Building => String::from("building"),
-            DeploymentState::Transferring => String::from("transferring"),
-            DeploymentState::Switching => String::from("switching"),
-            DeploymentState::Verifying => String::from("verifying"),
-            DeploymentState::Completed => String::from("completed"),
-            DeploymentState::RollbackTriggered => String::from("rollback-triggered"),
-            DeploymentState::RolledBack => String::from("rolled-back"),
-            DeploymentState::Failed => String::from("failed"),
         }
     }
 }

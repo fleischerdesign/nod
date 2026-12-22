@@ -1,0 +1,428 @@
+{
+  "$defs": {
+    "CapabilitiesListOutput": {
+      "description": "Output for `capabilities_list`.",
+      "properties": {
+        "operations": {
+          "description": "All catalog operations in deterministic order.",
+          "items": {
+            "$ref": "#/$defs/CapabilityDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "type": "object"
+    },
+    "CapabilityAnnotations": {
+      "description": "MCP-style annotation mapping derived from a capability spec.",
+      "properties": {
+        "destructive_hint": {
+          "description": "Operation may destructively change state.",
+          "type": "boolean"
+        },
+        "idempotent_hint": {
+          "description": "Repeating the operation is idempotent.",
+          "type": "boolean"
+        },
+        "open_world_hint": {
+          "description": "Operation interacts with the outside world.",
+          "type": "boolean"
+        },
+        "read_only_hint": {
+          "description": "Operation does not modify state.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "read_only_hint",
+        "destructive_hint",
+        "idempotent_hint",
+        "open_world_hint"
+      ],
+      "type": "object"
+    },
+    "CapabilityDescriptor": {
+      "description": "Serialized catalog entry returned by `capabilities_list`.",
+      "properties": {
+        "annotations": {
+          "$ref": "#/$defs/CapabilityAnnotations",
+          "description": "Derived annotation hints."
+        },
+        "description": {
+          "description": "Human description.",
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/Effect",
+          "description": "Effect class."
+        },
+        "group": {
+          "$ref": "#/$defs/CapabilityGroup",
+          "description": "Group."
+        },
+        "id": {
+          "$ref": "#/$defs/CapabilityId",
+          "description": "Operation id."
+        },
+        "idempotency": {
+          "$ref": "#/$defs/Idempotency",
+          "description": "Idempotency class."
+        },
+        "input_schema": {
+          "description": "JSON Schema of the operation input."
+        },
+        "long_running": {
+          "description": "May take a long time.",
+          "type": "boolean"
+        },
+        "mcp_exposed": {
+          "description": "Exposed as an MCP tool.",
+          "type": "boolean"
+        },
+        "open_world": {
+          "description": "Reaches hosts, closures, provider APIs or remote daemons.",
+          "type": "boolean"
+        },
+        "output_schema": {
+          "description": "JSON Schema of the `Envelope<Output>` result."
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeRequirement",
+          "description": "Scope requirement."
+        },
+        "streaming_events": {
+          "description": "Can emit NDJSON event lines before the result.",
+          "type": "boolean"
+        },
+        "title": {
+          "description": "Human title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "group",
+        "effect",
+        "scope",
+        "idempotency",
+        "open_world",
+        "long_running",
+        "streaming_events",
+        "mcp_exposed",
+        "annotations",
+        "input_schema",
+        "output_schema"
+      ],
+      "type": "object"
+    },
+    "CapabilityGroup": {
+      "description": "Grouping used by documentation and UI listings.",
+      "enum": [
+        "meta",
+        "fleet",
+        "deploy",
+        "sync",
+        "daemon",
+        "provider",
+        "audit"
+      ],
+      "type": "string"
+    },
+    "CapabilityId": {
+      "description": "Stable identifier of one catalog operation.",
+      "enum": [
+        "capabilities_list",
+        "fleet_status",
+        "fleet_plan",
+        "fleet_diff",
+        "fleet_drift",
+        "deploy_apply",
+        "rollback_apply",
+        "sync_status",
+        "sync_plan",
+        "sync_apply",
+        "daemon_status",
+        "daemon_fleet_status",
+        "daemon_events",
+        "daemon_trigger",
+        "daemon_pause",
+        "daemon_resume",
+        "daemon_reload",
+        "daemon_drain",
+        "provider_status",
+        "provider_plan",
+        "provider_apply",
+        "audit_list"
+      ],
+      "type": "string"
+    },
+    "Effect": {
+      "description": "Whether an operation changes nothing, changes state, or is destructive.",
+      "oneOf": [
+        {
+          "const": "read_only",
+          "description": "Observes only.",
+          "type": "string"
+        },
+        {
+          "const": "state_changing",
+          "description": "Changes state without destroying anything.",
+          "type": "string"
+        },
+        {
+          "const": "destructive",
+          "description": "May destroy or replace state / deploy configurations.",
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "Idempotency": {
+      "description": "Whether repeating an operation has additional effects.",
+      "oneOf": [
+        {
+          "const": "pure",
+          "description": "No side effects.",
+          "type": "string"
+        },
+        {
+          "const": "idempotent",
+          "description": "Repeating converges to the same state.",
+          "type": "string"
+        },
+        {
+          "const": "non_idempotent",
+          "description": "Repeating performs the action again.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScopeRequirement": {
+      "description": "How host scope is validated for an operation.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No fleet host scope.",
+          "type": "string"
+        },
+        {
+          "const": "optional",
+          "description": "Optional scope; empty has operation-specific default.",
+          "type": "string"
+        },
+        {
+          "const": "required",
+          "description": "Explicit scope is required.",
+          "type": "string"
+        },
+        {
+          "const": "single_host",
+          "description": "Exactly one concrete host is required.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CapabilitiesListOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

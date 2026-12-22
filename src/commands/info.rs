@@ -5,19 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::inspect_info::InspectInfoUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
-use crate::domain::errors::NodError;
 
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
     target_args: &TargetArgs,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -45,14 +46,15 @@ pub async fn execute(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = InspectInfoUseCase::new(Arc::new(ctx));
     let host_infos = use_case.execute(&targets, flake_path).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&host_infos).unwrap());
+    if output.is_machine() {
+        output.emit_success("info", &host_infos)?;
         return Ok(());
     }
 
@@ -140,6 +142,7 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{HostEntity, SshProfile};
     use crate::domain::ports::deployer::DeployerPort;
@@ -184,7 +187,14 @@ mod tests {
             Arc::new(MockFakeDeployer::new()),
         );
 
-        let res = execute(ctx, Path::new("."), &TargetArgs::default(), false, false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            &TargetArgs::default(),
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

@@ -1,121 +1,44 @@
-//! `nod drift` command: compare live host closures against the flake (ADR-003
-//! observability). Backed by `DetectDriftUseCase` and rendered text/JSON.
+//! `nod drift` command: compare live host closures against the flake.
 
 use colored::Colorize;
-use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
-use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
-use crate::application::use_cases::detect_drift::{DetectDriftUseCase, DriftReport};
-use crate::commands::targets;
-use crate::domain::errors::NodError;
-use crate::domain::host::HostEntity;
-
-/// One JSON row of the drift report (`--json` shape).
-#[derive(Debug, Serialize)]
-struct DriftRow {
-    host: String,
-    active: Option<String>,
-    flake: Option<String>,
-    drifted: bool,
-    error: Option<String>,
-}
-
-impl DriftRow {
-    fn ok(host: &str, report: &DriftReport) -> Self {
-        Self {
-            host: host.to_string(),
-            active: report
-                .active_closure
-                .as_ref()
-                .map(|p| p.display().to_string()),
-            flake: report
-                .flake_closure
-                .as_ref()
-                .map(|p| p.display().to_string()),
-            drifted: report.drifted,
-            error: None,
-        }
-    }
-
-    fn failed(host: &str, err: &NodError) -> Self {
-        Self {
-            host: host.to_string(),
-            active: None,
-            flake: None,
-            drifted: true,
-            error: Some(err.to_string()),
-        }
-    }
-}
+use crate::application::contract::ApiError;
+use crate::application::operations::fleet::{fleet_drift, FleetDriftInput};
+use crate::application::operations::{OperationsContext, TargetScope};
+use crate::commands::output::OutputOptions;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
+    output: &OutputOptions,
     verbose: bool,
     target: Option<&str>,
     tag: Option<&str>,
     role: Option<&str>,
     all: bool,
-    json: bool,
-) -> Result<(), NodError> {
-    let evaluator = ctx.evaluator();
-    let store = ctx.config_store()?;
+) -> Result<(), ApiError> {
+    let mut scope = TargetScope {
+        target: target.map(str::to_string),
+        tag: tag.map(str::to_string),
+        role: role.map(str::to_string),
+        all,
+    };
+    if scope.is_empty() {
+        scope = TargetScope::from_host("local");
+    }
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path).with_verbose(verbose);
+    let result = fleet_drift(&op_ctx, FleetDriftInput { scope }).await?;
 
-    let hosts = evaluator
-        .discover_hosts_degraded(flake_path, verbose)
-        .await?;
-    let local_hostname = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let targets = targets::select(
-        hosts,
-        &local_hostname,
-        TargetAxes {
-            target,
-            tag,
-            role,
-            all,
-            scope: DefaultScope::Local,
-        },
-        TargetRequirement::RunningSystem,
-        "drift",
-    );
-
-    if targets.is_empty() {
-        return Err(TargetSelection::unmatched(
-            target.unwrap_or("local"),
-            tag,
-            role,
-        ));
+    if output.is_machine() {
+        output.emit_success(CapabilityId::FleetDrift.as_str(), &result)?;
+        return Ok(());
     }
 
-    let use_case = DetectDriftUseCase::new(Arc::new(ctx));
-    let mut rows = Vec::<DriftRow>::with_capacity(targets.len());
-    for host in targets {
-        let host: HostEntity = store.apply_to(host).await?;
-        // A probe/build failure on one host must not abort the whole drift
-        // sweep; it is surfaced per host below.
-        let report = use_case.execute(&host, flake_path, verbose).await;
-        match report {
-            Ok(report) => rows.push(DriftRow::ok(&host.name, &report)),
-            Err(err) => rows.push(DriftRow::failed(&host.name, &err)),
-        }
-    }
-
-    if json {
-        println!("{}", serde_json::to_string(&rows).unwrap());
-    } else {
-        render_text(&rows);
-    }
-    Ok(())
-}
-
-/// Renders the drift report as one row per host.
-fn render_text(rows: &Vec<DriftRow>) {
     println!(
         "\n{:<20} {:<10} {:<42} {:<42}",
         "HOST".bold(),
@@ -123,7 +46,7 @@ fn render_text(rows: &Vec<DriftRow>) {
         "ACTIVE".bold(),
         "FLAKE".bold()
     );
-    for row in rows {
+    for row in &result.rows {
         if let Some(err) = &row.error {
             println!("{:<20} {:<10} {}", row.host, "check-failed".red(), err);
             continue;
@@ -141,4 +64,5 @@ fn render_text(rows: &Vec<DriftRow>) {
             row.flake.as_deref().unwrap_or("-")
         );
     }
+    Ok(())
 }

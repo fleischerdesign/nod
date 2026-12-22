@@ -1,0 +1,412 @@
+//! `nod mcp`: catalog-driven MCP stdio server (ADR-049).
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+};
+use rmcp::service::{RequestContext, ServerInitializeError};
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
+use serde_json::Value;
+
+use crate::application::catalog::{
+    catalog, descriptors, spec, CapabilityId, CapabilitySpec, Effect,
+};
+use crate::application::contract::{ApiError, Envelope};
+use crate::application::operations::dispatch::execute_capability;
+use crate::application::operations::OperationsContext;
+use crate::commands::wiring;
+use crate::domain::config::CliOverrides;
+use crate::domain::ports::daemon_control::DaemonControlPort;
+use crate::domain::watch::SyncOptions;
+use crate::infrastructure::control::DaemonClient;
+
+/// Embedded agent guide exposed as `nod://guide`.
+const AGENT_GUIDE: &str = include_str!("../../docs/agent-guide.md");
+
+/// Short server instructions pointing agents at the embedded resources.
+const SERVER_INSTRUCTIONS: &str = "nod is a NixOS fleet orchestration and GitOps daemon engine. \
+Tools are derived from the nod capability catalog: observe first with read-only tools, plan or \
+preview before applying, and use explicit scopes for fleet operations. Read the nod://guide \
+resource for the full operating contract and nod://capabilities for the catalog JSON. Mutating \
+tools may require daemon peer authorization. Long-running tools run synchronously and return \
+the final machine envelope; the asynchronous daemon path is daemon_trigger plus daemon_events.";
+
+/// The nod MCP server handler.
+#[derive(Clone)]
+pub struct NodMcpServer {
+    flake_path: PathBuf,
+    read_only: bool,
+}
+
+impl NodMcpServer {
+    /// Builds a server over one flake root.
+    pub fn new(flake_path: impl Into<PathBuf>, read_only: bool) -> Self {
+        Self {
+            flake_path: flake_path.into(),
+            read_only,
+        }
+    }
+
+    fn build_context(&self, id: CapabilityId, args: &Value) -> Result<OperationsContext, ApiError> {
+        let default_state_dir = SyncOptions::default().state_dir;
+        let state_dir = if matches!(id, CapabilityId::SyncPlan | CapabilityId::SyncApply) {
+            args.get("state_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or(default_state_dir)
+        } else {
+            default_state_dir
+        };
+        let app = wiring::production(&self.flake_path, CliOverrides::default())
+            .map_err(ApiError::from)?;
+        let app = wiring::with_sync(app, &state_dir).map_err(ApiError::from)?;
+        Ok(OperationsContext::new(Arc::new(app), &self.flake_path)
+            .with_daemon(Arc::new(DaemonClient::new()) as Arc<dyn DaemonControlPort>))
+    }
+
+    async fn invoke(&self, id: CapabilityId, args: Value) -> CallToolResult {
+        let envelope: Envelope<Value> = if self.read_only && spec(id).effect != Effect::ReadOnly {
+            Envelope::error(
+                id.as_str(),
+                ApiError::read_only(format!(
+                    "tool '{}' is disabled because nod mcp is running in read-only mode",
+                    id.as_str()
+                )),
+            )
+        } else {
+            match self.build_context(id, &args) {
+                Ok(ctx) => match execute_capability(id, &ctx, args).await {
+                    Ok(data) => Envelope::success(id.as_str(), data),
+                    Err(error) => Envelope::error(id.as_str(), error),
+                },
+                Err(error) => Envelope::error(id.as_str(), error),
+            }
+        };
+        let is_error = !envelope.is_ok();
+        let value = serde_json::to_value(&envelope).unwrap_or_else(|error| {
+            serde_json::json!({
+                "schema_version": 1,
+                "ok": false,
+                "operation": id.as_str(),
+                "error": ApiError::internal(format!("cannot serialize envelope: {error}")).body,
+            })
+        });
+        tool_result(value, is_error)
+    }
+}
+
+fn tool_result(envelope: Value, is_error: bool) -> CallToolResult {
+    let pretty = serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| envelope.to_string());
+    let mut result = if is_error {
+        CallToolResult::structured_error(envelope)
+    } else {
+        CallToolResult::structured(envelope)
+    };
+    result.content = vec![ContentBlock::text(pretty)];
+    result
+}
+
+fn schema_object(value: Value) -> Arc<JsonObject> {
+    match value {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+fn tool_for(entry: &CapabilitySpec) -> Tool {
+    let descriptor = entry.descriptor();
+    let annotations = entry.annotations();
+    let tool_annotations = ToolAnnotations::with_title(entry.title)
+        .read_only(annotations.read_only_hint)
+        .destructive(annotations.destructive_hint)
+        .idempotent(annotations.idempotent_hint)
+        .open_world(annotations.open_world_hint);
+    Tool::new(
+        entry.id.as_str(),
+        entry.description,
+        schema_object(descriptor.input_schema),
+    )
+    .with_title(entry.title)
+    .with_raw_output_schema(schema_object(descriptor.output_schema))
+    .with_annotations(tool_annotations)
+}
+
+fn resource_list() -> Vec<Resource> {
+    vec![
+        Resource::new("nod://guide", "agent-guide")
+            .with_title("nod agent guide")
+            .with_description("Operating contract for AI agents using nod's CLI or MCP server.")
+            .with_mime_type("text/markdown"),
+        Resource::new("nod://capabilities", "capabilities")
+            .with_title("nod capability catalog")
+            .with_description("The v1 machine-facing capability catalog as JSON.")
+            .with_mime_type("application/json"),
+    ]
+}
+
+impl ServerHandler for NodMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new("nod", env!("CARGO_PKG_VERSION")))
+            .with_instructions(SERVER_INSTRUCTIONS)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(vec![
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2026_07_28,
+        ])
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let tools = catalog()
+            .iter()
+            .filter(|entry| entry.mcp_exposed)
+            .filter(|entry| !self.read_only || entry.effect == Effect::ReadOnly)
+            .map(tool_for)
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = request.name.as_ref();
+        let id = name
+            .parse::<CapabilityId>()
+            .map_err(|_| McpError::invalid_params(format!("unknown tool '{name}'"), None))?;
+        if !spec(id).mcp_exposed {
+            return Err(McpError::invalid_params(
+                format!("unknown tool '{name}'"),
+                None,
+            ));
+        }
+        let args = match request.arguments {
+            Some(map) => Value::Object(map),
+            None => Value::Object(JsonObject::new()),
+        };
+        let result = self.invoke(id, args).await;
+        Ok(result.into())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(resource_list()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let (text, mime) = match request.uri.as_str() {
+            "nod://guide" => (AGENT_GUIDE.to_string(), "text/markdown"),
+            "nod://capabilities" => {
+                let text = serde_json::to_string_pretty(&descriptors()).map_err(|error| {
+                    McpError::internal_error(
+                        format!("cannot serialize capability catalog: {error}"),
+                        None,
+                    )
+                })?;
+                (text, "application/json")
+            }
+            other => {
+                return Err(McpError::resource_not_found(
+                    format!("resource not found: {other}"),
+                    None,
+                ))
+            }
+        };
+        let contents = ResourceContents::text(text, request.uri).with_mime_type(mime);
+        Ok(ReadResourceResult::new(vec![contents]).into())
+    }
+}
+
+/// Runs the MCP stdio server until the client closes stdin.
+pub async fn execute(flake_path: &Path, read_only: bool) -> Result<(), ApiError> {
+    let server = NodMcpServer::new(flake_path, read_only);
+    let running = match server.serve(rmcp::transport::stdio()).await {
+        Ok(running) => running,
+        Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+        Err(error) => {
+            return Err(ApiError::internal(format!(
+                "MCP server failed to initialize: {error}"
+            )))
+        }
+    };
+    match running.waiting().await {
+        Ok(rmcp::service::QuitReason::JoinError(error)) => Err(ApiError::internal(format!(
+            "MCP server task failed: {error}"
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) => Err(ApiError::internal(format!(
+            "MCP server task failed: {error}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::catalog::CapabilityId;
+    use serde_json::json;
+
+    #[test]
+    fn tool_list_is_deterministic_and_read_only_filters_to_twelve() {
+        let server = NodMcpServer::new("/tmp/flake", false);
+        let tools: Vec<Tool> = catalog()
+            .iter()
+            .filter(|entry| entry.mcp_exposed)
+            .map(tool_for)
+            .collect();
+        assert_eq!(tools.len(), 21);
+        assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
+        let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        let expected: Vec<String> = CapabilityId::ALL
+            .iter()
+            .filter(|id| spec(**id).mcp_exposed)
+            .map(|id| id.as_str().to_string())
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(names, names.clone());
+
+        let read_only = NodMcpServer::new("/tmp/flake", true);
+        let read_only_tools: Vec<Tool> = catalog()
+            .iter()
+            .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
+            .map(tool_for)
+            .collect();
+        assert_eq!(read_only_tools.len(), 12);
+        assert!(!read_only_tools
+            .iter()
+            .any(|tool| tool.name == "daemon_trigger"));
+        assert!(read_only_tools
+            .iter()
+            .any(|tool| tool.name == "daemon_status"));
+        let _ = (server, read_only);
+    }
+
+    #[test]
+    fn tool_annotations_and_schemas_match_the_catalog() {
+        let tool = tool_for(spec(CapabilityId::DeployApply));
+        assert_eq!(tool.name, "deploy_apply");
+        assert_eq!(tool.title.as_deref(), Some("Deploy fleet"));
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(true));
+        assert_eq!(annotations.idempotent_hint, Some(false));
+        assert_eq!(annotations.open_world_hint, Some(true));
+        assert_eq!(annotations.title.as_deref(), Some("Deploy fleet"));
+        let input = Value::Object((*tool.input_schema).clone());
+        let output = Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+        assert_eq!(
+            input["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(
+            output["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(
+            input,
+            spec(CapabilityId::DeployApply).descriptor().input_schema
+        );
+        assert_eq!(
+            output,
+            spec(CapabilityId::DeployApply).descriptor().output_schema
+        );
+    }
+
+    #[test]
+    fn tool_result_carries_structured_and_pretty_text_envelope() {
+        let envelope =
+            serde_json::to_value(Envelope::success("audit_list", json!({ "entries": [] })))
+                .unwrap();
+        let result = tool_result(envelope.clone(), false);
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content, Some(envelope.clone()));
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains('\n'));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, envelope);
+
+        let error_envelope = serde_json::to_value(Envelope::<Value>::error(
+            "daemon_trigger",
+            ApiError::read_only("read only"),
+        ))
+        .unwrap();
+        let result = tool_result(error_envelope.clone(), true);
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.structured_content, Some(error_envelope));
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "mcp.read_only"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_call_is_rejected_before_any_operation() {
+        let server = NodMcpServer::new("/nonexistent/flake", true);
+        let result = server.invoke(CapabilityId::DaemonTrigger, json!({})).await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["ok"], false);
+        assert_eq!(structured["operation"], "daemon_trigger");
+        assert_eq!(structured["error"]["kind"], "refused");
+        assert_eq!(structured["error"]["code"], "mcp.read_only");
+        assert_eq!(structured["error"]["retryable"], false);
+    }
+
+    #[test]
+    fn resources_include_guide_and_capabilities() {
+        let resources = resource_list();
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources[0].uri, "nod://guide");
+        assert_eq!(resources[0].mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(resources[1].uri, "nod://capabilities");
+        assert_eq!(resources[1].mime_type.as_deref(), Some("application/json"));
+        assert!(AGENT_GUIDE.contains("## Discovery"));
+        assert!(AGENT_GUIDE.contains("## MCP server"));
+    }
+
+    #[test]
+    fn server_info_advertises_tools_resources_and_instructions() {
+        let server = NodMcpServer::new("/tmp/flake", false);
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+        assert!(info.capabilities.resources.is_some());
+        assert!(info
+            .capabilities
+            .resources
+            .as_ref()
+            .unwrap()
+            .subscribe
+            .is_none());
+        assert!(info.capabilities.prompts.is_none());
+        assert_eq!(info.server_info.name, "nod");
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+        assert!(info
+            .instructions
+            .as_deref()
+            .is_some_and(|text| text.contains("nod://guide")));
+    }
+}

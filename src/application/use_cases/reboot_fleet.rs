@@ -111,6 +111,7 @@ impl RebootFleetUseCase {
 
                 let ok = outcome.is_ok();
                 let failure = outcome.err().map(|e| e.to_string());
+                let elapsed = start.elapsed();
 
                 // Record to audit log
                 if let Ok(store) = self.ctx.audit_store() {
@@ -119,13 +120,22 @@ impl RebootFleetUseCase {
                     } else {
                         "reboot:failed"
                     };
-                    let _ = store.record(&host.name, outcome_str).await;
+                    let mut entry = crate::domain::audit::AuditEntry::new(
+                        &host.name,
+                        crate::domain::audit::AuditOperation::Deploy,
+                        outcome_str,
+                    )
+                    .with_duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                    if let Some(failure) = &failure {
+                        entry = entry.with_detail(failure.clone());
+                    }
+                    let _ = store.record(entry).await;
                 }
 
                 summary.outcomes.push(RebootOutcome {
                     host_name: host.name.clone(),
                     ok,
-                    elapsed: start.elapsed(),
+                    elapsed,
                     failure,
                 });
             }

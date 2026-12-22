@@ -1,0 +1,205 @@
+//! CLI contract tests: JSON envelopes, exit codes, stream rejection, stdout
+//! purity and audit output, exercised against the real binary.
+
+use std::process::Command;
+
+use serde_json::Value;
+
+fn nod() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_nod"))
+}
+
+fn run(args: &[&str]) -> std::process::Output {
+    nod().args(args).output().expect("nod binary runs")
+}
+
+fn stdout_json(output: &std::process::Output) -> Value {
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(
+        text.ends_with('\n'),
+        "machine output must end with newline: {text:?}"
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "machine output must be exactly one JSON line: {text}"
+    );
+    serde_json::from_str(lines[0]).expect("stdout is one JSON document")
+}
+
+#[test]
+fn capabilities_json_is_one_valid_envelope() {
+    let output = run(&["--json", "capabilities"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = stdout_json(&output);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["operation"], "capabilities_list");
+    let operations = value["data"]["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 22);
+    assert_eq!(operations[0]["id"], "capabilities_list");
+    assert_eq!(operations[21]["id"], "audit_list");
+    assert_eq!(operations[0]["mcp_exposed"], false);
+    assert_eq!(operations[1]["mcp_exposed"], true);
+    assert_eq!(operations[1]["open_world"], true);
+    assert_eq!(operations[21]["open_world"], false);
+}
+
+#[test]
+fn json_error_is_an_envelope_with_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&[
+        "--json",
+        "provider",
+        "status",
+        "--flake",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = stdout_json(&output);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "provider_status");
+    assert_eq!(value["error"]["kind"], "config");
+    assert_eq!(value["error"]["code"], "config");
+    assert_eq!(value["error"]["retryable"], false);
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no providers"));
+}
+
+#[test]
+fn json_stream_is_rejected_for_non_streaming_operations() {
+    let output = run(&["--json-stream", "capabilities"]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = stdout_json(&output);
+    assert_eq!(value["type"], "result");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "capabilities_list");
+    assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn conflicting_json_flags_are_invalid_input() {
+    let output = run(&["--json", "--json-stream", "capabilities"]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "capabilities_list");
+    assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn logs_go_to_stderr_and_never_pollute_stdout() {
+    let output = nod()
+        .args(["--json", "--log-format", "json", "capabilities"])
+        .env("RUST_LOG", "debug")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["operation"], "capabilities_list");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("\"level\":\"DEBUG\"") || stderr.contains("\"level\":\"debug\""),
+        "expected debug log on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn audit_json_reads_the_versioned_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "version": 2,
+            "entries": [
+                {
+                    "at": "2023-11-14T22:13:20Z",
+                    "host": "atlas",
+                    "operation": "deploy",
+                    "outcome": "completed",
+                    "revision": "abc123",
+                    "duration_ms": 120,
+                    "detail": null
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let output = nod()
+        .args(["--json", "audit", "--flake", dir.path().to_str().unwrap()])
+        .env("NOD_AUDIT_PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["operation"], "audit_list");
+    let entries = value["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["host"], "atlas");
+    assert_eq!(entries[0]["operation"], "deploy");
+    assert_eq!(entries[0]["at"], "2023-11-14T22:13:20Z");
+}
+
+#[test]
+fn offline_sync_status_flag_parses() {
+    let output = run(&["sync", "status", "--offline", "--help"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("--offline"),
+        "help should document --offline: {text}"
+    );
+}
+
+#[test]
+fn json_stream_allowed_for_streaming_operation_emits_final_result_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&[
+        "--json-stream",
+        "switch",
+        "--concurrency",
+        "0",
+        "--flake",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = stdout_json(&output);
+    assert_eq!(value["type"], "result");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "deploy_apply");
+    assert_eq!(value["error"]["code"], "config");
+}
+
+#[test]
+fn broken_pipe_on_machine_output_is_clean() {
+    use std::process::Stdio;
+    let mut child = nod()
+        .args(["--json", "capabilities"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Close the read end immediately so the child hits EPIPE on a large write.
+    drop(child.stdout.take());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "broken pipe should be treated as a clean end of output, got {status:?}"
+    );
+}

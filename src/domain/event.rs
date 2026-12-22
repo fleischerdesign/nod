@@ -1,0 +1,418 @@
+//! Public event contract for the daemon, CLI streams and MCP observation.
+//!
+//! Events are adjacently tagged (`{"type": "...", "data": {...}}`). Event
+//! payloads describe state and outcomes only; they never carry secrets.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::domain::control::{ProviderRunOutcome, TriggerKind};
+use crate::domain::deployment::{DeploymentState, HostOutcomeDto};
+use crate::domain::errors::NodError;
+use crate::domain::plan::DeploymentAction;
+use crate::domain::sync::SyncReport;
+use crate::domain::time::Timestamp;
+
+/// Generates a fresh UUID v4 string for a daemon instance.
+pub fn new_instance_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// Identifier of one deployment run (UUID v4 string newtype).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(with = "String")]
+pub struct RunId(pub String);
+
+impl RunId {
+    /// Generates a fresh run identifier.
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+
+    /// The identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for RunId {
+    type Err = NodError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.trim().is_empty() {
+            return Err(NodError::config("run id must not be empty"));
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+
+/// Identifier of one reconciliation cycle (UUID v4 string newtype).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(with = "String")]
+pub struct CycleId(pub String);
+
+impl CycleId {
+    /// Generates a fresh cycle identifier.
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+
+    /// The identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CycleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for CycleId {
+    type Err = NodError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.trim().is_empty() {
+            return Err(NodError::config("cycle id must not be empty"));
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+
+/// An event emitted by a deployment, reconciler cycle or daemon runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    /// Daemon process started.
+    DaemonStarted {
+        /// Process id.
+        pid: u32,
+        /// nod version.
+        version: String,
+    },
+    /// Daemon configuration reloaded.
+    DaemonReloaded {
+        /// Number of providers loaded.
+        providers: u32,
+    },
+    /// Daemon configuration reload failed.
+    DaemonReloadFailed {
+        /// Error message.
+        message: String,
+    },
+    /// Daemon paused sweeps and provider runs.
+    DaemonPaused {},
+    /// Daemon resumed from paused state.
+    DaemonResumed {},
+    /// Daemon is draining before exit.
+    DaemonDraining {},
+    /// Daemon stopped cleanly.
+    DaemonStopped {},
+    /// Gate observed a new remote head.
+    GateHeadChanged {
+        /// Previous head, when known.
+        previous: Option<String>,
+        /// New head.
+        head: String,
+    },
+    /// Reconciliation cycle started.
+    CycleStarted {
+        /// Cycle identifier.
+        cycle_id: CycleId,
+        /// What triggered the cycle.
+        trigger: TriggerKind,
+    },
+    /// Reconciliation cycle finished.
+    CycleFinished {
+        /// Cycle identifier.
+        cycle_id: CycleId,
+        /// Cycle report.
+        report: SyncReport,
+    },
+    /// Fleet deployment started.
+    DeploymentStarted {
+        /// Run identifier.
+        run_id: RunId,
+        /// Deployment action.
+        action: DeploymentAction,
+        /// Whether this is a preview.
+        dry_run: bool,
+        /// Hosts targeted by the run.
+        hosts: Vec<String>,
+    },
+    /// One host changed lifecycle state.
+    HostStateChanged {
+        /// Run identifier.
+        run_id: RunId,
+        /// Host name.
+        host: String,
+        /// New lifecycle state.
+        state: DeploymentState,
+    },
+    /// Fleet deployment finished.
+    DeploymentFinished {
+        /// Run identifier.
+        run_id: RunId,
+        /// Whether the rollout aborted early.
+        aborted: bool,
+        /// Per-host outcomes.
+        outcomes: Vec<HostOutcomeDto>,
+    },
+    /// Provider run started.
+    ProviderStarted {
+        /// Provider name.
+        provider: String,
+    },
+    /// Provider run finished.
+    ProviderFinished {
+        /// Provider name.
+        provider: String,
+        /// Terminal outcome.
+        outcome: ProviderRunOutcome,
+        /// Optional detail.
+        detail: Option<String>,
+    },
+}
+
+impl Event {
+    /// The snake_case event type label.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::DaemonStarted { .. } => "daemon_started",
+            Event::DaemonReloaded { .. } => "daemon_reloaded",
+            Event::DaemonReloadFailed { .. } => "daemon_reload_failed",
+            Event::DaemonPaused {} => "daemon_paused",
+            Event::DaemonResumed {} => "daemon_resumed",
+            Event::DaemonDraining {} => "daemon_draining",
+            Event::DaemonStopped {} => "daemon_stopped",
+            Event::GateHeadChanged { .. } => "gate_head_changed",
+            Event::CycleStarted { .. } => "cycle_started",
+            Event::CycleFinished { .. } => "cycle_finished",
+            Event::DeploymentStarted { .. } => "deployment_started",
+            Event::HostStateChanged { .. } => "host_state_changed",
+            Event::DeploymentFinished { .. } => "deployment_finished",
+            Event::ProviderStarted { .. } => "provider_started",
+            Event::ProviderFinished { .. } => "provider_finished",
+        }
+    }
+}
+
+/// One sequenced event in a journal or stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventRecord {
+    /// Daemon instance (or one-shot stream) that produced the record.
+    pub instance_id: String,
+    /// Monotonic sequence number per instance, starting at 1.
+    pub seq: u64,
+    /// When the event was recorded.
+    pub at: Timestamp,
+    /// The event payload.
+    pub event: Event,
+}
+
+/// Position in an event journal, serialized as `"<instance_id>:<seq>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EventCursor {
+    /// Instance the sequence belongs to.
+    pub instance_id: String,
+    /// Sequence number of the record the cursor points at.
+    pub seq: u64,
+}
+
+impl EventCursor {
+    /// Builds a cursor from its parts.
+    pub fn new(instance_id: impl Into<String>, seq: u64) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            seq,
+        }
+    }
+
+    /// Parses `"<instance_id>:<seq>"`.
+    pub fn parse(value: &str) -> Result<Self, NodError> {
+        let Some((instance_id, seq)) = value.rsplit_once(':') else {
+            return Err(NodError::config(format!(
+                "invalid event cursor '{value}': expected <instance_id>:<seq>"
+            )));
+        };
+        if instance_id.is_empty() {
+            return Err(NodError::config(format!(
+                "invalid event cursor '{value}': empty instance id"
+            )));
+        }
+        let seq = seq.parse::<u64>().map_err(|_| {
+            NodError::config(format!(
+                "invalid event cursor '{value}': sequence is not a non-negative integer"
+            ))
+        })?;
+        Ok(Self {
+            instance_id: instance_id.to_string(),
+            seq,
+        })
+    }
+}
+
+impl fmt::Display for EventCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.instance_id, self.seq)
+    }
+}
+
+impl FromStr for EventCursor {
+    type Err = NodError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for EventCursor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventCursor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        EventCursor::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for EventCursor {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "EventCursor".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::EventCursor").into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^.+:[0-9]+$",
+            "description": "Event cursor formatted as <instance_id>:<seq>"
+        })
+    }
+}
+
+/// One page of event records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsPage {
+    /// Records in journal order.
+    pub records: Vec<EventRecord>,
+    /// Cursor to pass as `after` for the next page, when more exist.
+    #[serde(default)]
+    pub next_cursor: Option<EventCursor>,
+    /// Cursor of the latest record known to the journal.
+    #[serde(default)]
+    pub latest_cursor: Option<EventCursor>,
+    /// Whether older records were omitted from this page.
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::time::from_unix_secs;
+
+    fn record(event: Event) -> EventRecord {
+        EventRecord {
+            instance_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            seq: 1,
+            at: from_unix_secs(1_700_000_000),
+            event,
+        }
+    }
+
+    #[test]
+    fn events_are_adjacently_tagged_snake_case() {
+        let value = serde_json::to_value(record(Event::DaemonPaused {})).unwrap();
+        assert_eq!(value["event"]["type"], "daemon_paused");
+        assert_eq!(value["event"]["data"], serde_json::json!({}));
+
+        let value = serde_json::to_value(record(Event::DaemonStarted {
+            pid: 42,
+            version: "3.0.0".to_string(),
+        }))
+        .unwrap();
+        assert_eq!(value["event"]["type"], "daemon_started");
+        assert_eq!(value["event"]["data"]["pid"], 42);
+        assert_eq!(value["event"]["data"]["version"], "3.0.0");
+    }
+
+    #[test]
+    fn event_record_timestamps_are_rfc3339() {
+        let value = serde_json::to_value(record(Event::DaemonStopped {})).unwrap();
+        assert!(value["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2023-11-14T22:13:20"));
+    }
+
+    #[test]
+    fn cursor_round_trips_as_a_string() {
+        let cursor = EventCursor::new("instance-a", 7);
+        assert_eq!(cursor.to_string(), "instance-a:7");
+        let json = serde_json::to_string(&cursor).unwrap();
+        assert_eq!(json, "\"instance-a:7\"");
+        let back: EventCursor = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cursor);
+        assert_eq!("instance-a:7".parse::<EventCursor>().unwrap(), cursor);
+    }
+
+    #[test]
+    fn malformed_cursors_are_rejected() {
+        assert!(EventCursor::parse("no-colon").is_err());
+        assert!(EventCursor::parse(":1").is_err());
+        assert!(EventCursor::parse("id:not-a-number").is_err());
+    }
+
+    #[test]
+    fn ids_generate_distinct_uuid_values() {
+        let a = RunId::generate();
+        let b = RunId::generate();
+        assert_ne!(a, b);
+        assert_eq!(Uuid::parse_str(a.as_str()).unwrap().get_version_num(), 4);
+        let c = CycleId::generate();
+        assert_eq!(Uuid::parse_str(c.as_str()).unwrap().get_version_num(), 4);
+    }
+
+    #[test]
+    fn events_page_round_trips() {
+        let page = EventsPage {
+            records: vec![record(Event::DaemonDraining {})],
+            next_cursor: Some(EventCursor::new("a", 1)),
+            latest_cursor: Some(EventCursor::new("a", 1)),
+            truncated: false,
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        let back: EventsPage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, page);
+    }
+}

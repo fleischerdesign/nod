@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Which daemon instance an operation targets.\n\nAn empty target means the local default socket. `host` selects a remote\nfleet host; `socket` overrides the socket path on that host (or locally).",
+  "properties": {
+    "host": {
+      "default": null,
+      "description": "Remote fleet host name; `None`/`local` means this machine.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "socket": {
+      "default": null,
+      "description": "Socket path override.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "DaemonTarget",
+  "type": "object"
+}

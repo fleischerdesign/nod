@@ -159,6 +159,33 @@ pub struct HooksConfig {
     pub post_switch_hook: Option<String>,
 }
 
+/// Daemon endpoint metadata carried by the host `config.nod.daemon`
+/// (ADR-050). It tells clients where the host's daemon listens; it is not the
+/// daemon's process configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonEndpointConfig {
+    /// Whether the host's daemon participates in fleet inventory queries.
+    #[serde(default)]
+    pub enable: bool,
+    /// Socket the daemon binds and clients connect to.
+    #[serde(default = "default_daemon_socket")]
+    pub socket: String,
+}
+
+fn default_daemon_socket() -> String {
+    crate::domain::control::DEFAULT_DAEMON_SOCKET.to_string()
+}
+
+impl Default for DaemonEndpointConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            socket: default_daemon_socket(),
+        }
+    }
+}
+
 /// The full flake `config.nod` surface (ADR-004 tier 3). Deserializes from
 /// Nix-evaluated JSON (camelCase) and `.nod.toml` (snake_case via aliases).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +207,8 @@ pub struct NodConfig {
     #[serde(alias = "health_checks")]
     pub health_checks: HealthCheckConfig,
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub daemon: DaemonEndpointConfig,
 }
 
 /// The flat SSH connection override set, shared by `HostOverrides` and
@@ -309,6 +338,10 @@ mod tests {
       "hooks": {
         "preSwitchHook": "echo pre",
         "postSwitchHook": "echo post"
+      },
+      "daemon": {
+        "enable": true,
+        "socket": "/run/nod/custom.sock"
       }
     }"#;
 
@@ -393,6 +426,28 @@ mod tests {
         // Hooks group.
         assert_eq!(nod.hooks.pre_switch_hook, Some("echo pre".to_string()));
         assert_eq!(nod.hooks.post_switch_hook, Some("echo post".to_string()));
+
+        // Daemon endpoint metadata.
+        assert!(nod.daemon.enable);
+        assert_eq!(nod.daemon.socket, "/run/nod/custom.sock");
+    }
+
+    #[test]
+    fn daemon_endpoint_defaults_to_disabled_and_the_default_socket() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{"ssh":{},"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{}}"#,
+        )
+        .unwrap();
+        assert!(!nod.daemon.enable);
+        assert_eq!(nod.daemon.socket, "/run/nod/daemon.sock");
+
+        let empty_daemon = serde_json::from_str::<NodConfig>(
+            r#"{"ssh":{},"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"daemon":{}}"#,
+        )
+        .unwrap();
+        assert!(!empty_daemon.daemon.enable);
+        assert_eq!(empty_daemon.daemon.socket, "/run/nod/daemon.sock");
+        assert_eq!(NodConfig::default().daemon, DaemonEndpointConfig::default());
     }
 
     #[test]

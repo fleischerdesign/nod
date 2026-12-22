@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::commands::lifecycle::{execute_lifecycle, LifecycleParams};
-use crate::domain::errors::NodError;
+use crate::commands::output::OutputOptions;
 use crate::domain::plan::DeploymentAction;
 
 #[allow(clippy::too_many_arguments)]
@@ -24,7 +25,8 @@ pub async fn execute(
     batch_size: Option<usize>,
     fail_fast: bool,
     auto_rollback: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let flake_path = flake_path.unwrap_or_else(|| Path::new("."));
     let concurrency = concurrency.unwrap_or(4);
     let strategy = strategy.unwrap_or("batch");
@@ -48,6 +50,7 @@ pub async fn execute(
             verbose,
             quiet,
         },
+        output,
     )
     .await
 }

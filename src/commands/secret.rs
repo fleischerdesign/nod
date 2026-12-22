@@ -5,9 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::check_secrets::CheckSecretsUseCase;
 use crate::application::use_cases::rekey_secrets::RekeySecretsUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
 use crate::domain::errors::NodError;
@@ -18,8 +20,8 @@ pub async fn execute_check(
     flake_path: &Path,
     target_args: &TargetArgs,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -47,14 +49,25 @@ pub async fn execute_check(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = CheckSecretsUseCase::new(Arc::new(ctx));
     let reports = use_case.execute(&targets, flake_path).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&reports).unwrap());
+    let failed_total = reports.iter().filter(|r| !r.valid).count();
+    if output.is_machine() {
+        if failed_total > 0 {
+            let error: ApiError = NodError::secret(format!(
+                "{} host(s) contain invalid or undecryptable secrets",
+                failed_total
+            ))
+            .into();
+            return Err(error
+                .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
+        }
+        output.emit_success("secrets_check", &reports)?;
         return Ok(());
     }
 
@@ -99,7 +112,8 @@ pub async fn execute_check(
         return Err(NodError::secret(format!(
             "{} host(s) contain invalid or undecryptable secrets",
             failed_hosts
-        )));
+        ))
+        .into());
     }
 
     Ok(())
@@ -111,8 +125,8 @@ pub async fn execute_rekey(
     target_args: &TargetArgs,
     options: RekeyOptions,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -140,14 +154,25 @@ pub async fn execute_rekey(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
     let use_case = RekeySecretsUseCase::new(Arc::new(ctx));
     let reports = use_case.execute(&targets, flake_path, &options).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&reports).unwrap());
+    let failed_total = reports.iter().filter(|r| !r.ok).count();
+    if output.is_machine() {
+        if failed_total > 0 {
+            let error: ApiError = NodError::secret(format!(
+                "{} host(s) failed during secret rekeying",
+                failed_total
+            ))
+            .into();
+            return Err(error
+                .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
+        }
+        output.emit_success("secrets_rekey", &reports)?;
         return Ok(());
     }
 
@@ -181,7 +206,8 @@ pub async fn execute_rekey(
         return Err(NodError::secret(format!(
             "{} host(s) failed during secret rekeying",
             failed_hosts
-        )));
+        ))
+        .into());
     }
 
     Ok(())
@@ -253,7 +279,14 @@ mod tests {
         )
         .with_secret_port(Arc::new(secret));
 
-        let res = execute_check(ctx, Path::new("."), &TargetArgs::default(), false, false).await;
+        let res = execute_check(
+            ctx,
+            Path::new("."),
+            &TargetArgs::default(),
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

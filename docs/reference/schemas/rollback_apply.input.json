@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `rollback_apply`.",
+  "properties": {
+    "host": {
+      "description": "Exact host name to roll back.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "host"
+  ],
+  "title": "RollbackApplyInput",
+  "type": "object"
+}

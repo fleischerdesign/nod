@@ -15,7 +15,9 @@ use crate::application::context::AppContext;
 use crate::application::pipeline::state_machine::{
     DeploymentEvent, DeploymentState, DeploymentStateMachine,
 };
+use crate::domain::deployment::HostOutcomeDto;
 use crate::domain::errors::NodError;
+use crate::domain::event::{Event, RunId};
 use crate::domain::host::HostEntity;
 use crate::domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan};
 
@@ -44,6 +46,8 @@ pub struct HostOutcome {
     /// The verdict the deployment itself reached (ADR-029). `None` for
     /// outcomes that never activated (dry run, build failure).
     pub health_verdict: Option<crate::domain::health::HealthVerdict>,
+    /// The typed error that ended the host, when one was available.
+    pub error: Option<NodError>,
 }
 
 impl HostOutcome {
@@ -60,6 +64,20 @@ impl HostOutcome {
             failure: None,
             health_verified: None,
             health_verdict: None,
+            error: None,
+        }
+    }
+
+    /// Converts to the machine-facing event/output shape.
+    pub fn to_dto(&self) -> HostOutcomeDto {
+        HostOutcomeDto {
+            host: self.host_name.clone(),
+            state: self.state.clone(),
+            ok: self.ok,
+            rolled_back: self.rolled_back,
+            failure: self.failure.clone(),
+            health_verified: self.health_verified,
+            health_verdict: self.health_verdict.clone(),
         }
     }
 }
@@ -67,6 +85,8 @@ impl HostOutcome {
 /// Aggregated results of a fleet rollout.
 #[derive(Debug, Clone)]
 pub struct FleetSummary {
+    /// Identifier shared by every event of this run.
+    pub run_id: RunId,
     /// Per-host outcomes in wave order.
     pub outcomes: Vec<HostOutcome>,
     /// True when a `--fail-fast` run aborted before other waves completed.
@@ -121,8 +141,19 @@ impl DeployFleetUseCase {
             return Err(NodError::config("no hosts targeted for deployment"));
         }
 
+        let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
+        let mut options = options;
+        options.run_id = Some(run_id.clone());
+        let host_names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+
         if options.is_dry_run() {
-            return Ok(self.stage_preview(hosts, options).await);
+            emit_started(&self.ctx, &run_id, &options, &host_names);
+            let summary = self.stage_preview(hosts, options, run_id.clone()).await;
+            for outcome in &summary.outcomes {
+                emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
+            }
+            emit_finished(&self.ctx, &run_id, &summary);
+            return Ok(summary);
         }
 
         if options.concurrency == 0 {
@@ -130,19 +161,30 @@ impl DeployFleetUseCase {
         }
 
         if options.action == DeploymentAction::Build {
-            return Ok(self.build_only(hosts, options, flake_path).await);
+            emit_started(&self.ctx, &run_id, &options, &host_names);
+            let summary = self
+                .build_only(hosts, options, flake_path, run_id.clone())
+                .await;
+            for outcome in &summary.outcomes {
+                emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
+            }
+            emit_finished(&self.ctx, &run_id, &summary);
+            return Ok(summary);
         }
 
         let plan = self.plan_for(hosts.clone(), options.clone());
+        let wave_indices = plan.wave_indices()?;
+
+        emit_started(&self.ctx, &run_id, &options, &host_names);
         let mut summary = FleetSummary {
+            run_id: run_id.clone(),
             outcomes: Vec::new(),
             aborted: false,
         };
 
-        let wave_indices = plan.wave_indices()?;
         for wave in wave_indices {
             let wave_outcomes = self
-                .run_wave(&hosts, &wave, options.clone(), flake_path)
+                .run_wave(&hosts, &wave, options.clone(), flake_path, run_id.clone())
                 .await;
             let mut failed = false;
             for outcome in wave_outcomes {
@@ -156,6 +198,7 @@ impl DeployFleetUseCase {
                 break;
             }
         }
+        emit_finished(&self.ctx, &run_id, &summary);
         Ok(summary)
     }
 
@@ -167,6 +210,7 @@ impl DeployFleetUseCase {
         wave: &[usize],
         options: DeploymentOptions,
         flake_path: &Path,
+        run_id: RunId,
     ) -> Vec<HostOutcome> {
         let flake = flake_path.display().to_string();
         let mut tasks: Vec<Pin<Box<dyn Future<Output = HostOutcome> + Send>>> = Vec::new();
@@ -175,7 +219,8 @@ impl DeployFleetUseCase {
             let opts_c = options.clone();
             let ctx_c = self.ctx.clone();
             let flake_c = flake.clone();
-            tasks.push(Box::pin(run_host(ctx_c, host_c, opts_c, flake_c)));
+            let run_id_c = run_id.clone();
+            tasks.push(Box::pin(run_host(ctx_c, host_c, opts_c, flake_c, run_id_c)));
         }
         run_bounded(options.concurrency, tasks).await
     }
@@ -189,6 +234,7 @@ impl DeployFleetUseCase {
         hosts: Vec<HostEntity>,
         options: DeploymentOptions,
         flake_path: &Path,
+        run_id: RunId,
     ) -> FleetSummary {
         let flake = flake_path.display().to_string();
         let out_link = options.out_link.clone();
@@ -234,6 +280,7 @@ impl DeployFleetUseCase {
 
         let outcomes = run_bounded(options.concurrency, tasks).await;
         FleetSummary {
+            run_id,
             outcomes,
             aborted: false,
         }
@@ -245,6 +292,7 @@ impl DeployFleetUseCase {
         &self,
         hosts: Vec<HostEntity>,
         options: DeploymentOptions,
+        run_id: RunId,
     ) -> FleetSummary {
         let plan = self.plan_for(hosts, options);
         let mut outcomes = Vec::<HostOutcome>::with_capacity(plan.targets.len());
@@ -255,6 +303,7 @@ impl DeployFleetUseCase {
             ));
         }
         FleetSummary {
+            run_id,
             outcomes,
             aborted: false,
         }
@@ -268,6 +317,56 @@ impl DeployFleetUseCase {
     }
 }
 
+fn emit_started(
+    ctx: &Arc<AppContext>,
+    run_id: &RunId,
+    options: &DeploymentOptions,
+    hosts: &[String],
+) {
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::DeploymentStarted {
+            run_id: run_id.clone(),
+            action: options.action.clone(),
+            dry_run: options.is_dry_run(),
+            hosts: hosts.to_vec(),
+        });
+    }
+}
+
+fn emit_host_state(ctx: &Arc<AppContext>, run_id: &RunId, host: &str, state: &DeploymentState) {
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::HostStateChanged {
+            run_id: run_id.clone(),
+            host: host.to_string(),
+            state: state.clone(),
+        });
+    }
+}
+
+fn emit_finished(ctx: &Arc<AppContext>, run_id: &RunId, summary: &FleetSummary) {
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::DeploymentFinished {
+            run_id: run_id.clone(),
+            aborted: summary.aborted,
+            outcomes: summary.outcomes.iter().map(HostOutcome::to_dto).collect(),
+        });
+    }
+}
+
+fn tick_and_emit(
+    ctx: &Arc<AppContext>,
+    machine: &mut DeploymentStateMachine,
+    event: DeploymentEvent,
+    run_id: &RunId,
+    host: &str,
+) -> DeploymentState {
+    let state = machine
+        .tick(event)
+        .expect("legal deployment state-machine transition");
+    emit_host_state(ctx, run_id, host, &state);
+    state
+}
+
 /// Drives one host through its ADR-003 lifecycle under a concurrency permit
 /// (acquired by [`run_bounded`]).
 async fn run_host(
@@ -275,11 +374,17 @@ async fn run_host(
     host: HostEntity,
     options: DeploymentOptions,
     flake: String,
+    run_id: RunId,
 ) -> HostOutcome {
     let mut machine = DeploymentStateMachine::prepared();
-    machine
-        .tick(DeploymentEvent::Begin)
-        .expect("a fresh machine begins in Prepared and accepts Begin");
+    emit_host_state(&ctx, &run_id, &host.name, &DeploymentState::Prepared);
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::Begin,
+        &run_id,
+        &host.name,
+    );
 
     let evaluator = ctx.evaluator();
     let closure = evaluator
@@ -299,19 +404,32 @@ async fn run_host(
             &host,
             &options,
             &ctx,
+            &run_id,
         )
         .await;
     }
 
-    machine
-        .tick(DeploymentEvent::EvalOk)
-        .expect("Evaluating accepts EvalOk -> Building");
-    machine
-        .tick(DeploymentEvent::BuildOk)
-        .expect("Building accepts BuildOk -> Transferring");
-    machine
-        .tick(DeploymentEvent::TransferOk)
-        .expect("Transferring accepts TransferOk -> Switching");
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::EvalOk,
+        &run_id,
+        &host.name,
+    );
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::BuildOk,
+        &run_id,
+        &host.name,
+    );
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::TransferOk,
+        &run_id,
+        &host.name,
+    );
 
     let deployer = ctx.deployer_for(&host);
     let activation_action = options.action.to_str();
@@ -324,6 +442,7 @@ async fn run_host(
                 &host,
                 &options,
                 &ctx,
+                &run_id,
             )
             .await
         }
@@ -339,21 +458,51 @@ async fn run_host(
         .await
     {
         Ok(report) => report,
-        Err(_) => {
-            return end_host(
+        Err(error) if matches!(error, NodError::Busy { .. }) => {
+            // Another deployment owns this host's lock. Do not roll back:
+            // that would be a second writer touching the host.
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::SwitchFail,
+                &run_id,
+                &host.name,
+            );
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::RollbackFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+        Err(error) => {
+            let mut outcome = end_host(
                 &mut machine,
                 DeploymentEvent::SwitchFail,
                 &host,
                 &options,
                 &ctx,
+                &run_id,
             )
-            .await
+            .await;
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
         }
     };
 
-    machine
-        .tick(DeploymentEvent::SwitchOk)
-        .expect("Switching accepts SwitchOk -> Verifying");
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::SwitchOk,
+        &run_id,
+        &host.name,
+    );
 
     use crate::domain::health::HealthVerdict;
 
@@ -371,6 +520,7 @@ async fn run_host(
             &host,
             &options,
             &ctx,
+            &run_id,
         )
         .await;
         outcome.health_verified = Some(false);
@@ -396,9 +546,13 @@ async fn run_host(
         _ => {}
     }
 
-    machine
-        .tick(DeploymentEvent::VerifyOk)
-        .expect("Verifying accepts VerifyOk -> Completed");
+    tick_and_emit(
+        &ctx,
+        &mut machine,
+        DeploymentEvent::VerifyOk,
+        &run_id,
+        &host.name,
+    );
 
     let mut outcome = HostOutcome::new(host.name, machine.state());
     // `health_verified` keeps its historical shape: `Some(true)` when the host
@@ -442,32 +596,43 @@ async fn end_host(
     host: &HostEntity,
     options: &DeploymentOptions,
     ctx: &Arc<AppContext>,
+    run_id: &RunId,
 ) -> HostOutcome {
-    machine
-        .tick(event)
-        .expect("a non-terminal host accepts its failure event onto RollbackTriggered");
+    tick_and_emit(ctx, machine, event, run_id, &host.name);
     let deployer = ctx.deployer_for(host);
     if options.auto_rollback {
         let profile = match ctx.resolved_profile(host).await {
             Ok(profile) => profile,
             Err(_) => {
-                machine
-                    .tick(DeploymentEvent::RollbackFail)
-                    .expect("RollbackTriggered accepts RollbackFail -> Failed");
+                tick_and_emit(
+                    ctx,
+                    machine,
+                    DeploymentEvent::RollbackFail,
+                    run_id,
+                    &host.name,
+                );
                 return HostOutcome::new(host.name.clone(), machine.state());
             }
         };
         let rollback = deployer.rollback(host, &profile).await;
         if rollback.is_ok() {
-            machine
-                .tick(DeploymentEvent::RollbackOk)
-                .expect("RollbackTriggered accepts RollbackOk -> RolledBack");
+            tick_and_emit(
+                ctx,
+                machine,
+                DeploymentEvent::RollbackOk,
+                run_id,
+                &host.name,
+            );
             return HostOutcome::new(host.name.clone(), machine.state());
         }
     }
-    machine
-        .tick(DeploymentEvent::RollbackFail)
-        .expect("RollbackTriggered accepts RollbackFail -> Failed");
+    tick_and_emit(
+        ctx,
+        machine,
+        DeploymentEvent::RollbackFail,
+        run_id,
+        &host.name,
+    );
     HostOutcome::new(host.name.clone(), machine.state())
 }
 #[cfg(test)]
@@ -751,6 +916,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_deployer_fails_fast_without_rolling_back() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-busy")));
+
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| {
+                Err(NodError::busy(
+                    "host jello is being deployed by another process",
+                ))
+            });
+        local.expect_rollback().times(0);
+
+        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let mut options = options_with(DeploymentAction::Switch);
+        options.auto_rollback = true;
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+
+        let outcome = &summary.outcomes[0];
+        assert_eq!(outcome.state, DeploymentState::Failed);
+        assert!(!outcome.ok);
+        assert!(matches!(outcome.error, Some(NodError::Busy { .. })));
+        assert!(outcome
+            .failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("being deployed"));
+    }
+
+    #[tokio::test]
     async fn deployer_reporting_degraded_fails_the_host() {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_build_toplevel()
@@ -851,5 +1054,219 @@ mod tests {
 
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), NodError::Config { .. }));
+    }
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<Event>>,
+    }
+
+    impl crate::domain::ports::events::EventSink for RecordingSink {
+        fn emit(&self, event: Event) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn event_types(sink: &RecordingSink) -> Vec<String> {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.kind().to_string())
+            .collect()
+    }
+
+    fn host_states(sink: &RecordingSink, host: &str) -> Vec<DeploymentState> {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::HostStateChanged {
+                    host: changed,
+                    state,
+                    ..
+                } if changed == host => Some(state.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deployment_events_are_ordered_and_use_the_run_id() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-switch")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(eval),
+                Arc::new(local),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_event_sink(sink.clone()),
+        );
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let mut options = options_with(DeploymentAction::Switch);
+        options.run_id = Some(RunId("run-fixed".to_string()));
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+        assert_eq!(summary.run_id.as_str(), "run-fixed");
+
+        assert_eq!(
+            event_types(&sink),
+            vec![
+                "deployment_started",
+                "host_state_changed",
+                "host_state_changed",
+                "host_state_changed",
+                "host_state_changed",
+                "host_state_changed",
+                "host_state_changed",
+                "host_state_changed",
+                "deployment_finished",
+            ]
+        );
+        assert_eq!(
+            host_states(&sink, "jello"),
+            vec![
+                DeploymentState::Prepared,
+                DeploymentState::Evaluating,
+                DeploymentState::Building,
+                DeploymentState::Transferring,
+                DeploymentState::Switching,
+                DeploymentState::Verifying,
+                DeploymentState::Completed,
+            ]
+        );
+        let events = sink.events.lock().unwrap();
+        match &events[0] {
+            Event::DeploymentStarted {
+                run_id,
+                action,
+                dry_run,
+                hosts,
+            } => {
+                assert_eq!(run_id.as_str(), "run-fixed");
+                assert_eq!(*action, DeploymentAction::Switch);
+                assert!(!dry_run);
+                assert_eq!(hosts, &vec!["jello".to_string()]);
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        match events.last().unwrap() {
+            Event::DeploymentFinished {
+                run_id,
+                aborted,
+                outcomes,
+            } => {
+                assert_eq!(run_id.as_str(), "run-fixed");
+                assert!(!aborted);
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].host, "jello");
+                assert_eq!(outcomes[0].state, DeploymentState::Completed);
+                assert!(outcomes[0].ok);
+            }
+            other => panic!("unexpected last event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn deployment_failure_emits_rollback_and_failed_transitions() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-fail")));
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _, _| Err(NodError::deployment("activation failed")));
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(eval),
+                Arc::new(local),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_event_sink(sink.clone()),
+        );
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let mut options = options_with(DeploymentAction::Switch);
+        options.auto_rollback = false;
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+        assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+        assert_eq!(
+            host_states(&sink, "jello"),
+            vec![
+                DeploymentState::Prepared,
+                DeploymentState::Evaluating,
+                DeploymentState::Building,
+                DeploymentState::Transferring,
+                DeploymentState::Switching,
+                DeploymentState::RollbackTriggered,
+                DeploymentState::Failed,
+            ]
+        );
+        let events = sink.events.lock().unwrap();
+        match events.last().unwrap() {
+            Event::DeploymentFinished { outcomes, .. } => {
+                assert_eq!(outcomes[0].state, DeploymentState::Failed);
+                assert!(!outcomes[0].ok);
+            }
+            other => panic!("unexpected last event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_emits_started_host_and_finished_events() {
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockFakeEvaluator::new()),
+                Arc::new(MockFakeDeployer::new()),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_event_sink(sink.clone()),
+        );
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let mut options = options_with(DeploymentAction::Switch);
+        options.dry_run = true;
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+        assert_eq!(summary.outcomes.len(), 1);
+        assert_eq!(
+            event_types(&sink),
+            vec![
+                "deployment_started",
+                "host_state_changed",
+                "deployment_finished"
+            ]
+        );
+        let events = sink.events.lock().unwrap();
+        match &events[0] {
+            Event::DeploymentStarted { dry_run, .. } => assert!(dry_run),
+            other => panic!("unexpected first event: {other:?}"),
+        }
     }
 }

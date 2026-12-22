@@ -8,7 +8,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::application::contract::ApiError;
 use crate::application::use_cases::adopt::{self, AdoptOptions};
+use crate::commands::output::OutputOptions;
 use crate::domain::config::CliOverrides;
 use crate::domain::errors::NodError;
 use crate::infrastructure::config::toml_config::TomlConfigStore;
@@ -26,10 +28,10 @@ pub async fn execute(
     force: &[String],
     apply: bool,
     env: &[String],
-    json: bool,
+    output: &OutputOptions,
     flake: &str,
     config: Option<&Path>,
-) -> Result<(), NodError> {
+) -> Result<(), ApiError> {
     let store = match config {
         Some(path) => TomlConfigStore::from_file(path, CliOverrides::default())?,
         None => TomlConfigStore::new(Path::new(flake), CliOverrides::default())?,
@@ -151,10 +153,21 @@ pub async fn execute(
         "unchanged"
     };
     // The audit is part of the run, not of the output format.
-    crate::commands::reconcile::record_audit(&report.provider, outcome).await;
+    {
+        use crate::domain::ports::audit_store::AuditStorePort;
+        let store = crate::infrastructure::storage::json_audit_store::JsonAuditStore::from_env();
+        let entry = crate::domain::audit::AuditEntry::new(
+            &report.provider,
+            crate::domain::audit::AuditOperation::Provider,
+            outcome,
+        );
+        if let Err(error) = store.record(entry).await {
+            tracing::warn!(provider = %report.provider, %error, "cannot record the provider run in the audit trail");
+        }
+    }
 
-    if json {
-        let text = serde_json::to_string_pretty(&serde_json::json!({
+    if output.is_machine() {
+        let value = serde_json::json!({
             "provider": report.provider,
             "version": report.version,
             "observed": report.observed,
@@ -171,15 +184,13 @@ pub async fn execute(
             "skipped": report.skipped,
             "adopted": report.adopted,
             "failed": report.failed,
-        }))
-        .map_err(|error| NodError::provider(format!("cannot render report: {error}")))?;
-        println!("{text}");
+        });
         if apply && !report.failed.is_empty() {
-            return Err(NodError::provider(format!(
-                "{} resource(s) failed",
-                report.failed.len()
-            )));
+            let error: ApiError =
+                NodError::provider(format!("{} resource(s) failed", report.failed.len())).into();
+            return Err(error.with_details(value));
         }
+        output.emit_success("provider_adopt", &value)?;
         return Ok(());
     }
 
@@ -202,10 +213,9 @@ pub async fn execute(
         println!("\ndry run: pass --apply to stamp the marker on the eligible resources");
     }
     if apply && !report.failed.is_empty() {
-        return Err(NodError::provider(format!(
-            "{} resource(s) failed",
-            report.failed.len()
-        )));
+        return Err(
+            NodError::provider(format!("{} resource(s) failed", report.failed.len())).into(),
+        );
     }
     Ok(())
 }

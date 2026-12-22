@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::use_cases::generate_iso::GenerateIsoUseCase;
+use crate::commands::output::OutputOptions;
 use crate::domain::errors::NodError;
 use crate::domain::host::HostEntity;
 use crate::domain::provision::IsoOptions;
@@ -16,8 +18,8 @@ pub async fn execute(
     target_name: Option<&str>,
     options: IsoOptions,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator.discover_hosts(flake_path, verbose).await?;
 
@@ -36,7 +38,7 @@ pub async fn execute(
             .unwrap_or_else(|| HostEntity::new("installer", "127.0.0.1", true))
     };
 
-    if !json {
+    if !output.is_machine() {
         println!(
             "Building bootable {} for host '{}'...",
             options.target_format.cyan(),
@@ -47,9 +49,19 @@ pub async fn execute(
     let use_case = GenerateIsoUseCase::new(Arc::new(ctx));
     let report = use_case.execute(&host, flake_path, &options).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&report).unwrap());
-        return Ok(());
+    if output.is_machine() {
+        if report.ok {
+            output.emit_success("iso", &report)?;
+            return Ok(());
+        }
+        let error: ApiError = NodError::build_failure(
+            report.host_name.clone(),
+            report.error.clone().unwrap_or_default(),
+        )
+        .into();
+        return Err(
+            error.with_details(serde_json::to_value(&report).unwrap_or(serde_json::Value::Null))
+        );
     }
 
     if report.ok {
@@ -64,10 +76,9 @@ pub async fn execute(
             "✗".red().bold(),
             report.error.as_deref().unwrap_or("unknown error").red()
         );
-        return Err(NodError::build_failure(
-            report.host_name,
-            report.error.unwrap_or_default(),
-        ));
+        return Err(
+            NodError::build_failure(report.host_name, report.error.unwrap_or_default()).into(),
+        );
     }
 
     Ok(())
@@ -144,7 +155,7 @@ mod tests {
             Some("installer"),
             IsoOptions::default(),
             false,
-            false,
+            &OutputOptions::human(),
         )
         .await;
         assert!(res.is_ok());

@@ -4,6 +4,7 @@ pub mod boot;
 pub mod bootstrap;
 pub mod build;
 pub mod cache;
+pub mod capabilities;
 pub mod check;
 pub mod config;
 pub mod copy;
@@ -22,7 +23,9 @@ pub mod init;
 pub mod inputs;
 pub mod iso;
 pub mod lifecycle;
+pub mod mcp;
 pub mod metadata;
+pub mod output;
 pub mod plan;
 pub mod provider;
 pub mod provider_status;
@@ -110,6 +113,7 @@ mod tests {
 
     fn summary(states: &[DeploymentState]) -> FleetSummary {
         FleetSummary {
+            run_id: crate::domain::event::RunId::generate(),
             outcomes: states
                 .iter()
                 .enumerate()

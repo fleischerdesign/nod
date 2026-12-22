@@ -5,15 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::use_cases::inspect_metadata::InspectMetadataUseCase;
-use crate::domain::errors::NodError;
+use crate::commands::output::OutputOptions;
 
-pub async fn execute(ctx: AppContext, flake_path: &Path, json: bool) -> Result<(), NodError> {
+pub async fn execute(
+    ctx: AppContext,
+    flake_path: &Path,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let use_case = InspectMetadataUseCase::new(Arc::new(ctx));
     let meta = use_case.execute(flake_path).await?;
 
-    if json {
-        println!("{}", serde_json::to_string(&meta).unwrap());
+    if output.is_machine() {
+        output.emit_success("metadata", &meta)?;
         return Ok(());
     }
 
@@ -95,6 +100,7 @@ fn format_epoch_utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::flake::{FlakeInputNode, FlakeMetadata, FlakeUpdateReport};
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{HostEntity, SshProfile};
@@ -158,7 +164,7 @@ mod tests {
         )
         .with_flake_port(Arc::new(flake));
 
-        let res = execute(ctx, Path::new("."), false).await;
+        let res = execute(ctx, Path::new("."), &OutputOptions::human()).await;
         assert!(res.is_ok());
     }
 }

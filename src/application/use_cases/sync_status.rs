@@ -16,6 +16,7 @@ use crate::domain::sync::{
     now_secs, HostCondition, HostStateEntry, ProbePolicy, RetryPolicy, SyncHostStatus, SyncState,
     SyncStatus,
 };
+use crate::domain::time::{from_unix_secs, from_unix_secs_opt};
 use crate::domain::watch::SyncOptions;
 
 /// Builds a [`SyncStatus`] snapshot.
@@ -36,6 +37,20 @@ impl SyncStatusUseCase {
         options: &SyncOptions,
         hosts: Option<Vec<HostEntity>>,
     ) -> Result<SyncStatus, NodError> {
+        self.execute_with(flake_path, options, hosts, false).await
+    }
+
+    /// Like [`Self::execute`], optionally skipping the remote-head check.
+    ///
+    /// When `offline` is true, `remote_revision` and `behind` are `None`:
+    /// no network call is attempted and the answer says it could not compare.
+    pub async fn execute_with(
+        &self,
+        flake_path: &Path,
+        options: &SyncOptions,
+        hosts: Option<Vec<HostEntity>>,
+        offline: bool,
+    ) -> Result<SyncStatus, NodError> {
         let git = self.ctx.git_port()?;
         let state_store = self.ctx.sync_state()?;
         let fresh = || {
@@ -53,10 +68,13 @@ impl SyncStatusUseCase {
         };
 
         let local_revision = git.local_head(flake_path).await?;
-        let remote_revision = git
-            .remote_head(flake_path, &options.remote, &options.branch)
-            .await
-            .ok();
+        let remote_revision = if offline {
+            None
+        } else {
+            git.remote_head(flake_path, &options.remote, &options.branch)
+                .await
+                .ok()
+        };
 
         // `None` means "cannot be answered", not "in sync": an unreachable
         // remote and a stale checkout are different states and stay distinct.
@@ -91,10 +109,12 @@ impl SyncStatusUseCase {
                         .hosts
                         .get(&inspection.host.name)
                         .and_then(|memory| memory.health.clone()),
-                    health_at: state
-                        .hosts
-                        .get(&inspection.host.name)
-                        .and_then(|memory| memory.health_at),
+                    health_at: from_unix_secs_opt(
+                        state
+                            .hosts
+                            .get(&inspection.host.name)
+                            .and_then(|memory| memory.health_at),
+                    ),
                 })
                 .collect();
         }
@@ -111,7 +131,7 @@ impl SyncStatusUseCase {
                 } else {
                     memory.condition.label().to_string()
                 },
-                since: memory.condition.since(),
+                since: memory.condition.since().map(from_unix_secs),
                 next_probe_in: match memory.condition {
                     HostCondition::Offline { next_probe_at, .. } => {
                         Some(next_probe_at.saturating_sub(now_secs()))
@@ -134,10 +154,10 @@ impl SyncStatusUseCase {
             remote_revision,
             applied_revision: state.last_applied_rev,
             verified_revision: state.last_verified_rev,
-            verified_at: state.verified_at,
+            verified_at: from_unix_secs_opt(state.verified_at),
             behind,
             backoff_secs,
-            observed_at: state.saved_at,
+            observed_at: from_unix_secs_opt(state.saved_at),
             conditions,
             hosts: host_statuses,
             state_error,

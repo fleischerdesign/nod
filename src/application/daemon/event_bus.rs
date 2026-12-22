@@ -1,0 +1,813 @@
+//! Event bus: assigns sequence numbers and timestamps, appends the journal,
+//! broadcasts to live followers, updates the shared snapshot and serves the
+//! follow algorithm (subscribe first, replay journal, dedupe, then live).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, RwLock};
+
+use tokio::sync::{mpsc, watch};
+
+use crate::application::contract::ApiError;
+use crate::application::daemon::{EventSubscription, FollowCloseReason, FollowItem};
+use crate::domain::control::{
+    Activity, CycleSnapshot, GateSnapshot, HostProgress, RuntimeSnapshot,
+};
+use crate::domain::deployment::DeploymentState;
+use crate::domain::errors::NodError;
+use crate::domain::event::{Event, EventCursor, EventRecord, EventsPage};
+use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::domain::ports::events::{
+    EventBroadcastPort, EventLogPort, EventSink, EventSubscriptionError, EventSubscriptionPort,
+};
+use crate::domain::sync::SyncHostResult;
+use crate::domain::time::now;
+
+/// Capacity of the per-subscription delivery channel.
+const FOLLOW_CHANNEL_CAPACITY: usize = 256;
+
+/// Live event bus bound into `AppContext` and used by the runtime.
+pub struct EventBus {
+    instance_id: String,
+    seq: Mutex<u64>,
+    log: Arc<dyn EventLogPort>,
+    broadcast: Arc<dyn EventBroadcastPort>,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl EventBus {
+    /// Builds a bus for one daemon instance.
+    pub fn new(
+        instance_id: String,
+        log: Arc<dyn EventLogPort>,
+        broadcast: Arc<dyn EventBroadcastPort>,
+        snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    ) -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self {
+            instance_id,
+            seq: Mutex::new(0),
+            log,
+            broadcast,
+            snapshot,
+            shutdown,
+        }
+    }
+
+    /// Flushes the journal.
+    pub fn flush(&self) -> Result<(), NodError> {
+        self.log.flush()
+    }
+
+    /// Closes all active follow subscriptions with reason `shutdown`.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// Reads a page from the journal, mapping cursor expiry to the control
+    /// error shape.
+    pub fn read_page(
+        &self,
+        after: Option<&EventCursor>,
+        tail: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<EventsPage, DaemonControlError> {
+        self.log.read(after, tail, limit).map_err(map_journal_error)
+    }
+
+    /// Starts a follow subscription.
+    ///
+    /// Subscribes to the broadcast first, replays the journal after `after`
+    /// when given, deduplicates by `(instance_id, seq)`, then forwards live
+    /// records. A lagged receiver closes with reason `lagged`; shutdown closes
+    /// with reason `shutdown`.
+    pub fn follow(
+        &self,
+        after: Option<EventCursor>,
+    ) -> Result<EventSubscription, DaemonControlError> {
+        let subscription_id = uuid::Uuid::new_v4().to_string();
+        // Subscribe before replaying the journal so no live record is lost.
+        let mut live = self.broadcast.subscribe();
+        let replay = match &after {
+            Some(cursor) => {
+                self.log
+                    .read(Some(cursor), None, None)
+                    .map_err(map_journal_error)?
+                    .records
+            }
+            None => Vec::new(),
+        };
+        let (tx, rx) = mpsc::channel(FOLLOW_CHANNEL_CAPACITY);
+        let mut shutdown = self.shutdown.subscribe();
+
+        tokio::spawn(async move {
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            for record in replay {
+                if !seen.insert((record.instance_id.clone(), record.seq)) {
+                    continue;
+                }
+                if tx.send(FollowItem::Event(record)).await.is_err() {
+                    return;
+                }
+            }
+
+            loop {
+                if *shutdown.borrow() {
+                    let reason = close_after_drain(&mut live, &mut seen, &tx).await;
+                    let _ = tx.send(FollowItem::Closed(reason)).await;
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            let reason = close_after_drain(&mut live, &mut seen, &tx).await;
+                            let _ = tx.send(FollowItem::Closed(reason)).await;
+                            return;
+                        }
+                    }
+                    item = live.recv() => match item {
+                        Some(Ok(record)) => {
+                            if seen.insert((record.instance_id.clone(), record.seq))
+                                && tx.send(FollowItem::Event(record)).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Some(Err(EventSubscriptionError::Lagged)) => {
+                            let _ = tx.send(FollowItem::Closed(FollowCloseReason::Lagged)).await;
+                            return;
+                        }
+                        None => {
+                            let reason = close_after_drain(&mut live, &mut seen, &tx).await;
+                            let _ = tx.send(FollowItem::Closed(reason)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(EventSubscription {
+            subscription_id,
+            receiver: rx,
+        })
+    }
+
+    fn apply_to_snapshot(&self, record: &EventRecord) {
+        let mut snapshot = match self.snapshot.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let activity = snapshot.activity.clone();
+        match &record.event {
+            Event::CycleStarted { cycle_id, trigger } => {
+                if let Activity::Sweep {
+                    started_at, hosts, ..
+                } = activity
+                {
+                    snapshot.activity = Activity::Sweep {
+                        started_at,
+                        trigger: *trigger,
+                        cycle_id: Some(cycle_id.clone()),
+                        hosts,
+                    };
+                }
+            }
+            Event::DeploymentStarted {
+                run_id,
+                hosts: deployed_hosts,
+                ..
+            } => {
+                if let Activity::Sweep {
+                    started_at,
+                    trigger,
+                    cycle_id,
+                    ..
+                } = activity
+                {
+                    let matches = cycle_id
+                        .as_ref()
+                        .map(|current| current.as_str() == run_id.as_str())
+                        .unwrap_or(true);
+                    if matches {
+                        snapshot.activity = Activity::Sweep {
+                            started_at,
+                            trigger,
+                            cycle_id,
+                            hosts: deployed_hosts
+                                .iter()
+                                .map(|host| HostProgress {
+                                    host: host.clone(),
+                                    state: DeploymentState::Prepared,
+                                    detail: None,
+                                })
+                                .collect(),
+                        };
+                    }
+                }
+            }
+            Event::HostStateChanged {
+                run_id,
+                host,
+                state,
+            } => {
+                if let Activity::Sweep {
+                    started_at,
+                    trigger,
+                    cycle_id,
+                    hosts,
+                } = activity
+                {
+                    let matches = cycle_id
+                        .as_ref()
+                        .map(|current| current.as_str() == run_id.as_str())
+                        .unwrap_or(true);
+                    if matches {
+                        let mut hosts = hosts;
+                        if let Some(entry) = hosts.iter_mut().find(|entry| entry.host == *host) {
+                            entry.state = state.clone();
+                        } else {
+                            hosts.push(HostProgress {
+                                host: host.clone(),
+                                state: state.clone(),
+                                detail: None,
+                            });
+                        }
+                        snapshot.activity = Activity::Sweep {
+                            started_at,
+                            trigger,
+                            cycle_id,
+                            hosts,
+                        };
+                    }
+                }
+            }
+            Event::DeploymentFinished {
+                run_id, outcomes, ..
+            } => {
+                if let Activity::Sweep {
+                    started_at,
+                    trigger,
+                    cycle_id,
+                    hosts,
+                } = activity
+                {
+                    let matches = cycle_id
+                        .as_ref()
+                        .map(|current| current.as_str() == run_id.as_str())
+                        .unwrap_or(true);
+                    if matches {
+                        let mut hosts = hosts;
+                        for outcome in outcomes {
+                            if let Some(entry) =
+                                hosts.iter_mut().find(|entry| entry.host == outcome.host)
+                            {
+                                entry.state = outcome.state.clone();
+                                entry.detail = outcome.failure.clone();
+                            } else {
+                                hosts.push(HostProgress {
+                                    host: outcome.host.clone(),
+                                    state: outcome.state.clone(),
+                                    detail: outcome.failure.clone(),
+                                });
+                            }
+                        }
+                        snapshot.activity = Activity::Sweep {
+                            started_at,
+                            trigger,
+                            cycle_id,
+                            hosts,
+                        };
+                    }
+                }
+            }
+            Event::CycleFinished { cycle_id, report } => {
+                if let Activity::Sweep {
+                    started_at,
+                    trigger,
+                    cycle_id: activity_cycle,
+                    hosts,
+                } = activity
+                {
+                    let matches = activity_cycle
+                        .as_ref()
+                        .map(|current| current == cycle_id)
+                        .unwrap_or(true);
+                    if matches {
+                        snapshot.last_cycle = Some(CycleSnapshot {
+                            cycle_id: cycle_id.clone(),
+                            trigger,
+                            started_at,
+                            finished_at: record.at,
+                            report: report.clone(),
+                        });
+                        let mut hosts = hosts;
+                        for host in &report.hosts {
+                            let state = match host.result {
+                                SyncHostResult::Deployed | SyncHostResult::Unchanged => {
+                                    DeploymentState::Completed
+                                }
+                                SyncHostResult::RolledBack => DeploymentState::RolledBack,
+                                SyncHostResult::Failed => DeploymentState::Failed,
+                                SyncHostResult::Unreachable | SyncHostResult::Skipped => continue,
+                            };
+                            if let Some(entry) =
+                                hosts.iter_mut().find(|entry| entry.host == host.host)
+                            {
+                                entry.state = state;
+                                entry.detail = host.detail.clone();
+                            } else {
+                                hosts.push(HostProgress {
+                                    host: host.host.clone(),
+                                    state,
+                                    detail: host.detail.clone(),
+                                });
+                            }
+                        }
+                        snapshot.activity = Activity::Sweep {
+                            started_at,
+                            trigger,
+                            cycle_id: activity_cycle,
+                            hosts,
+                        };
+                    }
+                }
+            }
+            Event::GateHeadChanged { head, .. } => {
+                snapshot.last_gate = Some(GateSnapshot {
+                    observed_at: record.at,
+                    head: head.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl EventSink for EventBus {
+    fn emit(&self, event: Event) {
+        let mut seq = match self.seq.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *seq += 1;
+        let record = EventRecord {
+            instance_id: self.instance_id.clone(),
+            seq: *seq,
+            at: now(),
+            event,
+        };
+        if let Err(error) = self.log.append(record.clone()) {
+            tracing::warn!(%error, seq = record.seq, "failed to append event to journal");
+        }
+        self.apply_to_snapshot(&record);
+        self.broadcast.publish(record);
+    }
+}
+
+/// Drains records that were broadcast before the subscription closed, so a
+/// shutdown never drops the final `daemon_stopped` event.
+async fn close_after_drain(
+    live: &mut Box<dyn EventSubscriptionPort>,
+    seen: &mut HashSet<(String, u64)>,
+    tx: &mpsc::Sender<FollowItem>,
+) -> FollowCloseReason {
+    loop {
+        match live.try_recv() {
+            Some(Ok(record)) => {
+                if seen.insert((record.instance_id.clone(), record.seq))
+                    && tx.send(FollowItem::Event(record)).await.is_err()
+                {
+                    return FollowCloseReason::Shutdown;
+                }
+            }
+            Some(Err(EventSubscriptionError::Lagged)) => return FollowCloseReason::Lagged,
+            None => return FollowCloseReason::Shutdown,
+        }
+    }
+}
+
+fn map_journal_error(error: NodError) -> DaemonControlError {
+    match error {
+        NodError::CursorExpired {
+            detail,
+            earliest_cursor,
+            latest_cursor,
+        } => {
+            let mut details = serde_json::Map::new();
+            if let Some(earliest) = earliest_cursor {
+                details.insert(
+                    "earliest_cursor".into(),
+                    serde_json::Value::String(earliest),
+                );
+            }
+            if let Some(latest) = latest_cursor {
+                details.insert("latest_cursor".into(), serde_json::Value::String(latest));
+            }
+            DaemonControlError::CursorExpired {
+                detail,
+                details: if details.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Object(details))
+                },
+            }
+        }
+        NodError::Config { detail } if detail.contains("mutually exclusive") => {
+            DaemonControlError::InvalidInput(detail)
+        }
+        other => DaemonControlError::Internal(other.to_string()),
+    }
+}
+
+/// Converts a control error into the machine error body shape (used by the
+/// transport in Phase B).
+pub fn control_error_body(error: &DaemonControlError) -> ApiError {
+    ApiError::from(error.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::daemon::FollowItem;
+    use crate::domain::control::{
+        Activity, CycleSnapshot, Lifecycle, RuntimeSnapshot, ScheduleSnapshot, ScopeSummary,
+        TriggerKind,
+    };
+    use crate::domain::deployment::{DeploymentState, HostOutcomeDto};
+    use crate::domain::event::{CycleId, Event, RunId};
+    use crate::domain::ports::events::EventSubscriptionPort;
+    use crate::domain::sync::{SyncHostReport, SyncHostResult, SyncReport};
+    use crate::domain::time::from_unix_secs;
+    use std::sync::Mutex;
+
+    struct TestLog {
+        records: Mutex<Vec<EventRecord>>,
+        fail_append: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestLog {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(Vec::new()),
+                fail_append: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn push(&self, record: EventRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    impl EventLogPort for TestLog {
+        fn append(&self, record: EventRecord) -> Result<(), NodError> {
+            if self.fail_append.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(NodError::config("disk full"));
+            }
+            self.records.lock().unwrap().push(record);
+            Ok(())
+        }
+
+        fn read(
+            &self,
+            after: Option<&EventCursor>,
+            tail: Option<u32>,
+            limit: Option<u32>,
+        ) -> Result<EventsPage, NodError> {
+            let records = self.records.lock().unwrap().clone();
+            let latest = records
+                .last()
+                .map(|r| EventCursor::new(r.instance_id.clone(), r.seq));
+            let mut selected = if let Some(cursor) = after {
+                let Some(pos) = records
+                    .iter()
+                    .position(|r| r.instance_id == cursor.instance_id && r.seq == cursor.seq)
+                else {
+                    let earliest = records
+                        .first()
+                        .map(|r| EventCursor::new(r.instance_id.clone(), r.seq));
+                    return Err(NodError::cursor_expired(
+                        "missing cursor",
+                        earliest.map(|c| c.to_string()),
+                        latest.map(|c| c.to_string()),
+                    ));
+                };
+                records[pos + 1..].to_vec()
+            } else {
+                let tail = tail.map(|t| t as usize).unwrap_or(records.len());
+                let start = records.len().saturating_sub(tail);
+                records[start..].to_vec()
+            };
+            let mut truncated = after.is_none() && selected.len() < records.len();
+            if let Some(limit) = limit {
+                if selected.len() > limit as usize {
+                    selected.truncate(limit as usize);
+                    truncated = true;
+                }
+            }
+            let next = selected
+                .last()
+                .map(|r| EventCursor::new(r.instance_id.clone(), r.seq));
+            Ok(EventsPage {
+                records: selected,
+                next_cursor: next,
+                latest_cursor: latest,
+                truncated,
+            })
+        }
+    }
+
+    struct TestBroadcast {
+        sender: tokio::sync::broadcast::Sender<EventRecord>,
+    }
+
+    impl TestBroadcast {
+        fn new(capacity: usize) -> Self {
+            let (sender, _) = tokio::sync::broadcast::channel(capacity.max(1));
+            Self { sender }
+        }
+    }
+
+    struct TestSubscription {
+        receiver: tokio::sync::broadcast::Receiver<EventRecord>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSubscriptionPort for TestSubscription {
+        async fn recv(&mut self) -> Option<Result<EventRecord, EventSubscriptionError>> {
+            match self.receiver.recv().await {
+                Ok(record) => Some(Ok(record)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some(Err(EventSubscriptionError::Lagged))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        }
+
+        fn try_recv(&mut self) -> Option<Result<EventRecord, EventSubscriptionError>> {
+            match self.receiver.try_recv() {
+                Ok(record) => Some(Ok(record)),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    Some(Err(EventSubscriptionError::Lagged))
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => None,
+            }
+        }
+    }
+
+    impl EventBroadcastPort for TestBroadcast {
+        fn publish(&self, record: EventRecord) {
+            let _ = self.sender.send(record);
+        }
+
+        fn subscribe(&self) -> Box<dyn EventSubscriptionPort> {
+            Box::new(TestSubscription {
+                receiver: self.sender.subscribe(),
+            })
+        }
+    }
+
+    fn snapshot() -> Arc<RwLock<RuntimeSnapshot>> {
+        Arc::new(RwLock::new(RuntimeSnapshot {
+            schema_version: 1,
+            instance_id: "NEW".to_string(),
+            pid: 1,
+            version: "3.0.0".to_string(),
+            started_at: from_unix_secs(1_700_000_000),
+            lifecycle: Lifecycle::Running,
+            paused: false,
+            activity: Activity::Sweep {
+                started_at: from_unix_secs(1_700_000_000),
+                trigger: TriggerKind::Schedule,
+                cycle_id: None,
+                hosts: Vec::new(),
+            },
+            schedule: ScheduleSnapshot {
+                next_sweep_at: None,
+                next_gate_at: None,
+                interval_secs: 60,
+                gate_interval_secs: 15,
+                backoff_until: None,
+                backoff_rev: None,
+            },
+            providers: Vec::new(),
+            last_cycle: None,
+            pending_trigger: None,
+            last_gate: None,
+            scope: ScopeSummary::default(),
+            repo: "origin/main".to_string(),
+            branch: "main".to_string(),
+            flake_path: "/flake".to_string(),
+            state_dir: "/var/lib/nod".to_string(),
+        }))
+    }
+
+    fn old_record(instance: &str, seq: u64) -> EventRecord {
+        EventRecord {
+            instance_id: instance.to_string(),
+            seq,
+            at: from_unix_secs(1_700_000_000 + seq),
+            event: Event::DaemonPaused {},
+        }
+    }
+
+    fn bus_with(
+        log: Arc<TestLog>,
+        broadcast: Arc<TestBroadcast>,
+        snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    ) -> Arc<EventBus> {
+        Arc::new(EventBus::new("NEW".to_string(), log, broadcast, snapshot))
+    }
+
+    #[tokio::test]
+    async fn emit_assigns_monotonic_seq_and_appends_journal() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log.clone(), broadcast, snapshot.clone());
+        bus.emit(Event::DaemonPaused {});
+        bus.emit(Event::DaemonResumed {});
+        let records = log.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].instance_id, "NEW");
+        assert_eq!(records[0].seq, 1);
+        assert_eq!(records[1].seq, 2);
+        assert!(records[0].at.timestamp() > 0);
+    }
+
+    #[tokio::test]
+    async fn journal_append_failure_is_not_fatal() {
+        let log = Arc::new(TestLog::new());
+        log.fail_append
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log.clone(), broadcast.clone(), snapshot);
+        let mut live = broadcast.subscribe();
+        bus.emit(Event::DaemonPaused {});
+        assert!(log.records.lock().unwrap().is_empty());
+        let record = live
+            .recv()
+            .await
+            .unwrap()
+            .expect("a live record is delivered");
+        assert_eq!(record.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn follow_replays_journal_then_live_and_dedupes() {
+        let log = Arc::new(TestLog::new());
+        log.push(old_record("OLD", 1));
+        log.push(old_record("OLD", 2));
+        log.push(old_record("OLD", 3));
+        log.push(old_record("NEW", 1));
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot);
+
+        let mut subscription = bus.follow(Some(EventCursor::new("OLD", 2))).unwrap();
+        // Emits NEW:1 (duplicate of the replayed record) and NEW:2.
+        bus.emit(Event::DaemonPaused {});
+        bus.emit(Event::DaemonResumed {});
+
+        let first = subscription.recv().await.unwrap();
+        let second = subscription.recv().await.unwrap();
+        let third = subscription.recv().await.unwrap();
+        assert!(
+            matches!(&first, FollowItem::Event(record) if record.instance_id == "OLD" && record.seq == 3)
+        );
+        assert!(
+            matches!(&second, FollowItem::Event(record) if record.instance_id == "NEW" && record.seq == 1)
+        );
+        assert!(
+            matches!(&third, FollowItem::Event(record) if record.instance_id == "NEW" && record.seq == 2)
+        );
+
+        bus.shutdown();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed, FollowItem::Closed(FollowCloseReason::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn follow_closes_with_lagged_when_broadcast_overflows() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(1));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot);
+        let mut subscription = bus.follow(None).unwrap();
+        for _ in 0..10 {
+            bus.emit(Event::DaemonPaused {});
+        }
+        let item = tokio::time::timeout(std::time::Duration::from_secs(1), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item, FollowItem::Closed(FollowCloseReason::Lagged));
+    }
+
+    #[tokio::test]
+    async fn follow_unknown_cursor_is_cursor_expired() {
+        let log = Arc::new(TestLog::new());
+        log.push(old_record("OLD", 1));
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let bus = bus_with(log, broadcast, snapshot());
+        let error = match bus.follow(Some(EventCursor::new("missing", 9))) {
+            Ok(_) => panic!("missing cursor should fail"),
+            Err(error) => error,
+        };
+        match error {
+            DaemonControlError::CursorExpired { details, .. } => {
+                let details = details.unwrap();
+                assert_eq!(details["earliest_cursor"], "OLD:1");
+                assert_eq!(details["latest_cursor"], "OLD:1");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn event_bus_updates_snapshot_progress_and_last_cycle() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot.clone());
+        let cycle_id = CycleId("cycle-1".to_string());
+        let run_id = RunId("cycle-1".to_string());
+        bus.emit(Event::CycleStarted {
+            cycle_id: cycle_id.clone(),
+            trigger: TriggerKind::Gate,
+        });
+        bus.emit(Event::DeploymentStarted {
+            run_id: run_id.clone(),
+            action: crate::domain::plan::DeploymentAction::Switch,
+            dry_run: false,
+            hosts: vec!["atlas".to_string(), "boreas".to_string()],
+        });
+        bus.emit(Event::HostStateChanged {
+            run_id: run_id.clone(),
+            host: "atlas".to_string(),
+            state: DeploymentState::Switching,
+        });
+        bus.emit(Event::DeploymentFinished {
+            run_id,
+            aborted: false,
+            outcomes: vec![HostOutcomeDto {
+                host: "atlas".to_string(),
+                state: DeploymentState::Completed,
+                ok: true,
+                rolled_back: false,
+                failure: None,
+                health_verified: Some(true),
+                health_verdict: None,
+            }],
+        });
+        let report = SyncReport {
+            revision: "abc".to_string(),
+            previous_revision: None,
+            applied: true,
+            verified: true,
+            hosts: vec![SyncHostReport::new("atlas", SyncHostResult::Deployed)],
+            refused: None,
+            error: None,
+            backoff_secs: 0,
+            plan: Vec::new(),
+        };
+        bus.emit(Event::CycleFinished {
+            cycle_id: cycle_id.clone(),
+            report: report.clone(),
+        });
+        bus.emit(Event::GateHeadChanged {
+            previous: None,
+            head: "def".to_string(),
+        });
+
+        let current = snapshot.read().unwrap();
+        match &current.activity {
+            Activity::Sweep {
+                cycle_id: active_cycle,
+                trigger,
+                hosts,
+                ..
+            } => {
+                assert_eq!(active_cycle.as_ref(), Some(&cycle_id));
+                assert_eq!(*trigger, TriggerKind::Gate);
+                assert_eq!(hosts.len(), 2);
+                assert_eq!(hosts[0].host, "atlas");
+                assert_eq!(hosts[0].state, DeploymentState::Completed);
+                assert_eq!(hosts[1].host, "boreas");
+                assert_eq!(hosts[1].state, DeploymentState::Prepared);
+            }
+            other => panic!("unexpected activity: {other:?}"),
+        }
+        let last_cycle: &CycleSnapshot = current.last_cycle.as_ref().unwrap();
+        assert_eq!(last_cycle.cycle_id, cycle_id);
+        assert_eq!(last_cycle.trigger, TriggerKind::Gate);
+        assert_eq!(last_cycle.report, report);
+        assert_eq!(current.last_gate.as_ref().unwrap().head, "def");
+    }
+}

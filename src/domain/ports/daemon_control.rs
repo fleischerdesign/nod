@@ -1,0 +1,112 @@
+//! Typed client port for daemon control and observation.
+//!
+//! Implemented later by the local UDS client and the SSH bridge client; the
+//! application operations depend only on this shape so they remain testable
+//! with mocks. Event following is added with the runtime in Phase B.
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+use crate::domain::control::{
+    EventSubscription, ResolvedDaemonTarget, RuntimeSnapshot, TriggerOutcome,
+};
+use crate::domain::event::{EventCursor, EventsPage};
+
+/// Typed failures a daemon control client can report.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DaemonControlError {
+    /// Daemon is not running or its socket cannot be reached.
+    #[error("daemon unavailable: {0}")]
+    Unavailable(String),
+    /// Daemon is still starting.
+    #[error("daemon is starting")]
+    Starting,
+    /// Daemon is busy with an activity.
+    #[error("daemon is busy: {0}")]
+    Busy(String),
+    /// Daemon is paused.
+    #[error("daemon is paused")]
+    Paused,
+    /// Daemon is draining.
+    #[error("daemon is draining")]
+    Draining,
+    /// Protocol or nod version mismatch.
+    #[error("daemon version mismatch: {0}")]
+    VersionMismatch(String),
+    /// Malformed request/response or handshake ordering violation.
+    #[error("daemon protocol error: {0}")]
+    ProtocolError(String),
+    /// Event cursor is unknown or has rotated out of the journal.
+    #[error("event cursor expired: {detail}")]
+    CursorExpired {
+        /// Human-readable detail.
+        detail: String,
+        /// Optional structured details (`earliest_cursor`, `latest_cursor`).
+        details: Option<serde_json::Value>,
+    },
+    /// Event subscription fell behind the broadcast ring.
+    #[error("event subscription lagged")]
+    SubscriptionLagged,
+    /// Peer is not authorized for a mutating control method.
+    #[error("control request unauthorized: {0}")]
+    Unauthorized(String),
+    /// Target host not found in the fleet declaration.
+    #[error("host not found: {0}")]
+    NotFound(String),
+    /// Request parameters are invalid.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    /// Reload or configuration failure.
+    #[error("configuration error: {0}")]
+    Config(String),
+    /// Unexpected internal failure.
+    #[error("internal error: {0}")]
+    Internal(String),
+    /// Daemon is busy with a specific activity.
+    #[error("daemon is busy with {0}")]
+    BusyActivity(String),
+}
+
+/// Client port used by CLI and MCP operations.
+#[async_trait]
+pub trait DaemonControlPort: Send + Sync {
+    /// Reads the runtime snapshot.
+    async fn status(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<RuntimeSnapshot, DaemonControlError>;
+
+    /// Reads a page of event records.
+    async fn events_read(
+        &self,
+        target: &ResolvedDaemonTarget,
+        after: Option<&EventCursor>,
+        tail: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<EventsPage, DaemonControlError>;
+
+    /// Subscribes to replay and live events from the target.
+    async fn events_follow(
+        &self,
+        target: &ResolvedDaemonTarget,
+        after: Option<EventCursor>,
+    ) -> Result<EventSubscription, DaemonControlError>;
+
+    /// Triggers a sweep now, or queues it behind the active activity.
+    async fn trigger(
+        &self,
+        target: &ResolvedDaemonTarget,
+    ) -> Result<TriggerOutcome, DaemonControlError>;
+
+    /// Pauses new sweeps and provider runs.
+    async fn pause(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError>;
+
+    /// Resumes paused scheduling.
+    async fn resume(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError>;
+
+    /// Reloads providers and the fleet declaration; returns the provider count.
+    async fn reload(&self, target: &ResolvedDaemonTarget) -> Result<u32, DaemonControlError>;
+
+    /// Drains and stops the daemon.
+    async fn drain(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError>;
+}

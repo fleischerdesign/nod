@@ -4,14 +4,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
-use crate::application::pipeline::state_machine::DeploymentState;
-use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
-use crate::application::use_cases::deploy_fleet::DeployFleetUseCase;
-use crate::commands::targets;
+use crate::application::contract::ApiError;
+use crate::application::operations::fleet::{deploy_apply_inner, DeployApplyInput};
+use crate::application::operations::{FleetAction, OperationsContext, TargetScope};
+use crate::commands::output::OutputOptions;
+use crate::domain::deployment::DeploymentState;
 use crate::domain::errors::NodError;
-use crate::domain::host::HostEntity;
-use crate::domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
+use crate::domain::plan::DeploymentAction;
 
 /// Input parameters for a lifecycle deployment command.
 #[derive(Debug, Clone)]
@@ -36,96 +37,106 @@ pub async fn execute_lifecycle(
     flake_path: &Path,
     action: DeploymentAction,
     params: LifecycleParams<'_>,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     if params.concurrency == 0 {
-        return Err(NodError::config("--concurrency must be at least 1"));
+        return Err(ApiError::from(NodError::config(
+            "--concurrency must be at least 1",
+        )));
     }
-
-    let parsed_strategy = RolloutStrategy::parse(params.strategy).ok_or_else(|| {
-        NodError::config(format!("unknown rollout strategy '{}'", params.strategy))
-    })?;
-
-    let evaluator = ctx.evaluator();
-    let store = ctx.config_store()?;
-
-    let options = DeploymentOptions {
-        dry_run: params.dry_run,
-        concurrency: params.concurrency,
-        strategy: parsed_strategy,
-        batch_size: params.batch_size,
-        fail_fast: params.fail_fast,
-        auto_rollback: params.auto_rollback,
-        action,
-        verbose: params.verbose,
-        out_link: None,
-        builder: None,
+    let fleet_action = match action {
+        DeploymentAction::Switch => FleetAction::Switch,
+        DeploymentAction::Test => FleetAction::Test,
+        DeploymentAction::Boot => FleetAction::Boot,
+        other => {
+            return Err(ApiError::from(NodError::config(format!(
+                "unsupported deployment action '{}'",
+                other.to_str()
+            ))))
+        }
     };
 
-    let hosts = evaluator
-        .discover_hosts_degraded(flake_path, params.verbose)
-        .await?;
-    let local_hostname = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let targets = targets::select(
-        hosts,
-        &local_hostname,
-        TargetAxes {
-            target: params.target,
-            tag: params.tag,
-            role: params.role,
-            all: params.all,
-            scope: DefaultScope::Local,
-        },
-        TargetRequirement::Closure,
-        "switch/test/boot",
-    );
-
-    if targets.is_empty() {
-        return Err(TargetSelection::unmatched(
-            params.target.unwrap_or("local"),
-            params.tag,
-            params.role,
-        ));
+    let mut scope = TargetScope {
+        target: params.target.map(str::to_string),
+        tag: params.tag.map(str::to_string),
+        role: params.role.map(str::to_string),
+        all: params.all,
+    };
+    if scope.is_empty() {
+        scope = TargetScope::from_host("local");
     }
 
-    let mut staged = Vec::<HostEntity>::with_capacity(targets.len());
-    for host in targets {
-        staged.push(store.apply_to(host).await?);
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path).with_verbose(params.verbose);
+    let input = DeployApplyInput {
+        scope,
+        action: Some(fleet_action),
+        strategy: Some(params.strategy.to_string()),
+        batch_size: Some(params.batch_size),
+        concurrency: Some(params.concurrency),
+        fail_fast: Some(params.fail_fast),
+        auto_rollback: Some(params.auto_rollback),
+    };
+    let (result, error) = deploy_apply_inner(&op_ctx, input, params.dry_run).await?;
+
+    if output.is_machine() {
+        if let Some(error) = error {
+            return Err(error
+                .with_details(serde_json::to_value(&result).unwrap_or(serde_json::Value::Null)));
+        }
+        output.emit_success(CapabilityId::DeployApply.as_str(), &result)?;
+        return Ok(());
     }
 
-    let audit_store_res = ctx.audit_store();
-    let use_case = DeployFleetUseCase::new(Arc::new(ctx));
-    let summary = use_case.execute(staged, options, flake_path).await?;
+    if !params.quiet {
+        render_summary(&result);
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(())
+}
 
-    if !params.dry_run {
-        if let Ok(audit_store) = audit_store_res {
-            for outcome in &summary.outcomes {
-                let outcome_str = match outcome.state {
-                    DeploymentState::Completed => "completed",
-                    DeploymentState::RolledBack => "rolled_back",
-                    _ => "failed",
-                };
-                if let Err(e) = audit_store.record(&outcome.host_name, outcome_str).await {
-                    tracing::warn!(
-                        "Failed to record audit entry for {}: {}",
-                        outcome.host_name,
-                        e
-                    );
-                }
-            }
+fn render_summary(result: &crate::application::operations::fleet::DeploymentOutput) {
+    use colored::Colorize;
+    let mut succeeded = 0usize;
+    let mut rolled_back = 0usize;
+    let mut failed = 0usize;
+    for outcome in &result.outcomes {
+        let label = format!("[{}]", outcome.state.to_str());
+        let colored = if outcome.ok {
+            label.green()
+        } else {
+            label.red()
+        };
+        println!("  {} {}", outcome.host.bold(), colored);
+        if let Some(failure) = outcome.failure.as_deref() {
+            println!("      {}", failure.red().dimmed());
+        }
+        match outcome.state {
+            DeploymentState::Completed => succeeded += 1,
+            DeploymentState::RolledBack => rolled_back += 1,
+            _ if !outcome.ok => failed += 1,
+            _ => {}
         }
     }
-
-    crate::commands::report_summary(&summary, params.quiet)
+    println!(
+        "\n  {}",
+        format!(
+            "{} succeeded, {} rolled back, {} failed (aborted: {})",
+            succeeded, rolled_back, failed, result.aborted
+        )
+        .dimmed()
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::output::OutputOptions;
+    use crate::config::options::{ColorChoice, LogFormat};
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::SshProfile;
+    use crate::domain::host::{HostEntity, SshProfile};
     use crate::domain::ports::config_store::ConfigStorePort;
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
@@ -164,13 +175,16 @@ mod tests {
         }
     }
 
-    mock! {
-        FakeAuditStore {}
-        #[async_trait]
-        impl crate::domain::ports::audit_store::AuditStorePort for FakeAuditStore {
-            async fn record(&self, host_name: &str, outcome: &str) -> Result<(), NodError>;
-            async fn entries(&self, host: Option<String>, limit: Option<usize>) -> Result<Vec<crate::domain::audit::AuditEntry>, NodError>;
-        }
+    fn output() -> OutputOptions {
+        OutputOptions::from_flags(
+            false,
+            false,
+            ColorChoice::Never,
+            LogFormat::Text,
+            false,
+            true,
+        )
+        .unwrap()
     }
 
     fn dummy_params<'a>() -> LifecycleParams<'a> {
@@ -211,28 +225,51 @@ mod tests {
         let mut params = dummy_params();
         params.concurrency = 0;
 
-        let err = execute_lifecycle(ctx, Path::new("."), DeploymentAction::Switch, params)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodError::Config { .. }));
+        let err = execute_lifecycle(
+            ctx,
+            Path::new("."),
+            DeploymentAction::Switch,
+            params,
+            &output(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.body.kind,
+            crate::application::contract::ErrorKind::Config
+        );
         assert!(err.to_string().contains("--concurrency must be at least 1"));
     }
 
     #[tokio::test]
     async fn lifecycle_rejects_unknown_strategy() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
         let ctx = test_ctx(
-            MockFakeEvaluator::new(),
+            eval,
             MockFakeDeployer::new(),
             MockFakeDeployer::new(),
-            MockFakeConfigStore::new(),
+            store,
         );
         let mut params = dummy_params();
         params.strategy = "nonexistent-strategy";
 
-        let err = execute_lifecycle(ctx, Path::new("."), DeploymentAction::Switch, params)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodError::Config { .. }));
+        let err = execute_lifecycle(
+            ctx,
+            Path::new("."),
+            DeploymentAction::Switch,
+            params,
+            &output(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.body.kind,
+            crate::application::contract::ErrorKind::Config
+        );
         assert!(err.to_string().contains("unknown rollout strategy"));
     }
 
@@ -251,10 +288,19 @@ mod tests {
         let mut params = dummy_params();
         params.target = Some("nonexistent_host");
 
-        let err = execute_lifecycle(ctx, Path::new("."), DeploymentAction::Switch, params)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodError::Config { .. }));
+        let err = execute_lifecycle(
+            ctx,
+            Path::new("."),
+            DeploymentAction::Switch,
+            params,
+            &output(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.body.kind,
+            crate::application::contract::ErrorKind::NotFound
+        );
         assert!(err.to_string().contains("no hosts matched"));
     }
 
@@ -282,46 +328,14 @@ mod tests {
         let mut params = dummy_params();
         params.target = Some("jello");
 
-        let res = execute_lifecycle(ctx, Path::new("."), DeploymentAction::Switch, params).await;
-        assert!(res.is_ok());
-    }
-
-    #[tokio::test]
-    async fn lifecycle_happy_path_records_audit_outcome() {
-        let mut eval = MockFakeEvaluator::new();
-        eval.expect_discover_hosts()
-            .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
-        eval.expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
-
-        let mut local = MockFakeDeployer::new();
-        local.expect_check_reachability().returning(|_| Ok(true));
-        local
-            .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
-
-        let mut store = MockFakeConfigStore::new();
-        store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|h| Ok(SshProfile::for_host(h)));
-
-        let mut audit = MockFakeAuditStore::new();
-        audit
-            .expect_record()
-            .with(
-                mockall::predicate::eq("jello"),
-                mockall::predicate::eq("completed"),
-            )
-            .times(1)
-            .returning(|_, _| Ok(()));
-
-        let ctx =
-            test_ctx(eval, local, MockFakeDeployer::new(), store).with_audit_store(Arc::new(audit));
-        let mut params = dummy_params();
-        params.target = Some("jello");
-
-        let res = execute_lifecycle(ctx, Path::new("."), DeploymentAction::Switch, params).await;
+        let res = execute_lifecycle(
+            ctx,
+            Path::new("."),
+            DeploymentAction::Switch,
+            params,
+            &output(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

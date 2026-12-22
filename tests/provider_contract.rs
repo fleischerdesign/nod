@@ -770,12 +770,12 @@ done
 /// Records every persist so a test can read what the run wrote, and when.
 #[derive(Default)]
 struct RecordingSink {
-    writes: std::cell::RefCell<Vec<Ownership>>,
+    writes: std::sync::Mutex<Vec<Ownership>>,
 }
 
 impl OwnershipSink for RecordingSink {
     fn persist(&self, record: &Ownership) -> Result<(), NodError> {
-        self.writes.borrow_mut().push(record.clone());
+        self.writes.lock().unwrap().push(record.clone());
         Ok(())
     }
 }
@@ -837,7 +837,7 @@ async fn a_create_is_recorded_before_the_provider_performs_it() {
     .await
     .unwrap();
 
-    let writes = sink.writes.borrow();
+    let writes = sink.writes.lock().unwrap();
     assert_eq!(
         writes.len(),
         2,
@@ -887,7 +887,7 @@ async fn an_interrupted_intent_is_settled_by_the_next_observation() {
     .await
     .unwrap();
 
-    let writes = sink.writes.borrow();
+    let writes = sink.writes.lock().unwrap();
     // Two writes: the resolved record before the plan runs, and the finished one
     // after it. Nothing was planned, so both carry the same answer.
     assert_eq!(writes.len(), 2, "got {writes:#?}");

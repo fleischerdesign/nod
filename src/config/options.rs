@@ -1,5 +1,27 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+use crate::domain::control::DEFAULT_DAEMON_SOCKET;
+
+/// Log output format (always written to stderr).
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Human-readable text logs.
+    Text,
+    /// JSON lines.
+    Json,
+}
+
+/// ANSI color policy for human output and logs.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorChoice {
+    /// Color when stdout is a terminal and `NO_COLOR` is unset.
+    Auto,
+    /// Always color.
+    Always,
+    /// Never color.
+    Never,
+}
 
 /// Common target-selection flags shared by the commands that scope a fleet:
 /// a positional target plus `--tag`/`--role`/`--all` filters (DRY — these
@@ -115,10 +137,6 @@ pub struct SyncArgs {
     #[arg(long)]
     pub plan: bool,
 
-    /// Print the report as JSON
-    #[arg(long)]
-    pub json: bool,
-
     /// Deploy this host after every other target (repeatable)
     #[arg(long = "last-host", value_name = "HOST")]
     pub last_hosts: Vec<String>,
@@ -172,6 +190,22 @@ pub struct Cli {
     /// Quiet mode, suppress non-essential output
     #[arg(short, long, global = true)]
     pub quiet: bool,
+
+    /// Print exactly one JSON result envelope on stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Emit NDJSON stream lines with a final result envelope (streaming operations only)
+    #[arg(long = "json-stream", global = true)]
+    pub json_stream: bool,
+
+    /// Log format written to stderr
+    #[arg(long, value_enum, default_value = "text", global = true)]
+    pub log_format: LogFormat,
+
+    /// ANSI color policy
+    #[arg(long, value_enum, default_value = "auto", global = true)]
+    pub color: ColorChoice,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -320,6 +354,20 @@ pub enum Commands {
         flake: String,
     },
 
+    /// Run the stdio MCP server (ADR-049)
+    Mcp {
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Expose only read-only tools
+        #[arg(long)]
+        read_only: bool,
+    },
+
+    /// List the machine-facing capability catalog
+    Capabilities,
+
     /// Display live status matrix of all discovered NixOS hosts
     Status {
         #[command(flatten)]
@@ -391,10 +439,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit the drift report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Read the recorded deployment audit history
@@ -409,10 +453,6 @@ pub enum Commands {
         /// Cap the newest entries returned
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-
-        /// Emit the audit as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Open an interactive SSH session or execute a remote command on a host
@@ -478,10 +518,6 @@ pub enum Commands {
         #[arg(long)]
         fail_fast: bool,
 
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-
         /// Shell command and trailing arguments to execute
         #[arg(last = true)]
         command: Vec<String>,
@@ -499,10 +535,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit input list as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Inspect flake repository and lockfile metadata
@@ -510,10 +542,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit metadata as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Update flake inputs and display revision deltas
@@ -524,10 +552,6 @@ pub enum Commands {
 
         /// Specific input names to update (e.g. 'nixpkgs', 'nod')
         inputs: Vec<String>,
-
-        /// Emit update report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// List installed NixOS profile generations across the fleet
@@ -538,10 +562,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit generations list as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Collect garbage and remove old generations across target hosts
@@ -568,10 +588,6 @@ pub enum Commands {
         /// Maximum concurrent garbage collection runs
         #[arg(long, value_name = "N", default_value = "4")]
         concurrency: usize,
-
-        /// Emit GC report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Pre-stage store closures on target hosts without activation
@@ -590,10 +606,6 @@ pub enum Commands {
         /// Source store URI to copy closures from
         #[arg(long, value_name = "URI")]
         from: Option<String>,
-
-        /// Emit copy report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Evaluate a Nix expression in the host configuration context
@@ -611,10 +623,6 @@ pub enum Commands {
         /// Output raw unquoted string representation
         #[arg(long)]
         raw: bool,
-
-        /// Emit evaluated value as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Launch interactive Nix REPL with host configuration pre-loaded
@@ -635,10 +643,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit host diagnostics as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Reboot target hosts with rollout orchestration and recovery verification
@@ -700,10 +704,6 @@ pub enum Commands {
         /// Log level
         #[arg(long)]
         log: Option<String>,
-
-        /// Print the configuration as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Reconcile declared state against a provider API (ADR-030)
@@ -748,10 +748,6 @@ pub enum Commands {
         /// Directory holding the reconciler state (plan records)
         #[arg(long, default_value = "/var/lib/nod")]
         state_dir: PathBuf,
-
-        /// Print the report as JSON
-        #[arg(long)]
-        json: bool,
 
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
@@ -828,10 +824,6 @@ pub enum Commands {
         /// Enable verbose debug output from nixos-anywhere
         #[arg(long)]
         debug: bool,
-
-        /// Emit report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Scaffold a new Nix flake repository with nod configuration templates
@@ -860,10 +852,6 @@ pub enum Commands {
         /// Output format (e.g. iso, raw-efi, qcow2)
         #[arg(long, default_value = "iso")]
         format: String,
-
-        /// Emit image path as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Watch flake repository and trigger live preview rebuild and diff on file save
@@ -897,8 +885,11 @@ pub enum Commands {
         command: Option<SyncCommand>,
     },
 
-    /// Run as a background systemd GitOps reconciler daemon
+    /// Run as a background systemd GitOps reconciler daemon or control one
     Daemon {
+        #[command(subcommand)]
+        command: Option<DaemonCommands>,
+
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
@@ -913,7 +904,110 @@ pub enum Commands {
         /// Configuration file to read instead of discovering `.nod.toml`
         #[arg(long)]
         config: Option<PathBuf>,
+
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
     },
+}
+
+/// Shared endpoint options for daemon control subcommands.
+#[derive(clap::Args, Debug, Clone)]
+pub struct DaemonEndpointArgs {
+    /// Target a fleet host instead of the local daemon
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Path to the daemon control socket (defaults to the host's configured socket)
+    #[arg(long)]
+    pub socket: Option<String>,
+
+    /// Custom path to flake root directory (used to resolve remote hosts)
+    #[arg(long, default_value = ".")]
+    pub flake: String,
+}
+
+/// Daemon control subcommands.
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommands {
+    /// Show the runtime snapshot of a daemon
+    Status {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+
+        /// Query every discovered fleet host concurrently
+        #[arg(long)]
+        all: bool,
+    },
+    /// Read or follow the daemon event stream
+    Events {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+
+        /// Return records after this cursor
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<String>,
+
+        /// Return the last N records (mutually exclusive with --after)
+        #[arg(long, value_name = "N")]
+        tail: Option<u32>,
+
+        /// Maximum records to return (default 100, max 1000)
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+
+        /// Follow live events (CLI-only streaming mode)
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Trigger a reconciliation sweep now or queue it behind the active activity
+    Trigger {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
+    /// Pause new sweeps and provider runs
+    Pause {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
+    /// Resume paused scheduling
+    Resume {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
+    /// Reload providers and the fleet declaration
+    Reload {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
+    /// Drain the daemon and stop it after the active activity finishes
+    Drain {
+        #[command(flatten)]
+        endpoint: DaemonEndpointArgs,
+    },
+    /// Relay stdin/stdout to a local daemon socket byte-for-byte (SSH bridge)
+    #[command(hide = true)]
+    Bridge {
+        /// Path to the local daemon control socket
+        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
+        socket: String,
+    },
+}
+
+impl DaemonCommands {
+    /// Flake root supplied on the subcommand, when applicable.
+    pub fn flake(&self) -> Option<&str> {
+        match self {
+            DaemonCommands::Status { endpoint, .. }
+            | DaemonCommands::Events { endpoint, .. }
+            | DaemonCommands::Trigger { endpoint }
+            | DaemonCommands::Pause { endpoint }
+            | DaemonCommands::Resume { endpoint }
+            | DaemonCommands::Reload { endpoint }
+            | DaemonCommands::Drain { endpoint } => Some(&endpoint.flake),
+            DaemonCommands::Bridge { .. } => None,
+        }
+    }
 }
 
 /// Read-only views of the reconciler, grouped under `nod sync`.
@@ -928,9 +1022,9 @@ pub enum SyncCommand {
         #[arg(long)]
         drift: bool,
 
-        /// Print the status as JSON
+        /// Skip the remote-head check (remote_revision and behind become null)
         #[arg(long)]
-        json: bool,
+        offline: bool,
     },
 }
 
@@ -944,10 +1038,6 @@ pub enum StoreCommands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit optimization report as JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -973,10 +1063,6 @@ pub enum CacheCommands {
         /// Preview cache push operations without uploading
         #[arg(long)]
         dry_run: bool,
-
-        /// Emit cache push report as JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1037,9 +1123,6 @@ pub enum ProviderCommands {
         /// Directory holding the reconciler state (ownership record)
         #[arg(long, default_value = "/var/lib/nod")]
         state_dir: PathBuf,
-        /// Print the report as JSON
-        #[arg(long)]
-        json: bool,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
@@ -1054,9 +1137,6 @@ pub enum ProviderCommands {
         /// Directory holding the reconciler state (ownership record)
         #[arg(long, default_value = "/var/lib/nod")]
         state_dir: PathBuf,
-        /// Print the report as JSON
-        #[arg(long)]
-        json: bool,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
@@ -1076,10 +1156,6 @@ pub enum SecretCommands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Emit verification report as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Re-encrypt secrets across target hosts with updated recipient keys
@@ -1098,10 +1174,6 @@ pub enum SecretCommands {
         /// Bypass creation of .bak backup files
         #[arg(long)]
         no_backup: bool,
-
-        /// Emit rekey report as JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1476,17 +1548,16 @@ mod tests {
     fn parses_audit_limit_and_json() {
         let audit = Cli::try_parse_from(vec!["nod", "audit", "atlas", "--limit", "5", "--json"])
             .expect("valid audit invocation should parse");
+        assert!(audit.json);
         match audit.command {
             Commands::Audit {
                 flake,
                 target,
                 limit,
-                json,
             } => {
                 assert_eq!(flake, ".");
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(limit, Some(5));
-                assert!(json);
             }
             _ => panic!("expected an audit command"),
         }
@@ -1503,17 +1574,16 @@ mod tests {
             "3",
         ])
         .expect("valid audit invocation with the flake flag should parse");
+        assert!(!audit.json);
         match audit.command {
             Commands::Audit {
                 flake,
                 target,
                 limit,
-                json,
             } => {
                 assert_eq!(flake, "/srv/nixos");
                 assert_eq!(target, None);
                 assert_eq!(limit, Some(3));
-                assert!(!json);
             }
             _ => panic!("expected an audit command"),
         }
@@ -1525,6 +1595,7 @@ mod tests {
             "nod", "drift", "atlas", "--tag", "server", "--role", "db", "--all", "--json",
         ])
         .expect("valid drift invocation should parse");
+        assert!(drift.json);
         match drift.command {
             Commands::Drift {
                 target_args:
@@ -1535,14 +1606,12 @@ mod tests {
                         all,
                     },
                 flake,
-                json,
             } => {
                 assert_eq!(flake, ".");
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("db".to_string()));
                 assert!(all);
-                assert!(json);
             }
             _ => panic!("expected a drift command"),
         }
@@ -1560,6 +1629,7 @@ mod tests {
             "--json",
         ])
         .expect("valid drift invocation with the flake flag should parse");
+        assert!(drift.json);
         match drift.command {
             Commands::Drift {
                 target_args:
@@ -1570,14 +1640,12 @@ mod tests {
                         all,
                     },
                 flake,
-                json,
             } => {
                 assert_eq!(flake, "/etc/nixos");
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(tag, None);
                 assert_eq!(role, None);
                 assert!(all);
-                assert!(json);
             }
             _ => panic!("expected a drift command"),
         }
@@ -1975,6 +2043,7 @@ mod tests {
             "-p",
         ])
         .expect("valid exec invocation should parse");
+        assert!(cli.json);
         match cli.command {
             Commands::Exec {
                 target,
@@ -1985,7 +2054,6 @@ mod tests {
                 sudo,
                 concurrency,
                 fail_fast,
-                json,
                 command,
             } => {
                 assert_eq!(target, Some("web-*".to_string()));
@@ -1996,7 +2064,6 @@ mod tests {
                 assert!(sudo);
                 assert_eq!(concurrency, Some(2));
                 assert!(fail_fast);
-                assert!(json);
                 assert_eq!(command, ["uptime", "-p"]);
             }
             _ => panic!("expected an exec command"),
@@ -2006,6 +2073,7 @@ mod tests {
     #[test]
     fn parses_bare_exec_with_defaults() {
         let cli = Cli::parse_from(vec!["nod", "exec", "--", "echo", "hi"]);
+        assert!(!cli.json);
         match cli.command {
             Commands::Exec {
                 target,
@@ -2016,7 +2084,6 @@ mod tests {
                 sudo,
                 concurrency,
                 fail_fast,
-                json,
                 command,
             } => {
                 assert_eq!(target, None);
@@ -2027,7 +2094,6 @@ mod tests {
                 assert!(!sudo);
                 assert_eq!(concurrency, None);
                 assert!(!fail_fast);
-                assert!(!json);
                 assert_eq!(command, ["echo", "hi"]);
             }
             _ => panic!("expected an exec command"),
@@ -2055,6 +2121,7 @@ mod tests {
             "postgres",
         ])
         .expect("valid exec short flags should parse");
+        assert!(!cli.json);
         match cli.command {
             Commands::Exec {
                 target,
@@ -2065,7 +2132,6 @@ mod tests {
                 sudo,
                 concurrency,
                 fail_fast,
-                json,
                 command,
             } => {
                 assert_eq!(target, Some("db-*".to_string()));
@@ -2076,7 +2142,6 @@ mod tests {
                 assert!(!sudo);
                 assert_eq!(concurrency, Some(3));
                 assert!(!fail_fast);
-                assert!(!json);
                 assert_eq!(command, ["systemctl", "status", "postgres"]);
             }
             _ => panic!("expected an exec command"),
@@ -2098,5 +2163,41 @@ mod tests {
             overrides.identity_file,
             Some(PathBuf::from("/home/philipp/.ssh/id_ed25519"))
         );
+    }
+
+    #[test]
+    fn parses_global_machine_output_flags() {
+        let cli = Cli::try_parse_from(vec![
+            "nod",
+            "--json",
+            "--log-format",
+            "json",
+            "--color",
+            "never",
+            "capabilities",
+        ])
+        .expect("global output flags should parse");
+        assert!(cli.json);
+        assert!(!cli.json_stream);
+        assert_eq!(cli.log_format, LogFormat::Json);
+        assert_eq!(cli.color, ColorChoice::Never);
+        assert!(matches!(cli.command, Commands::Capabilities));
+    }
+
+    #[test]
+    fn parses_json_stream_and_offline_sync_status() {
+        let cli = Cli::try_parse_from(vec!["nod", "--json-stream", "sync", "status", "--offline"])
+            .expect("json-stream and --offline should parse");
+        assert!(cli.json_stream);
+        match cli.command {
+            Commands::Sync {
+                command: Some(SyncCommand::Status { offline, drift, .. }),
+                ..
+            } => {
+                assert!(offline);
+                assert!(!drift);
+            }
+            _ => panic!("expected sync status"),
+        }
     }
 }

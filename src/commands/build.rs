@@ -48,6 +48,7 @@ pub async fn execute(
         verbose,
         out_link: out_link.map(|p| p.to_path_buf()),
         builder: None,
+        run_id: None,
     };
 
     let hosts = evaluator

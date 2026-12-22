@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::selection::{DefaultScope, TargetAxes, TargetRequirement, TargetSelection};
 use crate::application::use_cases::copy_closure::CopyClosureUseCase;
+use crate::commands::output::OutputOptions;
 use crate::commands::targets;
 use crate::config::options::TargetArgs;
-use crate::domain::errors::NodError;
 use crate::domain::generation::CopyOptions;
 
 pub async fn execute(
@@ -20,8 +21,8 @@ pub async fn execute(
     target_args: &TargetArgs,
     options: CopyOptions,
     verbose: bool,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let evaluator = ctx.evaluator();
     let hosts = evaluator
         .discover_hosts_degraded(flake_path, verbose)
@@ -49,10 +50,11 @@ pub async fn execute(
             target_args.target.as_deref().unwrap_or("local"),
             target_args.tag.as_deref(),
             target_args.role.as_deref(),
-        ));
+        )
+        .into());
     }
 
-    let pb = if !json {
+    let pb = if !output.is_machine() {
         let p = ProgressBar::new_spinner();
         p.set_style(
             ProgressStyle::default_spinner()
@@ -78,8 +80,8 @@ pub async fn execute(
         p.finish_and_clear();
     }
 
-    if json {
-        println!("{}", serde_json::to_string(&reports).unwrap());
+    if output.is_machine() {
+        output.emit_success("copy", &reports)?;
         return Ok(());
     }
 
@@ -114,6 +116,7 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::generation::{CopyReport, GcOptions, GcReport, SystemGeneration};
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{HostEntity, SshProfile};
@@ -193,7 +196,7 @@ mod tests {
             &target_args,
             CopyOptions::default(),
             false,
-            false,
+            &OutputOptions::human(),
         )
         .await;
         assert!(res.is_ok());

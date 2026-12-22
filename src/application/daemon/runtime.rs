@@ -1,0 +1,2740 @@
+//! Application-layer daemon runtime (ADR-048).
+//!
+//! One event loop owns scheduling, pause/trigger/reload/drain state and at most
+//! one running activity (`Gate`, `Sweep`, `Provider`, `Reload`). Activities
+//! run as tasks and report back over a channel, so control commands remain
+//! responsive while work is in flight and the shared snapshot is readable
+//! without waiting for the loop.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::application::context::AppContext;
+use crate::application::daemon::event_bus::EventBus;
+use crate::application::daemon::EventSubscription;
+use crate::application::use_cases::provider_schedule::ProviderSchedule;
+use crate::application::use_cases::reconcile::{self, Desired, ReconcileOptions};
+use crate::application::use_cases::self_check;
+use crate::application::use_cases::sync_cycle;
+use crate::domain::audit::{AuditEntry, AuditOperation};
+use crate::domain::control::{
+    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
+    RuntimeSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind, TriggerOutcome,
+    SNAPSHOT_SCHEMA_VERSION,
+};
+use crate::domain::errors::NodError;
+use crate::domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage};
+use crate::domain::ownership::{Ownership, OwnershipSink};
+use crate::domain::policy::Policy;
+use crate::domain::ports::daemon_control::DaemonControlError;
+use crate::domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
+use crate::domain::ports::provider_runtime::ProviderStatePort;
+use crate::domain::ports::sync_lock::LockGuard;
+use crate::domain::provider::{ProviderOrder, RollbackPlan};
+use crate::domain::sync::{now_secs, SyncReport};
+use crate::domain::time::{now, Timestamp};
+use crate::domain::watch::SyncOptions;
+
+/// Configuration for one daemon runtime.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Flake root being reconciled.
+    pub flake_path: PathBuf,
+    /// Reconciler options.
+    pub options: SyncOptions,
+    /// Whether providers are scheduled and reloaded.
+    pub reconcile_providers: bool,
+    /// Explicit configuration file override.
+    pub config_path: Option<PathBuf>,
+    /// Binary version reported in the snapshot and `daemon_started`.
+    pub version: String,
+}
+
+impl DaemonConfig {
+    /// Builds a config with default provider scheduling disabled.
+    pub fn new(flake_path: impl Into<PathBuf>, options: SyncOptions) -> Self {
+        Self {
+            flake_path: flake_path.into(),
+            options,
+            reconcile_providers: false,
+            config_path: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// Enables or disables provider scheduling.
+    pub fn with_reconcile_providers(mut self, enabled: bool) -> Self {
+        self.reconcile_providers = enabled;
+        self
+    }
+
+    /// Sets an explicit configuration file path.
+    pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.config_path = path;
+        self
+    }
+}
+
+/// Result type for control requests.
+pub type ControlResult<T> = Result<T, DaemonControlError>;
+
+/// Control requests accepted by the runtime loop.
+pub enum ControlCommand {
+    /// Trigger a sweep now or queue it behind the active activity.
+    Trigger {
+        respond: oneshot::Sender<ControlResult<TriggerOutcome>>,
+    },
+    /// Pause new sweeps and provider runs.
+    Pause {
+        respond: oneshot::Sender<ControlResult<()>>,
+    },
+    /// Resume paused scheduling.
+    Resume {
+        respond: oneshot::Sender<ControlResult<()>>,
+    },
+    /// Reload providers and the fleet declaration; fails while busy.
+    Reload {
+        respond: oneshot::Sender<ControlResult<u32>>,
+    },
+    /// SIGHUP-style deferred reload: apply when idle.
+    ReloadDeferred,
+    /// Drain the daemon and stop after the active activity finishes.
+    Drain {
+        respond: oneshot::Sender<ControlResult<()>>,
+    },
+}
+
+/// Cloneable client handle used by the CLI/transport and tests.
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    control: mpsc::UnboundedSender<ControlCommand>,
+    event_bus: Arc<EventBus>,
+}
+
+impl RuntimeHandle {
+    /// Reads the current snapshot without blocking activities.
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        match self.snapshot.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Reads a page of journal events with the control validation rules.
+    pub async fn events_read(
+        &self,
+        after: Option<EventCursor>,
+        tail: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<EventsPage, DaemonControlError> {
+        if after.is_some() && tail.is_some() {
+            return Err(DaemonControlError::InvalidInput(
+                "after and tail are mutually exclusive".to_string(),
+            ));
+        }
+        let limit = limit.unwrap_or(100);
+        if limit == 0 || limit > 1000 {
+            return Err(DaemonControlError::InvalidInput(
+                "limit must be between 1 and 1000".to_string(),
+            ));
+        }
+        let tail = if after.is_none() {
+            Some(tail.unwrap_or(100))
+        } else {
+            None
+        };
+        self.event_bus.read_page(after.as_ref(), tail, Some(limit))
+    }
+
+    /// Subscribes to events with replay and live delivery.
+    pub async fn events_follow(
+        &self,
+        after: Option<EventCursor>,
+    ) -> Result<EventSubscription, DaemonControlError> {
+        self.event_bus.follow(after)
+    }
+
+    /// Requests a sweep now or queues one behind the active activity.
+    pub async fn trigger(&self) -> ControlResult<TriggerOutcome> {
+        match self.snapshot().lifecycle {
+            Lifecycle::Starting => return Err(DaemonControlError::Starting),
+            Lifecycle::Draining => return Err(DaemonControlError::Draining),
+            Lifecycle::Running => {}
+        }
+        self.request(|respond| ControlCommand::Trigger { respond })
+            .await
+    }
+
+    /// Pauses new sweeps and provider runs.
+    pub async fn pause(&self) -> ControlResult<()> {
+        self.request(|respond| ControlCommand::Pause { respond })
+            .await
+    }
+
+    /// Resumes paused scheduling.
+    pub async fn resume(&self) -> ControlResult<()> {
+        self.request(|respond| ControlCommand::Resume { respond })
+            .await
+    }
+
+    /// Reloads providers and the fleet declaration.
+    pub async fn reload(&self) -> ControlResult<u32> {
+        self.request(|respond| ControlCommand::Reload { respond })
+            .await
+    }
+
+    /// Requests a deferred SIGHUP-style reload.
+    pub fn request_reload(&self) -> ControlResult<()> {
+        self.control
+            .send(ControlCommand::ReloadDeferred)
+            .map_err(|_| DaemonControlError::Unavailable("daemon runtime is not running".into()))
+    }
+
+    /// Drains the daemon.
+    pub async fn drain(&self) -> ControlResult<()> {
+        self.request(|respond| ControlCommand::Drain { respond })
+            .await
+    }
+
+    async fn request<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<ControlResult<T>>) -> ControlCommand,
+    ) -> ControlResult<T> {
+        let (respond, receiver) = oneshot::channel();
+        self.control
+            .send(make(respond))
+            .map_err(|_| DaemonControlError::Unavailable("daemon runtime is not running".into()))?;
+        receiver
+            .await
+            .map_err(|_| DaemonControlError::Unavailable("daemon runtime stopped".to_string()))?
+    }
+}
+
+/// The application daemon runtime.
+pub struct DaemonRuntime {
+    ctx: Arc<AppContext>,
+    config: DaemonConfig,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: Arc<EventBus>,
+    control_rx: mpsc::UnboundedReceiver<ControlCommand>,
+    handle: RuntimeHandle,
+}
+
+impl DaemonRuntime {
+    /// Builds a runtime with its initial `starting` snapshot and event bus.
+    ///
+    /// The event bus sink is bound into the application context before any
+    /// use case runs.
+    pub fn new(
+        ctx: AppContext,
+        config: DaemonConfig,
+        event_log: Arc<dyn EventLogPort>,
+        event_broadcast: Arc<dyn EventBroadcastPort>,
+    ) -> Self {
+        let instance_id = new_instance_id();
+        let started_at = now();
+        let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            instance_id: instance_id.clone(),
+            pid: std::process::id(),
+            version: config.version.clone(),
+            started_at,
+            lifecycle: Lifecycle::Starting,
+            paused: false,
+            activity: Activity::Idle,
+            schedule: ScheduleSnapshot {
+                next_sweep_at: Some(started_at),
+                next_gate_at: (config.options.gate_interval_secs > 0).then_some(started_at),
+                interval_secs: config.options.interval_secs,
+                gate_interval_secs: config.options.gate_interval_secs,
+                backoff_until: None,
+                backoff_rev: None,
+            },
+            providers: Vec::new(),
+            last_cycle: None,
+            pending_trigger: None,
+            last_gate: None,
+            scope: ScopeSummary {
+                targets: config.options.targets.clone(),
+                all: config.options.all,
+                tag: config.options.tag.clone(),
+                role: config.options.role.clone(),
+            },
+            repo: format!("{}/{}", config.options.remote, config.options.branch),
+            branch: config.options.branch.clone(),
+            flake_path: config.flake_path.display().to_string(),
+            state_dir: config.options.state_dir.display().to_string(),
+        }));
+        let event_bus = Arc::new(EventBus::new(
+            instance_id,
+            event_log,
+            event_broadcast,
+            snapshot.clone(),
+        ));
+        let ctx = Arc::new(ctx.with_event_sink(event_bus.clone()));
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let handle = RuntimeHandle {
+            snapshot: snapshot.clone(),
+            control: control_tx,
+            event_bus: event_bus.clone(),
+        };
+        Self {
+            ctx,
+            config,
+            snapshot,
+            event_bus,
+            control_rx,
+            handle,
+        }
+    }
+
+    /// Returns the observation/control handle before the runtime starts.
+    pub fn handle(&self) -> RuntimeHandle {
+        self.handle.clone()
+    }
+
+    /// Validates options, acquires the sync lock and runs the daemon.
+    pub async fn run(self) -> Result<(), NodError> {
+        sync_cycle::validate_options(&self.config.options)?;
+        let lock = self
+            .ctx
+            .sync_lock()?
+            .acquire(&self.config.options.state_dir)?;
+        self.run_prepared(&lock).await
+    }
+
+    /// Runs startup and the event loop with the sync lock already held and
+    /// options already validated (ADR-048 startup order: the composition root
+    /// validates, locks and binds the control socket before this runs).
+    pub async fn run_prepared(self, _lock: &LockGuard) -> Result<(), NodError> {
+        let DaemonRuntime {
+            ctx,
+            config,
+            snapshot,
+            event_bus,
+            mut control_rx,
+            handle: _,
+        } = self;
+
+        let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
+        let (startup_tx, mut startup_rx) =
+            oneshot::channel::<Result<Vec<ProviderEntry>, NodError>>();
+        {
+            let startup_ctx = ctx.clone();
+            let flake_path = config.flake_path.clone();
+            let options = config.options.clone();
+            let reconcile_providers = config.reconcile_providers;
+            let config_path = config.config_path.clone();
+            tokio::spawn(async move {
+                match self_check::execute(&startup_ctx, &flake_path, options.gone_after_secs).await
+                {
+                    Ok(Some(verdict)) => tracing::info!(?verdict, "local self-check recorded"),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "local self-check failed"),
+                }
+                let result = if reconcile_providers {
+                    load_provider_entries(&startup_ctx, &flake_path, config_path.as_deref()).await
+                } else {
+                    Ok(Vec::new())
+                };
+                let _ = startup_tx.send(result);
+            });
+        }
+
+        let mut paused = false;
+        let mut draining = false;
+        let mut reload_pending = false;
+        let mut pending_trigger: Option<TriggerKind> = None;
+        let mut observed_head: Option<String> = None;
+        let mut providers: Vec<ProviderEntry> = Vec::new();
+        let mut next_sweep_trigger = TriggerKind::Schedule;
+        let mut after_hosts_pending = false;
+        let mut backoff_until_wall: Option<Timestamp> = None;
+        let mut backoff_rev: Option<String> = None;
+        let mut active: Option<ActiveActivity> = None;
+        let mut control_open = true;
+
+        // Startup phase: the handle is available with lifecycle `starting`;
+        // control commands are answered while the self-check and provider load
+        // run, and `daemon_started` is emitted only once they finish.
+        let mut startup_pending = true;
+        let mut startup_error: Option<NodError> = None;
+        while startup_pending {
+            tokio::select! {
+                result = &mut startup_rx => {
+                    startup_pending = false;
+                    match result {
+                        Ok(Ok(loaded)) => providers = loaded,
+                        Ok(Err(error)) => startup_error = Some(error),
+                        Err(_) => startup_error = Some(NodError::internal("startup task cancelled")),
+                    }
+                }
+                command = control_rx.recv(), if control_open => match command {
+                    Some(command) => handle_startup_control(
+                        command,
+                        &snapshot,
+                        &event_bus,
+                        &mut paused,
+                        &mut draining,
+                        &mut reload_pending,
+                    ),
+                    None => control_open = false,
+                }
+            }
+        }
+        if let Some(error) = startup_error {
+            return Err(error);
+        }
+        if draining {
+            event_bus.emit(Event::DaemonStopped {});
+            event_bus.flush()?;
+            event_bus.shutdown();
+            return Ok(());
+        }
+
+        let mut next_sweep = Instant::now();
+        let mut next_gate = (config.options.gate_interval_secs > 0).then(Instant::now);
+        let mut lifecycle = Lifecycle::Running;
+        update_snapshot_runtime(&snapshot, |current| {
+            current.lifecycle = Lifecycle::Running;
+            current.paused = paused;
+            current.pending_trigger = pending_trigger;
+            current.schedule = schedule_snapshot(
+                &config.options,
+                next_sweep,
+                next_gate,
+                backoff_until_wall,
+                backoff_rev.clone(),
+            );
+            current.providers = provider_snapshots(&providers);
+        });
+        event_bus.emit(Event::DaemonStarted {
+            pid: std::process::id(),
+            version: config.version.clone(),
+        });
+        if paused {
+            event_bus.emit(Event::DaemonPaused {});
+        }
+
+        loop {
+            if draining && active.is_none() {
+                event_bus.emit(Event::DaemonStopped {});
+                event_bus.flush()?;
+                event_bus.shutdown();
+                return Ok(());
+            }
+
+            if active.is_none() && lifecycle == Lifecycle::Running && !draining {
+                if reload_pending {
+                    reload_pending = false;
+                    active = Some(spawn_reload(&ctx, &config, &snapshot, &activity_tx, None));
+                    continue;
+                }
+                if !paused {
+                    if let Some(trigger) = pending_trigger.take() {
+                        pending_trigger = None;
+                        update_snapshot_runtime(&snapshot, |current| {
+                            current.pending_trigger = None;
+                        });
+                        next_sweep_trigger = TriggerKind::Schedule;
+                        active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
+                        continue;
+                    }
+                    if after_hosts_pending {
+                        let now_instant = Instant::now();
+                        if let Some(index) = providers.iter().position(|entry| {
+                            entry.order == ProviderOrder::AfterHosts
+                                && entry.schedule.due(now_instant)
+                        }) {
+                            let provider = providers[index].clone();
+                            active = Some(spawn_provider(
+                                &ctx,
+                                &config,
+                                &snapshot,
+                                &event_bus,
+                                &activity_tx,
+                                provider,
+                            ));
+                            continue;
+                        }
+                        after_hosts_pending = false;
+                    }
+                    let now_instant = Instant::now();
+                    if let Some(index) = providers.iter().position(|entry| {
+                        entry.order == ProviderOrder::Independent && entry.schedule.due(now_instant)
+                    }) {
+                        let provider = providers[index].clone();
+                        active = Some(spawn_provider(
+                            &ctx,
+                            &config,
+                            &snapshot,
+                            &event_bus,
+                            &activity_tx,
+                            provider,
+                        ));
+                        continue;
+                    }
+                }
+
+                let now_instant = Instant::now();
+                if let Some(gate_deadline) = next_gate {
+                    if gate_deadline <= now_instant {
+                        active = Some(spawn_gate(&ctx, &config, &snapshot, &activity_tx));
+                        continue;
+                    }
+                }
+
+                if !paused {
+                    let now_instant = Instant::now();
+                    if let Some(index) = providers.iter().position(|entry| {
+                        entry.order == ProviderOrder::BeforeHosts && entry.schedule.due(now_instant)
+                    }) {
+                        let provider = providers[index].clone();
+                        active = Some(spawn_provider(
+                            &ctx,
+                            &config,
+                            &snapshot,
+                            &event_bus,
+                            &activity_tx,
+                            provider,
+                        ));
+                        continue;
+                    }
+                    if next_sweep <= now_instant {
+                        let trigger = next_sweep_trigger;
+                        next_sweep_trigger = TriggerKind::Schedule;
+                        active = Some(spawn_sweep(&ctx, &config, &snapshot, &activity_tx, trigger));
+                        continue;
+                    }
+                }
+            }
+
+            enum Wake {
+                Control(Option<ControlCommand>),
+                Activity(Option<ActivityResult>),
+                Timer,
+            }
+            let wake = if active.is_some() {
+                if control_open {
+                    tokio::select! {
+                        command = control_rx.recv() => Wake::Control(command),
+                        done = activity_rx.recv() => Wake::Activity(done),
+                    }
+                } else {
+                    tokio::select! {
+                        done = activity_rx.recv() => Wake::Activity(done),
+                    }
+                }
+            } else if let Some(deadline) = next_wake(
+                next_sweep,
+                next_gate,
+                &providers,
+                paused,
+                after_hosts_pending,
+            ) {
+                if control_open {
+                    tokio::select! {
+                        command = control_rx.recv() => Wake::Control(command),
+                        _ = tokio::time::sleep_until(deadline) => Wake::Timer,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => Wake::Timer,
+                    }
+                }
+            } else if control_open {
+                tokio::select! {
+                    command = control_rx.recv() => Wake::Control(command),
+                }
+            } else {
+                break;
+            };
+
+            match wake {
+                Wake::Timer => continue,
+                Wake::Control(None) => {
+                    control_open = false;
+                    continue;
+                }
+                Wake::Control(Some(command)) => {
+                    handle_control(
+                        command,
+                        &snapshot,
+                        &event_bus,
+                        &ctx,
+                        &config,
+                        &activity_tx,
+                        &mut lifecycle,
+                        &mut paused,
+                        &mut draining,
+                        &mut reload_pending,
+                        &mut pending_trigger,
+                        &mut active,
+                        &mut next_sweep_trigger,
+                    );
+                    continue;
+                }
+                Wake::Activity(None) => {
+                    active = None;
+                    continue;
+                }
+                Wake::Activity(Some(result)) => {
+                    let finished = active.take();
+                    match result {
+                        ActivityResult::Sweep {
+                            cycle_id,
+                            trigger,
+                            started_at,
+                            started_instant,
+                            result,
+                        } => {
+                            let duration_ms = u64::try_from(started_instant.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            match result {
+                                Ok(report) => {
+                                    sync_cycle::record_sync_audit(&ctx, &report, Some(duration_ms))
+                                        .await;
+                                    let wait = if report.backoff_secs > 0 {
+                                        report.backoff_secs
+                                    } else {
+                                        jittered(
+                                            config.options.interval_secs,
+                                            config.options.jitter_percent,
+                                        )
+                                    };
+                                    next_sweep = Instant::now() + Duration::from_secs(wait);
+                                    next_sweep_trigger = TriggerKind::Schedule;
+                                    if report.backoff_secs > 0 {
+                                        backoff_until_wall = Some(
+                                            now()
+                                                + chrono::Duration::seconds(
+                                                    report.backoff_secs as i64,
+                                                ),
+                                        );
+                                        backoff_rev = Some(report.revision.clone());
+                                    } else {
+                                        backoff_until_wall = None;
+                                        backoff_rev = None;
+                                    }
+                                    after_hosts_pending = true;
+                                    let finished_at = now();
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.activity = Activity::Idle;
+                                        current.last_cycle =
+                                            Some(crate::domain::control::CycleSnapshot {
+                                                cycle_id: cycle_id.clone(),
+                                                trigger,
+                                                started_at,
+                                                finished_at,
+                                                report: report.clone(),
+                                            });
+                                        current.schedule = schedule_snapshot(
+                                            &config.options,
+                                            next_sweep,
+                                            next_gate,
+                                            backoff_until_wall,
+                                            backoff_rev.clone(),
+                                        );
+                                        current.providers = provider_snapshots(&providers);
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::error!("reconciliation cycle failed: {error}");
+                                    let wait = jittered(
+                                        config.options.interval_secs.max(30),
+                                        config.options.jitter_percent,
+                                    );
+                                    next_sweep = Instant::now() + Duration::from_secs(wait);
+                                    next_sweep_trigger = TriggerKind::Schedule;
+                                    after_hosts_pending = false;
+                                    backoff_until_wall = None;
+                                    backoff_rev = None;
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.activity = Activity::Idle;
+                                        current.schedule = schedule_snapshot(
+                                            &config.options,
+                                            next_sweep,
+                                            next_gate,
+                                            backoff_until_wall,
+                                            backoff_rev.clone(),
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                        ActivityResult::Provider { name, result } => {
+                            let now_wall = now();
+                            let now_instant = Instant::now();
+                            let mut finished_outcome = ProviderRunOutcome::Failed;
+                            let mut finished_detail = None;
+                            if let Some(entry) = providers.iter_mut().find(|e| e.name == name) {
+                                entry.last_run_at = Some(now_wall);
+                                match result {
+                                    ProviderTaskResult::Finished {
+                                        outcome, detail, ..
+                                    } => {
+                                        entry.schedule.succeeded(now_instant);
+                                        entry.last_outcome = Some(outcome);
+                                        finished_outcome = outcome;
+                                        finished_detail = detail;
+                                    }
+                                    ProviderTaskResult::Deferred { detail } => {
+                                        entry.schedule.deferred(now_instant);
+                                        entry.last_outcome = Some(ProviderRunOutcome::Deferred);
+                                        finished_outcome = ProviderRunOutcome::Deferred;
+                                        finished_detail = Some(detail);
+                                    }
+                                    ProviderTaskResult::Failed {
+                                        detail,
+                                        condition,
+                                        retry_after,
+                                        ..
+                                    } => {
+                                        let (delay, changed) = entry.schedule.failed(
+                                            now_instant,
+                                            condition.as_deref(),
+                                            retry_after,
+                                        );
+                                        entry.last_outcome = Some(ProviderRunOutcome::Failed);
+                                        finished_outcome = ProviderRunOutcome::Failed;
+                                        if changed {
+                                            tracing::warn!(
+                                                provider = %name,
+                                                detail = %detail,
+                                                delay_secs = delay.as_secs(),
+                                                "provider reconcile failed; backing off"
+                                            );
+                                        } else {
+                                            tracing::debug!(
+                                                provider = %name,
+                                                detail = %detail,
+                                                "provider reconcile failed again"
+                                            );
+                                        }
+                                        finished_detail = Some(detail);
+                                    }
+                                }
+                            }
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.activity = Activity::Idle;
+                                current.providers = provider_snapshots(&providers);
+                            });
+                            event_bus.emit(Event::ProviderFinished {
+                                provider: name,
+                                outcome: finished_outcome,
+                                detail: finished_detail,
+                            });
+                        }
+                        ActivityResult::Gate { result } => {
+                            let observed_at = now();
+                            match result {
+                                Ok(head) => {
+                                    let previous = observed_head.clone();
+                                    let changed = previous.as_deref() != Some(head.as_str());
+                                    observed_head = Some(head.clone());
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.last_gate = Some(GateSnapshot {
+                                            observed_at,
+                                            head: head.clone(),
+                                        });
+                                    });
+                                    if changed {
+                                        event_bus.emit(Event::GateHeadChanged {
+                                            previous: previous.clone(),
+                                            head: head.clone(),
+                                        });
+                                        if previous.is_some() {
+                                            next_sweep = Instant::now();
+                                            next_sweep_trigger = TriggerKind::Gate;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "gate remote-head check failed");
+                                }
+                            }
+                            next_gate = Some(
+                                Instant::now()
+                                    + Duration::from_secs(jittered(
+                                        config.options.gate_interval_secs,
+                                        config.options.jitter_percent,
+                                    )),
+                            );
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.activity = Activity::Idle;
+                                current.schedule = schedule_snapshot(
+                                    &config.options,
+                                    next_sweep,
+                                    next_gate,
+                                    backoff_until_wall,
+                                    backoff_rev.clone(),
+                                );
+                            });
+                        }
+                        ActivityResult::Reload { result } => {
+                            let responder = match finished {
+                                Some(ActiveActivity::Reload { responder, .. }) => responder,
+                                _ => None,
+                            };
+                            match result {
+                                Ok(loaded) => {
+                                    providers = loaded;
+                                    let count = u32::try_from(providers.len()).unwrap_or(u32::MAX);
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.activity = Activity::Idle;
+                                        current.providers = provider_snapshots(&providers);
+                                    });
+                                    event_bus.emit(Event::DaemonReloaded { providers: count });
+                                    if let Some(responder) = responder {
+                                        let _ = responder.send(Ok(count));
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        %error,
+                                        "reload failed; keeping the previous declaration"
+                                    );
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.activity = Activity::Idle;
+                                    });
+                                    event_bus.emit(Event::DaemonReloadFailed {
+                                        message: error.to_string(),
+                                    });
+                                    if let Some(responder) = responder {
+                                        let _ = responder.send(Err(DaemonControlError::Config(
+                                            error.to_string(),
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ProviderEntry {
+    name: String,
+    command: PathBuf,
+    settings: serde_json::Value,
+    desired: Desired,
+    apply: bool,
+    interval_secs: u64,
+    order: ProviderOrder,
+    schedule: ProviderSchedule,
+    policy: Policy,
+    env: Vec<String>,
+    timeout: Duration,
+    last_run_at: Option<Timestamp>,
+    last_outcome: Option<ProviderRunOutcome>,
+}
+
+impl ProviderEntry {
+    fn spec(&self) -> ProviderRunSpec {
+        ProviderRunSpec {
+            name: self.name.clone(),
+            command: self.command.clone(),
+            settings: self.settings.clone(),
+            desired: self.desired.clone(),
+            apply: self.apply,
+            policy: self.policy.clone(),
+            env: self.env.clone(),
+            timeout: self.timeout,
+        }
+    }
+}
+
+struct ProviderRunSpec {
+    name: String,
+    command: PathBuf,
+    settings: serde_json::Value,
+    desired: Desired,
+    apply: bool,
+    policy: Policy,
+    env: Vec<String>,
+    timeout: Duration,
+}
+
+enum ProviderTaskResult {
+    Finished {
+        outcome: ProviderRunOutcome,
+        detail: Option<String>,
+    },
+    Deferred {
+        detail: String,
+    },
+    Failed {
+        detail: String,
+        condition: Option<String>,
+        retry_after: Option<Duration>,
+    },
+}
+
+enum ActiveActivity {
+    Sweep,
+    Provider,
+    Gate,
+    Reload {
+        responder: Option<oneshot::Sender<ControlResult<u32>>>,
+    },
+}
+
+impl ActiveActivity {
+    fn label(&self) -> &'static str {
+        match self {
+            ActiveActivity::Sweep => "sweep",
+            ActiveActivity::Provider => "provider",
+            ActiveActivity::Gate => "gate",
+            ActiveActivity::Reload { .. } => "reload",
+        }
+    }
+}
+
+enum ActivityResult {
+    Sweep {
+        cycle_id: CycleId,
+        trigger: TriggerKind,
+        started_at: Timestamp,
+        started_instant: Instant,
+        result: Result<SyncReport, NodError>,
+    },
+    Provider {
+        name: String,
+        result: ProviderTaskResult,
+    },
+    Gate {
+        result: Result<String, NodError>,
+    },
+    Reload {
+        result: Result<Vec<ProviderEntry>, NodError>,
+    },
+}
+
+async fn load_provider_entries(
+    ctx: &Arc<AppContext>,
+    flake_path: &Path,
+    config_path: Option<&Path>,
+) -> Result<Vec<ProviderEntry>, NodError> {
+    let declarations_port = ctx.provider_declarations()?;
+    let declarations = declarations_port
+        .declarations(flake_path, config_path)
+        .await?;
+    let now_instant = Instant::now();
+    let mut entries = Vec::new();
+    for declaration in declarations {
+        let Some(source) = &declaration.desired else {
+            tracing::warn!(
+                provider = %declaration.name,
+                "no desired state declared; provider is not scheduled"
+            );
+            continue;
+        };
+        let desired = declarations_port.resolve_desired(source).map_err(|error| {
+            NodError::config(format!("{error} (provider {})", declaration.name))
+        })?;
+        let settings = declaration.settings_or_empty();
+        entries.push(ProviderEntry {
+            name: declaration.name,
+            command: declaration.command,
+            settings,
+            desired,
+            apply: declaration.apply,
+            interval_secs: declaration.interval_secs,
+            order: declaration.order,
+            schedule: ProviderSchedule::new(
+                Duration::from_secs(declaration.interval_secs),
+                now_instant,
+            ),
+            policy: declaration.policy,
+            env: declaration.env,
+            timeout: Duration::from_secs(declaration.timeout_secs),
+            last_run_at: None,
+            last_outcome: None,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+fn handle_startup_control(
+    command: ControlCommand,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: &Arc<EventBus>,
+    paused: &mut bool,
+    draining: &mut bool,
+    reload_pending: &mut bool,
+) {
+    match command {
+        ControlCommand::Trigger { respond } => {
+            let _ = respond.send(Err(DaemonControlError::Starting));
+        }
+        ControlCommand::Reload { respond } => {
+            let _ = respond.send(Err(DaemonControlError::Starting));
+        }
+        ControlCommand::Pause { respond } => {
+            if *draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else {
+                if !*paused {
+                    *paused = true;
+                    update_snapshot_runtime(snapshot, |current| current.paused = true);
+                }
+                let _ = respond.send(Ok(()));
+            }
+        }
+        ControlCommand::Resume { respond } => {
+            if *draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else {
+                if *paused {
+                    *paused = false;
+                    update_snapshot_runtime(snapshot, |current| current.paused = false);
+                }
+                let _ = respond.send(Ok(()));
+            }
+        }
+        ControlCommand::ReloadDeferred => {
+            if !*draining {
+                *reload_pending = true;
+            }
+        }
+        ControlCommand::Drain { respond } => {
+            if !*draining {
+                *draining = true;
+                update_snapshot_runtime(snapshot, |current| {
+                    current.lifecycle = Lifecycle::Draining;
+                });
+                event_bus.emit(Event::DaemonDraining {});
+            }
+            let _ = respond.send(Ok(()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control(
+    command: ControlCommand,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: &Arc<EventBus>,
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
+    lifecycle: &mut Lifecycle,
+    paused: &mut bool,
+    draining: &mut bool,
+    reload_pending: &mut bool,
+    pending_trigger: &mut Option<TriggerKind>,
+    active: &mut Option<ActiveActivity>,
+    next_sweep_trigger: &mut TriggerKind,
+) {
+    match command {
+        ControlCommand::Trigger { respond } => {
+            if *draining || *lifecycle == Lifecycle::Draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else if *lifecycle == Lifecycle::Starting {
+                let _ = respond.send(Err(DaemonControlError::Starting));
+            } else if *paused {
+                let _ = respond.send(Err(DaemonControlError::Paused));
+            } else if active.is_some() {
+                *pending_trigger = Some(TriggerKind::Manual);
+                update_snapshot_runtime(snapshot, |current| {
+                    current.pending_trigger = Some(TriggerKind::Manual);
+                });
+                let _ = respond.send(Ok(TriggerOutcome::Queued));
+            } else {
+                *pending_trigger = None;
+                update_snapshot_runtime(snapshot, |current| {
+                    current.pending_trigger = None;
+                });
+                *next_sweep_trigger = TriggerKind::Schedule;
+                *active = Some(spawn_sweep(
+                    ctx,
+                    config,
+                    snapshot,
+                    activity_tx,
+                    TriggerKind::Manual,
+                ));
+                let _ = respond.send(Ok(TriggerOutcome::Started));
+            }
+        }
+        ControlCommand::Pause { respond } => {
+            if *draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else {
+                if !*paused {
+                    *paused = true;
+                    update_snapshot_runtime(snapshot, |current| current.paused = true);
+                    event_bus.emit(Event::DaemonPaused {});
+                }
+                let _ = respond.send(Ok(()));
+            }
+        }
+        ControlCommand::Resume { respond } => {
+            if *draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else {
+                if *paused {
+                    *paused = false;
+                    update_snapshot_runtime(snapshot, |current| current.paused = false);
+                    event_bus.emit(Event::DaemonResumed {});
+                }
+                let _ = respond.send(Ok(()));
+            }
+        }
+        ControlCommand::Reload { respond } => {
+            if *draining {
+                let _ = respond.send(Err(DaemonControlError::Draining));
+            } else if *lifecycle == Lifecycle::Starting {
+                let _ = respond.send(Err(DaemonControlError::Starting));
+            } else if let Some(current) = active.as_ref() {
+                let _ = respond.send(Err(DaemonControlError::BusyActivity(
+                    current.label().to_string(),
+                )));
+            } else {
+                *active = Some(spawn_reload(
+                    ctx,
+                    config,
+                    snapshot,
+                    activity_tx,
+                    Some(respond),
+                ));
+            }
+        }
+        ControlCommand::ReloadDeferred => {
+            if *draining {
+                return;
+            }
+            if *lifecycle == Lifecycle::Starting || active.is_some() {
+                *reload_pending = true;
+            } else {
+                *reload_pending = false;
+                *active = Some(spawn_reload(ctx, config, snapshot, activity_tx, None));
+            }
+        }
+        ControlCommand::Drain { respond } => {
+            if !*draining {
+                *draining = true;
+                *lifecycle = Lifecycle::Draining;
+                update_snapshot_runtime(snapshot, |current| {
+                    current.lifecycle = Lifecycle::Draining;
+                });
+                event_bus.emit(Event::DaemonDraining {});
+            }
+            let _ = respond.send(Ok(()));
+        }
+    }
+}
+
+fn spawn_sweep(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
+    trigger: TriggerKind,
+) -> ActiveActivity {
+    let cycle_id = CycleId::generate();
+    let started_at = now();
+    let started_instant = Instant::now();
+    update_snapshot_runtime(snapshot, |current| {
+        current.activity = Activity::Sweep {
+            started_at,
+            trigger,
+            cycle_id: Some(cycle_id.clone()),
+            hosts: Vec::new(),
+        };
+    });
+    let activity_tx = activity_tx.clone();
+    let ctx = ctx.clone();
+    let flake_path = config.flake_path.clone();
+    let options = config.options.clone();
+    let cycle_for_task = cycle_id.clone();
+    tokio::spawn(async move {
+        let result = sync_cycle::cycle(
+            &ctx,
+            &flake_path,
+            &options,
+            trigger,
+            Some(cycle_for_task.clone()),
+        )
+        .await;
+        let _ = activity_tx.send(ActivityResult::Sweep {
+            cycle_id: cycle_for_task,
+            trigger,
+            started_at,
+            started_instant,
+            result,
+        });
+    });
+    ActiveActivity::Sweep
+}
+
+fn spawn_gate(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
+) -> ActiveActivity {
+    let started_at = now();
+    update_snapshot_runtime(snapshot, |current| {
+        current.activity = Activity::Gate { started_at };
+    });
+    let activity_tx = activity_tx.clone();
+    let ctx = ctx.clone();
+    let flake_path = config.flake_path.clone();
+    let options = config.options.clone();
+    tokio::spawn(async move {
+        let result = async {
+            ctx.git_port()?
+                .remote_head(&flake_path, &options.remote, &options.branch)
+                .await
+        }
+        .await;
+        let _ = activity_tx.send(ActivityResult::Gate { result });
+    });
+    ActiveActivity::Gate
+}
+
+fn spawn_reload(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
+    responder: Option<oneshot::Sender<ControlResult<u32>>>,
+) -> ActiveActivity {
+    let started_at = now();
+    update_snapshot_runtime(snapshot, |current| {
+        current.activity = Activity::Reload { started_at };
+    });
+    let activity_tx = activity_tx.clone();
+    let ctx = ctx.clone();
+    let flake_path = config.flake_path.clone();
+    let config_path = config.config_path.clone();
+    let reconcile_providers = config.reconcile_providers;
+    tokio::spawn(async move {
+        let result = if reconcile_providers {
+            load_provider_entries(&ctx, &flake_path, config_path.as_deref()).await
+        } else {
+            Ok(Vec::new())
+        };
+        let _ = activity_tx.send(ActivityResult::Reload { result });
+    });
+    ActiveActivity::Reload { responder }
+}
+
+fn spawn_provider(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: &Arc<EventBus>,
+    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
+    entry: ProviderEntry,
+) -> ActiveActivity {
+    let started_at = now();
+    let name = entry.name.clone();
+    let order = entry.order;
+    update_snapshot_runtime(snapshot, |current| {
+        current.activity = Activity::Provider {
+            provider: name.clone(),
+            order,
+            started_at,
+        };
+    });
+    event_bus.emit(Event::ProviderStarted {
+        provider: name.clone(),
+    });
+    let spec = entry.spec();
+    let activity_tx = activity_tx.clone();
+    let ctx = ctx.clone();
+    let state_dir = config.options.state_dir.clone();
+    let task_name = name.clone();
+    tokio::spawn(async move {
+        let result = run_provider_task(ctx, state_dir, spec).await;
+        let _ = activity_tx.send(ActivityResult::Provider {
+            name: task_name,
+            result,
+        });
+    });
+    ActiveActivity::Provider
+}
+
+struct PortOwnershipSink {
+    state: Arc<dyn ProviderStatePort>,
+    state_dir: PathBuf,
+}
+
+impl OwnershipSink for PortOwnershipSink {
+    fn persist(&self, record: &Ownership) -> Result<(), NodError> {
+        self.state.save_ownership(&self.state_dir, record)
+    }
+}
+
+async fn run_provider_task(
+    ctx: Arc<AppContext>,
+    state_dir: PathBuf,
+    spec: ProviderRunSpec,
+) -> ProviderTaskResult {
+    let state_port = match ctx.provider_state() {
+        Ok(port) => port,
+        Err(error) => {
+            return ProviderTaskResult::Failed {
+                detail: error.to_string(),
+                condition: None,
+                retry_after: None,
+            }
+        }
+    };
+    let _lock = match state_port.acquire_lock(&state_dir, &spec.name) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::debug!(
+                provider = %spec.name,
+                %error,
+                "another run holds the provider lock; deferring"
+            );
+            return ProviderTaskResult::Deferred {
+                detail: format!("provider lock busy: {error}"),
+            };
+        }
+    };
+    let record = match state_port.load_ownership(&state_dir, &spec.name) {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(
+                provider = %spec.name,
+                %error,
+                "cannot read ownership record; using an empty record"
+            );
+            Ownership::default()
+        }
+    };
+    let sink = PortOwnershipSink {
+        state: state_port.clone(),
+        state_dir: state_dir.clone(),
+    };
+    let started = Instant::now();
+    let result = reconcile::execute(
+        &spec.command,
+        &spec.settings,
+        &spec.desired,
+        &record,
+        &sink,
+        ReconcileOptions { apply: spec.apply },
+        &spec.policy,
+        &spec.env,
+        spec.timeout,
+    )
+    .await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    match result {
+        Ok(report) => {
+            let outcome = if !report.refused.is_empty() {
+                ProviderRunOutcome::Refused
+            } else if !report.failed.is_empty() {
+                ProviderRunOutcome::Failed
+            } else if report.applied > 0 {
+                ProviderRunOutcome::Applied
+            } else if report.planned > 0 {
+                ProviderRunOutcome::Planned
+            } else {
+                ProviderRunOutcome::Unchanged
+            };
+            let audit_outcome = match outcome {
+                ProviderRunOutcome::Refused => "refused",
+                ProviderRunOutcome::Failed => "failed",
+                ProviderRunOutcome::Applied => "applied",
+                ProviderRunOutcome::Planned => "planned",
+                ProviderRunOutcome::Unchanged => "unchanged",
+                ProviderRunOutcome::Deferred => "deferred",
+            };
+            let detail = if !report.failed.is_empty() {
+                Some(report.failed.join("; "))
+            } else if !report.refused.is_empty() {
+                Some(report.refused.join("; "))
+            } else {
+                None
+            };
+            tracing::info!(
+                provider = %spec.name,
+                observed = report.observed,
+                unowned = report.unowned,
+                planned = report.planned,
+                derived = report.derived,
+                approved = report.approved.len(),
+                refused = report.refused.len(),
+                applied = report.applied,
+                failed = report.failed.len(),
+                apply = spec.apply,
+                "provider reconcile"
+            );
+            let mut entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, audit_outcome)
+                .with_duration_ms(duration_ms);
+            if let Some(detail) = &detail {
+                entry = entry.with_detail(detail.clone());
+            }
+            record_audit(&ctx, entry).await;
+
+            if let Err(error) = {
+                let mut ownership = report.ownership.clone();
+                ownership.provider = spec.name.clone();
+                state_port.save_ownership(&state_dir, &ownership)
+            } {
+                tracing::warn!(
+                    provider = %spec.name,
+                    %error,
+                    "cannot record the derived set"
+                );
+            }
+            if spec.apply && !report.inverse.is_empty() {
+                let plan = RollbackPlan {
+                    provider: report.provider.clone(),
+                    applied_at: now_secs(),
+                    changes: report.inverse.clone(),
+                };
+                if let Err(error) = state_port.save_plan(&state_dir, &plan) {
+                    tracing::warn!(
+                        provider = %spec.name,
+                        %error,
+                        "cannot record the rollback plan"
+                    );
+                }
+            }
+            ProviderTaskResult::Finished { outcome, detail }
+        }
+        Err(error) => {
+            let detail = error.to_string();
+            let entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, "failed")
+                .with_duration_ms(duration_ms)
+                .with_detail(detail.clone());
+            record_audit(&ctx, entry).await;
+            let (condition, retry_after) = match &error {
+                NodError::Auth { .. } => (Some("auth".to_string()), None),
+                NodError::RateLimited {
+                    retry_after_secs, ..
+                } => (
+                    Some("rate-limited".to_string()),
+                    retry_after_secs.map(Duration::from_secs),
+                ),
+                _ => (None, None),
+            };
+            ProviderTaskResult::Failed {
+                detail,
+                condition,
+                retry_after,
+            }
+        }
+    }
+}
+
+async fn record_audit(ctx: &AppContext, entry: AuditEntry) {
+    let Ok(store) = ctx.audit_store() else {
+        return;
+    };
+    let host = entry.host.clone();
+    if let Err(error) = store.record(entry).await {
+        tracing::warn!(%error, %host, "failed to record audit entry");
+    }
+}
+
+fn update_snapshot_runtime(
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    update: impl FnOnce(&mut RuntimeSnapshot),
+) {
+    match snapshot.write() {
+        Ok(mut guard) => update(&mut guard),
+        Err(poisoned) => update(&mut poisoned.into_inner()),
+    }
+}
+
+fn wall_deadline(deadline: Instant, now_instant: Instant, now_wall: Timestamp) -> Timestamp {
+    if deadline <= now_instant {
+        return now_wall;
+    }
+    let delta = deadline.saturating_duration_since(now_instant);
+    let chrono_delta =
+        chrono::Duration::from_std(delta).unwrap_or_else(|_| chrono::Duration::zero());
+    now_wall + chrono_delta
+}
+
+fn schedule_snapshot(
+    options: &SyncOptions,
+    next_sweep: Instant,
+    next_gate: Option<Instant>,
+    backoff_until: Option<Timestamp>,
+    backoff_rev: Option<String>,
+) -> ScheduleSnapshot {
+    let now_instant = Instant::now();
+    let now_wall = now();
+    ScheduleSnapshot {
+        next_sweep_at: Some(wall_deadline(next_sweep, now_instant, now_wall)),
+        next_gate_at: next_gate.map(|deadline| wall_deadline(deadline, now_instant, now_wall)),
+        interval_secs: options.interval_secs,
+        gate_interval_secs: options.gate_interval_secs,
+        backoff_until,
+        backoff_rev,
+    }
+}
+
+fn provider_snapshots(entries: &[ProviderEntry]) -> Vec<ProviderRuntimeSnapshot> {
+    let now_instant = Instant::now();
+    let now_wall = now();
+    entries
+        .iter()
+        .map(|entry| ProviderRuntimeSnapshot {
+            name: entry.name.clone(),
+            order: entry.order,
+            apply: entry.apply,
+            interval_secs: entry.interval_secs,
+            next_run_at: wall_deadline(entry.schedule.next_run(), now_instant, now_wall),
+            failures: entry.schedule.failures(),
+            condition: entry.schedule.condition().map(str::to_string),
+            last_run_at: entry.last_run_at,
+            last_outcome: entry.last_outcome,
+        })
+        .collect()
+}
+
+fn next_wake(
+    next_sweep: Instant,
+    next_gate: Option<Instant>,
+    providers: &[ProviderEntry],
+    paused: bool,
+    after_hosts_pending: bool,
+) -> Option<Instant> {
+    let mut wake: Option<Instant> = None;
+    let mut consider = |instant: Instant| {
+        wake = Some(match wake {
+            Some(current) => current.min(instant),
+            None => instant,
+        });
+    };
+    if let Some(gate) = next_gate {
+        consider(gate);
+    }
+    if !paused {
+        consider(next_sweep);
+        for entry in providers {
+            let include = match entry.order {
+                ProviderOrder::AfterHosts => after_hosts_pending,
+                ProviderOrder::Independent | ProviderOrder::BeforeHosts => true,
+            };
+            if include {
+                consider(entry.schedule.next_run());
+            }
+        }
+    }
+    wake
+}
+
+/// Spreads `seconds` by up to `percent` in either direction.
+pub fn jittered(seconds: u64, percent: u8) -> u64 {
+    if percent == 0 || seconds == 0 {
+        return seconds;
+    }
+    let span = seconds.saturating_mul(u64::from(percent)) / 100;
+    if span == 0 {
+        return seconds;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::from(duration.subsec_nanos()))
+        .unwrap_or(0);
+    let offset = nanos % (span.saturating_mul(2).saturating_add(1));
+    seconds.saturating_sub(span).saturating_add(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use crate::application::contract::ApiError;
+    use crate::application::daemon::{FollowCloseReason, FollowItem};
+    use crate::domain::control::{Lifecycle, TriggerOutcome};
+    use crate::domain::desired::{Desired, DesiredSource};
+    use crate::domain::event::EventRecord;
+    use crate::domain::health::{DeploymentReport, HealthVerdict};
+    use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
+    use crate::domain::ports::deployer::DeployerPort;
+    use crate::domain::ports::evaluator::EvaluatorPort;
+    use crate::domain::ports::events::{
+        EventBroadcastPort, EventLogPort, EventSubscriptionError, EventSubscriptionPort,
+    };
+    use crate::domain::ports::git::GitPort;
+    use crate::domain::ports::provider_runtime::{
+        ProviderDeclaration, ProviderDeclarationPort, ProviderStatePort,
+    };
+    use crate::domain::ports::sync_lock::{LockGuard, SyncLockPort};
+    use crate::domain::ports::sync_state::SyncStatePort;
+    use crate::domain::sync::SyncState;
+    use tokio::sync::Notify;
+
+    struct TestLog {
+        records: Mutex<Vec<EventRecord>>,
+    }
+
+    impl TestLog {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn records(&self) -> Vec<EventRecord> {
+            self.records.lock().unwrap().clone()
+        }
+
+        fn kinds(&self) -> Vec<&'static str> {
+            self.records()
+                .iter()
+                .map(|record| record.event.kind())
+                .collect()
+        }
+
+        fn count(&self, kind: &str) -> usize {
+            self.kinds()
+                .into_iter()
+                .filter(|entry| *entry == kind)
+                .count()
+        }
+    }
+
+    impl EventLogPort for TestLog {
+        fn append(&self, record: EventRecord) -> Result<(), NodError> {
+            self.records.lock().unwrap().push(record);
+            Ok(())
+        }
+
+        fn read(
+            &self,
+            after: Option<&EventCursor>,
+            tail: Option<u32>,
+            limit: Option<u32>,
+        ) -> Result<EventsPage, NodError> {
+            let records = self.records.lock().unwrap().clone();
+            let latest = records
+                .last()
+                .map(|record| EventCursor::new(record.instance_id.clone(), record.seq));
+            let mut selected = if let Some(cursor) = after {
+                let Some(position) = records.iter().position(|record| {
+                    record.instance_id == cursor.instance_id && record.seq == cursor.seq
+                }) else {
+                    return Err(NodError::cursor_expired("missing cursor", None, None));
+                };
+                records[position + 1..].to_vec()
+            } else {
+                let tail = tail.map(|value| value as usize).unwrap_or(records.len());
+                let start = records.len().saturating_sub(tail);
+                records[start..].to_vec()
+            };
+            let mut truncated = after.is_none() && selected.len() < records.len();
+            if let Some(limit) = limit {
+                if selected.len() > limit as usize {
+                    selected.truncate(limit as usize);
+                    truncated = true;
+                }
+            }
+            let next = selected
+                .last()
+                .map(|record| EventCursor::new(record.instance_id.clone(), record.seq));
+            Ok(EventsPage {
+                records: selected,
+                next_cursor: next,
+                latest_cursor: latest,
+                truncated,
+            })
+        }
+    }
+
+    struct TestBroadcast {
+        sender: tokio::sync::broadcast::Sender<EventRecord>,
+    }
+
+    impl TestBroadcast {
+        fn new(capacity: usize) -> Self {
+            let (sender, _) = tokio::sync::broadcast::channel(capacity.max(1));
+            Self { sender }
+        }
+    }
+
+    struct TestSubscription {
+        receiver: tokio::sync::broadcast::Receiver<EventRecord>,
+    }
+
+    #[async_trait]
+    impl EventSubscriptionPort for TestSubscription {
+        async fn recv(&mut self) -> Option<Result<EventRecord, EventSubscriptionError>> {
+            match self.receiver.recv().await {
+                Ok(record) => Some(Ok(record)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some(Err(EventSubscriptionError::Lagged))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        }
+
+        fn try_recv(&mut self) -> Option<Result<EventRecord, EventSubscriptionError>> {
+            match self.receiver.try_recv() {
+                Ok(record) => Some(Ok(record)),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    Some(Err(EventSubscriptionError::Lagged))
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => None,
+            }
+        }
+    }
+
+    impl EventBroadcastPort for TestBroadcast {
+        fn publish(&self, record: EventRecord) {
+            let _ = self.sender.send(record);
+        }
+
+        fn subscribe(&self) -> Box<dyn EventSubscriptionPort> {
+            Box::new(TestSubscription {
+                receiver: self.sender.subscribe(),
+            })
+        }
+    }
+
+    struct TestLock {
+        acquire_calls: AtomicUsize,
+    }
+
+    impl TestLock {
+        fn new() -> Self {
+            Self {
+                acquire_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SyncLockPort for TestLock {
+        fn is_held(&self, _state_dir: &Path) -> bool {
+            false
+        }
+
+        fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(()))
+        }
+    }
+
+    struct TestGit {
+        local_head: String,
+        remote_head: String,
+        dirty: bool,
+        dirty_error: AtomicBool,
+        remote_error: AtomicBool,
+        remote_calls: AtomicUsize,
+        block_remote: AtomicBool,
+        remote_entered: Notify,
+        remote_release: Notify,
+    }
+
+    impl TestGit {
+        fn new(head: &str) -> Self {
+            Self {
+                local_head: head.to_string(),
+                remote_head: head.to_string(),
+                dirty: false,
+                dirty_error: AtomicBool::new(false),
+                remote_error: AtomicBool::new(false),
+                remote_calls: AtomicUsize::new(0),
+                block_remote: AtomicBool::new(false),
+                remote_entered: Notify::new(),
+                remote_release: Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GitPort for TestGit {
+        async fn is_dirty(&self, _repo: &Path) -> Result<bool, NodError> {
+            if self.dirty_error.load(Ordering::SeqCst) {
+                return Err(NodError::deployment("git failed"));
+            }
+            Ok(self.dirty)
+        }
+
+        async fn local_head(&self, _repo: &Path) -> Result<String, NodError> {
+            Ok(self.local_head.clone())
+        }
+
+        async fn remote_head(
+            &self,
+            _repo: &Path,
+            _remote: &str,
+            _branch: &str,
+        ) -> Result<String, NodError> {
+            self.remote_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_remote.swap(false, Ordering::SeqCst) {
+                self.remote_entered.notify_one();
+                self.remote_release.notified().await;
+            }
+            if self.remote_error.load(Ordering::SeqCst) {
+                return Err(NodError::deployment("network down"));
+            }
+            Ok(self.remote_head.clone())
+        }
+
+        async fn fetch(&self, _repo: &Path, _remote: &str, _branch: &str) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        async fn fast_forward(
+            &self,
+            _repo: &Path,
+            _remote: &str,
+            _branch: &str,
+        ) -> Result<String, NodError> {
+            Ok(self.remote_head.clone())
+        }
+
+        async fn is_ancestor(
+            &self,
+            _repo: &Path,
+            _ancestor: &str,
+            _descendant: &str,
+        ) -> Result<bool, NodError> {
+            Ok(true)
+        }
+
+        async fn verify_signature(&self, _repo: &Path, _rev: &str) -> Result<bool, NodError> {
+            Ok(true)
+        }
+    }
+
+    struct TestSyncState {
+        state: Mutex<Option<SyncState>>,
+    }
+
+    impl TestSyncState {
+        fn new(state: Option<SyncState>) -> Self {
+            Self {
+                state: Mutex::new(state),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncStatePort for TestSyncState {
+        async fn load(&self) -> Result<Option<SyncState>, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        async fn save(&self, state: &SyncState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    struct TestEvaluator {
+        hosts: Vec<HostEntity>,
+        block_discover: AtomicBool,
+        discover_entered: Notify,
+        discover_release: Notify,
+        discover_calls: AtomicUsize,
+    }
+
+    impl TestEvaluator {
+        fn new(hosts: Vec<HostEntity>) -> Self {
+            Self {
+                hosts,
+                block_discover: AtomicBool::new(false),
+                discover_entered: Notify::new(),
+                discover_release: Notify::new(),
+                discover_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for TestEvaluator {
+        async fn discover_hosts(
+            &self,
+            _flake_path: &Path,
+            _verbose: bool,
+        ) -> Result<Vec<HostEntity>, NodError> {
+            self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_discover.swap(false, Ordering::SeqCst) {
+                self.discover_entered.notify_one();
+                self.discover_release.notified().await;
+            }
+            Ok(self.hosts.clone())
+        }
+
+        async fn build_toplevel<'a>(
+            &self,
+            _flake_path: &Path,
+            _host_name: &str,
+            _closure_attr: Option<String>,
+            _builder: Option<&'a BuilderHost>,
+            _verbose: bool,
+        ) -> Result<PathBuf, NodError> {
+            Ok(PathBuf::from("/nix/store/runtime-test"))
+        }
+    }
+
+    struct TestDeployer;
+
+    #[async_trait]
+    impl DeployerPort for TestDeployer {
+        async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+
+        async fn current_closure(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+        ) -> Result<Option<PathBuf>, NodError> {
+            Ok(Some(PathBuf::from("/nix/store/runtime-test")))
+        }
+
+        async fn deploy_and_activate(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+            _closure: &Path,
+            _action: &str,
+            _verbose: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            Ok(DeploymentReport::healthy())
+        }
+
+        async fn rollback(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+        ) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        async fn observe_health(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+        ) -> Result<HealthVerdict, NodError> {
+            Ok(HealthVerdict::Healthy)
+        }
+    }
+
+    struct TestDeclarations {
+        declarations: Mutex<Vec<ProviderDeclaration>>,
+        calls: AtomicUsize,
+        fail_next: AtomicBool,
+        block: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl TestDeclarations {
+        fn new(declarations: Vec<ProviderDeclaration>) -> Self {
+            Self {
+                declarations: Mutex::new(declarations),
+                calls: AtomicUsize::new(0),
+                fail_next: AtomicBool::new(false),
+                block: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProviderDeclarationPort for TestDeclarations {
+        async fn declarations(
+            &self,
+            _flake_path: &Path,
+            _config: Option<&Path>,
+        ) -> Result<Vec<ProviderDeclaration>, NodError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(NodError::config("reload failed"));
+            }
+            Ok(self.declarations.lock().unwrap().clone())
+        }
+
+        fn resolve_desired(&self, _source: &DesiredSource) -> Result<Desired, NodError> {
+            Ok(Desired {
+                resources: Vec::new(),
+                absent: Vec::new(),
+                derive: Vec::new(),
+            })
+        }
+    }
+
+    struct TestProviderState {
+        lock_fail: AtomicBool,
+    }
+
+    impl TestProviderState {
+        fn new() -> Self {
+            Self {
+                lock_fail: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ProviderStatePort for TestProviderState {
+        fn load_ownership(
+            &self,
+            _state_dir: &Path,
+            _provider: &str,
+        ) -> Result<Ownership, NodError> {
+            Ok(Ownership::default())
+        }
+
+        fn save_ownership(&self, _state_dir: &Path, _record: &Ownership) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        fn save_plan(&self, _state_dir: &Path, _plan: &RollbackPlan) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        fn load_plan(
+            &self,
+            _state_dir: &Path,
+            _provider: &str,
+        ) -> Result<Option<RollbackPlan>, NodError> {
+            Ok(None)
+        }
+
+        fn clear_plan(&self, _state_dir: &Path, _provider: &str) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        fn acquire_lock(&self, _state_dir: &Path, provider: &str) -> Result<LockGuard, NodError> {
+            if self.lock_fail.load(Ordering::SeqCst) {
+                return Err(NodError::config(format!("provider `{provider}` is locked")));
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    struct Ports {
+        log: Arc<TestLog>,
+        broadcast: Arc<TestBroadcast>,
+        lock: Arc<TestLock>,
+        git: Arc<TestGit>,
+        sync_state: Arc<TestSyncState>,
+        evaluator: Arc<TestEvaluator>,
+        deployer: Arc<TestDeployer>,
+        declarations: Arc<TestDeclarations>,
+        provider_state: Arc<TestProviderState>,
+    }
+
+    fn idle_state(head: &str) -> SyncState {
+        let mut state = SyncState::new("origin/main", "main");
+        state.last_applied_rev = Some(head.to_string());
+        state.last_verified_rev = Some(head.to_string());
+        state.verified_at = Some(now_secs());
+        state.last_verification_at = Some(now_secs());
+        state
+    }
+
+    fn ports() -> Ports {
+        Ports {
+            log: Arc::new(TestLog::new()),
+            broadcast: Arc::new(TestBroadcast::new(64)),
+            lock: Arc::new(TestLock::new()),
+            git: Arc::new(TestGit::new("aaa")),
+            sync_state: Arc::new(TestSyncState::new(Some(idle_state("aaa")))),
+            evaluator: Arc::new(TestEvaluator::new(Vec::new())),
+            deployer: Arc::new(TestDeployer),
+            declarations: Arc::new(TestDeclarations::new(Vec::new())),
+            provider_state: Arc::new(TestProviderState::new()),
+        }
+    }
+
+    fn options() -> SyncOptions {
+        SyncOptions {
+            interval_secs: 60,
+            gate_interval_secs: 0,
+            jitter_percent: 0,
+            concurrency: 1,
+            strategy: "all".to_string(),
+            state_dir: PathBuf::from("/tmp/nod-runtime-test-state"),
+            ..Default::default()
+        }
+    }
+
+    fn runtime_for(
+        ports: &Ports,
+        options: SyncOptions,
+        reconcile_providers: bool,
+    ) -> (DaemonRuntime, RuntimeHandle) {
+        let ctx = AppContext::new(
+            ports.evaluator.clone(),
+            ports.deployer.clone(),
+            ports.deployer.clone(),
+        )
+        .with_git_port(ports.git.clone())
+        .with_sync_state(ports.sync_state.clone())
+        .with_sync_lock(ports.lock.clone())
+        .with_provider_declarations(ports.declarations.clone())
+        .with_provider_state(ports.provider_state.clone());
+        let config =
+            DaemonConfig::new("/flake", options).with_reconcile_providers(reconcile_providers);
+        let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
+        let handle = runtime.handle();
+        (runtime, handle)
+    }
+
+    fn provider_declaration(name: &str, order: ProviderOrder) -> ProviderDeclaration {
+        ProviderDeclaration {
+            name: name.to_string(),
+            command: PathBuf::from("/bin/true"),
+            settings: serde_json::Value::Object(serde_json::Map::new()),
+            desired: Some(DesiredSource::Inline(Desired {
+                resources: Vec::new(),
+                absent: Vec::new(),
+                derive: Vec::new(),
+            })),
+            apply: false,
+            interval_secs: 300,
+            timeout_secs: 5,
+            order,
+            env: Vec::new(),
+            policy: Policy::default(),
+        }
+    }
+
+    async fn wait_until<F: Fn() -> bool>(condition: F, label: &str) {
+        for _ in 0..10_000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("timed out waiting for {label}");
+    }
+
+    async fn wait_running_idle(handle: &RuntimeHandle, log: &TestLog) {
+        wait_until(
+            || {
+                let snapshot = handle.snapshot();
+                snapshot.lifecycle == Lifecycle::Running && snapshot.activity == Activity::Idle
+            },
+            "runtime running and idle",
+        )
+        .await;
+        let _ = log;
+    }
+
+    #[tokio::test]
+    async fn invalid_options_fail_before_acquiring_the_lock() {
+        let ports = ports();
+        let mut opts = options();
+        opts.interval_secs = 5;
+        let (runtime, _handle) = runtime_for(&ports, opts, false);
+        let error = runtime.run().await.unwrap_err();
+        assert!(error.to_string().contains("--interval"));
+        assert_eq!(ports.lock.acquire_calls.load(Ordering::SeqCst), 0);
+        assert!(ports.log.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_orders_lock_self_check_providers_and_daemon_started() {
+        let ports = ports();
+        ports.evaluator.block_discover.store(true, Ordering::SeqCst);
+        ports.declarations.block.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), true);
+        let task = tokio::spawn(runtime.run());
+
+        ports.evaluator.discover_entered.notified().await;
+        assert_eq!(handle.snapshot().lifecycle, Lifecycle::Starting);
+        assert_eq!(ports.lock.acquire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ports.declarations.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            handle.trigger().await.unwrap_err(),
+            DaemonControlError::Starting
+        );
+        assert_eq!(ports.log.count("daemon_started"), 0);
+
+        ports.evaluator.discover_release.notify_one();
+        ports.declarations.entered.notified().await;
+        assert_eq!(handle.snapshot().lifecycle, Lifecycle::Starting);
+        assert_eq!(ports.log.count("daemon_started"), 0);
+        ports.declarations.release.notify_one();
+
+        wait_until(
+            || handle.snapshot().lifecycle == Lifecycle::Running,
+            "lifecycle running",
+        )
+        .await;
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.schema_version, 1);
+        assert_eq!(snapshot.version, env!("CARGO_PKG_VERSION"));
+        assert!(snapshot.schedule.next_sweep_at.is_some());
+        assert_eq!(snapshot.schedule.interval_secs, 60);
+        assert_eq!(snapshot.schedule.gate_interval_secs, 0);
+        let started = ports
+            .log
+            .records()
+            .into_iter()
+            .find(|record| record.event.kind() == "daemon_started")
+            .expect("daemon_started emitted");
+        assert_eq!(started.seq, 1);
+        assert!(matches!(started.event, Event::DaemonStarted { .. }));
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+        let kinds = ports.log.kinds();
+        assert!(kinds.contains(&"daemon_draining"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn trigger_idle_starts_a_manual_sweep() {
+        let ports = ports();
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+        wait_running_idle(&handle, &ports.log).await;
+        wait_until(|| ports.log.count("cycle_finished") >= 1, "initial sweep").await;
+
+        let outcome = handle.trigger().await.unwrap();
+        assert_eq!(outcome, TriggerOutcome::Started);
+        wait_until(|| ports.log.count("cycle_finished") >= 2, "manual sweep").await;
+        let started: Vec<TriggerKind> = ports
+            .log
+            .records()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                Event::CycleStarted { trigger, .. } => Some(trigger),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![TriggerKind::Schedule, TriggerKind::Manual]);
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn trigger_while_busy_queues_one_coalesced_pending_trigger() {
+        let ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        wait_until(
+            || matches!(handle.snapshot().activity, Activity::Sweep { .. }),
+            "sweep activity",
+        )
+        .await;
+        assert_eq!(handle.trigger().await.unwrap(), TriggerOutcome::Queued);
+        assert_eq!(handle.snapshot().pending_trigger, Some(TriggerKind::Manual));
+        assert_eq!(handle.trigger().await.unwrap(), TriggerOutcome::Queued);
+        assert_eq!(handle.snapshot().pending_trigger, Some(TriggerKind::Manual));
+
+        ports.git.remote_release.notify_one();
+        wait_until(
+            || ports.log.count("cycle_finished") >= 2,
+            "queued manual sweep",
+        )
+        .await;
+        let triggers: Vec<TriggerKind> = ports
+            .log
+            .records()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                Event::CycleStarted { trigger, .. } => Some(trigger),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(triggers, vec![TriggerKind::Schedule, TriggerKind::Manual]);
+        assert_eq!(handle.snapshot().pending_trigger, None);
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_during_activity_finishes_it_without_starting_another_sweep() {
+        let ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        handle.pause().await.unwrap();
+        assert!(handle.snapshot().paused);
+        ports.git.remote_release.notify_one();
+        wait_until(|| ports.log.count("cycle_finished") >= 1, "sweep finishes").await;
+        wait_until(
+            || handle.snapshot().activity == Activity::Idle,
+            "activity idle",
+        )
+        .await;
+        assert_eq!(ports.log.count("cycle_started"), 1);
+        assert!(handle.snapshot().paused);
+        assert_eq!(
+            handle.trigger().await.unwrap_err(),
+            DaemonControlError::Paused
+        );
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_keeps_running_while_paused_and_no_sweep_starts() {
+        let ports = ports();
+        ports.evaluator.block_discover.store(true, Ordering::SeqCst);
+        let mut opts = options();
+        opts.gate_interval_secs = 5;
+        let (runtime, handle) = runtime_for(&ports, opts, false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.evaluator.discover_entered.notified().await;
+        handle.pause().await.unwrap();
+        ports.evaluator.discover_release.notify_one();
+        wait_until(
+            || handle.snapshot().lifecycle == Lifecycle::Running,
+            "running",
+        )
+        .await;
+        wait_until(
+            || ports.git.remote_calls.load(Ordering::SeqCst) >= 1,
+            "first gate check",
+        )
+        .await;
+        assert_eq!(ports.log.count("cycle_started"), 0);
+        assert!(handle.snapshot().last_gate.is_some());
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        wait_until(
+            || ports.git.remote_calls.load(Ordering::SeqCst) >= 2,
+            "second gate check",
+        )
+        .await;
+        assert_eq!(ports.log.count("cycle_started"), 0);
+        assert_eq!(ports.log.count("gate_head_changed"), 1);
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_reevaluates_due_work_respecting_backoff() {
+        let ports = ports();
+        ports.git.remote_error.store(true, Ordering::SeqCst);
+        ports.sync_state.state.lock().unwrap().take();
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        wait_until(
+            || ports.log.count("cycle_finished") >= 1,
+            "failed cycle finishes",
+        )
+        .await;
+        wait_until(
+            || handle.snapshot().activity == Activity::Idle,
+            "activity idle",
+        )
+        .await;
+        assert_eq!(ports.log.count("cycle_started"), 1);
+        assert!(handle.snapshot().schedule.backoff_until.is_some());
+
+        handle.pause().await.unwrap();
+        handle.resume().await.unwrap();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ports.log.count("cycle_started"), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        wait_until(
+            || ports.log.count("cycle_started") >= 2,
+            "sweep starts after backoff",
+        )
+        .await;
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_returns_provider_count_and_failure_is_observable() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::AfterHosts,
+        )]));
+        ports.evaluator.block_discover.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), true);
+        let task = tokio::spawn(runtime.run());
+
+        ports.evaluator.discover_entered.notified().await;
+        handle.pause().await.unwrap();
+        ports.evaluator.discover_release.notify_one();
+        wait_until(
+            || handle.snapshot().lifecycle == Lifecycle::Running,
+            "running",
+        )
+        .await;
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.providers.len(), 1);
+        assert_eq!(snapshot.providers[0].name, "example");
+        assert_eq!(snapshot.providers[0].order, ProviderOrder::AfterHosts);
+        assert_eq!(snapshot.providers[0].interval_secs, 300);
+        assert_eq!(snapshot.providers[0].failures, 0);
+        assert!(snapshot.providers[0].next_run_at.to_rfc3339().contains('T'));
+
+        let count = handle.reload().await.unwrap();
+        assert_eq!(count, 1);
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "daemon_reloaded",
+        )
+        .await;
+        assert_eq!(ports.declarations.calls.load(Ordering::SeqCst), 2);
+
+        ports.declarations.fail_next.store(true, Ordering::SeqCst);
+        let error = handle.reload().await.unwrap_err();
+        assert!(matches!(error, DaemonControlError::Config(_)));
+        wait_until(
+            || ports.log.count("daemon_reload_failed") == 1,
+            "daemon_reload_failed",
+        )
+        .await;
+        assert_eq!(handle.snapshot().providers.len(), 1);
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_while_busy_errors_and_sighup_is_deferred() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::AfterHosts,
+        )]));
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), true);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        wait_until(
+            || matches!(handle.snapshot().activity, Activity::Sweep { .. }),
+            "sweep activity",
+        )
+        .await;
+        let error = handle.reload().await.unwrap_err();
+        let api = ApiError::from(error);
+        assert_eq!(api.body.code, "daemon.busy");
+        assert_eq!(api.body.details.unwrap()["activity"], "sweep");
+        assert_eq!(ports.log.count("daemon_reloaded"), 0);
+
+        handle.request_reload().unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ports.log.count("daemon_reloaded"), 0);
+        ports.git.remote_release.notify_one();
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "deferred reload after sweep",
+        )
+        .await;
+        assert_eq!(ports.declarations.calls.load(Ordering::SeqCst), 2);
+        let kinds = ports.log.kinds();
+        let cycle_done = kinds
+            .iter()
+            .position(|kind| *kind == "cycle_finished")
+            .unwrap();
+        let reloaded = kinds
+            .iter()
+            .position(|kind| *kind == "daemon_reloaded")
+            .unwrap();
+        assert!(cycle_done < reloaded);
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_activity_is_idempotent_and_closes_followers() {
+        let ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        let mut subscription = handle.events_follow(None).await.unwrap();
+        assert!(!subscription.subscription_id.is_empty());
+        handle.drain().await.unwrap();
+        assert_eq!(handle.snapshot().lifecycle, Lifecycle::Draining);
+        handle.drain().await.unwrap();
+        assert_eq!(ports.log.count("daemon_draining"), 1);
+        assert_eq!(
+            handle.trigger().await.unwrap_err(),
+            DaemonControlError::Draining
+        );
+        assert_eq!(
+            handle.reload().await.unwrap_err(),
+            DaemonControlError::Draining
+        );
+        assert_eq!(
+            handle.pause().await.unwrap_err(),
+            DaemonControlError::Draining
+        );
+        assert_eq!(
+            handle.resume().await.unwrap_err(),
+            DaemonControlError::Draining
+        );
+        assert_eq!(ports.log.count("daemon_stopped"), 0);
+
+        ports.git.remote_release.notify_one();
+        task.await.unwrap().unwrap();
+        assert_eq!(ports.log.count("daemon_stopped"), 1);
+        assert_eq!(handle.snapshot().lifecycle, Lifecycle::Draining);
+
+        let mut followed = Vec::new();
+        while let Some(item) = subscription.recv().await {
+            match item {
+                FollowItem::Event(record) => followed.push(record.event.kind()),
+                FollowItem::Closed(reason) => {
+                    assert_eq!(reason, FollowCloseReason::Shutdown);
+                    break;
+                }
+            }
+        }
+        assert!(followed.contains(&"daemon_draining"));
+        assert!(followed.contains(&"cycle_finished"));
+        assert!(followed.contains(&"daemon_stopped"));
+
+        let page = handle.events_read(None, None, None).await.unwrap();
+        assert!(page
+            .records
+            .last()
+            .is_some_and(|record| record.event.kind() == "daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn provider_run_emits_events_and_updates_snapshot() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::Independent,
+        )]));
+        let (runtime, handle) = runtime_for(&ports, options(), true);
+        let task = tokio::spawn(runtime.run());
+
+        wait_until(
+            || ports.log.count("provider_finished") >= 1,
+            "provider finished",
+        )
+        .await;
+        let kinds = ports.log.kinds();
+        let started = kinds
+            .iter()
+            .position(|kind| *kind == "provider_started")
+            .unwrap();
+        let finished = kinds
+            .iter()
+            .position(|kind| *kind == "provider_finished")
+            .unwrap();
+        assert!(started < finished);
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.providers.len(), 1);
+        assert_eq!(snapshot.providers[0].name, "example");
+        assert_eq!(
+            snapshot.providers[0].last_outcome,
+            Some(ProviderRunOutcome::Failed)
+        );
+        assert!(snapshot.providers[0].failures >= 1);
+        assert!(snapshot.providers[0].last_run_at.is_some());
+        match ports
+            .log
+            .records()
+            .into_iter()
+            .find(|record| record.event.kind() == "provider_finished")
+            .unwrap()
+            .event
+        {
+            Event::ProviderFinished {
+                provider,
+                outcome,
+                detail,
+            } => {
+                assert_eq!(provider, "example");
+                assert_eq!(outcome, ProviderRunOutcome::Failed);
+                assert!(detail.is_some());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_lock_deferral_is_visible_in_events_and_snapshot() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::Independent,
+        )]));
+        ports.provider_state.lock_fail.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), true);
+        let task = tokio::spawn(runtime.run());
+
+        wait_until(
+            || ports.log.count("provider_finished") >= 1,
+            "provider deferred",
+        )
+        .await;
+        let snapshot = handle.snapshot();
+        assert_eq!(
+            snapshot.providers[0].last_outcome,
+            Some(ProviderRunOutcome::Deferred)
+        );
+        assert_eq!(snapshot.providers[0].failures, 0);
+        match ports
+            .log
+            .records()
+            .into_iter()
+            .find(|record| record.event.kind() == "provider_finished")
+            .unwrap()
+            .event
+        {
+            Event::ProviderFinished {
+                outcome, detail, ..
+            } => {
+                assert_eq!(outcome, ProviderRunOutcome::Deferred);
+                assert!(detail.unwrap().contains("lock"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_persists_events_and_follows_from_a_cursor() {
+        use crate::infrastructure::state::event_journal::{JsonlEventLog, TokioEventBroadcast};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ports = ports();
+        let mut opts = options();
+        opts.state_dir = dir.path().to_path_buf();
+        let ctx = AppContext::new(
+            ports.evaluator.clone(),
+            ports.deployer.clone(),
+            ports.deployer.clone(),
+        )
+        .with_git_port(ports.git.clone())
+        .with_sync_state(ports.sync_state.clone())
+        .with_sync_lock(ports.lock.clone())
+        .with_provider_declarations(ports.declarations.clone())
+        .with_provider_state(ports.provider_state.clone());
+        let runtime = DaemonRuntime::new(
+            ctx,
+            DaemonConfig::new("/flake", opts),
+            Arc::new(JsonlEventLog::new(dir.path())),
+            Arc::new(TokioEventBroadcast::new(64)),
+        );
+        let handle = runtime.handle();
+        let task = tokio::spawn(runtime.run());
+        wait_until(
+            || handle.snapshot().last_cycle.is_some(),
+            "initial cycle completes",
+        )
+        .await;
+
+        let page = handle
+            .events_read(None, Some(100), Some(100))
+            .await
+            .unwrap();
+        let kinds: Vec<&str> = page.records.iter().map(|r| r.event.kind()).collect();
+        assert!(kinds.contains(&"daemon_started"));
+        assert!(kinds.contains(&"cycle_started"));
+        assert!(kinds.contains(&"cycle_finished"));
+        let cursor = page.next_cursor.expect("journal has a cursor");
+        let journal = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert_eq!(journal.lines().count(), page.records.len());
+
+        let mut subscription = handle.events_follow(Some(cursor)).await.unwrap();
+        let outcome = handle.trigger().await.unwrap();
+        assert_eq!(outcome, TriggerOutcome::Started);
+        wait_until(
+            || {
+                handle
+                    .snapshot()
+                    .last_cycle
+                    .as_ref()
+                    .is_some_and(|cycle| cycle.trigger == TriggerKind::Manual)
+            },
+            "manual cycle",
+        )
+        .await;
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let mut followed = Vec::new();
+        let mut closed = false;
+        while let Some(item) = subscription.recv().await {
+            match item {
+                FollowItem::Event(record) => followed.push(record.event.kind()),
+                FollowItem::Closed(reason) => {
+                    assert_eq!(reason, FollowCloseReason::Shutdown);
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(closed);
+        assert!(followed.contains(&"cycle_started"));
+        assert!(followed.contains(&"cycle_finished"));
+        assert!(followed.contains(&"daemon_draining"));
+        assert!(followed.contains(&"daemon_stopped"));
+    }
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    use super::jittered;
+
+    #[test]
+    fn jitter_stays_within_the_configured_spread() {
+        for _ in 0..50 {
+            let value = jittered(100, 10);
+            assert!((90..=110).contains(&value), "got {value}");
+        }
+    }
+
+    #[test]
+    fn zero_jitter_is_exact() {
+        assert_eq!(jittered(60, 0), 60);
+    }
+
+    #[test]
+    fn tiny_intervals_do_not_underflow() {
+        let value = jittered(1, 50);
+        assert!((0..=2).contains(&value));
+    }
+}

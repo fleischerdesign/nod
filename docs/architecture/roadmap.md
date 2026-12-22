@@ -120,7 +120,7 @@ Interactive management, remote execution, expression evaluation, and fleet orche
 | Feature | Behavior | Status | Architectural fit |
 |---|---|---|---|
 | `nod watch [TARGET]` | Live auto-preview: rebuild and diff on file changes. | ✅ shipped | `WatchFlakeUseCase` + `GeneratePlanUseCase` (ADR-022). |
-| `nod sync` / `nod daemon` | Pull-based GitOps background reconciler. | ✅ shipped | `SyncDaemonUseCase` (ADR-022). |
+| `nod sync` / `nod daemon` | Pull-based GitOps reconciler; daemon runtime with scheduling, pause/trigger/drain, event journal and control subcommands. | ✅ shipped | `SyncReconcilerUseCase` + `sync_cycle` + `DaemonRuntime` (ADR-028, ADR-048). |
 
 ---
 
@@ -131,3 +131,17 @@ Interactive management, remote execution, expression evaluation, and fleet orche
 | TCP Socket Reachability & SSH Multiplexing | Asynchronous TCP connect probes and OpenSSH `ControlMaster` socket reuse. | ✅ shipped | `SshCliDeployer` + `ssh_args` (ADR-023). |
 | Single-Batch Flake Evaluation | $O(1)$ single-invocation evaluation of all `nixosConfigurations` via `builtins.mapAttrs` with degraded fallback. | ✅ shipped | `NixCliEvaluator` (ADR-024). |
 | DAG Dependency-based Wave Deployments | Topological wave partitioning using Kahn's algorithm over `dependsOn` with cycle detection. | ✅ shipped | `DeploymentPlan` + `DeployFleetUseCase` (ADR-025). |
+
+---
+
+## Theme 10 — Agent & Control Plane
+
+Machine-facing contract, daemon observation/control, MCP adapter and target-side deployment safety.
+
+| Feature / Command | Behavior | Status | Architectural fit |
+|---|---|---|---|
+| Machine interface & capability catalog (`nod capabilities`, global `--json`/`--json-stream`, exit codes 0–4) | One catalog for CLI/MCP schemas, metadata and annotations; JSON envelopes, deterministic exit codes, schema snapshots and audit v2. | ✅ shipped | `application/catalog.rs` + `application/contract.rs` + `application/operations/` + `commands/output.rs` (ADR-047). |
+| Daemon runtime & control protocol (`nod daemon status/events/trigger/pause/resume/reload/drain`) | Runtime snapshot, durable cursor-addressed event journal, pause/trigger/reload/drain semantics, local UDS JSON-RPC 2.0 with peer credentials and SSH bridge. | ✅ shipped | `application/daemon/` + `infrastructure/control/` + `infrastructure/state/event_journal.rs` (ADR-048). |
+| MCP adapter (`nod mcp [--flake PATH] [--read-only]`) | Catalog-driven stdio MCP server exposing 21 tools (12 read-only), resources `nod://guide` and `nod://capabilities`, synchronous long-running tools, no shell/exec tools. | ✅ shipped | `commands/mcp.rs` + `rmcp` adapter over shared operations (ADR-049). |
+| Fleet ownership & target-side deployment locks | `/run/nod/deploy.lock` serializes activation, rollback and health verification across manual, agent and daemon deployments; `host.busy` on contention; overlapping daemon scope warnings. | ✅ shipped | `infrastructure/deployment/host_lock.rs` + lock-aware health + `DaemonRuntime` scope summary (ADR-050). |
+| NixOS `nod.daemon` module & endpoint discovery | `options.nod.daemon` renders `systemd.services.nod-daemon` and emits `config.nod.daemon` (`enable`, `socket`) for inventory queries. | ✅ shipped | `modules/nixos/default.nix` + `DaemonEndpointConfig` in `domain/config.rs` (ADR-050). |

@@ -12,6 +12,70 @@
 # `HostEntity.nod_config`.
 
 { lib, config, ... }:
+let
+  cfg = config.nod.daemon;
+
+  # Keeps harmless words readable in ExecStart and quotes anything with
+  # spaces or shell metacharacters. `%` and `$` are doubled for systemd's
+  # specifier and environment substitution rules.
+  escapeArg =
+    value:
+    let
+      text = builtins.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (toString value);
+    in
+    if text != "" && builtins.match "[A-Za-z0-9_./:@+=,-]+" text != null then
+      text
+    else
+      lib.escapeShellArg text;
+
+  packageBin = if cfg.package == null then "" else "${cfg.package}/bin/nod";
+  flakePathArg = if cfg.flakePath == null then "" else escapeArg cfg.flakePath;
+  configFileArg = if cfg.configFile == null then null else escapeArg cfg.configFile;
+  tagArg = if cfg.tag == null then null else escapeArg cfg.tag;
+  roleArg = if cfg.role == null then null else escapeArg cfg.role;
+
+  flags = [
+    "--socket"
+    (escapeArg cfg.socket)
+    "--flake"
+    flakePathArg
+    "--state-dir"
+    (escapeArg cfg.stateDir)
+    "--remote"
+    (escapeArg cfg.remote)
+    "--branch"
+    (escapeArg cfg.branch)
+    "--interval"
+    (toString cfg.interval)
+    "--gate-interval"
+    (toString cfg.gateInterval)
+    "--strategy"
+    (escapeArg cfg.strategy)
+    "--batch-size"
+    (toString cfg.batchSize)
+    "--concurrency"
+    (toString cfg.concurrency)
+  ]
+  ++ lib.optionals (configFileArg != null) [ "--config" configFileArg ]
+  ++ lib.concatMap (target: [ "--target" (escapeArg target) ]) cfg.targets
+  ++ lib.optional cfg.all "--all"
+  ++ lib.optionals (tagArg != null) [ "--tag" tagArg ]
+  ++ lib.optionals (roleArg != null) [ "--role" roleArg ]
+  ++ lib.optional cfg.failFast "--fail-fast"
+  ++ lib.optional (!cfg.autoRollback) "--no-auto-rollback"
+  ++ lib.optional cfg.allowDowngrade "--allow-downgrade"
+  ++ lib.optional cfg.requireSignature "--require-signature"
+  ++ lib.concatMap (host: [ "--last-host" (escapeArg host) ]) cfg.lastHosts
+  ++ lib.optional cfg.reconcileProviders "--reconcile-providers"
+  ++ map escapeArg cfg.extraArgs;
+
+  # systemd's StateDirectory entries are relative to /var/lib.
+  stateDirectory =
+    if lib.hasPrefix "/var/lib/" cfg.stateDir then
+      lib.removePrefix "/var/lib/" cfg.stateDir
+    else
+      null;
+in
 {
 
   options.nod = {
@@ -490,5 +554,260 @@
       '';
     };
 
+    daemon = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Enable the nod daemon on this host and include it in daemon
+              inventory queries.
+            '';
+          };
+          socket = lib.mkOption {
+            type = lib.types.str;
+            default = "/run/nod/daemon.sock";
+            description = ''
+              Socket the daemon binds; also the endpoint clients use.
+            '';
+          };
+          package = lib.mkOption {
+            type = lib.types.nullOr lib.types.package;
+            default = null;
+            description = ''
+              The `nod` package providing the binary. Required when `enable`
+              is true.
+            '';
+          };
+          flakePath = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Flake root; also the unit's WorkingDirectory. Required when
+              `enable` is true.
+            '';
+          };
+          configFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Configuration file passed as `--config`.
+            '';
+          };
+          stateDir = lib.mkOption {
+            type = lib.types.str;
+            default = "/var/lib/nod";
+            description = ''
+              Directory holding the reconciler state document and lock;
+              passed as `--state-dir`.
+            '';
+          };
+          remote = lib.mkOption {
+            type = lib.types.str;
+            default = "origin";
+            description = ''
+              Upstream Git remote name.
+            '';
+          };
+          branch = lib.mkOption {
+            type = lib.types.str;
+            default = "main";
+            description = ''
+              Target Git branch.
+            '';
+          };
+          interval = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 60;
+            description = ''
+              Reconciliation interval in seconds.
+            '';
+          };
+          gateInterval = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 15;
+            description = ''
+              Remote-head check interval in seconds; 0 disables the gate.
+            '';
+          };
+          targets = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Target host specifiers; rendered as repeated `--target` flags.
+            '';
+          };
+          all = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Target every discovered host.
+            '';
+          };
+          tag = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Target hosts carrying this tag.
+            '';
+          };
+          role = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Target hosts with this role.
+            '';
+          };
+          strategy = lib.mkOption {
+            type = lib.types.str;
+            default = "batch";
+            description = ''
+              Rollout strategy: `all`, `canary` or `batch`.
+            '';
+          };
+          batchSize = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 1;
+            description = ''
+              Wave size for the batch strategy.
+            '';
+          };
+          concurrency = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 4;
+            description = ''
+              Maximum in-flight hosts.
+            '';
+          };
+          failFast = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Abort the rollout on the first failed host.
+            '';
+          };
+          autoRollback = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Roll an unhealthy host back to its previous generation.
+            '';
+          };
+          allowDowngrade = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Allow integrating a revision that is not a descendant of the
+              applied one.
+            '';
+          };
+          requireSignature = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Require a verified signature on the integrated revision.
+            '';
+          };
+          lastHosts = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Hosts deployed after every other target; rendered as repeated
+              `--last-host` flags.
+            '';
+          };
+          reconcileProviders = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Also reconcile the providers declared in the fleet
+              configuration.
+            '';
+          };
+          environmentFiles = lib.mkOption {
+            type = lib.types.listOf (lib.types.either lib.types.path lib.types.str);
+            default = [ ];
+            description = ''
+              Environment files passed to systemd as `EnvironmentFile=`.
+            '';
+          };
+          user = lib.mkOption {
+            type = lib.types.str;
+            default = "root";
+            description = ''
+              Systemd service user.
+            '';
+          };
+          group = lib.mkOption {
+            type = lib.types.str;
+            default = "root";
+            description = ''
+              Systemd service group.
+            '';
+          };
+          timeoutStopSec = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 900;
+            description = ''
+              Time systemd waits for the daemon to stop.
+            '';
+          };
+          extraArgs = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Additional arguments appended to `ExecStart`.
+            '';
+          };
+        };
+      };
+      default = { };
+      description = ''
+        Background reconciler daemon options and systemd unit rendering
+        (ADR-050). Endpoint metadata (`enable`, `socket`) is also emitted in
+        `config.nod.daemon` for fleet inventory queries.
+      '';
+    };
+
+  };
+
+  config = {
+    assertions = [
+      {
+        assertion = !cfg.enable || cfg.package != null;
+        message = "options.nod.daemon.package must be set when options.nod.daemon.enable is true";
+      }
+      {
+        assertion = !cfg.enable || cfg.flakePath != null;
+        message = "options.nod.daemon.flakePath must be set when options.nod.daemon.enable is true";
+      }
+    ];
+
+    systemd.services."nod-daemon" = lib.mkIf cfg.enable {
+      description = "Nod GitOps reconciler daemon";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      serviceConfig = {
+        ExecStart = "${packageBin} daemon ${lib.concatStringsSep " " flags}";
+        RuntimeDirectory = "nod";
+        RuntimeDirectoryMode = "0750";
+        Restart = "on-failure";
+        KillSignal = "SIGTERM";
+        TimeoutStopSec = cfg.timeoutStopSec;
+        User = cfg.user;
+        Group = cfg.group;
+      }
+      // lib.optionalAttrs (cfg.flakePath != null) {
+        WorkingDirectory = cfg.flakePath;
+      }
+      // lib.optionalAttrs (stateDirectory != null) {
+        StateDirectory = stateDirectory;
+      }
+      // lib.optionalAttrs (cfg.environmentFiles != [ ]) {
+        EnvironmentFile = map escapeArg cfg.environmentFiles;
+      };
+    };
   };
 }

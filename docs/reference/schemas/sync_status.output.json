@@ -1,0 +1,485 @@
+{
+  "$defs": {
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "HealthVerdict": {
+      "description": "What a deployment concludes about one host.",
+      "oneOf": [
+        {
+          "description": "Every problem the snapshot shows is new, and there are none.",
+          "properties": {
+            "verdict": {
+              "const": "healthy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
+          "properties": {
+            "units": {
+              "description": "Units that regressed, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
+          "properties": {
+            "units": {
+              "description": "Units that were already degraded, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded-pre-existing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The deployment could not be observed: checks are disabled, or the probe\nitself failed. Never reported as healthy, never rolled back.",
+          "properties": {
+            "reason": {
+              "description": "Why no observation was possible.",
+              "type": "string"
+            },
+            "verdict": {
+              "const": "unverified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The new configuration needs a reboot before it takes effect.",
+          "properties": {
+            "verdict": {
+              "const": "pending-reboot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostStateEntry": {
+      "description": "One host's remembered condition, for status output.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Operator-facing detail, when the condition carries one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Condition label: `reachable`, `offline`, `misconfigured` or `gone`.",
+          "type": "string"
+        },
+        "next_probe_in": {
+          "description": "Seconds until the next probe, when the host is deferred.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "since": {
+          "description": "When the condition was first observed, when it is a defect.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "label"
+      ],
+      "type": "object"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SyncStatus",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SyncHostStatus": {
+      "description": "One host's line in a status report.",
+      "properties": {
+        "current": {
+          "description": "Live closure, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drifted": {
+          "description": "Whether the built closure differs from the live one.",
+          "type": "boolean"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What the last deployment concluded about this host's health."
+        },
+        "health_at": {
+          "default": null,
+          "description": "When that verdict was recorded.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Declared closure, when the host answered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unreachable": {
+          "description": "Whether the host did not answer.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "host",
+        "drifted",
+        "unreachable"
+      ],
+      "type": "object"
+    },
+    "SyncStatus": {
+      "description": "Snapshot of the reconciler's view: revisions, state and optional drift.",
+      "properties": {
+        "applied_revision": {
+          "description": "Revision the last settled cycle recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backoff_secs": {
+          "description": "Seconds until the next attempt, when backing off.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "behind": {
+          "description": "Whether the applied revision differs from the remote one; `None` when\nthe remote could not be read.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "conditions": {
+          "default": [],
+          "description": "What the state remembers about each host.",
+          "items": {
+            "$ref": "#/$defs/HostStateEntry"
+          },
+          "type": "array"
+        },
+        "hosts": {
+          "default": [],
+          "description": "Per-host drift, populated on request.",
+          "items": {
+            "$ref": "#/$defs/SyncHostStatus"
+          },
+          "type": "array"
+        },
+        "local_revision": {
+          "description": "Commit checked out in the reconciler's repository.",
+          "type": "string"
+        },
+        "observed_at": {
+          "default": null,
+          "description": "When the reconciler last wrote this state; `None` when it cannot say.\nA verdict without an age is a claim without a date, and a claim without\na date is what made \"offline\" ambiguous.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_revision": {
+          "description": "Commit the remote branch points at, when reachable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state_error": {
+          "default": null,
+          "description": "Why the state document could not be read, when it could not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_at": {
+          "default": null,
+          "description": "When the verified revision was recorded.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_revision": {
+          "default": null,
+          "description": "Revision where every host was activated **and** verified healthy.\n`None` says no cycle has proven the fleet healthy at a revision yet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "local_revision",
+        "backoff_secs"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

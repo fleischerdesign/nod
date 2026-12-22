@@ -1,0 +1,1182 @@
+{
+  "$defs": {
+    "CycleId": {
+      "description": "Identifier of one reconciliation cycle (UUID v4 string newtype).",
+      "type": "string"
+    },
+    "DeploymentAction": {
+      "description": "What an individual target plan asks the pipeline to do.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Rebuild and activate the NixOS configuration.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Boot/toggle a host subsystem (forward-looking hook).",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run post-activation verification only.",
+          "type": "string"
+        },
+        {
+          "const": "dry_run",
+          "description": "Build & deploy the new closure without activating it.",
+          "type": "string"
+        },
+        {
+          "const": "build",
+          "description": "Build closures and create out-links without transferring or activating.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back a host to its previous generation (internal/event only).",
+          "type": "string"
+        }
+      ]
+    },
+    "DeploymentState": {
+      "description": "The lifecycle stages a host may occupy during deployment (ADR-003).",
+      "oneOf": [
+        {
+          "const": "prepared",
+          "description": "Constructed but not yet started.",
+          "type": "string"
+        },
+        {
+          "const": "evaluating",
+          "description": "Host discovery / closure resolution.",
+          "type": "string"
+        },
+        {
+          "const": "building",
+          "description": "Building the toplevel closure.",
+          "type": "string"
+        },
+        {
+          "const": "transferring",
+          "description": "Copying the closure into the (remote) store.",
+          "type": "string"
+        },
+        {
+          "const": "switching",
+          "description": "Activating `switch-to-configuration`.",
+          "type": "string"
+        },
+        {
+          "const": "verifying",
+          "description": "Post-activation health / closure probing.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "Successful activation and verification.",
+          "type": "string"
+        },
+        {
+          "const": "rollback_triggered",
+          "description": "A stage failed; rollback recovery is underway.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Rollback completed; the host is on its previous known-good state.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "An irreversible failure (including failed rollback).",
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "Event": {
+      "description": "An event emitted by a deployment, reconciler cycle or daemon runtime.",
+      "oneOf": [
+        {
+          "description": "Daemon process started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "pid": {
+                  "description": "Process id.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "version": {
+                  "description": "nod version.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pid",
+                "version"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon configuration reloaded.",
+          "properties": {
+            "data": {
+              "properties": {
+                "providers": {
+                  "description": "Number of providers loaded.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "providers"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_reloaded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon configuration reload failed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "message": {
+                  "description": "Error message.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_reload_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon paused sweeps and provider runs.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_paused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon resumed from paused state.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_resumed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon is draining before exit.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_draining",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Daemon stopped cleanly.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "daemon_stopped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Gate observed a new remote head.",
+          "properties": {
+            "data": {
+              "properties": {
+                "head": {
+                  "description": "New head.",
+                  "type": "string"
+                },
+                "previous": {
+                  "description": "Previous head, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "head"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "gate_head_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reconciliation cycle started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "cycle_id": {
+                  "$ref": "#/$defs/CycleId",
+                  "description": "Cycle identifier."
+                },
+                "trigger": {
+                  "$ref": "#/$defs/TriggerKind",
+                  "description": "What triggered the cycle."
+                }
+              },
+              "required": [
+                "cycle_id",
+                "trigger"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cycle_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reconciliation cycle finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "cycle_id": {
+                  "$ref": "#/$defs/CycleId",
+                  "description": "Cycle identifier."
+                },
+                "report": {
+                  "$ref": "#/$defs/SyncReport",
+                  "description": "Cycle report."
+                }
+              },
+              "required": [
+                "cycle_id",
+                "report"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cycle_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fleet deployment started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "action": {
+                  "$ref": "#/$defs/DeploymentAction",
+                  "description": "Deployment action."
+                },
+                "dry_run": {
+                  "description": "Whether this is a preview.",
+                  "type": "boolean"
+                },
+                "hosts": {
+                  "description": "Hosts targeted by the run.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                }
+              },
+              "required": [
+                "run_id",
+                "action",
+                "dry_run",
+                "hosts"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "deployment_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One host changed lifecycle state.",
+          "properties": {
+            "data": {
+              "properties": {
+                "host": {
+                  "description": "Host name.",
+                  "type": "string"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                },
+                "state": {
+                  "$ref": "#/$defs/DeploymentState",
+                  "description": "New lifecycle state."
+                }
+              },
+              "required": [
+                "run_id",
+                "host",
+                "state"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "host_state_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fleet deployment finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "aborted": {
+                  "description": "Whether the rollout aborted early.",
+                  "type": "boolean"
+                },
+                "outcomes": {
+                  "description": "Per-host outcomes.",
+                  "items": {
+                    "$ref": "#/$defs/HostOutcomeDto"
+                  },
+                  "type": "array"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId",
+                  "description": "Run identifier."
+                }
+              },
+              "required": [
+                "run_id",
+                "aborted",
+                "outcomes"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "deployment_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Provider run started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "provider": {
+                  "description": "Provider name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "provider"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "provider_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Provider run finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "detail": {
+                  "description": "Optional detail.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "outcome": {
+                  "$ref": "#/$defs/ProviderRunOutcome",
+                  "description": "Terminal outcome."
+                },
+                "provider": {
+                  "description": "Provider name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "provider",
+                "outcome"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "provider_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventRecord": {
+      "description": "One sequenced event in a journal or stream.",
+      "properties": {
+        "at": {
+          "description": "When the event was recorded.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#/$defs/Event",
+          "description": "The event payload."
+        },
+        "instance_id": {
+          "description": "Daemon instance (or one-shot stream) that produced the record.",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic sequence number per instance, starting at 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "instance_id",
+        "seq",
+        "at",
+        "event"
+      ],
+      "type": "object"
+    },
+    "EventsPage": {
+      "description": "One page of event records.",
+      "properties": {
+        "latest_cursor": {
+          "default": null,
+          "description": "Cursor of the latest record known to the journal.",
+          "pattern": "^.+:[0-9]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_cursor": {
+          "default": null,
+          "description": "Cursor to pass as `after` for the next page, when more exist.",
+          "pattern": "^.+:[0-9]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records": {
+          "description": "Records in journal order.",
+          "items": {
+            "$ref": "#/$defs/EventRecord"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "Whether older records were omitted from this page.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "records",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "HealthVerdict": {
+      "description": "What a deployment concludes about one host.",
+      "oneOf": [
+        {
+          "description": "Every problem the snapshot shows is new, and there are none.",
+          "properties": {
+            "verdict": {
+              "const": "healthy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
+          "properties": {
+            "units": {
+              "description": "Units that regressed, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
+          "properties": {
+            "units": {
+              "description": "Units that were already degraded, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded-pre-existing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "units"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The deployment could not be observed: checks are disabled, or the probe\nitself failed. Never reported as healthy, never rolled back.",
+          "properties": {
+            "reason": {
+              "description": "Why no observation was possible.",
+              "type": "string"
+            },
+            "verdict": {
+              "const": "unverified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The new configuration needs a reboot before it takes effect.",
+          "properties": {
+            "verdict": {
+              "const": "pending-reboot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostOutcomeDto": {
+      "description": "One host's result in a deployment operation output and event.",
+      "properties": {
+        "failure": {
+          "default": null,
+          "description": "Build or activation diagnostics, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "health_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The deployment's health verdict, when verification ran."
+        },
+        "health_verified": {
+          "default": null,
+          "description": "`Some(true)` healthy, `Some(false)` degraded, `None` not verified.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "ok": {
+          "description": "Whether the host reached a good terminal state.",
+          "type": "boolean"
+        },
+        "rolled_back": {
+          "description": "Whether the host was recovered through a rollback.",
+          "type": "boolean"
+        },
+        "state": {
+          "$ref": "#/$defs/DeploymentState",
+          "description": "Terminal lifecycle state reached."
+        }
+      },
+      "required": [
+        "host",
+        "state",
+        "ok",
+        "rolled_back"
+      ],
+      "type": "object"
+    },
+    "ProviderRunOutcome": {
+      "description": "Outcome of one provider run.",
+      "oneOf": [
+        {
+          "const": "unchanged",
+          "description": "No changes were planned.",
+          "type": "string"
+        },
+        {
+          "const": "planned",
+          "description": "A plan was produced without applying it.",
+          "type": "string"
+        },
+        {
+          "const": "applied",
+          "description": "Changes were applied.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The policy refused the plan.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The provider or a change failed.",
+          "type": "string"
+        },
+        {
+          "const": "deferred",
+          "description": "The run was deferred (for example lock contention).",
+          "type": "string"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "Identifier of one deployment run (UUID v4 string newtype).",
+      "type": "string"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EventsPage",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SyncHostReport": {
+      "description": "One host's result within a cycle.",
+      "properties": {
+        "detail": {
+          "description": "Failure detail, when the outcome is not settled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What health verification concluded, when it ran (ADR-029)."
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/SyncHostResult",
+          "description": "Outcome."
+        }
+      },
+      "required": [
+        "host",
+        "result"
+      ],
+      "type": "object"
+    },
+    "SyncHostResult": {
+      "description": "What happened to one host in a cycle.",
+      "oneOf": [
+        {
+          "const": "deployed",
+          "description": "Activated successfully.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Closure already matched; nothing was activated.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Activation failed and the host returned to its previous generation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Activation failed and the host stayed failed.",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "The host did not answer; retried next cycle.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Selected but not attempted (dry run, or the cycle aborted).",
+          "type": "string"
+        }
+      ]
+    },
+    "SyncPlanEntry": {
+      "description": "One host's entry in a deployment plan.",
+      "properties": {
+        "current": {
+          "description": "Closure the host runs now, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Closure the host would run.",
+          "type": "string"
+        },
+        "units": {
+          "default": null,
+          "description": "Units the activation would start, restart or stop, when the closure is\navailable locally (`switch-to-configuration dry-activate`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "target"
+      ],
+      "type": "object"
+    },
+    "SyncReport": {
+      "description": "The outcome of one reconciliation cycle.",
+      "properties": {
+        "applied": {
+          "description": "`true` only when every selected host is settled and none failed.",
+          "type": "boolean"
+        },
+        "backoff_secs": {
+          "description": "Seconds the reconciler will wait before the next attempt.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Why the cycle failed, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "description": "Per-host outcomes.",
+          "items": {
+            "$ref": "#/$defs/SyncHostReport"
+          },
+          "type": "array"
+        },
+        "plan": {
+          "default": [],
+          "description": "What a plan would do per host; only populated for dry-run and plan mode.",
+          "items": {
+            "$ref": "#/$defs/SyncPlanEntry"
+          },
+          "type": "array"
+        },
+        "previous_revision": {
+          "description": "Revision the cycle started at, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refused": {
+          "description": "Why the cycle refused to act, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Revision the cycle ended at (the local head after integration).",
+          "type": "string"
+        },
+        "verified": {
+          "default": false,
+          "description": "`true` only when every selected host is settled **and** verified\nhealthy. A deployment that merely ran is not a verification.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision",
+        "applied",
+        "hosts",
+        "backoff_secs"
+      ],
+      "type": "object"
+    },
+    "TriggerKind": {
+      "description": "What triggered a cycle or pending sweep.",
+      "oneOf": [
+        {
+          "const": "schedule",
+          "description": "The periodic sweep cadence.",
+          "type": "string"
+        },
+        {
+          "const": "gate",
+          "description": "A remote-head change observed by the gate.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "An explicit control trigger.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -43,6 +43,11 @@ impl ProviderSchedule {
         self.next_run
     }
 
+    /// Consecutive failures recorded for this provider.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
     /// The condition of the last failure, when it is still current.
     pub fn condition(&self) -> Option<&str> {
         self.condition.as_deref()

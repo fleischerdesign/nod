@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `provider_status` (empty object).",
+  "title": "ProviderStatusInput",
+  "type": "object"
+}

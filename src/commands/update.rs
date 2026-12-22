@@ -7,22 +7,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::application::context::AppContext;
+use crate::application::contract::ApiError;
 use crate::application::use_cases::update_flake::UpdateFlakeUseCase;
-use crate::domain::errors::NodError;
+use crate::commands::output::OutputOptions;
 
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
     inputs: Vec<String>,
-    json: bool,
-) -> Result<(), NodError> {
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
     let target_label = if inputs.is_empty() {
         "all inputs".to_string()
     } else {
         inputs.join(", ")
     };
 
-    let pb = if !json {
+    let pb = if !output.is_machine() {
         let p = ProgressBar::new_spinner();
         p.set_style(
             ProgressStyle::default_spinner()
@@ -44,8 +45,8 @@ pub async fn execute(
         p.finish_and_clear();
     }
 
-    if json {
-        println!("{}", serde_json::to_string(&report).unwrap());
+    if output.is_machine() {
+        output.emit_success("update", &report)?;
         return Ok(());
     }
 
@@ -90,6 +91,7 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::NodError;
     use crate::domain::flake::{FlakeInputNode, FlakeMetadata, FlakeUpdateReport, InputDelta};
     use crate::domain::health::DeploymentReport;
     use crate::domain::host::{HostEntity, SshProfile};
@@ -150,7 +152,13 @@ mod tests {
         )
         .with_flake_port(Arc::new(flake));
 
-        let res = execute(ctx, Path::new("."), vec!["nod".to_string()], false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            vec!["nod".to_string()],
+            &OutputOptions::human(),
+        )
+        .await;
         assert!(res.is_ok());
     }
 }
