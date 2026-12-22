@@ -202,6 +202,7 @@ pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_m
         return;
     };
     let run_id = RunId::generate();
+    let fallback_duration_ms = duration_ms.or(report.total_ms);
     for host in &report.hosts {
         let outcome = match host.result {
             SyncHostResult::Deployed => "deployed",
@@ -215,7 +216,7 @@ pub async fn record_sync_audit(app: &AppContext, report: &SyncReport, duration_m
             .with_revision(report.revision.clone())
             .with_actor(app.actor())
             .with_run_id(Some(run_id.clone()));
-        if let Some(duration_ms) = duration_ms {
+        if let Some(duration_ms) = host.duration_ms.or(fallback_duration_ms) {
             entry = entry.with_duration_ms(duration_ms);
         }
         if let Some(detail) = &host.detail {

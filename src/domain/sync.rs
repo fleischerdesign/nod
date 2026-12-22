@@ -600,6 +600,9 @@ pub struct SyncHostReport {
     /// What health verification concluded, when it ran (ADR-029).
     #[serde(default)]
     pub health: Option<crate::domain::health::HealthVerdict>,
+    /// Wall-clock duration for this host in milliseconds, when measured.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 impl SyncHostReport {
@@ -610,6 +613,7 @@ impl SyncHostReport {
             result,
             detail: None,
             health: None,
+            duration_ms: None,
         }
     }
 
@@ -622,6 +626,12 @@ impl SyncHostReport {
     /// Attaches failure detail.
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Attaches the measured per-host duration.
+    pub fn with_duration_ms(mut self, duration_ms: Option<u64>) -> Self {
+        self.duration_ms = duration_ms;
         self
     }
 }
@@ -653,6 +663,18 @@ pub struct SyncReport {
     /// Deterministic digest of the dry-run/apply plan, when computed.
     #[serde(default)]
     pub plan_hash: Option<String>,
+    /// Time spent checking/fetching/integrating the revision, when measured.
+    #[serde(default)]
+    pub fetch_ms: Option<u64>,
+    /// Time spent probing and evaluating hosts, when measured.
+    #[serde(default)]
+    pub evaluate_ms: Option<u64>,
+    /// Time spent deploying changed hosts, when measured.
+    #[serde(default)]
+    pub deploy_ms: Option<u64>,
+    /// Total cycle duration in milliseconds, when measured.
+    #[serde(default)]
+    pub total_ms: Option<u64>,
 }
 
 /// One host's entry in a deployment plan.
@@ -758,6 +780,10 @@ impl SyncReport {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            fetch_ms: None,
+            evaluate_ms: None,
+            deploy_ms: None,
+            total_ms: None,
         }
     }
 
@@ -774,6 +800,10 @@ impl SyncReport {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            fetch_ms: None,
+            evaluate_ms: None,
+            deploy_ms: None,
+            total_ms: None,
         }
     }
 
@@ -952,6 +982,51 @@ mod tests {
         assert_eq!(progress.rev, "rev1");
         assert_eq!(progress.started_at, 42);
         assert_eq!(state.last_attempt_rev.as_deref(), Some("rev1"));
+    }
+
+    #[test]
+    fn report_timings_round_trip_and_default_to_none() {
+        let report = SyncReport {
+            revision: "abc".to_string(),
+            previous_revision: None,
+            applied: true,
+            verified: true,
+            hosts: vec![
+                SyncHostReport::new("atlas", SyncHostResult::Deployed).with_duration_ms(Some(12))
+            ],
+            refused: None,
+            error: None,
+            backoff_secs: 0,
+            plan: Vec::new(),
+            plan_hash: None,
+            fetch_ms: Some(1),
+            evaluate_ms: Some(2),
+            deploy_ms: Some(3),
+            total_ms: Some(6),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["fetch_ms"], 1);
+        assert_eq!(value["evaluate_ms"], 2);
+        assert_eq!(value["deploy_ms"], 3);
+        assert_eq!(value["total_ms"], 6);
+        assert_eq!(value["hosts"][0]["duration_ms"], 12);
+        let parsed: SyncReport = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, report);
+
+        let mut legacy = serde_json::to_value(&report).unwrap();
+        for key in ["fetch_ms", "evaluate_ms", "deploy_ms", "total_ms"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        legacy["hosts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("duration_ms");
+        let parsed: SyncReport = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.fetch_ms.is_none());
+        assert!(parsed.evaluate_ms.is_none());
+        assert!(parsed.deploy_ms.is_none());
+        assert!(parsed.total_ms.is_none());
+        assert!(parsed.hosts[0].duration_ms.is_none());
     }
 
     #[test]

@@ -70,6 +70,9 @@ pub struct HostOutcomeDto {
     /// The deployment's health verdict, when verification ran.
     #[serde(default)]
     pub health_verdict: Option<HealthVerdict>,
+    /// Wall-clock duration of this host's deployment in milliseconds, when measured.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -87,5 +90,28 @@ mod tests {
             "\"rolled_back\""
         );
         assert_eq!(DeploymentState::RolledBack.to_str(), "rolled-back");
+    }
+
+    #[test]
+    fn host_outcome_serializes_an_optional_duration() {
+        let outcome = HostOutcomeDto {
+            host: "atlas".to_string(),
+            state: DeploymentState::Completed,
+            ok: true,
+            rolled_back: false,
+            failure: None,
+            health_verified: Some(true),
+            health_verdict: Some(HealthVerdict::Healthy),
+            duration_ms: Some(42),
+        };
+        let value = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(value["duration_ms"], 42);
+        let parsed: HostOutcomeDto = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.duration_ms, Some(42));
+
+        let mut legacy = serde_json::to_value(&outcome).unwrap();
+        legacy.as_object_mut().unwrap().remove("duration_ms");
+        let parsed: HostOutcomeDto = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.duration_ms, None);
     }
 }

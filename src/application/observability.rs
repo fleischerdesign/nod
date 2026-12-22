@@ -12,6 +12,7 @@ use crate::domain::event::{Event, RunId};
 use crate::domain::ports::events::EventSink;
 
 /// Emits the lifecycle events of one operation run.
+#[derive(Clone)]
 pub struct OperationEvents {
     sink: Option<Arc<dyn EventSink>>,
     run_id: RunId,

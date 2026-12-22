@@ -796,7 +796,7 @@ impl DaemonRuntime {
                         } => {
                             let duration_ms = u64::try_from(started_instant.elapsed().as_millis())
                                 .unwrap_or(u64::MAX);
-                            match result {
+                            match *result {
                                 Ok(report) => {
                                     sync_cycle::record_sync_audit(&ctx, &report, Some(duration_ms))
                                         .await;
@@ -1117,7 +1117,7 @@ enum ActivityResult {
         trigger: TriggerKind,
         started_at: Timestamp,
         started_instant: Instant,
-        result: Result<SyncReport, NodError>,
+        result: Box<Result<SyncReport, NodError>>,
     },
     Provider {
         name: String,
@@ -1383,7 +1383,7 @@ fn spawn_sweep(
             trigger,
             started_at,
             started_instant,
-            result,
+            result: Box::new(result),
         });
     });
     ActiveActivity::Sweep

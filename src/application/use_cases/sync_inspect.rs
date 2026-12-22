@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use crate::application::concurrency::elapsed_ms;
 use crate::application::context::AppContext;
 use crate::domain::errors::NodError;
 use crate::domain::host::HostEntity;
@@ -38,6 +40,8 @@ pub struct HostInspection {
     pub target: Option<PathBuf>,
     /// The live closure, when the host answered.
     pub current: Option<PathBuf>,
+    /// Wall-clock duration of this inspection in milliseconds, when measured.
+    pub duration_ms: Option<u64>,
 }
 
 impl HostInspection {
@@ -91,63 +95,73 @@ pub async fn inspect_hosts(
         let policy = policy.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok();
-
-            // A host whose retry is not due is not probed at all: an offline
-            // laptop must not cost one SSH timeout per cycle.
-            if let Some(reason) = policy.reason(&host.name) {
-                return Ok(HostInspection {
-                    host,
-                    reachability: Reachability::Deferred {
-                        reason: reason.to_string(),
-                    },
-                    target: None,
-                    current: None,
-                });
-            }
-
-            let deployer = ctx.deployer_for(&host);
-
-            let reachability = match deployer.check_reachability(&host).await {
-                Ok(true) => Reachability::Reachable,
-                Ok(false) => Reachability::Unreachable { detail: None },
-                Err(error) => classify_probe_error(error),
-            };
-
-            if !matches!(reachability, Reachability::Reachable) {
-                return Ok(HostInspection {
-                    host,
-                    reachability,
-                    target: None,
-                    current: None,
-                });
-            }
-
-            let target = evaluator
-                .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
-                .await?;
-            let profile = ctx.resolved_profile(&host).await?;
-            let current = match deployer.current_closure(&host, &profile).await {
-                Ok(current) => current,
-                Err(error) => {
-                    // The host answered the probe but its live closure could not
-                    // be read. That is "unknown", not "drifted": reporting a
-                    // permission or transport failure as drift would make the
-                    // status lie about the fleet.
+            let started = Instant::now();
+            let result: Result<HostInspection, NodError> = async {
+                // A host whose retry is not due is not probed at all: an offline
+                // laptop must not cost one SSH timeout per cycle.
+                if let Some(reason) = policy.reason(&host.name) {
                     return Ok(HostInspection {
                         host,
-                        reachability: classify_probe_error(error),
+                        reachability: Reachability::Deferred {
+                            reason: reason.to_string(),
+                        },
                         target: None,
                         current: None,
+                        duration_ms: None,
                     });
                 }
-            };
 
-            Ok(HostInspection {
-                host,
-                reachability,
-                target: Some(target),
-                current,
-            })
+                let deployer = ctx.deployer_for(&host);
+
+                let reachability = match deployer.check_reachability(&host).await {
+                    Ok(true) => Reachability::Reachable,
+                    Ok(false) => Reachability::Unreachable { detail: None },
+                    Err(error) => classify_probe_error(error),
+                };
+
+                if !matches!(reachability, Reachability::Reachable) {
+                    return Ok(HostInspection {
+                        host,
+                        reachability,
+                        target: None,
+                        current: None,
+                        duration_ms: None,
+                    });
+                }
+
+                let target = evaluator
+                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                    .await?;
+                let profile = ctx.resolved_profile(&host).await?;
+                let current = match deployer.current_closure(&host, &profile).await {
+                    Ok(current) => current,
+                    Err(error) => {
+                        // The host answered the probe but its live closure could not
+                        // be read. That is "unknown", not "drifted": reporting a
+                        // permission or transport failure as drift would make the
+                        // status lie about the fleet.
+                        return Ok(HostInspection {
+                            host,
+                            reachability: classify_probe_error(error),
+                            target: None,
+                            current: None,
+                            duration_ms: None,
+                        });
+                    }
+                };
+
+                Ok(HostInspection {
+                    host,
+                    reachability,
+                    target: Some(target),
+                    current,
+                    duration_ms: None,
+                })
+            }
+            .await;
+            let mut inspection = result?;
+            inspection.duration_ms = Some(elapsed_ms(started));
+            Ok(inspection)
         });
     }
 
@@ -186,6 +200,7 @@ mod tests {
             reachability: Reachability::Reachable,
             target: target.map(PathBuf::from),
             current: current.map(PathBuf::from),
+            duration_ms: None,
         }
     }
 
@@ -222,6 +237,7 @@ mod tests {
             reachability: Reachability::Unreachable { detail: None },
             target: None,
             current: None,
+            duration_ms: None,
         };
         assert!(unreachable.is_unreachable());
         assert!(!unreachable.drifted());

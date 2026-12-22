@@ -16,10 +16,12 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::application::concurrency::elapsed_ms;
 use crate::application::context::AppContext;
 use crate::application::governance::{
     enforce_destructive, evaluate_policy, policy_hosts, DestructiveCheck, PolicyPermit,
@@ -107,6 +109,7 @@ impl SyncReconcilerUseCase {
         Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
     {
         let cycle_id = cycle_id.unwrap_or_else(CycleId::generate);
+        let cycle_started = Instant::now();
         let sink = self.ctx.event_sink();
         if let Some(sink) = &sink {
             sink.emit(Event::CycleStarted {
@@ -116,10 +119,13 @@ impl SyncReconcilerUseCase {
         }
 
         let result = self
-            .reconcile_inner(flake_path, options, &cycle_id, select_hosts)
+            .reconcile_inner(flake_path, options, &cycle_id, cycle_started, select_hosts)
             .await;
         match result {
-            Ok(report) => {
+            Ok(mut report) => {
+                if report.total_ms.is_none() {
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                }
                 if let Some(sink) = &sink {
                     sink.emit(Event::CycleFinished {
                         cycle_id,
@@ -129,7 +135,8 @@ impl SyncReconcilerUseCase {
                 Ok(report)
             }
             Err(error) => {
-                let report = SyncReport::failed("unknown", error.to_string());
+                let mut report = SyncReport::failed("unknown", error.to_string());
+                report.total_ms = Some(elapsed_ms(cycle_started));
                 if let Some(sink) = &sink {
                     sink.emit(Event::CycleFinished { cycle_id, report });
                 }
@@ -143,6 +150,7 @@ impl SyncReconcilerUseCase {
         flake_path: &Path,
         options: &SyncOptions,
         cycle_id: &CycleId,
+        cycle_started: Instant,
         select_hosts: F,
     ) -> Result<SyncReport, NodError>
     where
@@ -196,14 +204,19 @@ impl SyncReconcilerUseCase {
                 "backing off after a failed cycle",
             );
             report.backoff_secs = state.backoff_remaining(now);
+            report.total_ms = Some(elapsed_ms(cycle_started));
             return Ok(report);
         }
 
+        let fetch_started = Instant::now();
         if git.is_dirty(flake_path).await? {
-            return Ok(SyncReport::refused(
+            let mut report = SyncReport::refused(
                 git.local_head(flake_path).await.unwrap_or_default(),
                 "worktree has uncommitted changes; sync deploys commits only",
-            ));
+            );
+            report.fetch_ms = Some(elapsed_ms(fetch_started));
+            report.total_ms = Some(elapsed_ms(cycle_started));
+            return Ok(report);
         }
 
         let local_before = git.local_head(flake_path).await?;
@@ -219,10 +232,13 @@ impl SyncReconcilerUseCase {
                 state_store.save(&state).await?;
                 let mut report = SyncReport::failed(local_before, error.to_string());
                 report.backoff_secs = backoff;
+                report.fetch_ms = Some(elapsed_ms(fetch_started));
+                report.total_ms = Some(elapsed_ms(cycle_started));
                 self.notify(&report, options).await;
                 return Ok(report);
             }
         };
+        let mut fetch_ms = Some(elapsed_ms(fetch_started));
 
         // A cycle is a no-op only when the revision is unchanged *and* the last
         // applied revision proves the fleet was reconciled at it. A missing or
@@ -279,6 +295,10 @@ impl SyncReconcilerUseCase {
                         backoff_secs: 0,
                         plan: Vec::new(),
                         plan_hash: None,
+                        fetch_ms,
+                        evaluate_ms: None,
+                        deploy_ms: None,
+                        total_ms: Some(elapsed_ms(cycle_started)),
                     };
                     state_store.save(&state).await?;
                     self.notify(&report, options).await;
@@ -297,6 +317,10 @@ impl SyncReconcilerUseCase {
                     backoff_secs: 0,
                     plan: Vec::new(),
                     plan_hash: None,
+                    fetch_ms,
+                    evaluate_ms: None,
+                    deploy_ms: None,
+                    total_ms: Some(elapsed_ms(cycle_started)),
                 };
                 if !options.dry_run {
                     // Nothing was observed, so the marker is preserved, not
@@ -385,6 +409,10 @@ impl SyncReconcilerUseCase {
                     backoff_secs: 0,
                     plan: Vec::new(),
                     plan_hash: None,
+                    fetch_ms,
+                    evaluate_ms: None,
+                    deploy_ms: None,
+                    total_ms: Some(elapsed_ms(cycle_started)),
                 };
                 // A cycle that only confirmed known outages is not a success and
                 // not a failure: nothing about the fleet changed.
@@ -429,10 +457,13 @@ impl SyncReconcilerUseCase {
                 // A preview writes nothing, including the checkout: integrating
                 // the remote here would be a side effect the caller did not ask
                 // for and, for a non-root caller, an impossible one.
-                return Ok(SyncReport::refused(
+                let mut report = SyncReport::refused(
                     local_before,
                     format!("checkout is behind {remote}; a preview does not integrate"),
-                ));
+                );
+                report.fetch_ms = Some(elapsed_ms(fetch_started));
+                report.total_ms = Some(elapsed_ms(cycle_started));
+                return Ok(report);
             }
             resolved_hosts = Some(hosts);
             if let Err(error) = git
@@ -443,26 +474,34 @@ impl SyncReconcilerUseCase {
                 state_store.save(&state).await?;
                 let mut report = SyncReport::failed(local_before, error.to_string());
                 report.backoff_secs = backoff;
+                report.fetch_ms = Some(elapsed_ms(fetch_started));
+                report.total_ms = Some(elapsed_ms(cycle_started));
                 self.notify(&report, options).await;
                 return Ok(report);
             }
 
             if options.require_signature && !git.verify_signature(flake_path, &remote).await? {
-                return Ok(SyncReport::refused(
+                let mut report = SyncReport::refused(
                     local_before,
                     "integrated revision has no verified signature",
-                ));
+                );
+                report.fetch_ms = Some(elapsed_ms(fetch_started));
+                report.total_ms = Some(elapsed_ms(cycle_started));
+                return Ok(report);
             }
 
             if !options.allow_downgrade {
                 if let Some(applied) = state.last_applied_rev.as_deref() {
                     if !git.is_ancestor(flake_path, applied, &remote).await? {
-                        return Ok(SyncReport::refused(
+                        let mut report = SyncReport::refused(
                             local_before,
                             format!(
                                 "refusing downgrade: {remote} is not a descendant of {applied}"
                             ),
-                        ));
+                        );
+                        report.fetch_ms = Some(elapsed_ms(fetch_started));
+                        report.total_ms = Some(elapsed_ms(cycle_started));
+                        return Ok(report);
                     }
                 }
             }
@@ -474,6 +513,7 @@ impl SyncReconcilerUseCase {
             git.fast_forward(flake_path, &options.remote, &options.branch)
                 .await?
         };
+        fetch_ms = Some(elapsed_ms(fetch_started));
 
         let hosts = match resolved_hosts {
             Some(hosts) => hosts,
@@ -513,6 +553,7 @@ impl SyncReconcilerUseCase {
         // Hosts known to be away are deferred until their retry is due, so an
         // offline laptop costs no probe instead of one per cycle.
         let policy = state.probe_policy(now, &retry);
+        let evaluate_started = Instant::now();
         let inspections = inspect_hosts(
             &self.ctx,
             flake_path,
@@ -522,6 +563,7 @@ impl SyncReconcilerUseCase {
             &policy,
         )
         .await?;
+        let evaluate_ms = Some(elapsed_ms(evaluate_started));
 
         let mut changed = Vec::new();
         let mut reports = Vec::new();
@@ -538,7 +580,8 @@ impl SyncReconcilerUseCase {
                             inspection.host.name.clone(),
                             SyncHostResult::Unreachable,
                         )
-                        .with_detail(format!("deferred: {reason}")),
+                        .with_detail(format!("deferred: {reason}"))
+                        .with_duration_ms(inspection.duration_ms),
                     );
                 }
                 Reachability::Misconfigured { detail } => {
@@ -550,7 +593,8 @@ impl SyncReconcilerUseCase {
                             inspection.host.name.clone(),
                             SyncHostResult::Unreachable,
                         )
-                        .with_detail(detail.clone()),
+                        .with_detail(detail.clone())
+                        .with_duration_ms(inspection.duration_ms),
                     );
                 }
                 Reachability::Unreachable { detail } => {
@@ -564,6 +608,7 @@ impl SyncReconcilerUseCase {
                     if let Some(detail) = detail {
                         report = report.with_detail(detail.clone());
                     }
+                    report = report.with_duration_ms(inspection.duration_ms);
                     reports.push(report);
                 }
                 Reachability::Reachable => {
@@ -592,10 +637,13 @@ impl SyncReconcilerUseCase {
                         }
                         changed.push(inspection.host);
                     } else {
-                        reports.push(SyncHostReport::new(
-                            inspection.host.name.clone(),
-                            SyncHostResult::Unchanged,
-                        ));
+                        reports.push(
+                            SyncHostReport::new(
+                                inspection.host.name.clone(),
+                                SyncHostResult::Unchanged,
+                            )
+                            .with_duration_ms(inspection.duration_ms),
+                        );
                     }
                 }
             }
@@ -656,6 +704,10 @@ impl SyncReconcilerUseCase {
                 backoff_secs: 0,
                 plan,
                 plan_hash: Some(plan_hash(&digest)),
+                fetch_ms,
+                evaluate_ms,
+                deploy_ms: None,
+                total_ms: Some(elapsed_ms(cycle_started)),
             };
             // A preview also does not run notify hooks: they are deployment
             // side effects, not part of an answer about what would happen.
@@ -727,6 +779,10 @@ impl SyncReconcilerUseCase {
                 backoff_secs: 0,
                 plan: Vec::new(),
                 plan_hash: Some(computed_plan_hash),
+                fetch_ms,
+                evaluate_ms,
+                deploy_ms: None,
+                total_ms: Some(elapsed_ms(cycle_started)),
             };
             report.hosts.append(&mut problems);
             state_store.save(&state).await?;
@@ -743,9 +799,11 @@ impl SyncReconcilerUseCase {
 
         let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
         let changed_hosts: Vec<String> = changed.iter().map(|host| host.name.clone()).collect();
+        let deploy_started = Instant::now();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
             .execute(changed, deployment, flake_path)
             .await?;
+        let deploy_ms = Some(elapsed_ms(deploy_started));
 
         let mut failed = false;
         let mut gate_failure: Option<String> = None;
@@ -805,6 +863,10 @@ impl SyncReconcilerUseCase {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: Some(computed_plan_hash),
+            fetch_ms,
+            evaluate_ms,
+            deploy_ms,
+            total_ms: Some(elapsed_ms(cycle_started)),
         };
 
         if failed {
@@ -1019,7 +1081,8 @@ impl SyncReconcilerUseCase {
         }
 
         let mut report = SyncHostReport::new(outcome.host_name.clone(), result)
-            .with_health(outcome.health_verdict.clone());
+            .with_health(outcome.health_verdict.clone())
+            .with_duration_ms(outcome.duration_ms);
         if let Some(detail) = detail {
             report = report.with_detail(detail);
         }

@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::application::catalog::ScopeRequirement;
+use crate::application::concurrency::{map_bounded, DEFAULT_QUERY_CONCURRENCY};
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::governance::{enforce_destructive, policy_hosts, DestructiveCheck};
@@ -84,18 +85,22 @@ pub async fn fleet_status(
     }
     ctx.authorize("fleet_status", &policy_hosts(&selected), now())?;
 
-    let mut statuses = Vec::with_capacity(selected.len());
-    for host in selected {
-        let deployer = app.deployer_for(&host);
-        let online = deployer.check_reachability(&host).await.unwrap_or(false);
-        statuses.push(FleetHostStatus {
-            host: host.name.clone(),
-            target: host.target_host.clone(),
-            role: host.role.to_str(),
-            tags: host.tags.clone(),
-            online,
-        });
-    }
+    let app_for_tasks = app.clone();
+    let statuses = map_bounded(selected, DEFAULT_QUERY_CONCURRENCY, move |host| {
+        let app = app_for_tasks.clone();
+        async move {
+            let deployer = app.deployer_for(&host);
+            let online = deployer.check_reachability(&host).await.unwrap_or(false);
+            FleetHostStatus {
+                host: host.name.clone(),
+                target: host.target_host.clone(),
+                role: host.role.to_str(),
+                tags: host.tags.clone(),
+                online,
+            }
+        }
+    })
+    .await;
     Ok(FleetStatusOutput { hosts: statuses })
 }
 
@@ -170,7 +175,7 @@ async fn build_deploy_plan(
 ) -> Result<(DeploymentPlan, String), ApiError> {
     let options = DeploymentOptions {
         dry_run: true,
-        concurrency: 1,
+        concurrency: DEFAULT_QUERY_CONCURRENCY,
         strategy: RolloutStrategy::All,
         batch_size: 0,
         fail_fast: false,
@@ -213,7 +218,7 @@ pub async fn fleet_plan(
     let action = input.action.unwrap_or_default().to_deployment_action();
     let options = DeploymentOptions {
         dry_run: true,
-        concurrency: 1,
+        concurrency: DEFAULT_QUERY_CONCURRENCY,
         strategy: RolloutStrategy::All,
         batch_size: 0,
         fail_fast: false,
@@ -340,75 +345,83 @@ pub async fn fleet_diff(
     );
     let result: Result<FleetDiffOutput, ApiError> = async {
         let diff_port = app.closure_diff()?;
-        let evaluator = app.evaluator();
+        let flake = ctx.flake_path().to_path_buf();
+        let verbose = ctx.verbose();
+        let app_for_tasks = app.clone();
+        let events_for_tasks = events.clone();
+        let tasks = map_bounded(staged, DEFAULT_QUERY_CONCURRENCY, move |host| {
+            let app = app_for_tasks.clone();
+            let diff_port = diff_port.clone();
+            let events = events_for_tasks.clone();
+            let flake = flake.clone();
+            async move {
+                events.progress(Some(&host.name), "build", None);
+                let new_closure = app
+                    .evaluator()
+                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                    .await?;
+                events.progress(Some(&host.name), "compare", None);
+                let deployer = app.deployer_for(&host);
+                let profile = app.resolved_profile(&host).await?;
+                let current_closure = deployer.current_closure(&host, &profile).await?;
 
-        let mut results = Vec::with_capacity(staged.len());
-        for host in staged {
-            events.progress(Some(&host.name), "build", None);
-            let new_closure = evaluator
-                .build_toplevel(
-                    ctx.flake_path(),
-                    &host.name,
-                    host.closure_attr.clone(),
-                    None,
-                    ctx.verbose(),
-                )
-                .await?;
-            events.progress(Some(&host.name), "compare", None);
-            let deployer = app.deployer_for(&host);
-            let profile = app.resolved_profile(&host).await?;
-            let current_closure = deployer.current_closure(&host, &profile).await?;
-
-            let dto = match current_closure {
-                Some(current) if current == new_closure => HostDiffDto {
-                    host: host.name.clone(),
-                    current_closure: Some(current.display().to_string()),
-                    new_closure: new_closure.display().to_string(),
-                    status: HostDiffStatus::InSync,
-                    diff: None,
-                    message: Some(
-                        "System is already in sync with target closure (no package changes)."
-                            .to_string(),
-                    ),
-                },
-                Some(current) => {
-                    let comparison = diff_port.diff(&current, &new_closure).await?;
-                    let (diff, message) = if let Some(text) = comparison.text {
-                        (Some(text), None)
-                    } else if let Some(error) = comparison.tool_error {
-                        (None, Some(error))
-                    } else {
-                        (
-                            None,
-                            Some(
-                                "No package version changes detected between closures.".to_string(),
-                            ),
-                        )
-                    };
-                    HostDiffDto {
+                let dto = match current_closure {
+                    Some(current) if current == new_closure => HostDiffDto {
                         host: host.name.clone(),
                         current_closure: Some(current.display().to_string()),
                         new_closure: new_closure.display().to_string(),
-                        status: HostDiffStatus::Changed,
-                        diff,
-                        message,
+                        status: HostDiffStatus::InSync,
+                        diff: None,
+                        message: Some(
+                            "System is already in sync with target closure (no package changes)."
+                                .to_string(),
+                        ),
+                    },
+                    Some(current) => {
+                        let comparison = diff_port.diff(&current, &new_closure).await?;
+                        let (diff, message) = if let Some(text) = comparison.text {
+                            (Some(text), None)
+                        } else if let Some(error) = comparison.tool_error {
+                            (None, Some(error))
+                        } else {
+                            (
+                                None,
+                                Some(
+                                    "No package version changes detected between closures."
+                                        .to_string(),
+                                ),
+                            )
+                        };
+                        HostDiffDto {
+                            host: host.name.clone(),
+                            current_closure: Some(current.display().to_string()),
+                            new_closure: new_closure.display().to_string(),
+                            status: HostDiffStatus::Changed,
+                            diff,
+                            message,
+                        }
                     }
-                }
-                None => HostDiffDto {
-                    host: host.name.clone(),
-                    current_closure: None,
-                    new_closure: new_closure.display().to_string(),
-                    status: HostDiffStatus::NoActiveClosure,
-                    diff: None,
-                    message: Some(format!(
-                        "No active closure detected on {} (initial deployment). Target: {}",
-                        host.name,
-                        new_closure.display()
-                    )),
-                },
-            };
-            events.progress(Some(&host.name), "done", None);
-            results.push(dto);
+                    None => HostDiffDto {
+                        host: host.name.clone(),
+                        current_closure: None,
+                        new_closure: new_closure.display().to_string(),
+                        status: HostDiffStatus::NoActiveClosure,
+                        diff: None,
+                        message: Some(format!(
+                            "No active closure detected on {} (initial deployment). Target: {}",
+                            host.name,
+                            new_closure.display()
+                        )),
+                    },
+                };
+                events.progress(Some(&host.name), "done", None);
+                Ok::<HostDiffDto, ApiError>(dto)
+            }
+        })
+        .await;
+        let mut results = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            results.push(task?);
         }
         Ok(FleetDiffOutput { hosts: results })
     }
@@ -478,31 +491,40 @@ pub async fn fleet_drift(
         staged.iter().map(|host| host.name.clone()).collect(),
     );
     let result: Result<FleetDriftOutput, ApiError> = async {
-        let use_case = DetectDriftUseCase::new(app);
-        let mut rows = Vec::with_capacity(staged.len());
-        for host in staged {
-            events.progress(Some(&host.name), "check", None);
-            match use_case
-                .execute(&host, ctx.flake_path(), ctx.verbose())
-                .await
-            {
-                Ok(report) => rows.push(DriftRow {
-                    host: host.name.clone(),
-                    active: report.active_closure.map(|path| path.display().to_string()),
-                    flake: report.flake_closure.map(|path| path.display().to_string()),
-                    drifted: report.drifted,
-                    error: None,
-                }),
-                Err(error) => rows.push(DriftRow {
-                    host: host.name.clone(),
-                    active: None,
-                    flake: None,
-                    drifted: true,
-                    error: Some(error.to_string()),
-                }),
+        let flake = ctx.flake_path().to_path_buf();
+        let verbose = ctx.verbose();
+        let app_for_tasks = app.clone();
+        let events_for_tasks = events.clone();
+        let rows = map_bounded(staged, DEFAULT_QUERY_CONCURRENCY, move |host| {
+            let app = app_for_tasks.clone();
+            let events = events_for_tasks.clone();
+            let flake = flake.clone();
+            async move {
+                events.progress(Some(&host.name), "check", None);
+                let row = match DetectDriftUseCase::new(app)
+                    .execute(&host, &flake, verbose)
+                    .await
+                {
+                    Ok(report) => DriftRow {
+                        host: host.name.clone(),
+                        active: report.active_closure.map(|path| path.display().to_string()),
+                        flake: report.flake_closure.map(|path| path.display().to_string()),
+                        drifted: report.drifted,
+                        error: None,
+                    },
+                    Err(error) => DriftRow {
+                        host: host.name.clone(),
+                        active: None,
+                        flake: None,
+                        drifted: true,
+                        error: Some(error.to_string()),
+                    },
+                };
+                events.progress(Some(&host.name), "done", None);
+                row
             }
-            events.progress(Some(&host.name), "done", None);
-        }
+        })
+        .await;
         Ok(FleetDriftOutput { rows })
     }
     .await;
@@ -681,7 +703,7 @@ pub async fn deploy_apply_inner(
             };
             let mut entry =
                 AuditEntry::new(&outcome.host_name, AuditOperation::Deploy, outcome_label)
-                    .with_duration_ms(duration_ms)
+                    .with_duration_ms(outcome.duration_ms.unwrap_or(duration_ms))
                     .with_actor(Some(ctx.actor()))
                     .with_run_id(Some(run_id.clone()));
             if let Some(failure) = &outcome.failure {
@@ -1387,12 +1409,18 @@ mod tests {
             ]
         );
         match events.last().unwrap() {
-            crate::domain::event::Event::DeploymentFinished { outcomes, .. } => {
+            crate::domain::event::Event::DeploymentFinished {
+                outcomes,
+                duration_ms,
+                ..
+            } => {
                 assert_eq!(
                     outcomes[0].state,
                     crate::domain::deployment::DeploymentState::RolledBack
                 );
                 assert!(outcomes[0].rolled_back);
+                assert!(outcomes[0].duration_ms.is_some());
+                assert!(duration_ms.is_some());
             }
             other => panic!("unexpected last event: {other:?}"),
         }
@@ -1889,5 +1917,464 @@ require_canary_healthy = true
         assert_eq!(details["outcomes"].as_array().unwrap().len(), 1);
         assert_eq!(details["outcomes"][0]["host"], "canary");
         assert_eq!(details["outcomes"][0]["ok"], true);
+    }
+
+    #[derive(Clone)]
+    struct ConcurrencyEvaluator {
+        hosts: Vec<HostEntity>,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        maximum: Arc<std::sync::atomic::AtomicUsize>,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        delay: Option<std::time::Duration>,
+        fail_host: Option<String>,
+    }
+
+    impl ConcurrencyEvaluator {
+        fn new(hosts: Vec<HostEntity>) -> Self {
+            Self {
+                hosts,
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                maximum: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                barrier: None,
+                delay: None,
+                fail_host: None,
+            }
+        }
+
+        fn with_barrier(mut self, parties: usize) -> Self {
+            self.barrier = Some(Arc::new(tokio::sync::Barrier::new(parties)));
+            self
+        }
+
+        fn with_delay(mut self, delay: std::time::Duration) -> Self {
+            self.delay = Some(delay);
+            self
+        }
+
+        fn failing(mut self, host: &str) -> Self {
+            self.fail_host = Some(host.to_string());
+            self
+        }
+
+        fn maximum(&self) -> usize {
+            self.maximum.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn active(&self) -> usize {
+            self.active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for ConcurrencyEvaluator {
+        async fn discover_hosts(
+            &self,
+            _flake_path: &Path,
+            _verbose: bool,
+        ) -> Result<Vec<HostEntity>, NodError> {
+            Ok(self.hosts.clone())
+        }
+
+        async fn build_toplevel<'a>(
+            &self,
+            _flake_path: &Path,
+            host_name: &str,
+            _closure_attr: Option<String>,
+            _builder: Option<&'a BuilderHost>,
+            _verbose: bool,
+        ) -> Result<PathBuf, NodError> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximum.fetch_max(current, Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.fail_host.as_deref() == Some(host_name) {
+                Err(NodError::evaluation(format!(
+                    "mock eval failed for {host_name}"
+                )))
+            } else {
+                Ok(PathBuf::from(format!("/nix/store/{host_name}")))
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ConcurrencyDeployer {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        maximum: Arc<std::sync::atomic::AtomicUsize>,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        error_host: Option<String>,
+        reachable: bool,
+    }
+
+    impl ConcurrencyDeployer {
+        fn new() -> Self {
+            Self {
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                maximum: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                barrier: None,
+                error_host: None,
+                reachable: true,
+            }
+        }
+
+        fn with_barrier(mut self, parties: usize) -> Self {
+            self.barrier = Some(Arc::new(tokio::sync::Barrier::new(parties)));
+            self
+        }
+
+        fn failing_current_closure(mut self, host: &str) -> Self {
+            self.error_host = Some(host.to_string());
+            self
+        }
+
+        fn maximum(&self) -> usize {
+            self.maximum.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn active(&self) -> usize {
+            self.active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl DeployerPort for ConcurrencyDeployer {
+        async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximum.fetch_max(current, Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.reachable)
+        }
+
+        async fn current_closure(
+            &self,
+            host: &HostEntity,
+            _profile: &SshProfile,
+        ) -> Result<Option<PathBuf>, NodError> {
+            if self.error_host.as_deref() == Some(host.name.as_str()) {
+                Err(NodError::deployment(format!(
+                    "current closure failed for {}",
+                    host.name
+                )))
+            } else {
+                Ok(Some(PathBuf::from(format!(
+                    "/nix/store/live-{}",
+                    host.name
+                ))))
+            }
+        }
+
+        async fn deploy_and_activate(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+            _closure: &Path,
+            _action: &str,
+            _verbose: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            Ok(DeploymentReport::healthy())
+        }
+
+        async fn rollback(
+            &self,
+            _host: &HostEntity,
+            _profile: &SshProfile,
+        ) -> Result<(), NodError> {
+            Ok(())
+        }
+    }
+
+    struct NoopConfigStore;
+
+    #[async_trait]
+    impl ConfigStorePort for NoopConfigStore {
+        async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError> {
+            Ok(SshProfile::for_host(host))
+        }
+
+        async fn host_overrides(&self, _name: &str) -> Result<HostOverrides, NodError> {
+            Ok(HostOverrides::default())
+        }
+
+        async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError> {
+            Ok(FleetDefaults::default())
+        }
+
+        async fn apply_to(&self, host: HostEntity) -> Result<HostEntity, NodError> {
+            Ok(host)
+        }
+    }
+
+    struct ConcurrentDiff;
+
+    #[async_trait]
+    impl ClosureDiffPort for ConcurrentDiff {
+        async fn diff(&self, _current: &Path, _new: &Path) -> Result<ClosureDiff, NodError> {
+            Ok(ClosureDiff {
+                text: Some("- old\n+ new".to_string()),
+                tool_error: None,
+            })
+        }
+    }
+
+    fn many_hosts(count: usize) -> Vec<HostEntity> {
+        (0..count)
+            .map(|index| {
+                HostEntity::new(format!("h{index}"), format!("10.0.0.{}", index + 1), false)
+            })
+            .collect()
+    }
+
+    fn concurrency_app(
+        evaluator: ConcurrencyEvaluator,
+        deployer: ConcurrencyDeployer,
+    ) -> AppContext {
+        let deployer = Arc::new(deployer);
+        AppContext::new(Arc::new(evaluator), deployer.clone(), deployer)
+            .with_config_store(Arc::new(NoopConfigStore))
+            .with_closure_diff(Arc::new(ConcurrentDiff))
+    }
+
+    #[tokio::test]
+    async fn fleet_status_probes_concurrently_with_bounded_concurrency_and_order() {
+        let hosts = many_hosts(6);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
+        let deployer = ConcurrencyDeployer::new().with_barrier(2);
+        let maximum = deployer.maximum.clone();
+        let active = deployer.active.clone();
+        let app = concurrency_app(evaluator, deployer);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fleet_status(
+                &ctx(app),
+                FleetStatusInput {
+                    scope: Some(TargetScope {
+                        all: true,
+                        ..Default::default()
+                    }),
+                },
+            ),
+        )
+        .await
+        .expect("status probes must run concurrently")
+        .unwrap();
+        let names: Vec<&str> = output.hosts.iter().map(|host| host.host.as_str()).collect();
+        assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "at least two probes must overlap: {max}");
+        assert!(max <= 4, "default query concurrency is four: {max}");
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn generate_plan_builds_concurrently_with_configured_concurrency() {
+        let hosts = many_hosts(6);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
+        let maximum = evaluator.maximum.clone();
+        let active = evaluator.active.clone();
+        let ctx = Arc::new(AppContext::new(
+            Arc::new(evaluator),
+            Arc::new(ConcurrencyDeployer::new()),
+            Arc::new(ConcurrencyDeployer::new()),
+        ));
+        let mut options = DeploymentOptions::default_policy();
+        options.concurrency = 2;
+        let plan = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            GeneratePlanUseCase::new(ctx).plan(hosts, options, Path::new("/flake")),
+        )
+        .await
+        .expect("plan builds must run concurrently")
+        .unwrap();
+        let names: Vec<&str> = plan
+            .targets
+            .iter()
+            .map(|target| target.host_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "builds must overlap: {max}");
+        assert!(max <= 2, "configured concurrency must be respected: {max}");
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn fleet_plan_builds_concurrently_and_preserves_order() {
+        let hosts = many_hosts(6);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
+        let maximum = evaluator.maximum.clone();
+        let app = AppContext::new(
+            Arc::new(evaluator),
+            Arc::new(ConcurrencyDeployer::new()),
+            Arc::new(ConcurrencyDeployer::new()),
+        )
+        .with_config_store(Arc::new(NoopConfigStore));
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fleet_plan(
+                &ctx(app),
+                FleetPlanInput {
+                    scope: TargetScope {
+                        all: true,
+                        ..Default::default()
+                    },
+                    action: None,
+                },
+            ),
+        )
+        .await
+        .expect("fleet plan builds must run concurrently")
+        .unwrap();
+        let names: Vec<&str> = output.hosts.iter().map(|host| host.host.as_str()).collect();
+        assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "builds must overlap: {max}");
+        assert!(max <= 4, "default query concurrency is four: {max}");
+    }
+
+    #[tokio::test]
+    async fn fleet_diff_builds_concurrently_and_preserves_order() {
+        let hosts = many_hosts(6);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
+        let maximum = evaluator.maximum.clone();
+        let app = concurrency_app(evaluator, ConcurrencyDeployer::new());
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fleet_diff(
+                &ctx(app),
+                FleetDiffInput {
+                    scope: TargetScope {
+                        all: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+        )
+        .await
+        .expect("fleet diff builds must run concurrently")
+        .unwrap();
+        let names: Vec<&str> = output.hosts.iter().map(|host| host.host.as_str()).collect();
+        assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
+        assert!(output
+            .hosts
+            .iter()
+            .all(|host| host.status == HostDiffStatus::Changed));
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "builds must overlap: {max}");
+        assert!(max <= 4, "default query concurrency is four: {max}");
+    }
+
+    #[tokio::test]
+    async fn fleet_diff_returns_the_first_host_error_deterministically() {
+        let hosts = many_hosts(4);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).failing("h1");
+        let app = concurrency_app(evaluator, ConcurrencyDeployer::new());
+        let error = fleet_diff(
+            &ctx(app),
+            FleetDiffInput {
+                scope: TargetScope {
+                    all: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.body.kind,
+            crate::application::contract::ErrorKind::Evaluation
+        );
+        assert!(error.to_string().contains("h1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fleet_drift_checks_concurrently_and_reports_per_host_errors_in_order() {
+        let hosts = many_hosts(6);
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
+        let maximum = evaluator.maximum.clone();
+        let deployer = ConcurrencyDeployer::new().failing_current_closure("h1");
+        let app = concurrency_app(evaluator, deployer);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fleet_drift(
+                &ctx(app),
+                FleetDriftInput {
+                    scope: TargetScope {
+                        all: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+        )
+        .await
+        .expect("drift checks must run concurrently")
+        .unwrap();
+        let names: Vec<&str> = output.rows.iter().map(|row| row.host.as_str()).collect();
+        assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
+        let failed = output.rows.iter().find(|row| row.host == "h1").unwrap();
+        assert!(failed.drifted);
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("current closure failed")));
+        assert!(output
+            .rows
+            .iter()
+            .filter(|row| row.host != "h1")
+            .all(|row| row.error.is_none() && row.drifted));
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "drift checks must overlap: {max}");
+        assert!(max <= 4, "default query concurrency is four: {max}");
+    }
+
+    #[tokio::test]
+    async fn fleet_plan_parallel_measurement() {
+        let hosts = many_hosts(8);
+        let delay = std::time::Duration::from_millis(20);
+
+        let sequential_eval = ConcurrencyEvaluator::new(hosts.clone()).with_delay(delay);
+        let sequential_ctx = Arc::new(AppContext::new(
+            Arc::new(sequential_eval),
+            Arc::new(ConcurrencyDeployer::new()),
+            Arc::new(ConcurrencyDeployer::new()),
+        ));
+        let mut sequential_options = DeploymentOptions::default_policy();
+        sequential_options.concurrency = 1;
+        let sequential_started = tokio::time::Instant::now();
+        GeneratePlanUseCase::new(sequential_ctx)
+            .plan(hosts.clone(), sequential_options, Path::new("/flake"))
+            .await
+            .unwrap();
+        let sequential = sequential_started.elapsed();
+
+        let parallel_eval = ConcurrencyEvaluator::new(hosts.clone()).with_delay(delay);
+        let parallel_max = parallel_eval.maximum.clone();
+        let parallel_ctx = Arc::new(AppContext::new(
+            Arc::new(parallel_eval),
+            Arc::new(ConcurrencyDeployer::new()),
+            Arc::new(ConcurrencyDeployer::new()),
+        ));
+        let mut parallel_options = DeploymentOptions::default_policy();
+        parallel_options.concurrency = 4;
+        let parallel_started = tokio::time::Instant::now();
+        GeneratePlanUseCase::new(parallel_ctx)
+            .plan(hosts, parallel_options, Path::new("/flake"))
+            .await
+            .unwrap();
+        let parallel = parallel_started.elapsed();
+        let max = parallel_max.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!(
+            "fleet_plan measurement (8 hosts x 20ms mock eval): sequential={sequential:?}, parallel(4)={parallel:?}, max_in_flight={max}"
+        );
+        assert!(max > 1 && max <= 4, "parallel measurement max: {max}");
     }
 }

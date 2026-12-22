@@ -309,6 +309,9 @@ impl EventBus {
                     snapshot.metrics.cycles_failed =
                         snapshot.metrics.cycles_failed.saturating_add(1);
                 }
+                if let Some(total_ms) = report.total_ms {
+                    snapshot.metrics.last_cycle_duration_ms = Some(total_ms);
+                }
                 for host in &report.hosts {
                     match host.result {
                         SyncHostResult::Deployed => {
@@ -817,6 +820,10 @@ mod tests {
             backoff_secs: 60,
             plan: Vec::new(),
             plan_hash: None,
+            fetch_ms: Some(10),
+            evaluate_ms: Some(20),
+            deploy_ms: Some(30),
+            total_ms: Some(60),
         };
         bus.emit(Event::CycleStarted {
             cycle_id: CycleId("cycle-1".to_string()),
@@ -862,6 +869,7 @@ mod tests {
         assert_eq!(metrics.provider_failures, 1);
         assert_eq!(metrics.gate_checks, 2);
         assert_eq!(metrics.gate_failures, 1);
+        assert_eq!(metrics.last_cycle_duration_ms, Some(60));
     }
 
     #[tokio::test]
@@ -898,7 +906,9 @@ mod tests {
                 failure: None,
                 health_verified: Some(true),
                 health_verdict: None,
+                duration_ms: Some(120),
             }],
+            duration_ms: Some(120),
         });
         let report = SyncReport {
             revision: "abc".to_string(),
@@ -911,6 +921,10 @@ mod tests {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            fetch_ms: Some(10),
+            evaluate_ms: Some(20),
+            deploy_ms: Some(30),
+            total_ms: Some(60),
         };
         bus.emit(Event::CycleFinished {
             cycle_id: cycle_id.clone(),

@@ -538,6 +538,10 @@ mod operation_tests {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            fetch_ms: None,
+            evaluate_ms: None,
+            deploy_ms: None,
+            total_ms: None,
         };
         record_sync_audit(&app, &report, Some(42)).await;
         let entries = audit.entries.lock().unwrap();

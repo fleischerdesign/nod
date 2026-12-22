@@ -335,6 +335,16 @@
     "HostOutcomeDto": {
       "description": "One host's result in a deployment operation output and event.",
       "properties": {
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration of this host's deployment in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "failure": {
           "default": null,
           "description": "Build or activation diagnostics, when any.",

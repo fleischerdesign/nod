@@ -226,6 +226,9 @@ pub enum Event {
         aborted: bool,
         /// Per-host outcomes.
         outcomes: Vec<HostOutcomeDto>,
+        /// Wall-clock duration of the deployment run in milliseconds, when measured.
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
     /// Provider run started.
     ProviderStarted {
@@ -486,6 +489,29 @@ mod tests {
         assert_eq!(gate["event"]["type"], "gate_evaluated");
         assert_eq!(gate["event"]["data"]["gate"], "canary");
         assert_eq!(gate["event"]["data"]["passed"], true);
+    }
+
+    #[test]
+    fn deployment_finished_carries_optional_duration() {
+        let value = serde_json::to_value(record(Event::DeploymentFinished {
+            run_id: RunId("run-1".to_string()),
+            aborted: false,
+            outcomes: vec![HostOutcomeDto {
+                host: "atlas".to_string(),
+                state: DeploymentState::Completed,
+                ok: true,
+                rolled_back: false,
+                failure: None,
+                health_verified: Some(true),
+                health_verdict: None,
+                duration_ms: Some(25),
+            }],
+            duration_ms: Some(30),
+        }))
+        .unwrap();
+        assert_eq!(value["event"]["type"], "deployment_finished");
+        assert_eq!(value["event"]["data"]["duration_ms"], 30);
+        assert_eq!(value["event"]["data"]["outcomes"][0]["duration_ms"], 25);
     }
 
     #[test]

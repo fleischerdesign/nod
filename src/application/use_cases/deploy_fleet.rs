@@ -8,10 +8,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::application::concurrency::elapsed_ms;
 use crate::application::context::AppContext;
 use crate::application::pipeline::state_machine::{
     DeploymentEvent, DeploymentState, DeploymentStateMachine,
@@ -50,6 +51,8 @@ pub struct HostOutcome {
     pub health_verdict: Option<crate::domain::health::HealthVerdict>,
     /// The typed error that ended the host, when one was available.
     pub error: Option<NodError>,
+    /// Wall-clock duration of this host's deployment in milliseconds, when measured.
+    pub duration_ms: Option<u64>,
 }
 
 impl HostOutcome {
@@ -67,6 +70,7 @@ impl HostOutcome {
             health_verified: None,
             health_verdict: None,
             error: None,
+            duration_ms: None,
         }
     }
 
@@ -80,6 +84,7 @@ impl HostOutcome {
             failure: self.failure.clone(),
             health_verified: self.health_verified,
             health_verdict: self.health_verdict.clone(),
+            duration_ms: self.duration_ms,
         }
     }
 }
@@ -145,6 +150,7 @@ impl DeployFleetUseCase {
         if hosts.is_empty() {
             return Err(NodError::config("no hosts targeted for deployment"));
         }
+        let started = Instant::now();
 
         let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
         let mut options = options;
@@ -157,7 +163,7 @@ impl DeployFleetUseCase {
             for outcome in &summary.outcomes {
                 emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
             }
-            emit_finished(&self.ctx, &run_id, &summary);
+            emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
             return Ok(summary);
         }
 
@@ -173,7 +179,7 @@ impl DeployFleetUseCase {
             for outcome in &summary.outcomes {
                 emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
             }
-            emit_finished(&self.ctx, &run_id, &summary);
+            emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
             return Ok(summary);
         }
 
@@ -221,7 +227,7 @@ impl DeployFleetUseCase {
                 break;
             }
         }
-        emit_finished(&self.ctx, &run_id, &summary);
+        emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
         Ok(summary)
     }
 
@@ -353,6 +359,7 @@ impl DeployFleetUseCase {
             let name_c = host.name.clone();
             let closure_attr_c = host.closure_attr.clone();
             tasks.push(Box::pin(async move {
+                let started = Instant::now();
                 let built = evaluator_c
                     .build_toplevel(
                         Path::new(&flake_c),
@@ -362,7 +369,7 @@ impl DeployFleetUseCase {
                         verbose,
                     )
                     .await;
-                match built {
+                let mut outcome = match built {
                     Ok(closure) => {
                         if let Some(link) = out_link_c {
                             // Best-effort: a symlink failure does not fail
@@ -376,7 +383,9 @@ impl DeployFleetUseCase {
                         outcome.failure = Some(err.to_string());
                         outcome
                     }
-                }
+                };
+                outcome.duration_ms = Some(elapsed_ms(started));
+                outcome
             }));
         }
 
@@ -447,12 +456,18 @@ fn emit_host_state(ctx: &Arc<AppContext>, run_id: &RunId, host: &str, state: &De
     }
 }
 
-fn emit_finished(ctx: &Arc<AppContext>, run_id: &RunId, summary: &FleetSummary) {
+fn emit_finished(
+    ctx: &Arc<AppContext>,
+    run_id: &RunId,
+    summary: &FleetSummary,
+    duration_ms: Option<u64>,
+) {
     if let Some(sink) = ctx.event_sink() {
         sink.emit(Event::DeploymentFinished {
             run_id: run_id.clone(),
             aborted: summary.aborted,
             outcomes: summary.outcomes.iter().map(HostOutcome::to_dto).collect(),
+            duration_ms,
         });
     }
 }
@@ -495,8 +510,21 @@ fn tick_and_emit(
 }
 
 /// Drives one host through its ADR-003 lifecycle under a concurrency permit
-/// (acquired by [`run_bounded`]).
+/// (acquired by [`run_bounded`]), recording its duration.
 async fn run_host(
+    ctx: Arc<AppContext>,
+    host: HostEntity,
+    options: DeploymentOptions,
+    flake: String,
+    run_id: RunId,
+) -> HostOutcome {
+    let started = Instant::now();
+    let mut outcome = run_host_inner(ctx, host, options, flake, run_id).await;
+    outcome.duration_ms = Some(elapsed_ms(started));
+    outcome
+}
+
+async fn run_host_inner(
     ctx: Arc<AppContext>,
     host: HostEntity,
     options: DeploymentOptions,
@@ -1297,6 +1325,7 @@ mod tests {
                 run_id,
                 aborted,
                 outcomes,
+                ..
             } => {
                 assert_eq!(run_id.as_str(), "run-fixed");
                 assert!(!aborted);

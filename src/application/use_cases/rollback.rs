@@ -2,7 +2,9 @@
 //! profile by dispatching to the resolved `DeployerPort::rollback` (ADR-003).
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use crate::application::concurrency::elapsed_ms;
 use crate::application::context::AppContext;
 use crate::domain::deployment::{DeploymentState, HostOutcomeDto};
 use crate::domain::errors::NodError;
@@ -47,12 +49,14 @@ impl RollbackUseCase {
             });
         }
 
+        let started = Instant::now();
         let result = async {
             let deployer = self.ctx.deployer_for(host);
             let profile = self.ctx.resolved_profile(host).await?;
             deployer.rollback(host, &profile).await
         }
         .await;
+        let duration_ms = elapsed_ms(started);
 
         match result {
             Ok(()) => {
@@ -64,6 +68,7 @@ impl RollbackUseCase {
                     failure: None,
                     health_verified: None,
                     health_verdict: None,
+                    duration_ms: Some(duration_ms),
                 };
                 if let Some(sink) = &sink {
                     sink.emit(Event::HostStateChanged {
@@ -75,6 +80,7 @@ impl RollbackUseCase {
                         run_id,
                         aborted: false,
                         outcomes: vec![outcome],
+                        duration_ms: Some(duration_ms),
                     });
                 }
                 Ok(())
@@ -88,6 +94,7 @@ impl RollbackUseCase {
                     failure: Some(error.to_string()),
                     health_verified: None,
                     health_verdict: None,
+                    duration_ms: Some(duration_ms),
                 };
                 if let Some(sink) = &sink {
                     sink.emit(Event::HostStateChanged {
@@ -99,6 +106,7 @@ impl RollbackUseCase {
                         run_id,
                         aborted: false,
                         outcomes: vec![outcome],
+                        duration_ms: Some(duration_ms),
                     });
                 }
                 Err(error)

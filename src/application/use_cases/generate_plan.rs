@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::application::concurrency::map_bounded;
 use crate::application::context::AppContext;
 use crate::domain::errors::NodError;
 use crate::domain::host::HostEntity;
@@ -42,36 +43,46 @@ impl GeneratePlanUseCase {
         progress: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<DeploymentPlan, NodError> {
         let evaluator = self.ctx.evaluator();
-        let mut targets = Vec::<TargetPlan>::with_capacity(hosts.len());
-        for host in hosts {
+        let flake = flake_path.to_path_buf();
+        let verbose = options.verbose;
+        let action = options.action.clone();
+        let limit = options.concurrency.max(1);
+        for host in &hosts {
             progress(&host.name, "build");
-            let closure = evaluator
-                .build_toplevel(
-                    flake_path,
-                    &host.name,
-                    host.closure_attr.clone(),
-                    None,
-                    options.verbose,
-                )
-                .await?;
-            let current = if host.is_self {
-                Some(PathBuf::from("/run/current-system"))
-            } else {
-                None
-            };
-            let depends_on = if !host.nod_config.rollout.depends_on.is_empty() {
-                host.nod_config.rollout.depends_on.clone()
-            } else {
-                host.nod_config.depends_on.clone()
-            };
-            progress(&host.name, "plan");
-            targets.push(TargetPlan {
-                host_name: host.name,
-                action: options.action.clone(),
-                new_closure: Some(closure),
-                current_closure: current,
-                depends_on,
-            });
+        }
+        let built: Vec<Result<TargetPlan, NodError>> = map_bounded(hosts, limit, move |host| {
+            let evaluator = evaluator.clone();
+            let flake = flake.clone();
+            let action = action.clone();
+            async move {
+                let closure = evaluator
+                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                    .await?;
+                let current = if host.is_self {
+                    Some(PathBuf::from("/run/current-system"))
+                } else {
+                    None
+                };
+                let depends_on = if !host.nod_config.rollout.depends_on.is_empty() {
+                    host.nod_config.rollout.depends_on.clone()
+                } else {
+                    host.nod_config.depends_on.clone()
+                };
+                Ok(TargetPlan {
+                    host_name: host.name,
+                    action,
+                    new_closure: Some(closure),
+                    current_closure: current,
+                    depends_on,
+                })
+            }
+        })
+        .await;
+        let mut targets = Vec::<TargetPlan>::with_capacity(built.len());
+        for result in built {
+            let target = result?;
+            progress(&target.host_name, "plan");
+            targets.push(target);
         }
         Ok(DeploymentPlan { targets, options })
     }

@@ -801,6 +801,16 @@
                   "description": "Whether the rollout aborted early.",
                   "type": "boolean"
                 },
+                "duration_ms": {
+                  "default": null,
+                  "description": "Wall-clock duration of the deployment run in milliseconds, when measured.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "outcomes": {
                   "description": "Per-host outcomes.",
                   "items": {
@@ -1061,6 +1071,16 @@
     "HostOutcomeDto": {
       "description": "One host's result in a deployment operation output and event.",
       "properties": {
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration of this host's deployment in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "failure": {
           "default": null,
           "description": "Build or activation diagnostics, when any.",
@@ -1195,6 +1215,16 @@
             "null"
           ]
         },
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration for this host in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "health": {
           "anyOf": [
             {
@@ -1303,10 +1333,40 @@
           "minimum": 0,
           "type": "integer"
         },
+        "deploy_ms": {
+          "default": null,
+          "description": "Time spent deploying changed hosts, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "error": {
           "description": "Why the cycle failed, when it did.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "evaluate_ms": {
+          "default": null,
+          "description": "Time spent probing and evaluating hosts, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fetch_ms": {
+          "default": null,
+          "description": "Time spent checking/fetching/integrating the revision, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1350,6 +1410,16 @@
         "revision": {
           "description": "Revision the cycle ended at (the local head after integration).",
           "type": "string"
+        },
+        "total_ms": {
+          "default": null,
+          "description": "Total cycle duration in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "verified": {
           "default": false,
