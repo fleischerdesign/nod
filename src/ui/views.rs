@@ -555,6 +555,7 @@ mod tests {
             branch: "main".to_string(),
             flake_path: "/flake".to_string(),
             state_dir: "/var/lib/nod".to_string(),
+            node_descriptor: Default::default(),
         };
         let events = vec![EventRecord {
             instance_id: "daemon-1".to_string(),

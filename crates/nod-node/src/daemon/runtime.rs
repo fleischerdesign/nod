@@ -28,6 +28,7 @@ use nod_application::use_cases::sync_cycle;
 use nod_domain::actor::Actor;
 use nod_domain::agent::{AgentAuthError, AgentCredentialMetadata, IssuedAgentCredential};
 use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::capability::{CapabilityEnvironment, NodeCapabilitySet};
 use nod_domain::control::{
     Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
     RuntimeSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind, TriggerOutcome,
@@ -36,6 +37,7 @@ use nod_domain::control::{
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
 use nod_domain::governance::PolicySet;
+use nod_domain::node_config::NodeConfig;
 use nod_domain::ownership::{Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
 use nod_domain::ports::approval_store::{
@@ -51,6 +53,7 @@ use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
+use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
 /// Configuration for one daemon runtime.
 #[derive(Debug, Clone)]
@@ -77,6 +80,12 @@ pub struct DaemonConfig {
     pub audit_service: Option<Arc<AuditService>>,
     /// Policy loader used to reload the effective policy set.
     pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
+    /// Node configuration loaded from the node config file (strict schema).
+    pub node_config: NodeConfig,
+    /// Locally verified capability preconditions; detected when unset.
+    pub runtime_environment: Option<CapabilityEnvironment>,
+    /// Capability registry used to compute effective capabilities.
+    pub capability_registry: NodeCapabilitySet,
 }
 
 impl DaemonConfig {
@@ -94,6 +103,9 @@ impl DaemonConfig {
             approval_service: None,
             audit_service: None,
             policy_loader: None,
+            node_config: NodeConfig::default(),
+            runtime_environment: None,
+            capability_registry: NodeCapabilitySet::builtin(),
         }
     }
 
@@ -142,6 +154,24 @@ impl DaemonConfig {
     /// Sets the optional asynchronous event notification command.
     pub fn with_event_notify(mut self, command: Option<String>) -> Self {
         self.event_notify = command;
+        self
+    }
+
+    /// Binds the strict node configuration used for capability advertisement.
+    pub fn with_node_config(mut self, node_config: NodeConfig) -> Self {
+        self.node_config = node_config;
+        self
+    }
+
+    /// Overrides the detected capability preconditions (tests/adapters).
+    pub fn with_runtime_environment(mut self, environment: CapabilityEnvironment) -> Self {
+        self.runtime_environment = Some(environment);
+        self
+    }
+
+    /// Overrides the capability registry (built-ins plus plugin descriptors).
+    pub fn with_capability_registry(mut self, registry: NodeCapabilitySet) -> Self {
+        self.capability_registry = registry;
         self
     }
 }
@@ -632,6 +662,15 @@ impl DaemonRuntime {
         let agent_service = config.agent_service.clone();
         let approval_service = config.approval_service.clone();
         let audit_service = config.audit_service.clone();
+        let environment = config.runtime_environment.clone().unwrap_or_else(|| {
+            nod_infrastructure::capabilities::detect_runtime_environment(&config.node_config)
+        });
+        let node_descriptor = config.node_config.descriptor(
+            config.version.clone(),
+            vec![format!("{NODE_PROTOCOL_NAME}/{NODE_PROTOCOL_VERSION}")],
+            &config.capability_registry,
+            &environment,
+        );
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -664,6 +703,7 @@ impl DaemonRuntime {
             branch: config.options.branch.clone(),
             flake_path: config.flake_path.display().to_string(),
             state_dir: config.options.state_dir.display().to_string(),
+            node_descriptor,
         }));
         let event_bus = EventBus::new(instance_id, event_log, event_broadcast, snapshot.clone());
         let event_bus = match config.event_notify.as_deref() {
@@ -3756,6 +3796,81 @@ effect = "deny"
 
         handle.drain().await.unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn snapshot_advertises_effective_capabilities_from_node_config() {
+        let ports = ports();
+        let ctx = AppContext::new(
+            ports.evaluator.clone(),
+            ports.deployer.clone(),
+            ports.deployer.clone(),
+        )
+        .with_git_port(ports.git.clone())
+        .with_sync_state(ports.sync_state.clone())
+        .with_sync_lock(ports.lock.clone())
+        .with_provider_declarations(ports.declarations.clone())
+        .with_provider_state(ports.provider_state.clone());
+        let node_config = NodeConfig::parse(
+            r#"
+labels = { region = "eu" }
+tags = ["prod"]
+roles = ["executor"]
+
+[identity]
+node_id = "node-1"
+
+[trust]
+tenant = "acme"
+trust_domain = "default"
+
+[capabilities]
+enabled = ["exec.status", "exec.activate", "transport.iroh"]
+
+[transport.iroh]
+enabled = true
+max_connections = 16
+max_streams = 32
+"#,
+        )
+        .unwrap();
+        let mut transports = std::collections::BTreeSet::new();
+        transports.insert("iroh".to_string());
+        let environment = CapabilityEnvironment {
+            nix: true,
+            systemd: true,
+            root: false,
+            network: true,
+            arch: "x86_64".to_string(),
+            provider_binaries: std::collections::BTreeSet::new(),
+            provider_versions: std::collections::BTreeMap::new(),
+            transports,
+            policy_allowed: None,
+        };
+        let config = DaemonConfig::new("/flake", options())
+            .with_node_config(node_config)
+            .with_runtime_environment(environment);
+        let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
+        let descriptor = runtime.handle().snapshot().node_descriptor;
+        assert_eq!(descriptor.node_id, "node-1");
+        assert_eq!(descriptor.tenant.as_deref(), Some("acme"));
+        assert_eq!(descriptor.trust_domain.as_deref(), Some("default"));
+        assert_eq!(
+            descriptor.labels.get("region").map(String::as_str),
+            Some("eu")
+        );
+        assert_eq!(descriptor.tags, vec!["prod"]);
+        assert_eq!(descriptor.roles, vec!["executor"]);
+        assert_eq!(descriptor.limits.max_connections, Some(16));
+        assert_eq!(descriptor.limits.max_streams, Some(32));
+        assert_eq!(descriptor.protocol_versions, vec!["nod-node/1"]);
+        // exec.activate requires root, which is not available here.
+        let ids: Vec<&str> = descriptor
+            .capabilities
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["exec.status", "transport.iroh"]);
     }
 
     #[test]

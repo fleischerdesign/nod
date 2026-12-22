@@ -33,6 +33,7 @@ use crate::domain::control::{
 use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
 use crate::domain::governance::PolicySet;
+use crate::domain::node_config::NodeConfig;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
@@ -53,6 +54,7 @@ pub async fn execute(
     options: SyncOptions,
     reconcile_providers: bool,
     config: Option<&Path>,
+    node_config: Option<&Path>,
     socket: &str,
     event_notify: Option<String>,
     policy: Option<Arc<PolicySet>>,
@@ -84,6 +86,10 @@ pub async fn execute(
     let approval_store = Arc::new(PrivateApprovalStore::new(&options.state_dir));
     approval_store.migrate_legacy()?;
     let approval_service = Arc::new(ApprovalService::new(approval_store));
+    let node_config = match node_config {
+        Some(path) => crate::infrastructure::config::node_config::load(path)?,
+        None => NodeConfig::default(),
+    };
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
@@ -92,7 +98,8 @@ pub async fn execute(
         .with_policy_loader(policy_loader)
         .with_agent_service(agent_service)
         .with_approval_service(approval_service)
-        .with_audit_service(audit_service);
+        .with_audit_service(audit_service)
+        .with_node_config(node_config);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);
@@ -409,6 +416,31 @@ fn render_status(snapshot: &RuntimeSnapshot) {
     println!(
         "  repo: {}  branch: {}  flake: {}  state: {}",
         snapshot.repo, snapshot.branch, snapshot.flake_path, snapshot.state_dir
+    );
+    let capabilities = if snapshot.node_descriptor.capabilities.is_empty() {
+        "-".to_string()
+    } else {
+        snapshot
+            .node_descriptor
+            .capabilities
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    println!(
+        "  node: {}  trust_domain: {}  capabilities: {}",
+        if snapshot.node_descriptor.node_id.is_empty() {
+            "-"
+        } else {
+            snapshot.node_descriptor.node_id.as_str()
+        },
+        snapshot
+            .node_descriptor
+            .trust_domain
+            .as_deref()
+            .unwrap_or("-"),
+        capabilities
     );
     println!(
         "  schedule: interval {}s  gate {}s  next sweep {}  next gate {}",

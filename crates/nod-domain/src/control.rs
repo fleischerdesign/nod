@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::capability::NodeDescriptor;
 use crate::deployment::DeploymentState;
 use crate::event::{CycleId, EventRecord};
 use crate::host::SshProfile;
@@ -371,6 +372,9 @@ pub struct RuntimeSnapshot {
     pub flake_path: String,
     /// State directory path.
     pub state_dir: String,
+    /// Secret-free node descriptor with effective capabilities.
+    #[serde(default)]
+    pub node_descriptor: NodeDescriptor,
 }
 
 /// Domain-shaped error carried inside per-host daemon status results.

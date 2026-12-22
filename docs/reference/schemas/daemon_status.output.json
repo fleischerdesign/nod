@@ -129,6 +129,73 @@
         }
       ]
     },
+    "CapabilityLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits advertised for a capability.",
+      "properties": {
+        "idle_timeout_secs": {
+          "default": null,
+          "description": "Idle timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_blob_bytes": {
+          "default": null,
+          "description": "Maximum blob size accepted, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrency": {
+          "default": null,
+          "description": "Maximum concurrent operations for this capability.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "operation_timeout_secs": {
+          "default": null,
+          "description": "Default operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityStability": {
+      "description": "Capability stability classification.",
+      "oneOf": [
+        {
+          "const": "stable",
+          "description": "Stable contract.",
+          "type": "string"
+        },
+        {
+          "const": "experimental",
+          "description": "Experimental, may change.",
+          "type": "string"
+        },
+        {
+          "const": "deprecated",
+          "description": "Deprecated, scheduled for removal.",
+          "type": "string"
+        }
+      ]
+    },
     "CycleId": {
       "description": "Identifier of one reconciliation cycle (UUID v4 string newtype).",
       "type": "string"
@@ -235,6 +302,58 @@
           "type": "string"
         }
       ]
+    },
+    "EffectiveCapability": {
+      "additionalProperties": false,
+      "description": "One effective capability advertised by a node.",
+      "properties": {
+        "id": {
+          "description": "Capability identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/$defs/CapabilityLimits",
+          "default": {
+            "idle_timeout_secs": null,
+            "max_blob_bytes": null,
+            "max_concurrency": null,
+            "operation_timeout_secs": null
+          },
+          "description": "Advertised limits."
+        },
+        "preconditions": {
+          "default": [],
+          "description": "Precondition labels verified for this capability.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "protocol_features": {
+          "default": [],
+          "description": "Protocol features offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stability": {
+          "$ref": "#/$defs/CapabilityStability",
+          "default": "stable",
+          "description": "Stability classification."
+        },
+        "version": {
+          "description": "Advertised descriptor version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ],
+      "type": "object"
     },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
@@ -544,6 +663,114 @@
         }
       ]
     },
+    "NodeDescriptor": {
+      "additionalProperties": false,
+      "description": "Secret-free descriptor advertised by a node runtime.",
+      "properties": {
+        "agent_version": {
+          "default": "",
+          "description": "Node runtime version.",
+          "type": "string"
+        },
+        "capabilities": {
+          "default": [],
+          "description": "Effective capabilities with versions, limits and verified preconditions.",
+          "items": {
+            "$ref": "#/$defs/EffectiveCapability"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Free-form node labels.",
+          "type": "object"
+        },
+        "limits": {
+          "$ref": "#/$defs/NodeLimits",
+          "default": {
+            "max_connections": null,
+            "max_streams": null
+          },
+          "description": "Node runtime limits."
+        },
+        "node_id": {
+          "default": "",
+          "description": "Node identifier/public key placeholder (empty until identity is loaded).",
+          "type": "string"
+        },
+        "protocol_versions": {
+          "default": [],
+          "description": "Supported node protocol versions (for example `nod-node/1`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "default": [],
+          "description": "Configured role presets.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "default": [],
+          "description": "Operator tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when connected to a platform/coordinator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust domain binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NodeLimits": {
+      "additionalProperties": false,
+      "description": "Node runtime limits advertised in the node descriptor.",
+      "properties": {
+        "max_connections": {
+          "default": null,
+          "description": "Maximum concurrent peer connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_streams": {
+          "default": null,
+          "description": "Maximum concurrent streams per connection.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ProviderOrder": {
       "description": "Where a provider runs relative to the host sweep (ADR-030).",
       "oneOf": [
@@ -844,6 +1071,25 @@
             "uptime_secs": 0
           },
           "description": "Runtime counters updated from events and activities."
+        },
+        "node_descriptor": {
+          "$ref": "#/$defs/NodeDescriptor",
+          "default": {
+            "agent_version": "",
+            "capabilities": [],
+            "labels": {},
+            "limits": {
+              "max_connections": null,
+              "max_streams": null
+            },
+            "node_id": "",
+            "protocol_versions": [],
+            "roles": [],
+            "tags": [],
+            "tenant": null,
+            "trust_domain": null
+          },
+          "description": "Secret-free node descriptor with effective capabilities."
         },
         "paused": {
           "description": "Whether sweeps and provider runs are paused.",

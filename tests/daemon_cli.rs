@@ -469,6 +469,12 @@ async fn cli_control_envelopes_and_events_follow_stream() {
 }
 
 async fn spawn_run_daemon() -> (tempfile::TempDir, PathBuf, PathBuf, tokio::process::Child) {
+    spawn_run_daemon_with(None).await
+}
+
+async fn spawn_run_daemon_with(
+    node_config: Option<&Path>,
+) -> (tempfile::TempDir, PathBuf, PathBuf, tokio::process::Child) {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("run.sock");
     let state_dir = dir.path().join("state");
@@ -493,20 +499,25 @@ async fn spawn_run_daemon() -> (tempfile::TempDir, PathBuf, PathBuf, tokio::proc
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    let mut args = vec![
+        "daemon".to_string(),
+        "--flake".to_string(),
+        flake.to_str().unwrap().to_string(),
+        "--state-dir".to_string(),
+        state_dir.to_str().unwrap().to_string(),
+        "--socket".to_string(),
+        socket.to_str().unwrap().to_string(),
+        "--interval".to_string(),
+        "60".to_string(),
+        "--gate-interval".to_string(),
+        "0".to_string(),
+    ];
+    if let Some(path) = node_config {
+        args.push("--node-config".to_string());
+        args.push(path.to_str().unwrap().to_string());
+    }
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
-        .args([
-            "daemon",
-            "--flake",
-            flake.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--socket",
-            socket.to_str().unwrap(),
-            "--interval",
-            "60",
-            "--gate-interval",
-            "0",
-        ])
+        .args(&args)
         .env("PATH", path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -541,6 +552,85 @@ async fn wait_run_daemon_ready(socket: &Path, flake: &Path) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("daemon did not start serving status");
+}
+
+#[tokio::test]
+async fn cli_run_mode_node_config_advertises_node_descriptor() {
+    let dir = tempdir().unwrap();
+    let node_config = dir.path().join("node.toml");
+    std::fs::write(
+        &node_config,
+        r#"
+labels = { region = "eu" }
+tags = ["prod"]
+roles = ["executor"]
+
+[identity]
+node_id = "node-cli-test"
+
+[trust]
+tenant = "acme"
+trust_domain = "default"
+
+[capabilities]
+enabled = ["exec.status", "transport.iroh"]
+
+[transport.iroh]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let (_dir, socket, flake, mut child) = spawn_run_daemon_with(Some(&node_config)).await;
+    wait_run_daemon_ready(&socket, &flake).await;
+
+    let output = run_nod(&[
+        "--json",
+        "daemon",
+        "status",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = parse_stdout(&output);
+    let descriptor = &lines[0]["data"]["snapshot"]["node_descriptor"];
+    assert_eq!(descriptor["node_id"], "node-cli-test");
+    assert_eq!(descriptor["tenant"], "acme");
+    assert_eq!(descriptor["trust_domain"], "default");
+    assert_eq!(descriptor["labels"]["region"], "eu");
+    assert_eq!(descriptor["tags"], json!(["prod"]));
+    assert_eq!(descriptor["roles"], json!(["executor"]));
+    assert_eq!(descriptor["protocol_versions"], json!(["nod-node/1"]));
+    let capabilities: Vec<&str> = descriptor["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(capabilities, vec!["exec.status", "transport.iroh"]);
+
+    let output = run_nod(&[
+        "--json",
+        "daemon",
+        "drain",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+    ])
+    .await;
+    assert!(output.status.success());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .expect("daemon did not exit after drain")
+        .unwrap();
+    assert!(status.success(), "daemon exited with {status:?}");
 }
 
 #[tokio::test]

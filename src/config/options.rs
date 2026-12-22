@@ -1038,6 +1038,10 @@ pub enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
 
+        /// Strict node configuration TOML file (capabilities, transport, state)
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+
         /// Path to the local daemon control socket
         #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
         socket: String,

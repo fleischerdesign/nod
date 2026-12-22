@@ -1199,6 +1199,7 @@ async fn run(
             sync,
             reconcile_providers,
             config,
+            node_config,
             socket,
             event_notify,
         } => match command {
@@ -1223,6 +1224,7 @@ async fn run(
                     options,
                     reconcile_providers,
                     config.as_deref(),
+                    node_config.as_deref(),
                     &socket,
                     event_notify,
                     governance.policy.clone(),
