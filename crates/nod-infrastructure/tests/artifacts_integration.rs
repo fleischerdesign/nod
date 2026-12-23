@@ -10,14 +10,16 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use async_trait::async_trait;
 use nod_application::artifacts::{ArtifactPullRequest, ArtifactService};
 use nod_domain::artifact::{
-    ArtifactCancellation, ArtifactHash, ArtifactLimits, ArtifactSource, ArtifactTrustPolicy,
+    ArtifactCancellation, ArtifactFetchOutcome, ArtifactFetchReport, ArtifactHash, ArtifactLimits,
+    ArtifactProgressCallback, ArtifactSource, ArtifactTrustPolicy,
 };
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::{HttpCacheConfig, IrohTransportConfig};
-use nod_domain::ports::artifact::{ArtifactCachePort, NixStorePort};
+use nod_domain::ports::artifact::{ArtifactCachePort, ArtifactSourcePort, NixStorePort};
 use nod_domain::ports::transport::TransportPort;
 use nod_infrastructure::artifacts::{
     HttpArtifactCache, IrohArtifactDataPlane, LocalArtifactCache, LocalNixStoreAdapter,
@@ -681,4 +683,313 @@ async fn http_cache_adapter_and_pull_with_real_nix_store() {
     let _ = server.await;
     source_cache.shutdown().await;
     target_cache.shutdown().await;
+}
+
+fn create_large_nix_fixture(size: usize) -> NixFixture {
+    let temp = tempfile::tempdir().unwrap();
+    let source_store = temp.path().join("source-store");
+    let target_store = temp.path().join("target-store");
+    std::fs::create_dir_all(&source_store).unwrap();
+    std::fs::create_dir_all(&target_store).unwrap();
+    let base_file = temp.path().join("large.bin");
+    let mut bytes = Vec::with_capacity(size);
+    let mut state = 0x9e3779b97f4a7c15u64;
+    while bytes.len() < size {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate(size);
+    std::fs::write(&base_file, &bytes).unwrap();
+    let base = run(Command::new("nix-store")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--add")
+        .arg(&base_file));
+    let refs_file = temp.path().join("refs.json");
+    std::fs::write(&refs_file, serde_json::to_vec(&vec![base.clone()]).unwrap()).unwrap();
+    let dep_file = temp.path().join("large-dep.bin");
+    std::fs::write(&dep_file, b"large artifact dependent metadata\n").unwrap();
+    let root = run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--references-list-json")
+        .arg(&refs_file)
+        .arg("--name")
+        .arg("nod-large-fixture")
+        .arg(&dep_file));
+    let signing_key = temp.path().join("signing.key");
+    let secret = run(Command::new("nix")
+        .arg("key")
+        .arg("generate-secret")
+        .arg("--key-name")
+        .arg("nod-test-1"));
+    std::fs::write(&signing_key, secret).unwrap();
+    let public_key = run(Command::new("nix")
+        .arg("key")
+        .arg("convert-secret-to-public")
+        .stdin(std::fs::File::open(&signing_key).unwrap()));
+    let _ = run(Command::new("nix")
+        .arg("store")
+        .arg("sign")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--key-file")
+        .arg(&signing_key)
+        .arg(&base)
+        .arg(&root));
+    NixFixture {
+        _temp: temp,
+        source_store,
+        target_store,
+        root,
+        public_key,
+        signing_key,
+    }
+}
+
+#[tokio::test]
+async fn large_artifact_transfer_handles_backpressure_and_resumes_after_cancel() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_large_nix_fixture(2 * 1024 * 1024);
+    let temp = tempfile::tempdir().unwrap();
+    let large_limits = ArtifactLimits {
+        max_blob_bytes: 8 * 1024 * 1024,
+        max_chunk_bytes: 64 * 1024,
+        max_chunks: 256,
+        max_parallel_pulls: 1,
+        ..Default::default()
+    };
+    let source_cache = Arc::new(
+        LocalArtifactCache::open(temp.path().join("large-source-cache"))
+            .await
+            .unwrap(),
+    );
+    let target_cache = Arc::new(
+        LocalArtifactCache::open(temp.path().join("large-target-cache"))
+            .await
+            .unwrap(),
+    );
+    let (source_transport, source_key) = bind_endpoint(71).await;
+    let (target_transport, target_key) = bind_endpoint(72).await;
+    let source_plane = IrohArtifactDataPlane::new(
+        source_cache.clone(),
+        source_transport.endpoint(),
+        vec![target_key.node_id()],
+    );
+    source_plane.attach(&source_transport).unwrap();
+    let target_plane = IrohArtifactDataPlane::new(
+        target_cache.clone(),
+        target_transport.endpoint(),
+        vec![source_key.node_id()],
+    );
+    target_plane.attach(&target_transport).unwrap();
+    let source_nix = Arc::new(LocalNixStoreAdapter::new(
+        Some(fixture.source_store.clone()),
+        temp.path().join("large-source-gcroots"),
+    ));
+    let source_service =
+        ArtifactService::new(source_cache.clone(), source_cache.clone(), source_nix)
+            .with_signer(Arc::new(source_key.clone()))
+            .with_limits(large_limits.clone());
+    let served = source_service
+        .export_store_path(&fixture.root, Some("large".into()), true, None)
+        .await
+        .unwrap();
+    assert!(served.chunks.len() >= 16, "expected many chunks");
+    let target_nix = Arc::new(LocalNixStoreAdapter::new(
+        Some(fixture.target_store.clone()),
+        temp.path().join("large-target-gcroots"),
+    ));
+    let target_service = ArtifactService::new(
+        target_cache.clone(),
+        target_cache.clone(),
+        target_nix.clone(),
+    )
+    .with_source(target_plane.clone())
+    .with_limits(large_limits)
+    .with_trust(ArtifactTrustPolicy {
+        trusted_nodes: vec![source_key.node_id()],
+        trusted_nix_public_keys: vec![fixture.public_key.clone()],
+        require_manifest_signature: true,
+        require_nix_signatures: true,
+    });
+    let ticket = source_transport.ticket().unwrap().encode().unwrap();
+    let cancel = ArtifactCancellation::new();
+    let cancel_hook = cancel.clone();
+    let first = target_service
+        .pull(ArtifactPullRequest {
+            source: ArtifactSource::new("iroh", ticket.clone()).unwrap(),
+            manifest: None,
+            manifest_hash: Some(served.manifest_hash),
+            idempotency_key: None,
+            cancellation: cancel.clone(),
+            progress: Some(Arc::new(
+                move |event: nod_domain::artifact::ArtifactProgress| {
+                    if event.phase == "fetch" {
+                        cancel_hook.cancel();
+                    }
+                },
+            )),
+        })
+        .await;
+    assert!(
+        first.is_err(),
+        "cancelled transfer must not complete import"
+    );
+    let resumed = target_service
+        .pull(ArtifactPullRequest {
+            source: ArtifactSource::new("iroh", ticket).unwrap(),
+            manifest: None,
+            manifest_hash: Some(served.manifest_hash),
+            idempotency_key: None,
+            cancellation: ArtifactCancellation::new(),
+            progress: None,
+        })
+        .await
+        .expect("resumed large transfer succeeds");
+    assert_eq!(resumed.chunks_total, served.chunks.len() as u32);
+    assert!(
+        resumed.chunks_deduplicated >= 1,
+        "cancelled transfer kept chunks"
+    );
+    assert_eq!(
+        resumed.chunks_downloaded as usize + resumed.chunks_deduplicated as usize,
+        served.chunks.len()
+    );
+    assert_eq!(resumed.imported_paths.len(), 2);
+    let imported = fixture
+        .target_store
+        .join("nix/store")
+        .join(store_basename(&fixture.root));
+    assert!(imported.exists());
+    target_nix
+        .verify_closure_complete(&fixture.root, &resumed.closure_paths)
+        .await
+        .unwrap();
+    source_plane.shutdown().await;
+    target_plane.shutdown().await;
+    let _ = source_transport.close().await;
+    let _ = target_transport.close().await;
+    source_cache.shutdown().await;
+    target_cache.shutdown().await;
+}
+
+struct InlineOnlySource;
+
+#[async_trait]
+impl ArtifactSourcePort for InlineOnlySource {
+    fn transport(&self) -> &'static str {
+        "iroh"
+    }
+
+    async fn fetch_blob(
+        &self,
+        _source: &ArtifactSource,
+        _hash: &ArtifactHash,
+        _max_bytes: u64,
+        _cache: &Arc<dyn ArtifactCachePort>,
+    ) -> Result<ArtifactFetchOutcome, NodError> {
+        Err(NodError::artifact(
+            "artifact.unavailable",
+            "inline test source",
+        ))
+    }
+
+    async fn fetch_blobs(
+        &self,
+        _source: &ArtifactSource,
+        _hashes: &[ArtifactHash],
+        _concurrency: usize,
+        _max_bytes: u64,
+        _cache: &Arc<dyn ArtifactCachePort>,
+        _cancel: &ArtifactCancellation,
+        _progress: Option<ArtifactProgressCallback>,
+    ) -> Result<ArtifactFetchReport, NodError> {
+        Err(NodError::artifact(
+            "artifact.unavailable",
+            "inline test source",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn disk_full_preflight_refuses_import_before_transfer() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source_cache = Arc::new(
+        LocalArtifactCache::open(temp.path().join("full-source-cache"))
+            .await
+            .unwrap(),
+    );
+    let source_key = NodeKeypair::from_secret_bytes([73; 32]);
+    let source_nix = Arc::new(LocalNixStoreAdapter::new(
+        Some(fixture.source_store.clone()),
+        temp.path().join("full-source-gcroots"),
+    ));
+    let source_service =
+        ArtifactService::new(source_cache.clone(), source_cache.clone(), source_nix)
+            .with_signer(Arc::new(source_key.clone()))
+            .with_limits(limits());
+    let served = source_service
+        .export_store_path(&fixture.root, Some("full".into()), false, None)
+        .await
+        .unwrap();
+    let target_cache = Arc::new(
+        LocalArtifactCache::open(temp.path().join("full-target-cache"))
+            .await
+            .unwrap(),
+    );
+    let target_nix = Arc::new(
+        LocalNixStoreAdapter::new(
+            Some(fixture.target_store.clone()),
+            temp.path().join("full-target-gcroots"),
+        )
+        .with_free_space_override(0),
+    );
+    let target_service = ArtifactService::new(
+        target_cache.clone(),
+        target_cache.clone(),
+        target_nix.clone(),
+    )
+    .with_source(Arc::new(InlineOnlySource))
+    .with_limits(limits())
+    .with_trust(ArtifactTrustPolicy {
+        trusted_nodes: vec![source_key.node_id()],
+        trusted_nix_public_keys: vec![fixture.public_key.clone()],
+        require_manifest_signature: true,
+        require_nix_signatures: true,
+    });
+    let error = target_service
+        .pull(ArtifactPullRequest {
+            source: ArtifactSource::new("iroh", "unused").unwrap(),
+            manifest: Some(served.manifest.clone()),
+            manifest_hash: None,
+            idempotency_key: None,
+            cancellation: ArtifactCancellation::new(),
+            progress: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "artifact.disk_space"),
+        "unexpected error: {error:?}"
+    );
+    let imported = fixture
+        .target_store
+        .join("nix/store")
+        .join(store_basename(&fixture.root));
+    assert!(!imported.exists(), "disk-full preflight must not import");
+    target_cache.shutdown().await;
+    source_cache.shutdown().await;
 }
