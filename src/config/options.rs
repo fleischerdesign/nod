@@ -497,6 +497,12 @@ pub enum Commands {
         flake: String,
     },
 
+    /// Inspect the coordinator worker status, nodes, desired-state queue and leases
+    Coordinator {
+        #[command(subcommand)]
+        command: CoordinatorCommands,
+    },
+
     /// Read the recorded deployment audit history
     Audit {
         /// Custom path to flake root directory
@@ -986,6 +992,65 @@ pub enum DaemonMetricsFormat {
     Prometheus,
     /// JSON success envelope.
     Json,
+}
+
+/// Coordinator worker observation subcommands.
+#[derive(Subcommand, Debug)]
+pub enum CoordinatorCommands {
+    /// Show the complete coordinator snapshot
+    Status {
+        /// Coordinator state directory (defaults to NOD_STATE_DIR)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List registered coordinator nodes
+    Nodes {
+        /// Filter by tenant binding
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Filter by online state
+        #[arg(long)]
+        online: Option<bool>,
+        /// Coordinator state directory (defaults to NOD_STATE_DIR)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List desired-state offline queue entries
+    Queue {
+        /// Filter by target node id (64 lowercase hex)
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Filter by queue state (pending, acked, failed)
+        #[arg(long)]
+        state: Option<String>,
+        /// Coordinator state directory (defaults to NOD_STATE_DIR)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List tracked authority lease records
+    Leases {
+        /// Filter by target node id (64 lowercase hex)
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Filter by lease state
+        #[arg(long)]
+        state: Option<String>,
+        /// Coordinator state directory (defaults to NOD_STATE_DIR)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+}
+
+impl CoordinatorCommands {
+    /// Optional state directory override for this subcommand.
+    pub fn state_dir(&self) -> Option<&PathBuf> {
+        match self {
+            CoordinatorCommands::Status { state_dir }
+            | CoordinatorCommands::Nodes { state_dir, .. }
+            | CoordinatorCommands::Queue { state_dir, .. }
+            | CoordinatorCommands::Leases { state_dir, .. } => state_dir.as_ref(),
+        }
+    }
 }
 
 /// Daemon control subcommands.

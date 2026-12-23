@@ -10,6 +10,7 @@ pub mod capabilities;
 pub mod check;
 pub mod cli_policy;
 pub mod config;
+pub mod coordinator;
 pub mod copy;
 pub mod daemon;
 pub mod dashboard;

@@ -556,6 +556,15 @@ async fn run(
             )
             .await?;
         }
+        Commands::Coordinator { command } => {
+            let mut ctx = governance.operations(Path::new("."));
+            if let Some(state_dir) = command.state_dir() {
+                ctx = ctx.with_coordinator_snapshot_store(Some(Arc::new(
+                    nod::infrastructure::state::FileCoordinatorSnapshotStore::new(state_dir),
+                )));
+            }
+            nod::commands::coordinator::execute(ctx, &command, output).await?;
+        }
         Commands::Audit {
             flake,
             target,

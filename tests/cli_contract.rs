@@ -43,6 +43,90 @@ fn seed_audit(state_dir: &std::path::Path, entries: Vec<nod::domain::audit::Audi
 }
 
 #[test]
+fn coordinator_status_and_nodes_read_the_snapshot_store() {
+    use nod::domain::coordinator::{CoordinatorNodeRecord, CoordinatorSnapshot};
+    use nod::domain::identity::NodeKeypair;
+    use nod::domain::ports::coordinator::CoordinatorSnapshotStorePort;
+    use nod::domain::time::from_unix_secs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = NodeKeypair::from_secret_bytes([31; 32]).node_id();
+    let node = NodeKeypair::from_secret_bytes([32; 32]).node_id();
+    let snapshot = CoordinatorSnapshot {
+        schema_version: nod::domain::coordinator::COORDINATOR_SNAPSHOT_VERSION,
+        coordinator_node_id: coordinator,
+        tenant: Some("acme".into()),
+        trust_domain: Some("default".into()),
+        generated_at: from_unix_secs(1_700_000_000),
+        nodes: vec![CoordinatorNodeRecord {
+            node_id: node,
+            name: "node-a".into(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            endpoint: "ticket-a".into(),
+            online: true,
+            last_seen: Some(from_unix_secs(1_700_000_000)),
+            last_heartbeat_sequence: 1,
+            labels: Default::default(),
+            tags: Vec::new(),
+            roles: Vec::new(),
+            capabilities: Vec::new(),
+            last_desired_version: None,
+            last_applied_revision: None,
+            last_error: None,
+        }],
+        queue: Vec::new(),
+        leases: Vec::new(),
+        audit: Default::default(),
+    };
+    let store = nod::infrastructure::state::FileCoordinatorSnapshotStore::new(dir.path());
+    store.save(&snapshot).unwrap();
+
+    let status = nod()
+        .args([
+            "--json",
+            "coordinator",
+            "status",
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let value = stdout_json(&status);
+    assert_eq!(value["operation"], "coordinator_status");
+    assert_eq!(value["data"]["snapshot"]["nodes"][0]["name"], "node-a");
+
+    let nodes = nod()
+        .args([
+            "--json",
+            "coordinator",
+            "nodes",
+            "--tenant",
+            "acme",
+            "--online",
+            "true",
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nodes.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&nodes.stderr)
+    );
+    let value = stdout_json(&nodes);
+    assert_eq!(value["operation"], "coordinator_nodes");
+    assert_eq!(value["data"]["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(value["data"]["nodes"][0]["node_id"], node.to_hex());
+}
+
+#[test]
 fn capabilities_json_is_one_valid_envelope() {
     let output = run(&["--json", "capabilities"]);
     assert!(
@@ -55,37 +139,37 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 29);
+    assert_eq!(operations.len(), 33);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[23]["id"], "provider_rollback");
-    assert_eq!(operations[23]["effect"], "destructive");
-    assert_eq!(operations[23]["scope"], "none");
-    assert_eq!(operations[23]["idempotency"], "non_idempotent");
-    assert_eq!(operations[23]["open_world"], true);
-    assert_eq!(operations[23]["mcp_exposed"], true);
-    assert_eq!(operations[24]["id"], "audit_list");
-    assert_eq!(operations[25]["id"], "approval_request");
-    assert_eq!(operations[25]["effect"], "state_changing");
-    assert_eq!(operations[25]["scope"], "none");
-    assert_eq!(operations[25]["idempotency"], "non_idempotent");
-    assert_eq!(operations[25]["open_world"], false);
-    assert_eq!(operations[25]["mcp_exposed"], true);
-    assert_eq!(operations[26]["id"], "store_pull");
-    assert_eq!(operations[26]["effect"], "state_changing");
-    assert_eq!(operations[26]["open_world"], true);
-    assert_eq!(operations[26]["mcp_exposed"], true);
-    assert_eq!(operations[27]["id"], "store_serve");
-    assert_eq!(operations[27]["effect"], "state_changing");
+    assert_eq!(operations[27]["id"], "provider_rollback");
+    assert_eq!(operations[27]["effect"], "destructive");
+    assert_eq!(operations[27]["scope"], "none");
+    assert_eq!(operations[27]["idempotency"], "non_idempotent");
     assert_eq!(operations[27]["open_world"], true);
     assert_eq!(operations[27]["mcp_exposed"], true);
-    assert_eq!(operations[28]["id"], "cache_serve");
-    assert_eq!(operations[28]["effect"], "state_changing");
-    assert_eq!(operations[28]["open_world"], true);
-    assert_eq!(operations[28]["mcp_exposed"], true);
+    assert_eq!(operations[28]["id"], "audit_list");
+    assert_eq!(operations[29]["id"], "approval_request");
+    assert_eq!(operations[29]["effect"], "state_changing");
+    assert_eq!(operations[29]["scope"], "none");
+    assert_eq!(operations[29]["idempotency"], "non_idempotent");
+    assert_eq!(operations[29]["open_world"], false);
+    assert_eq!(operations[29]["mcp_exposed"], true);
+    assert_eq!(operations[30]["id"], "store_pull");
+    assert_eq!(operations[30]["effect"], "state_changing");
+    assert_eq!(operations[30]["open_world"], true);
+    assert_eq!(operations[30]["mcp_exposed"], true);
+    assert_eq!(operations[31]["id"], "store_serve");
+    assert_eq!(operations[31]["effect"], "state_changing");
+    assert_eq!(operations[31]["open_world"], true);
+    assert_eq!(operations[31]["mcp_exposed"], true);
+    assert_eq!(operations[32]["id"], "cache_serve");
+    assert_eq!(operations[32]["effect"], "state_changing");
+    assert_eq!(operations[32]["open_world"], true);
+    assert_eq!(operations[32]["mcp_exposed"], true);
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
-    assert_eq!(operations[24]["open_world"], false);
+    assert_eq!(operations[28]["open_world"], false);
     let ownership = operations
         .iter()
         .find(|operation| operation["id"] == "daemon_ownership")

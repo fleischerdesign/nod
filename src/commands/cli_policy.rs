@@ -101,6 +101,20 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         Commands::Plan { .. } => already_catalog(CapabilityId::FleetPlan),
         Commands::Rollback { .. } => already_catalog(CapabilityId::RollbackApply),
         Commands::Drift { .. } => already_catalog(CapabilityId::FleetDrift),
+        Commands::Coordinator { command } => match command {
+            crate::config::options::CoordinatorCommands::Status { .. } => {
+                already_catalog(CapabilityId::CoordinatorStatus)
+            }
+            crate::config::options::CoordinatorCommands::Nodes { .. } => {
+                already_catalog(CapabilityId::CoordinatorNodes)
+            }
+            crate::config::options::CoordinatorCommands::Queue { .. } => {
+                already_catalog(CapabilityId::CoordinatorQueue)
+            }
+            crate::config::options::CoordinatorCommands::Leases { .. } => {
+                already_catalog(CapabilityId::CoordinatorLeases)
+            }
+        },
         Commands::Audit { verify: true, .. } => already_control(cli_ops::AUDIT_VERIFY),
         Commands::Audit { verify: false, .. } => already_catalog(CapabilityId::AuditList),
         Commands::Exec { .. } => cli_op(cli_ops::EXEC, None),
@@ -489,6 +503,10 @@ mod tests {
             (&["rollback"], enforced("rollback_apply")),
             (&["drift"], enforced("fleet_drift")),
             (&["audit"], enforced("audit_list")),
+            (&["coordinator", "status"], enforced("coordinator_status")),
+            (&["coordinator", "nodes"], enforced("coordinator_nodes")),
+            (&["coordinator", "queue"], enforced("coordinator_queue")),
+            (&["coordinator", "leases"], enforced("coordinator_leases")),
             (
                 &["audit", "--verify"],
                 CliPolicyClass::AlreadyEnforced {
