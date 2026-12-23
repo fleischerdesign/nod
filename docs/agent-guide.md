@@ -26,9 +26,10 @@ transport and there is no inbound TCP listener by default.
   `"type": "object"` alongside the success/error branches for legacy MCP
   `outputSchema` compatibility.
 
-The v1 catalog contains 29 operations. Operation ids are stable names such as
+The v1 catalog contains 33 operations. Operation ids are stable names such as
 `fleet_status`, `fleet_plan`, `deploy_apply`, `sync_status`, `daemon_status`,
-`daemon_metrics`, `daemon_ownership`, `daemon_events`, `store_pull`,
+`daemon_metrics`, `daemon_ownership`, `daemon_events`, `coordinator_status`,
+`coordinator_nodes`, `coordinator_queue`, `coordinator_leases`, `store_pull`,
 `store_serve` and `cache_serve`. They are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
@@ -383,6 +384,36 @@ including `policyFile`, `eventNotify`, `canaryHoldSecs`,
 endpoint/sync/service options. The rendered `nod-daemon` service has a PATH
 with bash, coreutils, gawk, git and nix.
 
+## Coordinator observation
+
+A coordinator worker persists its snapshot at
+`<state-dir>/shared/coordinator-state.json` (shared, atomic replace). The
+read-only catalog operations `coordinator_status`, `coordinator_nodes`,
+`coordinator_queue` and `coordinator_leases` read that snapshot and are also
+available as CLI commands:
+
+```text
+nod coordinator status [--state-dir PATH]
+nod coordinator nodes [--tenant NAME] [--online true|false] [--state-dir PATH]
+nod coordinator queue [--node-id HEX] [--state pending|acked|failed] [--state-dir PATH]
+nod coordinator leases [--node-id HEX] [--state active|expired|revoked|conflict|stale_epoch|offline|failed] [--state-dir PATH]
+```
+
+Without `--state-dir`, the commands use `NOD_STATE_DIR` or the configured
+state root. The coordinator worker library (node registry/presence, versioned
+desired-state offline queue, authority leases, fleet capability routing and
+audit collection) and the minimal Iroh/TLS test harness live in the
+`nod-coordinator` crate; they are not a SaaS control-plane product.
+
+Node config `[audit.forward]` enables signed audit forwarding to a configured
+`[peers.<name>]` target over Iroh: `peer` (unset disables forwarding),
+`interval_secs` (default 5), `max_records` (default 64, range 1..=1024),
+`retry_backoff_secs` (default 5) and `max_backoff_secs` (default 300, at least
+the initial backoff). The NixOS module exposes the same settings under
+`options.nod.audit.forward`. Forwarding retries the same unacknowledged batch
+with bounded backoff, buffers while the coordinator is offline and attempts
+one final flush on daemon shutdown.
+
 ## MCP server
 
 Start the stdio MCP server:
@@ -397,7 +428,7 @@ Each client spawns a stateless per-agent process bound to one flake; stdout is
 protocol only and logs go to stderr. Global governance flags such as
 `--policy` apply before the `mcp` subcommand.
 
-- **Tools**: all catalog operations except `capabilities_list` (28 tools; 14
+- **Tools**: all catalog operations except `capabilities_list` (32 tools; 18
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -405,9 +436,10 @@ protocol only and logs go to stderr. Global governance flags such as
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
   `openWorldHint` from `open_world` (true for host, build, provider and daemon
-  tools; false only for `audit_list` among the exposed tools). Descriptions
-  state scope requirements and side effects. Read-only tools include
-  `daemon_metrics` and `daemon_ownership`.
+  tools; false for `audit_list`, `approval_request` and the `coordinator_*`
+  tools among the exposed tools). Descriptions state scope requirements and
+  side effects. Read-only tools include `daemon_metrics`, `daemon_ownership`
+  and the `coordinator_*` tools.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
   envelope object, and a text block with the pretty JSON envelope. Invalid
   input or an operation error returns `isError: true` with the error envelope
