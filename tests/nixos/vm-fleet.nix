@@ -456,9 +456,23 @@ in
 
     # Local self-hosted relay with manual TLS (no public relays).
     control.succeed(
-        "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/relay.key "
-        "-out /root/relay.crt -days 1 -subj '/CN=localhost' "
-        f"-addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{control_ip}'"
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/relay-ca.key "
+        "-out /root/relay-ca.crt -days 1 -subj '/CN=nod-vm-relay-ca' "
+        "-addext 'basicConstraints=critical,CA:TRUE' "
+        "-addext 'keyUsage=critical,keyCertSign,digitalSignature'"
+    )
+    control.succeed(
+        "openssl req -newkey rsa:2048 -nodes -keyout /root/relay.key "
+        "-out /root/relay.csr -subj '/CN=localhost'"
+    )
+    control.succeed(
+        "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:%s\\nextendedKeyUsage=serverAuth\\nkeyUsage=critical,digitalSignature,keyEncipherment\\nbasicConstraints=critical,CA:FALSE\\n' "
+        f"'{control_ip}' > /root/relay.ext"
+    )
+    control.succeed(
+        "openssl x509 -req -in /root/relay.csr -CA /root/relay-ca.crt "
+        "-CAkey /root/relay-ca.key -CAcreateserial -out /root/relay.crt "
+        "-days 1 -sha256 -extfile /root/relay.ext"
     )
     relay_config = (
         "enable_metrics = false\n"
@@ -475,8 +489,8 @@ in
         f"systemd-run --unit=nod-relay --collect --property=Type=simple {iroh_relay} -c /root/relay.toml"
     )
     control.wait_until_succeeds("ss -ltn | grep -q ':3443'", timeout=30)
-    relay_cert = control.succeed("cat /root/relay.crt")
-    target.succeed(f"cat > /root/relay.crt <<'EOF'\n{relay_cert}\nEOF")
+    relay_cert = control.succeed("cat /root/relay-ca.crt")
+    target.succeed(f"cat > /root/relay-ca.crt <<'EOF'\n{relay_cert}\nEOF")
     relay_url = f"https://{control_ip}:3443"
 
     # Relay-only topology: both endpoints bind loopback so cross-VM direct
@@ -508,7 +522,7 @@ in
     enabled = true
     relay_mode = "configured"
     relay_urls = ["{relay_url}"]
-    relay_tls_roots = ["/root/relay.crt"]
+    relay_tls_roots = ["/root/relay-ca.crt"]
     bind_addr = "127.0.0.1"
     ipv4 = true
     ipv6 = false
@@ -530,7 +544,7 @@ in
     enabled = true
     relay_mode = "configured"
     relay_urls = ["{relay_url}"]
-    relay_tls_roots = ["/root/relay.crt"]
+    relay_tls_roots = ["/root/relay-ca.crt"]
     bind_addr = "127.0.0.1"
     ipv4 = true
     ipv6 = false
