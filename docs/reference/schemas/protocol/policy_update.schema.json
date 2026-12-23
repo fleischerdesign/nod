@@ -1,4 +1,222 @@
 {
+  "$defs": {
+    "PolicyDocument": {
+      "additionalProperties": false,
+      "description": "A parsed and validated policy document.",
+      "properties": {
+        "approvers": {
+          "default": [],
+          "description": "Actor patterns allowed to create approvals.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default": {
+          "$ref": "#/$defs/PolicyEffect",
+          "default": "allow",
+          "description": "Effect when no rule matches."
+        },
+        "rules": {
+          "default": [],
+          "description": "Rules evaluated first-match in file order.",
+          "items": {
+            "$ref": "#/$defs/PolicyRule"
+          },
+          "type": "array"
+        },
+        "version": {
+          "default": 1,
+          "description": "Document schema version; only 1 is supported.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PolicyEffect": {
+      "description": "What a matching policy rule allows, denies or requires.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Allow the operation.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "Deny the operation.",
+          "type": "string"
+        },
+        {
+          "const": "require_approval",
+          "description": "Allow only with an approval bound to the operation's plan.",
+          "type": "string"
+        }
+      ]
+    },
+    "PolicyRule": {
+      "additionalProperties": false,
+      "description": "One rule in a policy document; rules are evaluated in file order.",
+      "properties": {
+        "actors": {
+          "description": "Actor patterns (`*`, `user:`, `uid:`, `group:`); non-empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "canary_hold_secs": {
+          "default": null,
+          "description": "Minimum canary hold time in seconds before promoting remaining waves.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "description": "Capability globs; non-empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "effect": {
+          "$ref": "#/$defs/PolicyEffect",
+          "description": "Decision when the rule matches."
+        },
+        "id": {
+          "description": "Stable rule identifier.",
+          "type": "string"
+        },
+        "max_hosts": {
+          "default": null,
+          "description": "Maximum number of resolved hosts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "require_canary_healthy": {
+          "default": false,
+          "description": "Require the canary host to remain healthy before promoting remaining waves.",
+          "type": "boolean"
+        },
+        "require_plan": {
+          "default": false,
+          "description": "Require a plan hash for destructive operations.",
+          "type": "boolean"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyScopeRule"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional host scope restriction."
+        },
+        "windows": {
+          "default": [],
+          "description": "Maintenance windows; empty means always open.",
+          "items": {
+            "$ref": "#/$defs/WindowRule"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "actors",
+        "capabilities",
+        "effect"
+      ],
+      "type": "object"
+    },
+    "PolicyScopeRule": {
+      "additionalProperties": false,
+      "description": "Host dimensions a policy scope rule can restrict.",
+      "properties": {
+        "hosts": {
+          "default": [],
+          "description": "Host name globs; at least one must match each host.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "default": [],
+          "description": "Roles; a host matches when it carries any listed role (case-insensitive).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "default": [],
+          "description": "Tags; each host must carry at least one listed tag.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "WindowDay": {
+      "description": "Day names accepted in a maintenance window.",
+      "enum": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"
+      ],
+      "type": "string"
+    },
+    "WindowRule": {
+      "additionalProperties": false,
+      "description": "One same-day maintenance window in an IANA timezone.",
+      "properties": {
+        "days": {
+          "description": "Days the window is open.",
+          "items": {
+            "$ref": "#/$defs/WindowDay"
+          },
+          "type": "array"
+        },
+        "end": {
+          "description": "Closing local time (`HH:MM`, exclusive; must be after `start`).",
+          "type": "string"
+        },
+        "start": {
+          "description": "Opening local time (`HH:MM`, inclusive).",
+          "type": "string"
+        },
+        "timezone": {
+          "description": "IANA timezone name, e.g. `Europe/Berlin`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "days",
+        "start",
+        "end",
+        "timezone"
+      ],
+      "type": "object"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Signed policy update.",
@@ -18,9 +236,9 @@
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
     },
-    "policy_digest": {
-      "description": "Digest of the signed policy document.",
-      "type": "string"
+    "policy": {
+      "$ref": "#/$defs/PolicyDocument",
+      "description": "Signed platform/tenant policy document."
     },
     "signature": {
       "description": "Signature over all fields except `signature`.",
@@ -57,7 +275,7 @@
   },
   "required": [
     "version",
-    "policy_digest",
+    "policy",
     "issued_at",
     "expires_at",
     "nonce",

@@ -471,7 +471,13 @@ async fn operation_idempotency_cancellation_and_deadline(
                 plan_hash: None,
                 approval_assertion: None,
                 authority_epoch: Some(1),
+                tenant: Some("acme".into()),
+                trust_domain: Some("default".into()),
+                issued_at: from_unix_secs(1_699_999_900),
+                nonce: nod_domain::identity::Nonce::from_bytes([9; 32]),
+                signer: nod_domain::identity::NodeKeypair::from_secret_bytes([7; 32]).node_id(),
                 deadline,
+                signature: nod_domain::identity::Signature::from_bytes([0; 64]),
             })),
             now,
         )

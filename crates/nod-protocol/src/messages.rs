@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use nod_domain::artifact::{ArtifactChunk, ArtifactManifest};
-use nod_domain::canonical::canonical_json_without_fields;
+use nod_domain::canonical::{canonical_json_without_fields, canonicalize_value};
 use nod_domain::capability::{CapabilityDescriptor, NodeCapabilityId};
+use nod_domain::governance::PolicyDocument;
 use nod_domain::identity::{
     EnrollmentRequest, EnrollmentResponse, NodeId, NodeKeypair, Nonce, RevocationList,
     RotationStatement, Signature,
 };
 use nod_domain::time::Timestamp;
-use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal};
+use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal, SignedRequest};
 
 use crate::codec::{PROTOCOL_JSON_LIMITS, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::error::{validate_text, ProtocolErrorBody, ProtocolFailure};
@@ -138,7 +139,6 @@ pub enum Message {
     AuditRecord(AuditRecord),
     /// Audit forwarding batch.
     AuditForward(AuditForward),
-    /// Audit forwarding acknowledgement.
     AuditAck(AuditAck),
     /// Desired-state update.
     DesiredStateUpdate(DesiredStateUpdate),
@@ -309,7 +309,10 @@ fn check_window(
             "expires_at must be after issued_at".into(),
         ));
     }
-    if now < issued_at || now >= expires_at {
+    if now < issued_at && (issued_at - now).num_seconds() > nod_domain::trust::MAX_CLOCK_SKEW_SECS {
+        return Err(ProtocolFailure::Timeout);
+    }
+    if now >= expires_at {
         return Err(ProtocolFailure::Timeout);
     }
     Ok(())
@@ -516,8 +519,8 @@ impl ConfigUpdate {
 pub struct PolicyUpdate {
     /// Monotonic policy version.
     pub version: u64,
-    /// Digest of the signed policy document.
-    pub policy_digest: String,
+    /// Signed platform/tenant policy document.
+    pub policy: PolicyDocument,
     /// Tenant binding.
     #[serde(default)]
     pub tenant: Option<String>,
@@ -544,7 +547,9 @@ impl PolicyUpdate {
                 "policy update version must be greater than zero".into(),
             ));
         }
-        validate_text("policy_digest", &self.policy_digest, 256, false)?;
+        self.policy
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
         validate_optional_text("tenant", &self.tenant, 256, false)?;
         validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
         validate_timestamp_order(self.issued_at, self.expires_at)
@@ -665,8 +670,22 @@ pub struct OperationRequest {
     /// Optional authority epoch.
     #[serde(default)]
     pub authority_epoch: Option<u64>,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Request issue time.
+    pub issued_at: Timestamp,
+    /// Fresh request nonce.
+    pub nonce: Nonce,
+    /// Signing node id.
+    pub signer: NodeId,
     /// Request deadline.
     pub deadline: Timestamp,
+    /// Signature over all fields except `signature`.
+    pub signature: Signature,
 }
 
 impl OperationRequest {
@@ -689,6 +708,9 @@ impl OperationRequest {
             ));
         }
         validate_optional_text("plan_hash", &self.plan_hash, MAX_ID_LEN, false)?;
+        validate_optional_text("tenant", &self.tenant, 256, false)?;
+        validate_optional_text("trust_domain", &self.trust_domain, 256, false)?;
+        validate_timestamp_order(self.issued_at, self.deadline)?;
         if let Some(grant) = &self.delegation_grant {
             grant
                 .validate_fields()
@@ -700,6 +722,57 @@ impl OperationRequest {
                 .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Canonical signing bytes (all fields except `signature`).
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtocolFailure> {
+        canonical_json_without_fields(self, &["signature"])
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))
+    }
+
+    /// Signs the request with the node key.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), ProtocolFailure> {
+        if self.signer != keypair.node_id() {
+            return Err(ProtocolFailure::InvalidMessage("signer mismatch".into()));
+        }
+        self.validate()?;
+        let bytes = self.signing_bytes()?;
+        self.signature = keypair.sign(&bytes);
+        Ok(())
+    }
+
+    /// Verifies the request signature and time window.
+    pub fn verify_signature(&self, now: Timestamp) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        let bytes = self.signing_bytes()?;
+        if !self.signer.verify(&bytes, &self.signature) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "invalid operation request signature".into(),
+            ));
+        }
+        check_window(self.issued_at, self.deadline, now)
+    }
+
+    /// Converts the wire request into the domain signed-request model.
+    pub fn to_signed_request(&self) -> SignedRequest {
+        SignedRequest {
+            request_id: self.operation_id.clone(),
+            operation: self.capability.as_str().to_string(),
+            capability: self.capability.clone(),
+            target: self.target.clone(),
+            plan_hash: self.plan_hash.clone(),
+            authority_epoch: self.authority_epoch,
+            tenant: self.tenant.clone(),
+            trust_domain: self.trust_domain.clone(),
+            actor_chain: self.actor_chain.clone(),
+            delegation_grant: self.delegation_grant.clone(),
+            approval_assertion: self.approval_assertion.clone(),
+            issued_at: self.issued_at,
+            deadline: self.deadline,
+            nonce: self.nonce,
+            signer: self.signer,
+            signature: self.signature,
+        }
     }
 }
 
@@ -1220,7 +1293,37 @@ impl AuditRecord {
                 "audit sequence must be greater than zero".into(),
             ));
         }
+        if self.entry.get("seq").and_then(Value::as_u64) != Some(self.sequence) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "audit entry sequence must match record sequence".into(),
+            ));
+        }
         validate_value("entry", &self.entry)
+    }
+
+    /// Canonical bytes covered by the forwarding node signature.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtocolFailure> {
+        canonicalize_value(&self.entry)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))
+    }
+
+    /// Verifies the node signature over the audit entry.
+    pub fn verify_signature(&self, expected_node: Option<NodeId>) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        if let Some(expected) = expected_node {
+            if self.node_id != expected {
+                return Err(ProtocolFailure::InvalidMessage(
+                    "audit record node id mismatch".into(),
+                ));
+            }
+        }
+        let bytes = self.signing_bytes()?;
+        if !self.node_id.verify(&bytes, &self.signature) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "invalid audit record signature".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1245,6 +1348,11 @@ impl AuditForward {
     pub fn validate(&self) -> Result<(), ProtocolFailure> {
         validate_text("batch_id", &self.batch_id, MAX_ID_LEN, false)?;
         validate_collection("records", self.records.len(), 1024)?;
+        if self.records.is_empty() {
+            return Err(ProtocolFailure::InvalidMessage(
+                "audit forward batch must contain at least one record".into(),
+            ));
+        }
         if self.from_sequence == 0 || self.to_sequence < self.from_sequence {
             return Err(ProtocolFailure::InvalidMessage(
                 "invalid audit sequence range".into(),
@@ -1259,6 +1367,22 @@ impl AuditForward {
                 ));
             }
             expected = expected.saturating_add(1);
+        }
+        if expected != self.to_sequence.saturating_add(1) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "audit record count does not match the batch sequence range".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AuditForward {
+    /// Verifies every record signature and node binding.
+    pub fn verify_signatures(&self, expected_node: Option<NodeId>) -> Result<(), ProtocolFailure> {
+        self.validate()?;
+        for record in &self.records {
+            record.verify_signature(expected_node)?;
         }
         Ok(())
     }
@@ -1600,7 +1724,7 @@ mod tests {
 
         let mut policy = PolicyUpdate {
             version: 1,
-            policy_digest: "c".repeat(64),
+            policy: PolicyDocument::from_toml_str("version = 1\ndefault = \"allow\"\n").unwrap(),
             tenant: None,
             trust_domain: None,
             issued_at: now(),
@@ -1694,7 +1818,13 @@ mod tests {
             plan_hash: Some("plan-1".into()),
             approval_assertion: None,
             authority_epoch: Some(1),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            nonce: Nonce::from_bytes([9; 32]),
+            signer: key(1).node_id(),
             deadline: from_unix_secs(1_700_000_060),
+            signature: Signature::from_bytes([0; 64]),
         };
         request.validate().unwrap();
         let mut empty = request.clone();
@@ -1814,5 +1944,60 @@ mod tests {
         .unwrap();
         let env = envelope(Message::Hello(hello));
         encode_envelope(&env).unwrap();
+    }
+    #[test]
+    fn operation_request_and_audit_records_verify_signatures() {
+        let signer = key(7);
+        let now_ts = now();
+        let mut request = OperationRequest {
+            operation_id: "op-signed".into(),
+            idempotency_key: "key-signed".into(),
+            capability: NodeCapabilityId::parse("exec.probe").unwrap(),
+            capability_version: None,
+            target: "web-1".into(),
+            arguments: serde_json::json!({}),
+            actor_chain: vec![Principal::platform(
+                "acme",
+                "alice",
+                vec!["operator".into()],
+            )],
+            delegation_grant: None,
+            plan_hash: None,
+            approval_assertion: None,
+            authority_epoch: Some(1),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            nonce: Nonce::from_bytes([17; 32]),
+            signer: signer.node_id(),
+            deadline: from_unix_secs(now_ts.timestamp() as u64 + 60),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        request.sign(&signer).unwrap();
+        request.verify_signature(now_ts).unwrap();
+        let mut tampered = request.clone();
+        tampered.target = "web-2".into();
+        assert!(tampered.verify_signature(now_ts).is_err());
+        assert!(request
+            .verify_signature(from_unix_secs(now_ts.timestamp() as u64 + 61))
+            .is_err());
+
+        let entry = serde_json::json!({
+            "host": "atlas",
+            "operation": "deploy",
+            "outcome": "completed",
+            "seq": 1
+        });
+        let bytes = canonicalize_value(&entry).unwrap();
+        let record = AuditRecord {
+            node_id: signer.node_id(),
+            sequence: 1,
+            entry: entry.clone(),
+            signature: signer.sign(&bytes),
+        };
+        record.verify_signature(Some(signer.node_id())).unwrap();
+        let mut tampered_record = record;
+        tampered_record.entry["host"] = serde_json::json!("tampered");
+        assert!(tampered_record.verify_signature(None).is_err());
     }
 }

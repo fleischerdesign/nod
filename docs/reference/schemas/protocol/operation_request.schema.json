@@ -369,6 +369,16 @@
       "description": "Caller idempotency key.",
       "type": "string"
     },
+    "issued_at": {
+      "description": "Request issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Fresh request nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
     "operation_id": {
       "description": "Unique operation id.",
       "type": "string"
@@ -381,9 +391,35 @@
         "null"
       ]
     },
+    "signature": {
+      "description": "Signature over all fields except `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "signer": {
+      "description": "Signing node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
     "target": {
       "description": "Target host/fleet.",
       "type": "string"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [
@@ -393,7 +429,11 @@
     "target",
     "arguments",
     "actor_chain",
-    "deadline"
+    "issued_at",
+    "nonce",
+    "signer",
+    "deadline",
+    "signature"
   ],
   "title": "OperationRequest",
   "type": "object"
