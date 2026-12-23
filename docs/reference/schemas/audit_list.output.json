@@ -50,10 +50,42 @@
           "default": null,
           "description": "Authenticated actor that performed the operation, when known."
         },
+        "actor_chain": {
+          "default": [],
+          "description": "Full actor chain for platform/peer/delegated operations.",
+          "items": {
+            "$ref": "#/$defs/Principal"
+          },
+          "type": "array"
+        },
+        "approval_id": {
+          "default": null,
+          "description": "Approval id consumed for the operation, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "at": {
           "description": "When the outcome was recorded (RFC 3339 UTC).",
           "format": "date-time",
           "type": "string"
+        },
+        "capability": {
+          "default": null,
+          "description": "Capability id associated with the operation, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "correlation_id": {
+          "default": null,
+          "description": "Correlation id for request/audit correlation across nodes.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "detail": {
           "default": null,
@@ -70,6 +102,14 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "executor": {
+          "default": null,
+          "description": "Executor node/capability that performed the operation, when known.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -98,6 +138,14 @@
         "outcome": {
           "description": "The terminal outcome (`completed`, `rolled_back`, `failed`, ...).",
           "type": "string"
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Plan hash bound to the operation, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "prev_hash": {
           "description": "Previous entry hash (the fixed genesis hash for sequence 1).",
@@ -348,6 +396,101 @@
         {
           "const": "internal",
           "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "Principal": {
+      "additionalProperties": false,
+      "description": "Generic actor/principal identity used by signed requests and grants.",
+      "properties": {
+        "groups": {
+          "default": [],
+          "description": "Supplementary OS groups for local users.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Subject identifier (user, agent, platform subject or node id hex).",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PrincipalKind",
+          "description": "Principal kind."
+        },
+        "node_id": {
+          "default": null,
+          "description": "Node id for node principals.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_user": {
+          "default": null,
+          "description": "Owner OS user for local agents.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roles": {
+          "default": [],
+          "description": "Platform roles.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "default": null,
+          "description": "Numeric uid for local users.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "PrincipalKind": {
+      "description": "Principal kind in an actor chain.",
+      "oneOf": [
+        {
+          "const": "local_user",
+          "description": "Local OS user.",
+          "type": "string"
+        },
+        {
+          "const": "local_agent",
+          "description": "Local agent token identity.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Platform tenant principal.",
+          "type": "string"
+        },
+        {
+          "const": "node",
+          "description": "Node peer principal.",
           "type": "string"
         }
       ]

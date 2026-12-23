@@ -12,7 +12,7 @@ use crate::event::{EventCursor, EventsPage};
 use crate::host::NodePeer;
 use crate::identity::NodeId;
 use crate::time::Timestamp;
-use crate::trust::Principal;
+use crate::trust::{ApprovalAssertion, DelegationGrant, Principal};
 
 /// One transport-neutral capability invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,12 @@ pub struct CapabilityRequest {
     pub actor_chain: Vec<Principal>,
     /// Optional plan hash.
     pub plan_hash: Option<String>,
+    /// Optional delegation grant attached to the signed request.
+    pub delegation_grant: Option<DelegationGrant>,
+    /// Optional verified approval assertion attached to the signed request.
+    pub approval_assertion: Option<ApprovalAssertion>,
+    /// Optional authority epoch attached to the signed request.
+    pub authority_epoch: Option<u64>,
     /// Request deadline.
     pub deadline: Option<Timestamp>,
     /// Authenticated peer node id, when the request arrived over the node protocol.
@@ -52,6 +58,9 @@ impl CapabilityRequest {
             arguments,
             actor_chain: Vec::new(),
             plan_hash: None,
+            delegation_grant: None,
+            approval_assertion: None,
+            authority_epoch: None,
             deadline: None,
             peer: None,
         }
@@ -78,6 +87,24 @@ impl CapabilityRequest {
     /// Sets the plan hash.
     pub fn with_plan_hash(mut self, plan_hash: Option<String>) -> Self {
         self.plan_hash = plan_hash;
+        self
+    }
+
+    /// Sets the delegation grant.
+    pub fn with_delegation_grant(mut self, grant: Option<DelegationGrant>) -> Self {
+        self.delegation_grant = grant;
+        self
+    }
+
+    /// Sets the verified approval assertion.
+    pub fn with_approval_assertion(mut self, assertion: Option<ApprovalAssertion>) -> Self {
+        self.approval_assertion = assertion;
+        self
+    }
+
+    /// Sets the authority epoch.
+    pub fn with_authority_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.authority_epoch = epoch;
         self
     }
 

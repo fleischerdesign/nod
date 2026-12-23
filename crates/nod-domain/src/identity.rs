@@ -69,6 +69,9 @@ pub enum IdentityError {
     /// A revocation list is older than the last accepted version.
     #[error("stale or replayed revocation list")]
     StaleRevocationList,
+    /// A trust-anchor update is older than the last accepted version.
+    #[error("stale or replayed trust update")]
+    StaleTrustUpdate,
     /// A revocation list has expired.
     #[error("revocation list has expired")]
     RevocationListExpired,
@@ -93,6 +96,7 @@ impl From<IdentityError> for NodError {
             | IdentityError::KeyRevoked
             | IdentityError::StaleRotation
             | IdentityError::StaleRevocationList
+            | IdentityError::StaleTrustUpdate
             | IdentityError::RevocationListExpired
             | IdentityError::UnknownAnchor => NodError::auth(error.to_string()),
             IdentityError::HostnameConflict(_)
@@ -1274,6 +1278,9 @@ pub struct TrustState {
     /// Highest accepted revocation-list version.
     #[serde(default)]
     pub revocation_list_version: u64,
+    /// Highest accepted signed trust-anchor update version.
+    #[serde(default)]
+    pub trust_version: u64,
 }
 
 impl TrustState {
@@ -1290,6 +1297,7 @@ impl TrustState {
             nodes: BTreeMap::new(),
             revocations: BTreeMap::new(),
             revocation_list_version: 0,
+            trust_version: 0,
         }
     }
 
@@ -1366,6 +1374,24 @@ impl TrustState {
             .is_some_and(|entry| entry.is_effective(now))
     }
 
+    /// Whether `node_id` is accepted by any enrolled key lifecycle or anchor.
+    pub fn accepts_node(&self, node_id: &NodeId, now: Timestamp) -> bool {
+        if self.is_revoked(node_id, now) {
+            return false;
+        }
+        if self
+            .trust_anchors()
+            .is_ok_and(|anchors| anchors.contains(node_id))
+        {
+            return true;
+        }
+        self.nodes.values().any(|state| {
+            &state.active == node_id
+                || (state.previous == Some(*node_id)
+                    && state.previous_valid_until.is_some_and(|until| now <= until))
+        })
+    }
+
     /// Whether `node_id` is accepted for `hostname` at `now`.
     pub fn accepts(&self, hostname: &str, node_id: &NodeId, now: Timestamp) -> bool {
         if self.is_revoked(node_id, now) {
@@ -1429,6 +1455,38 @@ impl TrustState {
         state.active = statement.new_node_id;
         state.sequence = statement.sequence;
         state.updated_at = now;
+        Ok(())
+    }
+
+    /// Applies a signed trust-anchor update, rejecting stale versions.
+    pub fn apply_trust_update(
+        &mut self,
+        version: u64,
+        anchors: &TrustAnchors,
+        revocation_list_version: Option<u64>,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        if version == 0 {
+            return Err(IdentityError::InvalidInput(
+                "trust update version must be greater than zero".into(),
+            ));
+        }
+        if anchors.iter().next().is_none() {
+            return Err(IdentityError::InvalidInput(
+                "trust update must carry at least one trust anchor".into(),
+            ));
+        }
+        if version <= self.trust_version {
+            return Err(IdentityError::StaleTrustUpdate);
+        }
+        if let Some(list_version) = revocation_list_version {
+            if list_version < self.revocation_list_version {
+                return Err(IdentityError::StaleRevocationList);
+            }
+        }
+        self.anchors = anchors.to_hex_vec();
+        self.trust_version = version;
+        let _ = now;
         Ok(())
     }
 
@@ -1807,5 +1865,23 @@ mod tests {
             .local_revoke(node.node_id(), now(), "local admin")
             .unwrap();
         assert!(trust.is_revoked(&node.node_id(), now()));
+    }
+    #[test]
+    fn trust_update_is_monotonic_and_rejects_stale_versions() {
+        let first = key(60);
+        let second = key(61);
+        let anchors = TrustAnchors::new([first.node_id()]);
+        let mut trust = TrustState::new(Some("acme".into()), Some("default".into()), &anchors);
+        let next = TrustAnchors::new([second.node_id()]);
+        trust.apply_trust_update(1, &next, Some(0), now()).unwrap();
+        assert!(trust.trust_anchors().unwrap().contains(&second.node_id()));
+        assert_eq!(
+            trust.apply_trust_update(1, &next, None, now()),
+            Err(IdentityError::StaleTrustUpdate)
+        );
+        assert!(matches!(
+            trust.apply_trust_update(2, &TrustAnchors::default(), None, now()),
+            Err(IdentityError::InvalidInput(_))
+        ));
     }
 }

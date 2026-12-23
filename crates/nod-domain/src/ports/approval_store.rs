@@ -418,6 +418,32 @@ pub fn validate_request_approval(
     Ok(())
 }
 
+/// Record of a platform-signed approval assertion consumed once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AssertionConsumption {
+    /// Approval assertion identifier.
+    pub approval_id: String,
+    /// Capability the assertion authorized.
+    pub capability: String,
+    /// Plan hash bound to the assertion.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Assertion expiry.
+    pub expires_at: Timestamp,
+    /// Consumption time.
+    pub consumed_at: Timestamp,
+}
+
+/// Persists single-use platform approval assertions atomically.
+#[async_trait]
+pub trait ApprovalAssertionPort: Send + Sync {
+    /// Atomically records one consumed assertion, rejecting duplicates.
+    async fn consume_assertion(
+        &self,
+        consumption: AssertionConsumption,
+    ) -> Result<(), ApprovalError>;
+}
+
 /// Persists approvals and consumes them atomically.
 #[async_trait]
 pub trait ApprovalStorePort: Send + Sync {

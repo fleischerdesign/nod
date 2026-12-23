@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::actor::Actor;
 use crate::event::RunId;
 use crate::time::{now, Timestamp};
+use crate::trust::Principal;
 
 /// Schema version stamped on signed daemon audit entries.
-pub const AUDIT_ENTRY_VERSION: u32 = 4;
+pub const AUDIT_ENTRY_VERSION: u32 = 5;
 /// Fixed previous hash for the first (genesis) signed audit entry.
 pub const AUDIT_GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -66,6 +67,22 @@ impl AuditOperation {
     /// Optional argv-only `exec.command` invocation.
     pub fn command() -> Self {
         Self("command".into())
+    }
+    /// Policy update/reload or platform policy change.
+    pub fn policy() -> Self {
+        Self("policy".into())
+    }
+    /// Enrollment, rotation, revocation or identity administration.
+    pub fn identity() -> Self {
+        Self("identity".into())
+    }
+    /// Authority/lease or desired-state change.
+    pub fn authority() -> Self {
+        Self("authority".into())
+    }
+    /// Audit forwarding or verification administration.
+    pub fn audit() -> Self {
+        Self("audit".into())
     }
 
     /// Parses and validates an open operation id.
@@ -146,6 +163,24 @@ pub struct AuditEntry {
     /// Authenticated actor that performed the operation, when known.
     #[serde(default)]
     pub actor: Option<Actor>,
+    /// Full actor chain for platform/peer/delegated operations.
+    #[serde(default)]
+    pub actor_chain: Vec<Principal>,
+    /// Correlation id for request/audit correlation across nodes.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    /// Executor node/capability that performed the operation, when known.
+    #[serde(default)]
+    pub executor: Option<String>,
+    /// Capability id associated with the operation, when known.
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// Plan hash bound to the operation, when known.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Approval id consumed for the operation, when known.
+    #[serde(default)]
+    pub approval_id: Option<String>,
     /// Deployment/reconcile run identifier, when known.
     #[serde(default)]
     pub run_id: Option<RunId>,
@@ -185,6 +220,12 @@ impl AuditEntry {
             duration_ms: None,
             detail: None,
             actor: None,
+            actor_chain: Vec::new(),
+            correlation_id: None,
+            executor: None,
+            capability: None,
+            plan_hash: None,
+            approval_id: None,
             run_id: None,
             version: None,
             seq: None,
@@ -211,6 +252,12 @@ impl AuditEntry {
             duration_ms: None,
             detail: None,
             actor: None,
+            actor_chain: Vec::new(),
+            correlation_id: None,
+            executor: None,
+            capability: None,
+            plan_hash: None,
+            approval_id: None,
             run_id: None,
             version: None,
             seq: None,
@@ -224,6 +271,42 @@ impl AuditEntry {
     /// Attaches the authenticated actor.
     pub fn with_actor(mut self, actor: Option<Actor>) -> Self {
         self.actor = actor;
+        self
+    }
+
+    /// Attaches the full actor chain.
+    pub fn with_actor_chain(mut self, actor_chain: Vec<Principal>) -> Self {
+        self.actor_chain = actor_chain;
+        self
+    }
+
+    /// Attaches a correlation id.
+    pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    /// Attaches the executor label.
+    pub fn with_executor(mut self, executor: impl Into<String>) -> Self {
+        self.executor = Some(executor.into());
+        self
+    }
+
+    /// Attaches the capability id.
+    pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
+        self.capability = Some(capability.into());
+        self
+    }
+
+    /// Attaches the plan hash.
+    pub fn with_plan_hash(mut self, plan_hash: impl Into<String>) -> Self {
+        self.plan_hash = Some(plan_hash.into());
+        self
+    }
+
+    /// Attaches the consumed approval id.
+    pub fn with_approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
         self
     }
 

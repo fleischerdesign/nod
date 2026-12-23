@@ -12,11 +12,14 @@ use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 use crate::actor::Actor;
+use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
 use crate::host::HostEntity;
+use crate::identity::{NodeId, NodeKeypair, Nonce, Signature, TrustAnchors};
 use crate::policy::glob_match;
 use crate::provider::{Change, ChangeKind};
 use crate::time::Timestamp;
+use crate::trust::{Principal, TrustError, MAX_CLOCK_SKEW_SECS};
 
 /// What a matching policy rule allows, denies or requires.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -246,18 +249,32 @@ pub struct PolicyRule {
     pub require_canary_healthy: bool,
 }
 
+enum PolicySubject<'a> {
+    Actor(&'a Actor),
+    Principal(&'a Principal),
+}
+
+impl PolicySubject<'_> {
+    fn matches(&self, pattern: &str) -> bool {
+        match self {
+            PolicySubject::Actor(actor) => actor.matches(pattern),
+            PolicySubject::Principal(principal) => principal.matches_pattern(pattern),
+        }
+    }
+}
+
 impl PolicyRule {
-    /// Matches actor and capability; `check_scope` controls whether the host
+    /// Matches subject and capability; `check_scope` controls whether the host
     /// scope restriction participates. Daemon control authorization ignores
     /// host scope because the operation layer enforces it client-side.
-    fn matches_with_scope(
+    fn matches_subject(
         &self,
-        actor: &Actor,
+        subject: &PolicySubject<'_>,
         capability: &str,
         hosts: &[PolicyHost],
         check_scope: bool,
     ) -> bool {
-        self.actors.iter().any(|pattern| actor.matches(pattern))
+        self.actors.iter().any(|pattern| subject.matches(pattern))
             && self
                 .capabilities
                 .iter()
@@ -421,7 +438,7 @@ impl PolicyDocument {
                     "policy approver pattern must not be empty",
                 ));
             }
-            if !Actor::is_valid_pattern(approver) {
+            if !Actor::is_valid_pattern(approver) && !Principal::is_valid_pattern(approver) {
                 return Err(NodError::config(format!(
                     "policy approver pattern '{approver}' is invalid"
                 )));
@@ -450,11 +467,9 @@ impl PolicyDocument {
                     rule.id
                 )));
             }
-            if let Some(pattern) = rule
-                .actors
-                .iter()
-                .find(|pattern| !Actor::is_valid_pattern(pattern))
-            {
+            if let Some(pattern) = rule.actors.iter().find(|pattern| {
+                !Actor::is_valid_pattern(pattern) && !Principal::is_valid_pattern(pattern)
+            }) {
                 return Err(NodError::config(format!(
                     "policy rule '{}' has invalid actor pattern '{pattern}'",
                     rule.id
@@ -526,51 +541,70 @@ impl PolicyDocument {
     }
 
     fn evaluate_with_scope(&self, request: &PolicyRequest, check_scope: bool) -> PolicyDecision {
-        let matching = self.rules.iter().find(|rule| {
-            rule.matches_with_scope(
-                &request.actor,
-                &request.capability,
-                &request.hosts,
-                check_scope,
-            )
-        });
+        let subject = PolicySubject::Actor(&request.actor);
+        self.evaluate_subject_with_scope(
+            &subject,
+            &request.capability,
+            &request.hosts,
+            request.now,
+            check_scope,
+        )
+        .0
+    }
+
+    fn evaluate_subject_with_scope(
+        &self,
+        subject: &PolicySubject<'_>,
+        capability: &str,
+        hosts: &[PolicyHost],
+        now: Timestamp,
+        check_scope: bool,
+    ) -> (PolicyDecision, bool) {
+        let matching = self
+            .rules
+            .iter()
+            .find(|rule| rule.matches_subject(subject, capability, hosts, check_scope));
         let Some(rule) = matching else {
-            return decision_for_effect(self.default, PolicyConstraints::default(), "default");
+            return (
+                decision_for_effect(self.default, PolicyConstraints::default(), "default"),
+                false,
+            );
         };
 
-        if !rule.windows.is_empty()
-            && !rule
-                .windows
-                .iter()
-                .any(|window| window.is_open(request.now))
-        {
+        if !rule.windows.is_empty() && !rule.windows.iter().any(|window| window.is_open(now)) {
             let retry_at = rule
                 .windows
                 .iter()
-                .filter_map(|window| window.next_open(request.now))
+                .filter_map(|window| window.next_open(now))
                 .min();
-            return PolicyDecision::Deny {
-                code: "policy.window_closed".to_string(),
-                reason: format!(
-                    "capability '{}' is outside the maintenance window of rule '{}'",
-                    request.capability, rule.id
-                ),
-                retry_at,
-            };
+            return (
+                PolicyDecision::Deny {
+                    code: "policy.window_closed".to_string(),
+                    reason: format!(
+                        "capability '{}' is outside the maintenance window of rule '{}'",
+                        capability, rule.id
+                    ),
+                    retry_at,
+                },
+                true,
+            );
         }
 
         if let Some(limit) = rule.max_hosts {
-            if request.hosts.len() as u32 > limit {
-                return PolicyDecision::Deny {
-                    code: "policy.max_hosts".to_string(),
-                    reason: format!(
-                        "rule '{}' allows at most {} host(s), request targets {}",
-                        rule.id,
-                        limit,
-                        request.hosts.len()
-                    ),
-                    retry_at: None,
-                };
+            if hosts.len() as u32 > limit {
+                return (
+                    PolicyDecision::Deny {
+                        code: "policy.max_hosts".to_string(),
+                        reason: format!(
+                            "rule '{}' allows at most {} host(s), request targets {}",
+                            rule.id,
+                            limit,
+                            hosts.len()
+                        ),
+                        retry_at: None,
+                    },
+                    true,
+                );
             }
         }
 
@@ -580,7 +614,133 @@ impl PolicyDocument {
             canary_hold_secs: rule.canary_hold_secs,
             require_canary_healthy: rule.require_canary_healthy,
         };
-        decision_for_effect(rule.effect, constraints, &rule.id)
+        (
+            decision_for_effect(rule.effect, constraints, &rule.id),
+            true,
+        )
+    }
+}
+
+/// Signed, versioned, expiring platform/tenant policy layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignedPolicyLayer {
+    /// Monotonic policy version; stale/replayed versions are rejected.
+    pub version: u64,
+    /// Signed policy document.
+    pub policy: PolicyDocument,
+    /// Tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Fresh nonce.
+    pub nonce: Nonce,
+    /// Signer node id (must be a configured policy trust anchor).
+    pub signer: NodeId,
+    /// Ed25519 signature over all fields except `signature`.
+    pub signature: Signature,
+}
+
+impl SignedPolicyLayer {
+    /// Canonical signing bytes (all fields except `signature`).
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, TrustError> {
+        canonical_json_without_fields(self, &["signature"])
+            .map_err(|error| TrustError::InvalidInput(error.to_string()))
+    }
+
+    /// Validates structural fields and the embedded policy document.
+    pub fn validate_fields(&self) -> Result<(), TrustError> {
+        if self.version == 0 {
+            return Err(TrustError::InvalidInput(
+                "platform policy version must be greater than zero".into(),
+            ));
+        }
+        self.policy
+            .validate()
+            .map_err(|error| TrustError::InvalidInput(error.to_string()))?;
+        if self.expires_at <= self.issued_at {
+            return Err(TrustError::InvalidInput(
+                "platform policy expires_at must be after issued_at".into(),
+            ));
+        }
+        if self
+            .tenant
+            .as_deref()
+            .is_some_and(|tenant| tenant.trim().is_empty())
+            || self
+                .trust_domain
+                .as_deref()
+                .is_some_and(|domain| domain.trim().is_empty())
+        {
+            return Err(TrustError::InvalidInput(
+                "platform policy tenant/trust_domain must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Signs the layer with the platform policy key.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), TrustError> {
+        if self.signer != keypair.node_id() {
+            return Err(TrustError::InvalidSignature);
+        }
+        self.validate_fields()?;
+        let bytes = self.signing_bytes()?;
+        self.signature = keypair.sign(&bytes);
+        Ok(())
+    }
+
+    /// Verifies signature, anchor, tenant/domain binding, version time window.
+    pub fn verify(
+        &self,
+        anchors: &TrustAnchors,
+        expected_tenant: Option<&str>,
+        expected_trust_domain: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), TrustError> {
+        self.validate_fields()?;
+        if !anchors.contains(&self.signer) {
+            return Err(TrustError::UnknownAnchor);
+        }
+        let bytes = self.signing_bytes()?;
+        if !self.signer.verify(&bytes, &self.signature) {
+            return Err(TrustError::InvalidSignature);
+        }
+        if now < self.issued_at && (self.issued_at - now).num_seconds() > MAX_CLOCK_SKEW_SECS {
+            return Err(TrustError::NotYetValid);
+        }
+        if now >= self.expires_at {
+            return Err(TrustError::Expired);
+        }
+        if let Some(expected) = expected_tenant {
+            if self.tenant.as_deref() != Some(expected) {
+                return Err(TrustError::WrongTenant);
+            }
+        }
+        if let Some(expected) = expected_trust_domain {
+            if self.trust_domain.as_deref() != Some(expected) {
+                return Err(TrustError::WrongTrustDomain);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stable digest of the signed policy document.
+    pub fn policy_digest(&self) -> String {
+        let bytes = crate::canonical::canonical_json(&self.policy).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
     }
 }
 
@@ -598,12 +758,18 @@ pub struct PolicySet {
     pub system: Option<PolicyDocument>,
     /// Local policy (`--policy`/`NOD_POLICY`/`.nod.toml`).
     pub local: Option<PolicyDocument>,
+    /// Signed, versioned, expiring platform/tenant policy layer.
+    pub platform: Option<SignedPolicyLayer>,
 }
 
 impl PolicySet {
     /// Builds a policy set from optional system and local documents.
     pub fn new(system: Option<PolicyDocument>, local: Option<PolicyDocument>) -> Self {
-        Self { system, local }
+        Self {
+            system,
+            local,
+            platform: None,
+        }
     }
 
     /// Wraps a single document as the local layer.
@@ -611,12 +777,29 @@ impl PolicySet {
         Self {
             system: None,
             local: Some(document),
+            platform: None,
         }
     }
 
-    /// Whether neither layer is configured.
+    /// Attaches a verified platform policy layer.
+    pub fn with_platform(mut self, layer: SignedPolicyLayer) -> Self {
+        self.platform = Some(layer);
+        self
+    }
+
+    /// The attached platform policy layer, when present.
+    pub fn platform_layer(&self) -> Option<&SignedPolicyLayer> {
+        self.platform.as_ref()
+    }
+
+    /// Whether a platform policy layer is attached.
+    pub fn has_platform(&self) -> bool {
+        self.platform.is_some()
+    }
+
+    /// Whether no policy layer is configured.
     pub fn is_empty(&self) -> bool {
-        self.system.is_none() && self.local.is_none()
+        self.system.is_none() && self.local.is_none() && self.platform.is_none()
     }
 
     /// Whether a mandatory system policy is present.
@@ -624,9 +807,12 @@ impl PolicySet {
         self.system.is_some()
     }
 
-    /// Documents in evaluation order (system first).
+    /// Documents in evaluation order (system, local, platform).
     pub fn documents(&self) -> impl Iterator<Item = &PolicyDocument> {
-        self.system.iter().chain(self.local.iter())
+        self.system
+            .iter()
+            .chain(self.local.iter())
+            .chain(self.platform.iter().map(|layer| &layer.policy))
     }
 
     /// Approver patterns from the highest-precedence document.
@@ -635,9 +821,95 @@ impl PolicySet {
             &system.approvers
         } else if let Some(local) = &self.local {
             &local.approvers
+        } else if let Some(platform) = &self.platform {
+            &platform.policy.approvers
         } else {
             &[]
         }
+    }
+
+    /// Whether `principal` matches an approver pattern in the active policy.
+    ///
+    /// A mandatory system policy remains authoritative; without one, local
+    /// and platform-layer approver patterns both apply to remote/platform
+    /// approval assertions.
+    pub fn principal_is_approver(&self, principal: &Principal) -> bool {
+        if let Some(system) = &self.system {
+            return principal.matches_any(&system.approvers);
+        }
+        let mut approvers: Vec<&String> = Vec::new();
+        if let Some(local) = &self.local {
+            approvers.extend(local.approvers.iter());
+        }
+        if let Some(platform) = &self.platform {
+            approvers.extend(platform.policy.approvers.iter());
+        }
+        approvers
+            .iter()
+            .any(|pattern| principal.matches_pattern(pattern))
+    }
+
+    /// Evaluates a remote/platform/peer principal under the normal conjunction.
+    pub fn evaluate_principal(
+        &self,
+        principal: &Principal,
+        capability: &str,
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> PolicyDecision {
+        self.evaluate_principal_candidates(principal, &[capability], hosts, now)
+    }
+
+    /// Evaluates alternative capability aliases for one remote/platform/peer
+    /// principal under the normal conjunction.
+    pub fn evaluate_principal_candidates(
+        &self,
+        principal: &Principal,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> PolicyDecision {
+        let subject = PolicySubject::Principal(principal);
+        self.evaluate_candidates(&subject, capabilities, hosts, now, true, false)
+    }
+
+    /// Evaluates a remote/platform/peer principal ignoring host scope.
+    pub fn evaluate_principal_unscoped(
+        &self,
+        principal: &Principal,
+        capability: &str,
+        now: Timestamp,
+    ) -> PolicyDecision {
+        let subject = PolicySubject::Principal(principal);
+        self.evaluate_candidates(&subject, &[capability], &[], now, false, false)
+    }
+
+    /// Evaluates peer/platform access requiring an explicit matching grant.
+    ///
+    /// Default allow/deny documents never grant peer access by themselves:
+    /// at least one document must contain a matching allow/require-approval
+    /// rule, and every document with a matching rule must permit the request.
+    pub fn evaluate_peer(
+        &self,
+        principal: &Principal,
+        capability: &str,
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> PolicyDecision {
+        self.evaluate_peer_candidates(principal, &[capability], hosts, now)
+    }
+
+    /// Evaluates alternative capability aliases for peer/platform access,
+    /// requiring at least one explicit matching grant across the aliases.
+    pub fn evaluate_peer_candidates(
+        &self,
+        principal: &Principal,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> PolicyDecision {
+        let subject = PolicySubject::Principal(principal);
+        self.evaluate_candidates(&subject, capabilities, hosts, now, true, true)
     }
 
     /// Evaluates the request across all documents.
@@ -662,45 +934,141 @@ impl PolicySet {
     }
 
     fn evaluate_with_scope(&self, request: &PolicyRequest, check_scope: bool) -> PolicyDecision {
+        let subject = PolicySubject::Actor(&request.actor);
+        self.evaluate_candidates(
+            &subject,
+            &[request.capability.as_str()],
+            &request.hosts,
+            request.now,
+            check_scope,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_candidates(
+        &self,
+        subject: &PolicySubject<'_>,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        now: Timestamp,
+        check_scope: bool,
+        explicit_only: bool,
+    ) -> PolicyDecision {
+        if let Some(platform) = &self.platform {
+            if now < platform.issued_at
+                && (platform.issued_at - now).num_seconds() > MAX_CLOCK_SKEW_SECS
+            {
+                return PolicyDecision::Deny {
+                    code: "policy.platform_invalid".to_string(),
+                    reason: "platform policy is not valid yet".to_string(),
+                    retry_at: None,
+                };
+            }
+            if now >= platform.expires_at {
+                return PolicyDecision::Deny {
+                    code: "policy.platform_expired".to_string(),
+                    reason: "platform policy has expired".to_string(),
+                    retry_at: None,
+                };
+            }
+        }
+
+        let capabilities: Vec<&str> = capabilities
+            .iter()
+            .copied()
+            .filter(|capability| !capability.is_empty())
+            .collect();
+        if capabilities.is_empty() {
+            return PolicyDecision::Deny {
+                code: "policy.denied".to_string(),
+                reason: "policy evaluation requires a capability".to_string(),
+                retry_at: None,
+            };
+        }
+
         let mut constraints = PolicyConstraints::default();
         let mut requires_approval = false;
+        let mut explicit_grant = false;
         let mut closed_windows: Vec<Option<Timestamp>> = Vec::new();
         let mut first_window_reason: Option<String> = None;
 
         for document in self.documents() {
-            match document.evaluate_with_scope(request, check_scope) {
-                PolicyDecision::Deny {
-                    code,
-                    reason,
-                    retry_at,
-                } if code == "policy.window_closed" => {
-                    if first_window_reason.is_none() {
-                        first_window_reason = Some(reason);
-                    }
-                    closed_windows.push(retry_at);
+            let mut matched_document = false;
+            for capability in &capabilities {
+                let (decision, matched) = document.evaluate_subject_with_scope(
+                    subject,
+                    capability,
+                    hosts,
+                    now,
+                    check_scope,
+                );
+                if !matched {
+                    continue;
                 }
-                PolicyDecision::Deny {
-                    code,
-                    reason,
-                    retry_at,
-                } => {
-                    return PolicyDecision::Deny {
+                matched_document = true;
+                match decision {
+                    PolicyDecision::Deny {
                         code,
                         reason,
                         retry_at,
-                    };
+                    } if code == "policy.window_closed" => {
+                        if first_window_reason.is_none() {
+                            first_window_reason = Some(reason);
+                        }
+                        closed_windows.push(retry_at);
+                    }
+                    PolicyDecision::Deny {
+                        code,
+                        reason,
+                        retry_at,
+                    } => {
+                        return PolicyDecision::Deny {
+                            code,
+                            reason,
+                            retry_at,
+                        };
+                    }
+                    PolicyDecision::Allow {
+                        constraints: current,
+                    } => {
+                        merge_constraints(&mut constraints, &current);
+                    }
+                    PolicyDecision::RequireApproval {
+                        constraints: current,
+                    } => {
+                        requires_approval = true;
+                        merge_constraints(&mut constraints, &current);
+                    }
                 }
-                PolicyDecision::Allow {
-                    constraints: current,
-                } => {
-                    merge_constraints(&mut constraints, &current);
+            }
+            if !matched_document {
+                match document.default {
+                    PolicyEffect::Allow => {}
+                    PolicyEffect::Deny => {
+                        return PolicyDecision::Deny {
+                            code: "policy.denied".to_string(),
+                            reason: if explicit_only {
+                                "peer access denied by policy default".to_string()
+                            } else {
+                                "operation denied by policy (default)".to_string()
+                            },
+                            retry_at: None,
+                        };
+                    }
+                    PolicyEffect::RequireApproval => {
+                        if explicit_only {
+                            return PolicyDecision::Deny {
+                                code: "policy.denied".to_string(),
+                                reason: "peer access denied by policy default".to_string(),
+                                retry_at: None,
+                            };
+                        }
+                        requires_approval = true;
+                    }
                 }
-                PolicyDecision::RequireApproval {
-                    constraints: current,
-                } => {
-                    requires_approval = true;
-                    merge_constraints(&mut constraints, &current);
-                }
+            } else if explicit_only {
+                explicit_grant = true;
             }
         }
 
@@ -712,6 +1080,14 @@ impl PolicySet {
                     "request is outside a policy maintenance window".to_string()
                 }),
                 retry_at: latest,
+            };
+        }
+
+        if explicit_only && !explicit_grant {
+            return PolicyDecision::Deny {
+                code: "policy.denied".to_string(),
+                reason: "peer access requires an explicit policy grant".to_string(),
+                retry_at: None,
             };
         }
 
@@ -1616,5 +1992,172 @@ effect = "require_approval"
             from_unix_secs(1_700_000_000),
         );
         assert!(matches!(decision, PolicyDecision::RequireApproval { .. }));
+    }
+    #[test]
+    fn peer_access_requires_explicit_grant_and_principal_patterns_match() {
+        let peer = Principal::node(
+            NodeKeypair::from_secret_bytes([71; 32]).node_id(),
+            Some("acme".into()),
+        );
+        let platform = Principal::platform("acme", "alice", vec!["operator".into()]);
+        assert!(peer.matches_pattern(&format!("node:{}", peer.id)));
+        assert!(peer.matches_pattern("node:*"));
+        assert!(!peer.matches_pattern("platform:acme/*"));
+        assert!(platform.matches_pattern("platform:acme/alice"));
+        assert!(platform.matches_pattern("platform:acme/*"));
+        assert!(platform.matches_pattern("role:operator"));
+        assert!(!platform.matches_pattern("platform:other/*"));
+
+        let default_allow = PolicySet::from_document(policy("version = 1\ndefault = \"allow\"\n"));
+        let decision = default_allow.evaluate_peer(&peer, "exec.probe", &[], from_unix_secs(1));
+        assert!(
+            matches!(decision, PolicyDecision::Deny { ref code, .. } if code == "policy.denied")
+        );
+
+        let grant = policy(
+            r#"
+version = 1
+default = "deny"
+[[rules]]
+id = "peer-grant"
+actors = ["node:*"]
+capabilities = ["exec.probe"]
+effect = "allow"
+"#,
+        );
+        let set = PolicySet::new(Some(default_allow.local.clone().unwrap()), Some(grant));
+        // System default allow does not grant peer access, but the local explicit grant does.
+        assert!(matches!(
+            set.evaluate_peer(&peer, "exec.probe", &[], from_unix_secs(1)),
+            PolicyDecision::Allow { .. }
+        ));
+        let system_deny =
+            PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap();
+        let set = PolicySet::new(
+            Some(system_deny),
+            Some(policy(
+                "version = 1\ndefault = \"allow\"\n[[rules]]\nid = \"peer-grant\"\nactors = [\"node:*\"]\ncapabilities = [\"exec.probe\"]\neffect = \"allow\"\n",
+            )),
+        );
+        // Strict conjunction: a system default deny still denies peer access.
+        assert!(matches!(
+            set.evaluate_peer(&peer, "exec.probe", &[], from_unix_secs(1)),
+            PolicyDecision::Deny { .. }
+        ));
+        let set = PolicySet::from_document(policy(
+            r#"
+version = 1
+default = "deny"
+[[rules]]
+id = "peer-grant"
+actors = ["node:*"]
+capabilities = ["exec.probe"]
+effect = "allow"
+"#,
+        ));
+        assert!(matches!(
+            set.evaluate_peer(&peer, "exec.probe", &[], from_unix_secs(1)),
+            PolicyDecision::Allow { .. }
+        ));
+        // Candidate aliases allow a grant on the catalog capability.
+        let mapped = PolicySet::from_document(policy(
+            r#"
+version = 1
+default = "deny"
+[[rules]]
+id = "mapped"
+actors = ["platform:acme/*"]
+capabilities = ["deploy_apply"]
+effect = "require_approval"
+"#,
+        ));
+        let decision = mapped.evaluate_peer_candidates(
+            &platform,
+            &["exec.activate", "deploy_apply"],
+            &[],
+            from_unix_secs(1),
+        );
+        assert!(matches!(decision, PolicyDecision::RequireApproval { .. }));
+    }
+
+    #[test]
+    fn platform_policy_layer_is_signed_versioned_expiring_and_conjunctive() {
+        let key = NodeKeypair::from_secret_bytes([72; 32]);
+        let anchors = TrustAnchors::new([key.node_id()]);
+        let local = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"allow\"\n[[rules]]\nid = \"local-allow\"\nactors = [\"user:alice\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\n",
+        )
+        .unwrap();
+        let platform_doc = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"platform-allow\"\nactors = [\"user:alice\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\n",
+        )
+        .unwrap();
+        let mut layer = SignedPolicyLayer {
+            version: 1,
+            policy: platform_doc,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: crate::identity::Nonce::from_bytes([3; 32]),
+            signer: key.node_id(),
+            signature: crate::identity::Signature::from_bytes([0; 64]),
+        };
+        layer.sign(&key).unwrap();
+        layer
+            .verify(
+                &anchors,
+                Some("acme"),
+                Some("default"),
+                from_unix_secs(1_700_000_010),
+            )
+            .unwrap();
+        assert!(matches!(
+            layer.verify(
+                &anchors,
+                Some("other"),
+                Some("default"),
+                from_unix_secs(1_700_000_010)
+            ),
+            Err(TrustError::WrongTenant)
+        ));
+        assert!(matches!(
+            layer.verify(
+                &anchors,
+                Some("acme"),
+                Some("default"),
+                from_unix_secs(1_700_000_600)
+            ),
+            Err(TrustError::Expired)
+        ));
+        let set = PolicySet::new(None, Some(local)).with_platform(layer.clone());
+        let alice = actor(1000, "alice", &[]);
+        assert!(matches!(
+            set.evaluate(&PolicyRequest {
+                actor: alice.clone(),
+                capability: "deploy_apply".into(),
+                hosts: vec![],
+                now: from_unix_secs(1_700_000_010),
+            }),
+            PolicyDecision::Allow { .. }
+        ));
+        let expired = set.evaluate(&PolicyRequest {
+            actor: alice.clone(),
+            capability: "deploy_apply".into(),
+            hosts: vec![],
+            now: from_unix_secs(1_700_000_600),
+        });
+        assert!(
+            matches!(expired, PolicyDecision::Deny { ref code, .. } if code == "policy.platform_expired")
+        );
+        let not_yet = set.evaluate(&PolicyRequest {
+            actor: alice,
+            capability: "deploy_apply".into(),
+            hosts: vec![],
+            now: from_unix_secs(1_699_999_000),
+        });
+        assert!(
+            matches!(not_yet, PolicyDecision::Deny { ref code, .. } if code == "policy.platform_invalid")
+        );
     }
 }

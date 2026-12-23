@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::actor::Actor;
 use crate::canonical::canonical_json_without_fields;
 use crate::capability::NodeCapabilityId;
 use crate::errors::NodError;
@@ -144,6 +145,135 @@ impl Principal {
     /// Tenant binding, when the principal is tenant-bound.
     pub fn tenant(&self) -> Option<&str> {
         self.tenant.as_deref()
+    }
+
+    /// Whether a policy pattern is syntactically valid for a principal.
+    ///
+    /// In addition to local actor patterns (`user:`, `uid:`, `group:`,
+    /// `agent:`), platform and peer principals use `platform:<tenant>/<subject>`,
+    /// `platform:<tenant>/*`, `platform:*`, `node:<id>`, `node:*` and
+    /// `role:<role>`.
+    pub fn is_valid_pattern(pattern: &str) -> bool {
+        let pattern = pattern.trim();
+        if pattern == "*" || pattern == "platform:*" || pattern == "node:*" {
+            return true;
+        }
+        if let Some(rest) = pattern.strip_prefix("platform:") {
+            let Some((tenant, subject)) = rest.split_once('/') else {
+                return false;
+            };
+            return !tenant.is_empty()
+                && !subject.is_empty()
+                && !tenant.chars().any(char::is_whitespace)
+                && !subject.chars().any(char::is_whitespace);
+        }
+        if let Some(role) = pattern.strip_prefix("role:") {
+            return !role.is_empty() && !role.chars().any(char::is_whitespace);
+        }
+        if let Some(node) = pattern.strip_prefix("node:") {
+            return node.len() == 64
+                && node
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        }
+        Actor::is_valid_pattern(pattern)
+    }
+
+    /// Whether this principal matches one policy pattern.
+    pub fn matches_pattern(&self, pattern: &str) -> bool {
+        let pattern = pattern.trim();
+        if pattern == "*" {
+            return true;
+        }
+        if pattern == "platform:*" {
+            return self.kind == PrincipalKind::Platform;
+        }
+        if pattern == "node:*" {
+            return self.kind == PrincipalKind::Node;
+        }
+        if let Some(rest) = pattern.strip_prefix("platform:") {
+            if self.kind != PrincipalKind::Platform {
+                return false;
+            }
+            let Some((tenant, subject)) = rest.split_once('/') else {
+                return false;
+            };
+            return self.tenant.as_deref() == Some(tenant)
+                && (subject == "*" || self.id == subject);
+        }
+        if let Some(role) = pattern.strip_prefix("role:") {
+            return !role.is_empty()
+                && self
+                    .roles
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(role));
+        }
+        if let Some(node) = pattern.strip_prefix("node:") {
+            return self.kind == PrincipalKind::Node
+                && self.node_id.is_some_and(|id| id.to_hex() == node);
+        }
+        match self.kind {
+            PrincipalKind::LocalUser => {
+                if let Some(name) = pattern.strip_prefix("user:") {
+                    return self.id == name;
+                }
+                if let Some(uid) = pattern.strip_prefix("uid:") {
+                    return uid.parse::<u32>().ok() == self.uid;
+                }
+                if let Some(group) = pattern.strip_prefix("group:") {
+                    return self.groups.iter().any(|candidate| candidate == group);
+                }
+                false
+            }
+            PrincipalKind::LocalAgent => {
+                if let Some(agent) = pattern.strip_prefix("agent:") {
+                    return agent == "*" || self.id == agent;
+                }
+                false
+            }
+            PrincipalKind::Platform | PrincipalKind::Node => false,
+        }
+    }
+
+    /// Whether any pattern matches this principal.
+    pub fn matches_any(&self, patterns: &[String]) -> bool {
+        patterns.iter().any(|pattern| self.matches_pattern(pattern))
+    }
+
+    /// Builds a principal from a local authenticated actor.
+    pub fn from_actor(actor: &Actor) -> Self {
+        match &actor.agent {
+            Some(agent) => Self {
+                kind: PrincipalKind::LocalAgent,
+                id: agent.clone(),
+                tenant: None,
+                roles: Vec::new(),
+                uid: Some(actor.uid),
+                owner_user: Some(actor.user.clone()),
+                groups: actor.groups.clone(),
+                node_id: None,
+            },
+            None => Self::local_user(actor.user.clone(), Some(actor.uid), actor.groups.clone()),
+        }
+    }
+
+    /// Converts a local principal back into an actor, when applicable.
+    pub fn as_actor(&self) -> Option<Actor> {
+        match self.kind {
+            PrincipalKind::LocalUser => Some(Actor {
+                uid: self.uid.unwrap_or(u32::MAX),
+                user: self.id.clone(),
+                groups: self.groups.clone(),
+                agent: None,
+            }),
+            PrincipalKind::LocalAgent => Some(Actor {
+                uid: self.uid.unwrap_or(u32::MAX),
+                user: self.owner_user.clone().unwrap_or_else(|| self.id.clone()),
+                groups: self.groups.clone(),
+                agent: Some(self.id.clone()),
+            }),
+            PrincipalKind::Platform | PrincipalKind::Node => None,
+        }
     }
 
     /// Validates principal fields and kind-specific invariants.
@@ -301,6 +431,14 @@ impl From<TrustError> for NodError {
             | TrustError::ScopeMismatch
             | TrustError::PlanMismatch => NodError::refused(error.to_string()),
             TrustError::InvalidInput(_) => NodError::config(error.to_string()),
+            TrustError::ApprovalInvalid(message) => {
+                let reason = if message.contains("distinct") {
+                    "self_approval"
+                } else {
+                    "invalid"
+                };
+                NodError::policy_with_reason("policy.approval_invalid", message, reason)
+            }
             _ => NodError::auth(error.to_string()),
         }
     }
@@ -739,6 +877,18 @@ impl SignedRequest {
         if !self.signer.verify(&bytes, &self.signature) {
             return Err(TrustError::InvalidSignature);
         }
+        self.verify_claims(anchors, expected, now)
+    }
+
+    /// Verifies all claims after an outer transport/message signature has
+    /// already been verified over different wire fields.
+    pub fn verify_claims(
+        &self,
+        anchors: &TrustAnchors,
+        expected: &RequestScope,
+        now: Timestamp,
+    ) -> Result<VerifiedRequest, TrustError> {
+        self.validate_fields()?;
         check_time_window(self.issued_at, self.deadline, now)?;
 
         if let Some(expected_capability) = &expected.capability {
@@ -1218,5 +1368,41 @@ mod tests {
         );
         consumed.prune(from_unix_secs(1_700_000_100));
         assert!(consumed.is_empty());
+    }
+    #[test]
+    fn principal_patterns_and_local_actor_round_trip() {
+        let platform = Principal::platform("acme", "alice", vec!["operator".into()]);
+        assert!(platform.matches_pattern("platform:acme/alice"));
+        assert!(platform.matches_pattern("platform:acme/*"));
+        assert!(platform.matches_pattern("platform:*"));
+        assert!(platform.matches_pattern("role:operator"));
+        assert!(!platform.matches_pattern("node:*"));
+        assert!(Principal::is_valid_pattern("node:*"));
+        assert!(Principal::is_valid_pattern("role:admin"));
+        assert!(!Principal::is_valid_pattern("node:abc"));
+        assert!(!Principal::is_valid_pattern("platform:acme"));
+
+        let actor = Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: vec!["ops".into()],
+            agent: None,
+        };
+        let principal = Principal::from_actor(&actor);
+        assert!(principal.matches_pattern("user:alice"));
+        assert!(principal.matches_pattern("uid:1000"));
+        assert!(principal.matches_pattern("group:ops"));
+        assert_eq!(principal.as_actor().unwrap(), actor);
+
+        let agent_actor = Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: vec![],
+            agent: Some("ci".into()),
+        };
+        let agent = Principal::from_actor(&agent_actor);
+        assert!(agent.matches_pattern("agent:ci"));
+        assert!(agent.matches_pattern("agent:*"));
+        assert_eq!(agent.as_actor().unwrap(), agent_actor);
     }
 }
