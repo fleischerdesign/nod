@@ -1,6 +1,6 @@
 # ADR-053: Observability, Streaming, Metrics, Dashboard and Event Notify
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 (33 operations, 32 tools, 18 read-only).
 
 - **Status:** Accepted
 - **Date:** 2026-12-22

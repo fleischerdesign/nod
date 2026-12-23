@@ -1,6 +1,6 @@
 # ADR-048: Daemon Runtime and Control Protocol
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The hidden SSH bridge/remote daemon control and the shared approvals/audit files were later replaced by node capabilities, daemon-private H1–H4 state stores and signed audit (ADR-058–061, 067).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21

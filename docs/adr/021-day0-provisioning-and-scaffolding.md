@@ -1,5 +1,11 @@
 # ADR-021: Day-0 Provisioning, Scaffolding & ISO Generation (`nod bootstrap`, `nod init`, `nod iso`)
 
+> **Historical note (I5/I9):** `nod bootstrap`, `nixos-anywhere`, `disko` and
+> `ProvisionerPort` bootstrap were removed with the SSH migration; runtime
+> install, enrollment-token delivery and rescue are out of band. Current
+> behavior is `nod init` templates + local `nod iso` (see
+> [day0-provisioning-and-scaffolding.spec.md](../spec/day0-provisioning-and-scaffolding.spec.md)).
+
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 
 ## Context

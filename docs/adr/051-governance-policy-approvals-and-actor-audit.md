@@ -1,6 +1,6 @@
 # ADR-051: Governance Policy, Approvals, Plan Binding and Actor Audit
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.
 
 - **Status:** Accepted
 - **Date:** 2026-12-22

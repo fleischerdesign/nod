@@ -1,6 +1,6 @@
 # ADR-047: Machine Interface Contract
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended to 33 operations (agent/approval/coordinator/store/cache), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout` (ADR-058–062).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21

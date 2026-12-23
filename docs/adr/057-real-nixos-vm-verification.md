@@ -1,6 +1,6 @@
 # ADR-057: Real NixOS VM Verification
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The verification matrix now includes `vm-artifacts` and covers Iroh/coordinator/TLS/harness paths (ADR-070 and `docs/verification-matrix.md`).
 
 - **Status:** Accepted
 - **Date:** 2026-12-22

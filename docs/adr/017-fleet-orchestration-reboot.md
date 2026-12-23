@@ -1,4 +1,8 @@
-# ADR-017: Fleet Orchestration Reboot (`nod reboot`)
+# ADR-017: Fleet Orchestration Reboot
+
+> **Historical note (I9):** The `history.json` path and SSH reboot execution
+> below were replaced by the signed audit chain (ADR-061) and the local
+> `exec.activate` reboot action routed over the node protocol (ADR-067). (`nod reboot`)
 
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 

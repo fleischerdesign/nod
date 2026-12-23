@@ -1,6 +1,6 @@
 # ADR-049: MCP Adapter (`nod mcp`)
 
-> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. MCP now exposes 32 tools from the 33-operation catalog (18 read-only) and resolves policy/agent tokens per call (ADR-058, 059, 062).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21

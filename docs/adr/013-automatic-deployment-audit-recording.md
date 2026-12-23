@@ -1,5 +1,10 @@
 # ADR-013: Automatic Deployment Audit Trail Recording
 
+> **Historical note (I9):** The per-user `history.json` file and
+> `JsonAuditStore` path described below were replaced by the daemon-private
+> signed audit chain at `<state-dir>/private/audit.jsonl` (ADR-061); see
+> [signed-audit-chain.spec.md](../spec/signed-audit-chain.spec.md).
+
 ## Context
 `AuditStorePort` and `JsonAuditStore` were designed in ADR-003 and ADR-008 to persist deployment outcomes to disk (`~/.local/share/nod/history.json`).
 However, `wiring::production` previously omitted binding `JsonAuditStore` to `AppContext` by default, treating it as an opt-in component wired only within `Commands::Audit`. Consequently, deployment executions (`switch`, `test`, `boot`, `rollback`) did not persist their outcomes to the audit trail, leaving `nod audit` empty even after active deployments.
