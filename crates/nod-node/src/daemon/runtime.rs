@@ -23,6 +23,7 @@ use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::governance::evaluate_policy;
+use nod_application::remote_security::{AuditForwardService, RemoteSecurityService};
 use nod_application::use_cases::provider_schedule::ProviderSchedule;
 use nod_application::use_cases::reconcile::{self, Desired, ReconcileOptions};
 use nod_application::use_cases::self_check;
@@ -100,6 +101,10 @@ pub struct DaemonConfig {
     pub node_identity: Option<NodeId>,
     /// Loaded/generated node keypair used to start the Iroh/TLS transports.
     pub node_keypair: Option<Arc<NodeKeypair>>,
+    /// Remote identity/policy/approval/authority security service.
+    pub remote_security: Option<Arc<RemoteSecurityService>>,
+    /// Offline audit forwarding service.
+    pub audit_forwarder: Option<Arc<AuditForwardService>>,
 }
 
 impl DaemonConfig {
@@ -122,6 +127,8 @@ impl DaemonConfig {
             capability_registry: NodeCapabilitySet::builtin(),
             node_identity: None,
             node_keypair: None,
+            remote_security: None,
+            audit_forwarder: None,
         }
     }
 
@@ -200,6 +207,18 @@ impl DaemonConfig {
     /// Binds the loaded/generated node keypair used by node transports.
     pub fn with_node_keypair(mut self, node_keypair: Option<Arc<NodeKeypair>>) -> Self {
         self.node_keypair = node_keypair;
+        self
+    }
+
+    /// Binds the remote security service used by the node protocol.
+    pub fn with_remote_security(mut self, service: Option<Arc<RemoteSecurityService>>) -> Self {
+        self.remote_security = service;
+        self
+    }
+
+    /// Binds the offline audit forwarding service.
+    pub fn with_audit_forwarder(mut self, service: Option<Arc<AuditForwardService>>) -> Self {
+        self.audit_forwarder = service;
         self
     }
 }
@@ -1029,34 +1048,57 @@ impl DaemonRuntime {
             )
             .with_enforce_capabilities(true)
             .with_enforce_policy(true)
+            .with_policy_slot(policy_slot.clone())
             .with_event_source(Arc::new(EventBusQuery(event_bus.clone()))),
         );
         handle.set_capability_executor(handler.clone());
         let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
-            (Some(iroh), Some(keypair)) => match NodeProtocolServer::start(
-                iroh.clone(),
-                config.node_config.clone(),
-                keypair.clone(),
-                runtime_descriptor,
-                handler,
-            )
-            .await
-            {
-                Ok(server) => Some(server),
-                Err(error) => {
+            (Some(iroh), Some(keypair)) => {
+                let Some(remote_security) = config.remote_security.clone() else {
                     event_bus.emit(Event::DaemonStopped {});
-                    if let Err(flush_error) = event_bus.flush() {
-                        tracing::warn!(%flush_error, "cannot flush daemon journal after protocol startup refusal");
-                    }
+                    let _ = event_bus.flush();
                     if let Some(artifacts) = &artifacts {
                         artifacts.shutdown().await;
                     }
                     transports.shutdown().await;
                     event_bus.shutdown();
                     drain_event_notifications(&event_bus).await;
-                    return Err(error);
+                    return Err(NodError::config(
+                        "remote security service is required when Iroh node protocol is enabled",
+                    ));
+                };
+                let security = RemoteSecurityService::protocol_context(
+                    remote_security,
+                    policy_slot.clone(),
+                    config.audit_service.clone(),
+                    config.audit_forwarder.clone(),
+                );
+                match NodeProtocolServer::start(
+                    iroh.clone(),
+                    config.node_config.clone(),
+                    keypair.clone(),
+                    runtime_descriptor,
+                    handler,
+                    security,
+                )
+                .await
+                {
+                    Ok(server) => Some(server),
+                    Err(error) => {
+                        event_bus.emit(Event::DaemonStopped {});
+                        if let Err(flush_error) = event_bus.flush() {
+                            tracing::warn!(%flush_error, "cannot flush daemon journal after protocol startup refusal");
+                        }
+                        if let Some(artifacts) = &artifacts {
+                            artifacts.shutdown().await;
+                        }
+                        transports.shutdown().await;
+                        event_bus.shutdown();
+                        drain_event_notifications(&event_bus).await;
+                        return Err(error);
+                    }
                 }
-            },
+            }
             _ => None,
         };
         event_bus.emit(Event::DaemonStarted {
@@ -2049,6 +2091,7 @@ fn spawn_reload(
     let config_path = config.config_path.clone();
     let reconcile_providers = config.reconcile_providers;
     let policy_loader = config.policy_loader.clone();
+    let remote_security = config.remote_security.clone();
     let current_policy = read_policy(policy_slot);
     tokio::spawn(async move {
         let result = async {
@@ -2057,17 +2100,26 @@ fn spawn_reload(
             } else {
                 Vec::new()
             };
-            let policy = match policy_loader {
+            let mut policy = match policy_loader {
                 Some(loader) => {
                     let loaded = loader.load()?;
                     if loaded.is_empty() {
                         None
                     } else {
-                        Some(Arc::new(loaded))
+                        Some(loaded)
                     }
                 }
-                None => current_policy,
+                None => current_policy.as_deref().cloned(),
             };
+            if let Some(security) = remote_security.as_ref() {
+                if let Some(layer) = security.load_platform_layer(now())? {
+                    let base = policy.unwrap_or_default().with_platform(layer);
+                    policy = Some(base);
+                } else if let Some(existing) = policy.as_mut() {
+                    existing.platform = None;
+                }
+            }
+            let policy = policy.map(Arc::new);
             Ok(ReloadOutcome { providers, policy })
         }
         .await;

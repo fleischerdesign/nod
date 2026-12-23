@@ -15,12 +15,14 @@ use crate::application::approval::ApprovalService;
 use crate::application::audit::AuditService;
 use crate::application::context::AppContext;
 use crate::application::contract::Envelope;
+use crate::application::identity::IdentityService;
 use crate::application::operations::daemon::{
     daemon_drain, daemon_events, daemon_events_follow, daemon_fleet_status, daemon_metrics,
     daemon_ownership, daemon_pause, daemon_reload, daemon_resume, daemon_status, daemon_trigger,
     DaemonEventsInput, DaemonFleetStatusInput, DaemonOwnershipInput, DaemonOwnershipOutput,
 };
 use crate::application::operations::OperationsContext;
+use crate::application::remote_security::{AuditForwardService, RemoteSecurityService};
 use crate::application::use_cases::sync_cycle;
 use crate::commands::output::{write_json_line, OutputOptions};
 use crate::commands::wiring;
@@ -31,15 +33,19 @@ use crate::domain::control::{
 use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
 use crate::domain::governance::PolicySet;
+use crate::domain::identity::NodeId;
 use crate::domain::node_config::NodeConfig;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
+use crate::domain::ports::identity::IdentityStateStorePort;
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::DaemonClient;
+use crate::infrastructure::identity_store::{FileIdentityStateStore, FileNodeKeyStore};
 use crate::infrastructure::state::shared::ensure_state_layout;
 use crate::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
-    TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
+    PrivateAuthorityStore, PrivatePlatformPolicyStore, TokioEventBroadcast,
+    DEFAULT_BROADCAST_CAPACITY,
 };
 use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
 use crate::node::local_api::DaemonServer;
@@ -68,25 +74,117 @@ pub async fn execute(
         ))
     })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
+    let node_config = match node_config {
+        Some(path) => crate::infrastructure::config::node_config::load(path)?,
+        None => NodeConfig::default(),
+    };
     let private_audit = Arc::new(PrivateAuditStore::open(&options.state_dir)?);
-    let audit_service = Arc::new(AuditService::new(private_audit.clone()));
-    let ctx = ctx.with_audit_store(private_audit);
+    let ctx = ctx.with_audit_store(private_audit.clone());
     let lock = ctx.sync_lock()?.acquire(&options.state_dir)?;
 
     let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
     let agent_service = Arc::new(AgentService::new(agent_store));
     let approval_store = Arc::new(PrivateApprovalStore::new(&options.state_dir));
-    let approval_service = Arc::new(ApprovalService::new(approval_store));
-    let node_config = match node_config {
-        Some(path) => crate::infrastructure::config::node_config::load(path)?,
-        None => NodeConfig::default(),
-    };
+    let approval_service = Arc::new(ApprovalService::new(approval_store.clone()));
+    let identity_state_store = Arc::new(FileIdentityStateStore::for_state(&options.state_dir));
+    let identity_key_path = node_config
+        .identity
+        .key_path
+        .clone()
+        .unwrap_or_else(|| node_config.state.root.join("private").join("node.key"));
+    let identity_key_store = Arc::new(FileNodeKeyStore::new(identity_key_path));
+    let identity_service =
+        IdentityService::new(identity_key_store.clone(), identity_state_store.clone());
+    let anchors = node_config.peer_trust_anchors()?;
+    identity_service.configure_state(
+        node_config.trust.tenant.clone(),
+        node_config.trust.trust_domain.clone(),
+        &anchors,
+    )?;
+    let mut enrolled_node = None;
+    if let Some(token_file) = &node_config.enrollment.token_file {
+        let state = identity_state_store.load()?;
+        let hostname = hostname::get()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "node".to_string());
+        if state.enrollment.active_for_hostname(&hostname).is_none() {
+            let token = crate::infrastructure::identity_store::load_enrollment_token(token_file)?;
+            let pinned = node_config
+                .enrollment
+                .coordinator_node_id
+                .as_deref()
+                .or(node_config.enrollment.trust_anchor.as_deref())
+                .ok_or_else(|| {
+                    NodError::config(
+                        "enrollment.token_file requires enrollment.coordinator_node_id or enrollment.trust_anchor",
+                    )
+                })?;
+            let expected = NodeId::parse_hex(pinned)
+                .map_err(|error| NodError::config(format!("enrollment pin: {error}")))?;
+            let enrolled = identity_service.enroll_new(
+                &token,
+                &hostname,
+                node_config.labels.clone(),
+                crate::infrastructure::crypto::random_nonce()?,
+                crate::domain::time::now(),
+                &expected,
+            )?;
+            enrolled_node = Some((enrolled.node_id, hostname));
+        }
+    }
     let capability_registry =
         crate::infrastructure::capabilities::load_capability_registry(&node_config)?;
-    let node_identity =
-        crate::infrastructure::identity_store::load_or_generate_node_identity(&node_config)?;
+    let node_identity = match crate::infrastructure::identity_store::load_or_generate_node_identity(
+        &node_config,
+    )? {
+        Some(keypair) => Some(keypair),
+        None if node_config.enrollment.token_file.is_some() => {
+            use crate::domain::ports::identity::NodeKeyStorePort;
+            identity_key_store.load()?
+        }
+        None => None,
+    };
     let node_identity_id = node_identity.as_ref().map(|keypair| keypair.node_id());
     let node_keypair = node_identity.map(Arc::new);
+    let audit_forwarder = node_keypair
+        .as_ref()
+        .map(|keypair| Arc::new(AuditForwardService::new(keypair.clone(), 4096)));
+    let audit_service =
+        Arc::new(AuditService::new(private_audit).with_forwarder(audit_forwarder.clone()));
+    if let Some((node_id, hostname)) = enrolled_node {
+        let principal =
+            crate::domain::trust::Principal::node(node_id, node_config.trust.tenant.clone());
+        let entry = crate::domain::audit::AuditEntry::new(
+            hostname,
+            crate::domain::audit::AuditOperation::identity(),
+            "completed",
+        )
+        .with_detail(format!("node enrolled node_id={}", node_id.to_hex()))
+        .with_actor_chain(vec![principal.clone()]);
+        audit_service
+            .record_principal(Some(&principal), entry)
+            .await?;
+    }
+    let authority_store = Arc::new(PrivateAuthorityStore::new(&options.state_dir));
+    let platform_policy_store = Arc::new(PrivatePlatformPolicyStore::new(&options.state_dir));
+    let remote_security = Arc::new(RemoteSecurityService::new(
+        identity_state_store,
+        authority_store,
+        approval_store,
+        platform_policy_store,
+        Some(audit_service.clone()),
+        &node_config,
+    )?);
+    let policy = match remote_security.load_platform_layer(crate::domain::time::now())? {
+        Some(layer) => Some(Arc::new(
+            policy
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+                .with_platform(layer),
+        )),
+        None => policy,
+    };
     let daemon_config = DaemonConfig::new(flake_path, options.clone())
         .with_reconcile_providers(reconcile_providers)
         .with_config_path(config.map(Path::to_path_buf))
@@ -99,7 +197,9 @@ pub async fn execute(
         .with_node_config(node_config)
         .with_capability_registry(capability_registry)
         .with_node_identity(node_identity_id)
-        .with_node_keypair(node_keypair);
+        .with_node_keypair(node_keypair)
+        .with_remote_security(Some(remote_security))
+        .with_audit_forwarder(audit_forwarder);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

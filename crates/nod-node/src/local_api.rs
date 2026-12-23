@@ -923,6 +923,9 @@ async fn dispatch_request(
                 },
                 actor_chain: vec![principal],
                 plan_hash: None,
+                delegation_grant: None,
+                approval_assertion: None,
+                authority_epoch: None,
                 deadline: None,
                 peer: None,
             };
