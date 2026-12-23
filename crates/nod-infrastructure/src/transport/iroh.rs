@@ -49,6 +49,8 @@ use ::iroh::{
     RelayMode, RelayUrl, SecretKey, Watcher,
 };
 
+use crate::transport::tls::load_certificate_file;
+
 /// Default ALPN when the node configuration does not override it.
 pub const DEFAULT_ALPN: &str = "nod-node/1";
 /// Default maximum concurrent connections per endpoint.
@@ -397,9 +399,12 @@ impl IrohTransport {
             .transport_config(transport_builder.build())
             .clear_ip_transports();
 
-        if !options.extra_tls_roots.is_empty() {
-            let roots = options
-                .extra_tls_roots
+        let mut extra_tls_roots = options.extra_tls_roots.clone();
+        for path in &config.relay_tls_roots {
+            extra_tls_roots.extend(load_certificate_file(path)?);
+        }
+        if !extra_tls_roots.is_empty() {
+            let roots = extra_tls_roots
                 .iter()
                 .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
                 .collect::<Vec<_>>();

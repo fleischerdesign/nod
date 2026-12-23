@@ -825,6 +825,14 @@
           "default": "direct_only",
           "description": "Relay mode."
         },
+        "relay_tls_roots": {
+          "default": [],
+          "description": "Additional CA certificate files (PEM or DER) trusted for configured\nself-hosted relays.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "relay_urls": {
           "default": [],
           "description": "Configured relay URLs (required for `relay_mode = \"configured\"`).",
@@ -1089,6 +1097,7 @@
             "max_streams": null,
             "port": 0,
             "relay_mode": "direct_only",
+            "relay_tls_roots": [],
             "relay_urls": []
           },
           "description": "Iroh QUIC transport settings."
@@ -1347,6 +1356,7 @@
           "max_streams": null,
           "port": 0,
           "relay_mode": "direct_only",
+          "relay_tls_roots": [],
           "relay_urls": []
         },
         "tls_fallback": null

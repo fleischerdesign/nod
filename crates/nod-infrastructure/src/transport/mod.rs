@@ -16,7 +16,7 @@ pub use iroh::{
 };
 pub use memory::{InProcessNetwork, InProcessTransport};
 pub use tls::{
-    H2Stream, TlsFallbackOptions, TlsFallbackStatus, TlsFallbackTransport, DEFAULT_TLS_MAX_STREAMS,
-    DEFAULT_TLS_TIMEOUT_SECS,
+    load_certificate_file, H2Stream, TlsFallbackOptions, TlsFallbackStatus, TlsFallbackTransport,
+    DEFAULT_TLS_MAX_STREAMS, DEFAULT_TLS_TIMEOUT_SECS,
 };
 pub use uds::UdsTransport;

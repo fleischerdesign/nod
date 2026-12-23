@@ -122,6 +122,7 @@ let
         enabled = node.transport.iroh.enabled;
         relay_mode = node.transport.iroh.relayMode;
         relay_urls = node.transport.iroh.relayUrls;
+        relay_tls_roots = node.transport.iroh.relayTlsRoots;
         discovery = {
           enabled = node.transport.iroh.discovery.enabled;
           urls = node.transport.iroh.discovery.urls;
@@ -1113,6 +1114,15 @@ in
                           HTTPS relay URLs; required when `relayMode =
                           configured`. Multiple URLs are used for failover
                           when the active relay is unavailable.
+                        '';
+                      };
+                      relayTlsRoots = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = ''
+                          Additional CA certificate files (PEM or DER) trusted
+                          for configured self-hosted relays. Paths must be
+                          absolute; requires `relayMode = configured`.
                         '';
                       };
                       discovery = lib.mkOption {

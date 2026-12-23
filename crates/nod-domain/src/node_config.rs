@@ -465,6 +465,10 @@ pub struct IrohTransportConfig {
     /// Configured relay URLs (required for `relay_mode = "configured"`).
     #[serde(default)]
     pub relay_urls: Vec<String>,
+    /// Additional CA certificate files (PEM or DER) trusted for configured
+    /// self-hosted relays.
+    #[serde(default)]
+    pub relay_tls_roots: Vec<PathBuf>,
     /// Discovery configuration.
     #[serde(default)]
     pub discovery: IrohDiscoveryConfig,
@@ -507,6 +511,7 @@ impl Default for IrohTransportConfig {
             enabled: false,
             relay_mode: IrohRelayMode::DirectOnly,
             relay_urls: Vec::new(),
+            relay_tls_roots: Vec::new(),
             discovery: IrohDiscoveryConfig::default(),
             bind_addr: None,
             ipv4: true,
@@ -535,6 +540,14 @@ impl IrohTransportConfig {
             return Err(NodError::config(
                 "transport.iroh.relay_urls requires relay_mode = configured",
             ));
+        }
+        if !self.relay_tls_roots.is_empty() && self.relay_mode != IrohRelayMode::Configured {
+            return Err(NodError::config(
+                "transport.iroh.relay_tls_roots requires relay_mode = configured",
+            ));
+        }
+        for root in &self.relay_tls_roots {
+            validate_absolute_path("transport.iroh.relay_tls_roots", root)?;
         }
         self.discovery.validate()?;
         if !self.ipv4 && !self.ipv6 {
@@ -1543,6 +1556,7 @@ enabled = ["exec.eval", "exec.status", "transport.iroh"]
 enabled = true
 relay_mode = "configured"
 relay_urls = ["https://relay.example.org"]
+relay_tls_roots = ["/etc/nod/relay-ca.pem"]
 discovery = { enabled = true, urls = ["https://discovery.example.org"] }
 bind_addr = "0.0.0.0"
 ipv4 = true
@@ -1757,6 +1771,18 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
             "[transport.iroh]\nrelay_mode = \"direct_only\"\nrelay_urls = [\"https://relay\"]\n"
         )
         .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nrelay_mode = \"configured\"\nrelay_urls = [\"https://relay\"]\nrelay_tls_roots = [\"relative.pem\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nrelay_mode = \"direct_only\"\nrelay_tls_roots = [\"/etc/nod/relay-ca.pem\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nrelay_mode = \"configured\"\nrelay_urls = [\"https://relay\"]\nrelay_tls_roots = [\"/etc/nod/relay-ca.pem\"]\n"
+        )
+        .is_ok());
         assert!(NodeConfig::parse(
             "[transport.tls_fallback]\nenabled = true\nendpoint = \"http://gateway\"\n"
         )

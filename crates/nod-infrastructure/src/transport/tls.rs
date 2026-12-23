@@ -650,7 +650,7 @@ fn parse_https_url(raw: &str) -> Result<Url, TransportError> {
     Ok(url)
 }
 
-fn load_certificate_file(path: &Path) -> Result<Vec<Vec<u8>>, TransportError> {
+pub fn load_certificate_file(path: &Path) -> Result<Vec<Vec<u8>>, TransportError> {
     let raw = std::fs::read(path).map_err(|error| {
         TransportError::Rejected(format!(
             "cannot read TLS trust anchor {}: {error}",
