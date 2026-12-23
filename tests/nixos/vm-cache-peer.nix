@@ -3,10 +3,11 @@
 # Real: source and peer NixOS VMs serve existing /nix/store paths on demand
 # (Tier 0, zero persistent chunk duplication), target fetches closures and
 # imports them into its own store; an active Tier 0 export keeps a temporary
-# GC-root lease alive across `nix-store --gc`; a corrupt peer is rejected and
-# the good peer serves as fallback; an explicitly trusted peer without a
-# namespace grant is default-denied; the opt-in stock Nix HTTP frontend on the
-# source node keeps working alongside peer serving.
+# GC-root lease alive across `nix-store --gc`; a corrupt Tier 2 peer cache is
+# rejected and the target falls back to the explicit upstream HTTP cache; an
+# explicitly trusted peer without a namespace grant is default-denied; the
+# opt-in stock Nix HTTP frontend on the source node keeps working alongside
+# peer serving.
 # Offline/deterministic: direct-only Iroh, local VM network, no public relays
 # or substituters.
 { pkgs, nod }:
