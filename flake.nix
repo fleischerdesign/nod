@@ -102,6 +102,9 @@
               nodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
               endpoint = "nod-iroh:v1:ticket";
               expectedCapabilities = [ "exec.build" ];
+              namespaces = [ "acme" ];
+              maxConcurrentRequests = 4;
+              maxBytesPerSec = 1048576;
             };
           };
           identity = {
@@ -196,6 +199,21 @@
             defaultCompression = "none";
             uploadTxnTtlSecs = 1200;
             gcGraceSecs = 3600;
+            stage = {
+              maxBytes = 1048576;
+              maxDiskPercent = 50;
+              ttlSecs = 120;
+              maxConcurrentTransfers = 2;
+              cleanupIntervalSecs = 15;
+            };
+            fetch = {
+              maxParallelChunks = 4;
+              maxParallelSources = 3;
+              availabilityTtlSecs = 60;
+              availabilityMaxEntries = 64;
+              requestTimeoutSecs = 10;
+              quarantineSecs = 30;
+            };
             signingKeyPaths = [ "/var/lib/nod/private/cache.key" ];
             upstreamHttpCaches = [
               {
@@ -244,6 +262,16 @@
               stagingTtlSecs = 60;
               priority = 40;
             };
+          };
+          store.serve = {
+            enabled = true;
+            namespaces = [ "acme" ];
+            allowStorePaths = [ "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact" ];
+            maxConcurrentExports = 4;
+            maxRequestsPerSec = 20;
+            maxBandwidthBytesPerSec = 1048576;
+            manifestCacheEntries = 32;
+            tempDir = null;
           };
           audit.forward = {
             peer = "builder";
@@ -315,6 +343,12 @@
         assert moduleNode.config.nod.node.cache.namespace == "acme";
         assert moduleNode.config.nod.node.cache.http.enabled == true;
         assert moduleNode.config.nod.node.cache.http.listen == "127.0.0.1:8082";
+        assert moduleNode.config.nod.node.store.serve.enabled == true;
+        assert moduleNode.config.nod.node.store.serve.namespaces == [ "acme" ];
+        assert moduleNode.config.nod.node.cache.stage.maxBytes == 1048576;
+        assert moduleNode.config.nod.node.cache.fetch.maxParallelSources == 3;
+        assert moduleNode.config.nod.node.peers.builder.namespaces == [ "acme" ];
+        assert moduleDefault.config.nod.node.store.serve.enabled == false;
         assert moduleDefault.config.nod.node.cache.enabled == false;
         assert moduleDefault.config.nod.node.cache.http.enabled == false;
         assert moduleDefault.config.nod.node.cache.http.listen == null;
@@ -360,8 +394,8 @@
           grep -qF -- '--verbose' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["relay_tls_roots"] == ["/etc/nod/relay-ca.pem"]; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; c=d["cache"]; assert c["enabled"] is True; assert c["namespace"] == "acme"; assert c["cache_dir"] == "/var/lib/nod/cache"; assert c["chunk_pool"] == "shared"; assert c["compression"] == "zstd"; assert c["compression_level"] == 5; assert c["default_compression"] == "none"; assert c["upload_txn_ttl_secs"] == 1200; assert c["gc_grace_secs"] == 3600; assert c["signing_key_paths"] == ["/var/lib/nod/private/cache.key"]; assert c["upstream_http_caches"][0]["base_url"] == "http://127.0.0.1:8081"; assert c["chunking"] == {"min":4096,"avg":8192,"max":16384}; assert c["quota"] == {"max_bytes":10485760,"max_manifests":100,"max_chunks":1000,"max_pins":50}; assert c["limits"]["max_nar_bytes"] == 1048576; assert c["limits"]["max_chunk_bytes"] == 65536; assert c["trust"]["trusted_nix_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert c["trust"]["trusted_builders"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert c["trust"]["require_nix_signatures"] is False; assert c["trust"]["conflict_policy"] == "quarantine"; assert c["trust"]["proof_of_possession"] == "disabled"; h=c["http"]; assert h["enabled"] is True; assert h["listen"] == "127.0.0.1:8082"; assert h["read_policy"] == "public"; assert h["auth_file"] == "/var/lib/nod/private/cache-auth.json"; assert h["allow_agent_tokens"] is False; assert h["max_body_bytes"] == 2097152; assert h["rate_limit_per_sec"] == 50; assert h["max_concurrent_requests"] == 8; assert h["staging_ttl_secs"] == 60; assert h["priority"] == 40; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60; p=d["policy"]; assert p["trust_anchors"] == ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]; assert "system_path" not in p; assert "local_path" not in p' ${moduleNode.config.environment.etc."nod/node.toml".source}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "http_cache" not in a; c=d["cache"]; assert c["enabled"] is False; assert c["namespace"] == "default"; assert c["chunk_pool"] == "isolated"; assert c["compression"] == "zstd"; assert c["compression_level"] == 3; assert c["default_compression"] == "zstd"; assert c["quota"]["max_bytes"] == 10737418240; assert c["trust"]["require_manifest_signature"] is True; assert c["trust"]["require_nix_signatures"] is True; assert c["trust"]["allow_unsigned"] is False; assert c["trust"]["conflict_policy"] == "reject"; assert c["trust"]["proof_of_possession"] == "require_on_duplicate"; h=c["http"]; assert h["enabled"] is False; assert "listen" not in h; assert h["read_policy"] == "authenticated"; assert h["allow_agent_tokens"] is True; assert h["max_concurrent_requests"] == 64; assert h["priority"] == 30; f=d["audit"]["forward"]; assert "peer" not in f; assert f["interval_secs"] == 5; assert f["max_records"] == 64; assert f["retry_backoff_secs"] == 5; assert f["max_backoff_secs"] == 300; p=d["policy"]; assert p["trust_anchors"] == []; assert "system_path" not in p; assert "local_path" not in p' ${moduleDefault.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["relay_tls_roots"] == ["/etc/nod/relay-ca.pem"]; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["peers"]["builder"]["namespaces"] == ["acme"]; assert d["peers"]["builder"]["max_concurrent_requests"] == 4; assert d["peers"]["builder"]["max_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["enabled"] is True; assert d["store"]["serve"]["namespaces"] == ["acme"]; assert d["store"]["serve"]["allow_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert d["store"]["serve"]["max_concurrent_exports"] == 4; assert d["store"]["serve"]["max_requests_per_sec"] == 20; assert d["store"]["serve"]["max_bandwidth_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["manifest_cache_entries"] == 32; assert "temp_dir" not in d["store"]["serve"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; c=d["cache"]; assert c["enabled"] is True; assert c["namespace"] == "acme"; assert c["cache_dir"] == "/var/lib/nod/cache"; assert c["chunk_pool"] == "shared"; assert c["compression"] == "zstd"; assert c["compression_level"] == 5; assert c["default_compression"] == "none"; assert c["upload_txn_ttl_secs"] == 1200; assert c["gc_grace_secs"] == 3600; assert c["signing_key_paths"] == ["/var/lib/nod/private/cache.key"]; assert c["stage"] == {"max_bytes":1048576,"max_disk_percent":50,"ttl_secs":120,"max_concurrent_transfers":2,"cleanup_interval_secs":15}; assert c["fetch"] == {"max_parallel_chunks":4,"max_parallel_sources":3,"availability_ttl_secs":60,"availability_max_entries":64,"request_timeout_secs":10,"quarantine_secs":30}; assert c["upstream_http_caches"][0]["base_url"] == "http://127.0.0.1:8081"; assert c["chunking"] == {"min":4096,"avg":8192,"max":16384}; assert c["quota"] == {"max_bytes":10485760,"max_manifests":100,"max_chunks":1000,"max_pins":50}; assert c["limits"]["max_nar_bytes"] == 1048576; assert c["limits"]["max_chunk_bytes"] == 65536; assert c["trust"]["trusted_nix_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert c["trust"]["trusted_builders"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert c["trust"]["require_nix_signatures"] is False; assert c["trust"]["conflict_policy"] == "quarantine"; assert c["trust"]["proof_of_possession"] == "disabled"; h=c["http"]; assert h["enabled"] is True; assert h["listen"] == "127.0.0.1:8082"; assert h["read_policy"] == "public"; assert h["auth_file"] == "/var/lib/nod/private/cache-auth.json"; assert h["allow_agent_tokens"] is False; assert h["max_body_bytes"] == 2097152; assert h["rate_limit_per_sec"] == 50; assert h["max_concurrent_requests"] == 8; assert h["staging_ttl_secs"] == 60; assert h["priority"] == 40; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60; p=d["policy"]; assert p["trust_anchors"] == ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]; assert "system_path" not in p; assert "local_path" not in p' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "http_cache" not in a; c=d["cache"]; assert c["enabled"] is False; assert c["namespace"] == "default"; assert c["chunk_pool"] == "isolated"; assert c["compression"] == "zstd"; assert c["compression_level"] == 3; assert c["default_compression"] == "zstd"; assert c["quota"]["max_bytes"] == 10737418240; assert c["trust"]["require_manifest_signature"] is True; assert c["trust"]["require_nix_signatures"] is True; assert c["trust"]["allow_unsigned"] is False; assert c["trust"]["conflict_policy"] == "reject"; assert c["trust"]["proof_of_possession"] == "require_on_duplicate"; assert c["stage"]["max_bytes"] == 268435456; assert c["fetch"]["max_parallel_sources"] == 2; assert d["store"]["serve"]["enabled"] is False; assert d["store"]["serve"]["namespaces"] == []; assert d.get("peers", {}) == {}; h=c["http"]; assert h["enabled"] is False; assert "listen" not in h; assert h["read_policy"] == "authenticated"; assert h["allow_agent_tokens"] is True; assert h["max_concurrent_requests"] == 64; assert h["priority"] == 30; f=d["audit"]["forward"]; assert "peer" not in f; assert f["interval_secs"] == 5; assert f["max_records"] == 64; assert f["retry_backoff_secs"] == 5; assert f["max_backoff_secs"] == 300; p=d["policy"]; assert p["trust_anchors"] == []; assert "system_path" not in p; assert "local_path" not in p' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
     in
@@ -489,6 +523,10 @@
         });
 
         vm-cache = pkgs.testers.nixosTest (import ./tests/nixos/vm-cache.nix {
+          inherit pkgs nod;
+        });
+
+        vm-cache-peer = pkgs.testers.nixosTest (import ./tests/nixos/vm-cache-peer.nix {
           inherit pkgs nod;
         });
       };

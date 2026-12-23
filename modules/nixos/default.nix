@@ -97,6 +97,9 @@ let
       node_id = peer.nodeId;
       endpoint = peer.endpoint;
       expected_capabilities = peer.expectedCapabilities;
+      namespaces = peer.namespaces;
+      max_concurrent_requests = peer.maxConcurrentRequests;
+      max_bytes_per_sec = peer.maxBytesPerSec;
     }) node.peers;
     identity = {
       key_path = node.identity.keyPath;
@@ -184,6 +187,21 @@ let
       default_compression = node.cache.defaultCompression;
       upload_txn_ttl_secs = node.cache.uploadTxnTtlSecs;
       gc_grace_secs = node.cache.gcGraceSecs;
+      stage = {
+        max_bytes = node.cache.stage.maxBytes;
+        max_disk_percent = node.cache.stage.maxDiskPercent;
+        ttl_secs = node.cache.stage.ttlSecs;
+        max_concurrent_transfers = node.cache.stage.maxConcurrentTransfers;
+        cleanup_interval_secs = node.cache.stage.cleanupIntervalSecs;
+      };
+      fetch = {
+        max_parallel_chunks = node.cache.fetch.maxParallelChunks;
+        max_parallel_sources = node.cache.fetch.maxParallelSources;
+        availability_ttl_secs = node.cache.fetch.availabilityTtlSecs;
+        availability_max_entries = node.cache.fetch.availabilityMaxEntries;
+        request_timeout_secs = node.cache.fetch.requestTimeoutSecs;
+        quarantine_secs = node.cache.fetch.quarantineSecs;
+      };
       signing_key_paths = node.cache.signingKeyPaths;
       upstream_http_caches = map (entry: {
         base_url = entry.baseUrl;
@@ -229,6 +247,18 @@ let
         max_concurrent_requests = node.cache.http.maxConcurrentRequests;
         staging_ttl_secs = node.cache.http.stagingTtlSecs;
         priority = node.cache.http.priority;
+      };
+    };
+    store = {
+      serve = {
+        enabled = node.store.serve.enabled;
+        namespaces = node.store.serve.namespaces;
+        allow_store_paths = node.store.serve.allowStorePaths;
+        max_concurrent_exports = node.store.serve.maxConcurrentExports;
+        max_requests_per_sec = node.store.serve.maxRequestsPerSec;
+        max_bandwidth_bytes_per_sec = node.store.serve.maxBandwidthBytesPerSec;
+        manifest_cache_entries = node.store.serve.manifestCacheEntries;
+        temp_dir = node.store.serve.tempDir;
       };
     };
     audit = {
@@ -1002,6 +1032,28 @@ in
                       Capabilities expected from this peer.
                     '';
                   };
+                  namespaces = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = ''
+                      Explicit cache namespace grants exchanged with this peer
+                      (empty = default deny).
+                    '';
+                  };
+                  maxConcurrentRequests = lib.mkOption {
+                    type = lib.types.nullOr (lib.types.ints.between 1 256);
+                    default = null;
+                    description = ''
+                      Optional per-peer concurrent cache request cap.
+                    '';
+                  };
+                  maxBytesPerSec = lib.mkOption {
+                    type = lib.types.nullOr lib.types.ints.positive;
+                    default = null;
+                    description = ''
+                      Optional per-peer cache bandwidth cap in bytes/second.
+                    '';
+                  };
                 };
               }
             );
@@ -1595,6 +1647,77 @@ in
                   default = 86400;
                   description = "GC grace period in seconds.";
                 };
+                stage = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 268435456;
+                        description = "Hard Tier 1 staging byte quota.";
+                      };
+                      maxDiskPercent = lib.mkOption {
+                        type = lib.types.nullOr (lib.types.ints.between 1 90);
+                        default = null;
+                        description = "Optional Tier 1 staging filesystem percentage cap.";
+                      };
+                      ttlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 3600;
+                        description = "Tier 1 staging entry TTL in seconds.";
+                      };
+                      maxConcurrentTransfers = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 4;
+                        description = "Maximum concurrent staging transfers.";
+                      };
+                      cleanupIntervalSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 30;
+                        description = "Periodic staging cleanup interval in seconds.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Bounded Tier 1 ephemeral staging configuration.";
+                };
+                fetch = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxParallelChunks = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 8;
+                        description = "Maximum concurrent chunk streams per source.";
+                      };
+                      maxParallelSources = lib.mkOption {
+                        type = lib.types.ints.between 1 16;
+                        default = 2;
+                        description = "Maximum concurrent fetch sources (hedge budget).";
+                      };
+                      availabilityTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 300;
+                        description = "TTL for availability/manifest hints in seconds.";
+                      };
+                      availabilityMaxEntries = lib.mkOption {
+                        type = lib.types.ints.between 1 100000;
+                        default = 1024;
+                        description = "Maximum retained availability hints.";
+                      };
+                      requestTimeoutSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 30;
+                        description = "Per-request peer/upstream fetch timeout in seconds.";
+                      };
+                      quarantineSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 60;
+                        description = "Failed-source quarantine/backoff in seconds.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Client-side peer/upstream fetch and source-selection bounds.";
+                };
                 signingKeyPaths = lib.mkOption {
                   type = lib.types.listOf lib.types.str;
                   default = [ ];
@@ -1621,7 +1744,7 @@ in
                     }
                   );
                   default = [ ];
-                  description = "Optional upstream HTTP binary caches (parse-only in I10a).";
+                  description = "Optional explicit upstream HTTP binary caches for read-through fallback.";
                 };
                 chunking = lib.mkOption {
                   type = lib.types.submodule {
@@ -1824,6 +1947,74 @@ in
             description = ''
               Namespace-scoped cache engine configuration (chunk store,
               manifests, GC/pins, trust/signing and optional HTTP listener).
+            '';
+          };
+          store = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                serve = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = ''
+                          Enable Tier 0 on-demand serving from the local Nix
+                          store (explicit namespace grants and `store.serve`
+                          capability still required).
+                        '';
+                      };
+                      namespaces = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = ''
+                          Cache namespaces this node may serve from Tier 0
+                          (required when enabled).
+                        '';
+                      };
+                      allowStorePaths = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = ''
+                          Optional explicit local store-path allowlist (empty
+                          allows any valid path in an enabled namespace).
+                        '';
+                      };
+                      maxConcurrentExports = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 4;
+                        description = "Maximum concurrent on-demand NAR exports.";
+                      };
+                      maxRequestsPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Per-peer Tier 0 request rate cap (0 = unlimited).";
+                      };
+                      maxBandwidthBytesPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Per-peer Tier 0 bandwidth cap in bytes/second (0 = unlimited).";
+                      };
+                      manifestCacheEntries = lib.mkOption {
+                        type = lib.types.ints.between 1 4096;
+                        default = 256;
+                        description = "Bounded Tier 0 manifest metadata cache entries.";
+                      };
+                      tempDir = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = "Optional absolute temporary directory for Tier 0 exports.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Tier 0 local-store peer serving policy.";
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Local-store serving configuration (`[store.serve]`).
             '';
           };
           audit = lib.mkOption {
