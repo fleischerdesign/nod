@@ -1034,10 +1034,10 @@ mod tests {
         });
         let mut local = MockFakeDeployer::new();
         local.expect_check_reachability().returning(|_| Ok(true));
-        let mut ssh = MockFakeDeployer::new();
-        ssh.expect_check_reachability().returning(|_| Ok(false));
+        let mut remote = MockFakeDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(false));
 
-        let app = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        let app = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
         let output = fleet_status(&ctx(app), FleetStatusInput { scope: None })
             .await
             .unwrap();
@@ -1120,8 +1120,9 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("atlas", "10.0.0.8", false)]));
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
-        let mut ssh = MockFakeDeployer::new();
-        ssh.expect_current_closure()
+        let mut remote = MockFakeDeployer::new();
+        remote
+            .expect_current_closure()
             .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
@@ -1135,7 +1136,7 @@ mod tests {
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(MockFakeDeployer::new()),
-            Arc::new(ssh),
+            Arc::new(remote),
         )
         .with_config_store(Arc::new(store))
         .with_closure_diff(Arc::new(diff));

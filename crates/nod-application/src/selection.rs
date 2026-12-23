@@ -15,9 +15,8 @@ use nod_domain::host::HostEntity;
 /// the router, the access point and the relays are inventory targets whose
 /// reachability nod tracks and whose activation belongs to their own reconcilers.
 /// A command therefore *says* what it needs and selection applies it - once, here,
-/// instead of every command remembering to check. The distinction is orthogonal to
-/// the activation modality: a `Nixos` and an `Agentless` target both declare a
-/// closure, an inventory target declares none.
+/// instead of every command remembering to check. A managed node target declares a
+/// closure; an inventory-only target declares none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetRequirement {
     /// The action builds, compares, transfers or activates a closure.
@@ -537,14 +536,14 @@ mod tests {
         assert!(skipped_by(&hosts, TargetRequirement::Reachability).is_empty());
     }
 
-    // ADR-026 amendment: having a closure and running a generation are different
-    // questions. A device activated through an API is a build subject (its reconciler
-    // package) and not a drift subject (there is no generation to compare).
+    // Having a closure and exposing a comparable running generation are different
+    // questions: inventory-only targets still participate in reachability and
+    // running-system queries without declaring a closure.
     #[test]
     fn running_system_requirement_admits_every_node_runtime() {
         let mut hosts = fleet();
-        let bridge = HostEntity::new("home-ap-01", "10.10.10.20", false);
-        hosts.push(bridge);
+        let inventory = HostEntity::new("home-ap-01", "10.10.10.20", false);
+        hosts.push(inventory);
 
         let comparable = resolve_targets(
             hosts.clone(),
@@ -565,10 +564,10 @@ mod tests {
     #[test]
     fn command_requirement_requires_the_exec_command_capability() {
         let mut hosts = fleet();
-        let mut bridge = HostEntity::new("home-ap-01", "10.10.10.20", false);
-        bridge.expected_capabilities =
+        let mut inventory = HostEntity::new("home-ap-01", "10.10.10.20", false);
+        inventory.expected_capabilities =
             vec![nod_domain::capability::NodeCapabilityId::parse("exec.eval").unwrap()];
-        hosts.push(bridge);
+        hosts.push(inventory);
 
         let shells = resolve_targets(
             hosts.clone(),

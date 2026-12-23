@@ -787,12 +787,12 @@ mod tests {
     fn ctx_with(
         eval: MockFakeEvaluator,
         local: MockFakeDeployer,
-        ssh: MockFakeDeployer,
+        remote: MockFakeDeployer,
     ) -> Arc<AppContext> {
         Arc::new(AppContext::new(
             Arc::new(eval),
             Arc::new(local),
-            Arc::new(ssh),
+            Arc::new(remote),
         ))
     }
 
@@ -1152,8 +1152,8 @@ mod tests {
     async fn cyclic_dependency_in_hosts_fails_early_without_deploying() {
         let eval = MockFakeEvaluator::new();
         let local = MockFakeDeployer::new();
-        let ssh = MockFakeDeployer::new();
-        let ctx = ctx_with(eval, local, ssh);
+        let remote = MockFakeDeployer::new();
+        let ctx = ctx_with(eval, local, remote);
         let mut host_a = HostEntity::new("host-a", "host-a", true);
         let mut host_b = HostEntity::new("host-b", "host-b", true);
         host_a.nod_config.depends_on = vec!["host-b".to_string()];

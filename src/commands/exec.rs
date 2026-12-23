@@ -1,7 +1,7 @@
-//! `nod exec` command: run an arbitrary shell command across a resolved
-//! fleet (ADR-006 target grammar, ADR-005 concurrency policy), rendering
-//! per-host prefixed output or a JSON result array (`--json`), and failing
-//! the command when any host failed.
+//! `nod exec` command: run an argv-only `exec.command` capability across a
+//! resolved fleet (ADR-006 target grammar, ADR-005 concurrency policy),
+//! rendering per-host prefixed output or a JSON result array (`--json`), and
+//! failing the command when any host failed.
 
 use colored::Colorize;
 use serde::Serialize;

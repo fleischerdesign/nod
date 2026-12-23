@@ -99,12 +99,12 @@ mod tests {
     fn ctx_with(
         eval: MockFakeEvaluator,
         local: MockFakeDeployer,
-        ssh: MockFakeDeployer,
+        remote: MockFakeDeployer,
     ) -> Arc<AppContext> {
         Arc::new(AppContext::new(
             Arc::new(eval),
             Arc::new(local),
-            Arc::new(ssh),
+            Arc::new(remote),
         ))
     }
 
@@ -190,18 +190,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_host_resolution_goes_through_the_ssh_slot() {
+    async fn remote_host_resolution_goes_through_the_remote_slot() {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_build_toplevel()
             .times(1)
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-flake")));
 
-        let mut ssh = MockFakeDeployer::new();
-        ssh.expect_current_closure()
+        let mut remote = MockFakeDeployer::new();
+        remote
+            .expect_current_closure()
             .times(1)
             .returning(|_| Ok(Some(PathBuf::from("/nix/store/bbb-live"))));
 
-        let ctx = ctx_with(eval, MockFakeDeployer::new(), ssh);
+        let ctx = ctx_with(eval, MockFakeDeployer::new(), remote);
         let host = HostEntity::new("atlas", "10.0.0.8", false);
         let use_case = DetectDriftUseCase::new(ctx);
 

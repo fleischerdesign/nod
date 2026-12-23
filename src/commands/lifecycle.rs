@@ -222,10 +222,10 @@ mod tests {
     fn test_ctx(
         eval: MockFakeEvaluator,
         local: MockFakeDeployer,
-        ssh: MockFakeDeployer,
+        remote: MockFakeDeployer,
         store: MockFakeConfigStore,
     ) -> AppContext {
-        AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
+        AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote))
             .with_config_store(Arc::new(store))
     }
 

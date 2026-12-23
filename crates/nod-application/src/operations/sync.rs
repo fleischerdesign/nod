@@ -585,14 +585,19 @@ mod operation_tests {
             .returning(|_, _| Ok(vec![HostEntity::new("atlas", "10.0.0.8", false)]));
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
-        let mut ssh = MockDeployer::new();
-        ssh.expect_check_reachability().returning(|_| Ok(true));
-        ssh.expect_current_closure()
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
             .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
 
-        let app = AppContext::new(Arc::new(eval), Arc::new(MockDeployer::new()), Arc::new(ssh))
-            .with_git_port(Arc::new(git))
-            .with_sync_state(Arc::new(store));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockDeployer::new()),
+            Arc::new(remote),
+        )
+        .with_git_port(Arc::new(git))
+        .with_sync_state(Arc::new(store));
         let ctx = OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
             state_dir: PathBuf::from("/tmp/nod-test-state"),
             ..Default::default()

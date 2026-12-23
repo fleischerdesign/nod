@@ -123,9 +123,8 @@ impl AppContext {
     }
 
     /// Resolves the deployer matching the host's *activation locality*: this
-    /// machine and targets whose modality reconciles from here are deployed
-    /// locally; every other host is routed through the capability execution
-    /// router / remote node peer.
+    /// machine is deployed locally; every other host is routed through the
+    /// capability execution router / remote node peer.
     pub fn deployer_for(&self, host: &HostEntity) -> Arc<dyn DeployerPort> {
         if host.is_self {
             self.local_deployer.clone()
@@ -623,22 +622,22 @@ mod tests {
 
     #[test]
     fn default_resolution_resolves_distinct_deployers_by_target() {
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        let (eval, local, remote) = dependencies();
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
         let local = HostEntity::new("jello", "jello-machine", true);
         let remote = HostEntity::new("atlas", "10.0.0.8", false);
         let local_d = ctx.deployer_for(&local);
         let remote_d = ctx.deployer_for(&remote);
         assert!(
             !Arc::ptr_eq(&local_d, &remote_d),
-            "local and ssh deployers must be distinct bindings"
+            "local and remote deployers must be distinct bindings"
         );
     }
 
     #[test]
     fn unknown_service_is_a_config_error() {
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        let (eval, local, remote) = dependencies();
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
         let err = ctx.config_store().err().unwrap();
         assert!(matches!(err, NodError::Config { .. }));
         assert!(err.to_string().contains("ConfigStorePort"));
@@ -669,21 +668,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_host_probes_through_local_deployer_without_ssh() {
+    async fn local_host_probes_through_local_deployer() {
         let mut local = MockFakeDeployer::new();
         local
             .expect_check_reachability()
             .times(1)
             .returning(|_| Ok(true));
-        let (eval, _, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        let (eval, _, remote) = dependencies();
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
         let host = HostEntity::new("jello", "jello-machine", true);
         let is_up = ctx
             .deployer_for(&host)
             .check_reachability(&host)
             .await
             .unwrap();
-        assert!(is_up, "local deployer probes reachability without SSH");
+        assert!(is_up, "local deployer probes reachability");
     }
 
     #[tokio::test]
@@ -699,8 +698,8 @@ mod tests {
         let mut audit = MockFakeAuditStore::new();
         audit.expect_record().times(1).returning(move |_| Ok(()));
 
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
+        let (eval, local, remote) = dependencies();
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote))
             .with_config_store(Arc::new(config))
             .with_health_checker(Arc::new(health))
             .with_audit_store(Arc::new(audit));
@@ -740,15 +739,15 @@ mod tests {
 
     #[test]
     fn event_sink_is_optional_and_bindable() {
-        let (eval, local, ssh) = dependencies();
-        let bare = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
+        let (eval, local, remote) = dependencies();
+        let bare = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
         assert!(bare.event_sink().is_none());
 
-        let (eval, local, ssh) = dependencies();
+        let (eval, local, remote) = dependencies();
         let sink = Arc::new(RecordingSink {
             events: std::sync::Mutex::new(Vec::new()),
         });
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote))
             .with_event_sink(sink.clone());
         let bound = ctx.event_sink().expect("sink is bound");
         bound.emit(nod_domain::event::Event::DaemonPaused {});
