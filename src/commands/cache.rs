@@ -1,4 +1,5 @@
-//! `nod cache` command: push compiled system closures to remote binary caches (ADR-019).
+//! `nod store push` and `nod cache …` commands: host closure push to remote
+//! binary caches (ADR-019) and the local namespace cache engine operations.
 
 use colored::Colorize;
 use std::path::Path;
@@ -66,7 +67,7 @@ pub async fn execute_push(
             return Err(error
                 .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
         }
-        output.emit_success(crate::application::catalog::cli_ops::CACHE_PUSH, &reports)?;
+        output.emit_success(crate::application::catalog::cli_ops::STORE_PUSH, &reports)?;
         return Ok(());
     }
 
@@ -106,6 +107,520 @@ pub async fn execute_push(
         );
     }
 
+    Ok(())
+}
+
+mod cache_runtime_support {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use crate::application::contract::ApiError;
+    use crate::application::operations::OperationsContext;
+    use crate::commands::wiring;
+    use crate::domain::errors::NodError;
+    use crate::domain::node_config::NodeConfig;
+    use crate::infrastructure::cache::RuntimeCache;
+    use crate::infrastructure::identity_store::load_or_generate_node_identity;
+
+    pub struct CacheRuntimeGuard {
+        pub runtime: RuntimeCache,
+        pub ctx: OperationsContext,
+        pub config: NodeConfig,
+    }
+
+    impl CacheRuntimeGuard {
+        pub async fn shutdown(self) {
+            self.runtime.shutdown().await;
+        }
+    }
+
+    pub fn load_node_config(path: Option<&Path>) -> Result<NodeConfig, ApiError> {
+        if let Some(path) = path {
+            return crate::infrastructure::config::node_config::load(path).map_err(ApiError::from);
+        }
+        if let Some(value) = std::env::var_os("NOD_NODE_CONFIG").filter(|value| !value.is_empty()) {
+            return crate::infrastructure::config::node_config::load(Path::new(&value))
+                .map_err(ApiError::from);
+        }
+        let default_path = Path::new("/etc/nod/node.toml");
+        if default_path.is_file() {
+            return crate::infrastructure::config::node_config::load(default_path)
+                .map_err(ApiError::from);
+        }
+        Ok(NodeConfig::default())
+    }
+
+    pub async fn start(
+        governance: &wiring::Governance,
+        flake_path: &Path,
+        node_config_path: Option<&Path>,
+        output: &crate::commands::output::OutputOptions,
+    ) -> Result<CacheRuntimeGuard, ApiError> {
+        let config = load_node_config(node_config_path)?;
+        if !config.cache.enabled {
+            return Err(ApiError::config(
+                "cache is disabled; set [cache] enabled = true in the node config",
+            ));
+        }
+        let app = governance.production_with_node_config(flake_path, node_config_path)?;
+        let app = wiring::with_stream_sink(app, output);
+        let audit = app.audit_store().ok();
+        let events = app.event_sink();
+        let keypair = load_or_generate_node_identity(&config)?.map(Arc::new);
+        let runtime = RuntimeCache::start(&config, keypair, audit, events, None).await?;
+        let app = app
+            .with_cache_service(runtime.service())
+            .with_cache_namespace(runtime.namespace().clone())
+            .with_cache_http_listen(runtime.http_addr().map(|addr| addr.to_string()));
+        let ctx = OperationsContext::new(Arc::new(app), flake_path).with_verbose(output.verbose);
+        Ok(CacheRuntimeGuard {
+            runtime,
+            ctx,
+            config,
+        })
+    }
+
+    pub fn ensure_paths(paths: &[String]) -> Result<(), ApiError> {
+        if paths.is_empty() {
+            return Err(ApiError::invalid_input(
+                "at least one --path store path is required",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn _unused(_: PathBuf, _: &NodError) {}
+}
+
+/// Executes `nod cache status`.
+pub async fn execute_status(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    namespace: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_status, CacheStatusInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_status(&ctx, CacheStatusInput { namespace }).await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheStatus.as_str(), &report)?;
+    } else {
+        println!(
+            "namespace {}: {} manifests, {} chunks ({} encodings), {} variants, {} pins, {} active uploads, {} conflicts",
+            report.namespace,
+            report.manifests,
+            report.chunks,
+            report.encoded_chunks,
+            report.variants,
+            report.pins,
+            report.active_uploads,
+            report.conflicts
+        );
+        println!(
+            "storage: {} used / {} quota ({} available), pool {:?}",
+            report.used_bytes, report.quota.max_bytes, report.available_bytes, report.chunk_pool
+        );
+        println!(
+            "usage: requests={} uploaded={} served={} dedup={} gc_runs={} reclaimed={}",
+            report.metrics.requests,
+            report.metrics.bytes_uploaded,
+            report.metrics.bytes_served,
+            report.metrics.bytes_deduplicated,
+            report.metrics.gc_runs,
+            report.metrics.bytes_reclaimed
+        );
+    }
+    Ok(())
+}
+
+/// Executes `nod cache push`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cache_push(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    paths: Vec<String>,
+    closure: bool,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_push, CachePushInput};
+    cache_runtime_support::ensure_paths(&paths)?;
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_push(
+        &ctx,
+        CachePushInput {
+            namespace,
+            paths,
+            closure,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CachePush.as_str(), &report)?;
+    } else {
+        for push in &report.pushes {
+            println!(
+                "pushed {} ({} chunks written, {} deduplicated, {} bytes, idempotent={})",
+                push.store_path,
+                push.chunks_written,
+                push.chunks_deduplicated,
+                push.bytes_stored,
+                push.idempotent
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Executes `nod cache verify`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_verify(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_paths: Vec<String>,
+    skip_variants: bool,
+    namespace: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_verify, CacheVerifyInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_verify(
+        &ctx,
+        CacheVerifyInput {
+            namespace,
+            store_paths,
+            verify_variants: !skip_variants,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheVerify.as_str(), &report)?;
+    } else {
+        println!(
+            "verify {}: {} (manifests={}, chunks={}, variants={}, issues={})",
+            if report.ok { "ok" } else { "failed" },
+            report.namespace,
+            report.manifests_checked,
+            report.chunks_checked,
+            report.variants_checked,
+            report.issues.len()
+        );
+        for issue in &report.issues {
+            println!("  {}: {}", issue.kind, issue.detail);
+        }
+    }
+    if report.ok {
+        Ok(())
+    } else {
+        let failed = report.issues.len();
+        Err(crate::domain::errors::NodError::artifact(
+            "cache.verify_failed",
+            format!("{failed} cache verification issue(s) found"),
+        )
+        .into())
+    }
+}
+
+/// Executes `nod cache gc`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_gc(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    dry_run: bool,
+    grace_secs: Option<u64>,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_gc, CacheGcInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_gc(
+        &ctx,
+        CacheGcInput {
+            namespace,
+            dry_run,
+            grace_secs,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheGc.as_str(), &report)?;
+    } else {
+        println!(
+            "gc {} namespace {}: manifests={} chunks={} variants={} bytes={} (reclaimable={})",
+            if report.executed {
+                "executed"
+            } else {
+                "dry-run"
+            },
+            report.plan.namespace,
+            report.manifests_removed,
+            report.chunks_removed,
+            report.variants_removed,
+            report.bytes_reclaimed,
+            report.plan.bytes_reclaimable
+        );
+        for retained in &report.plan.retained {
+            println!("  retained {} ({})", retained.store_path, retained.reason);
+        }
+        for candidate in &report.plan.manifests {
+            println!("  collect manifest {}", candidate.store_path);
+        }
+    }
+    Ok(())
+}
+
+/// Executes `nod cache pin`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_pin(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_path: String,
+    no_closure: bool,
+    owner: Option<String>,
+    kind: String,
+    ttl_secs: Option<u64>,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_pin, CachePinInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_pin(
+        &ctx,
+        CachePinInput {
+            namespace,
+            store_path,
+            closure: !no_closure,
+            owner,
+            kind,
+            ttl_secs,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CachePin.as_str(), &report)?;
+    } else {
+        for pin in &report.pins {
+            println!("pinned {} ({})", pin.store_path, pin.id);
+        }
+    }
+    Ok(())
+}
+
+/// Executes `nod cache unpin`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_unpin(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    ids: Vec<uuid::Uuid>,
+    store_path: Option<String>,
+    owner: Option<String>,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_unpin, CacheUnpinInput};
+    if ids.is_empty() && store_path.is_none() && owner.is_none() {
+        return Err(ApiError::invalid_input(
+            "unpin requires --id, --path or --owner",
+        ));
+    }
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_unpin(
+        &ctx,
+        CacheUnpinInput {
+            namespace,
+            ids,
+            store_path,
+            owner,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheUnpin.as_str(), &report)?;
+    } else {
+        println!("removed {} pin(s)", report.removed);
+    }
+    Ok(())
+}
+
+/// Executes `nod cache export`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_export(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    destination: std::path::PathBuf,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_export, CacheExportInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_export(
+        &ctx,
+        CacheExportInput {
+            namespace,
+            destination,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheExport.as_str(), &report)?;
+    } else {
+        println!(
+            "exported namespace {} to {}: manifests={} chunks={} variants={} bytes={}",
+            report.namespace,
+            report.destination,
+            report.manifests,
+            report.chunks,
+            report.variants,
+            report.bytes
+        );
+    }
+    Ok(())
+}
+
+/// Executes `nod cache delete`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_delete(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_paths: Vec<String>,
+    delete_namespace: bool,
+    reason: String,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_delete, CacheDeleteInput};
+    if store_paths.is_empty() && !delete_namespace {
+        return Err(ApiError::invalid_input(
+            "delete requires --path or --namespace-delete",
+        ));
+    }
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_delete(
+        &ctx,
+        CacheDeleteInput {
+            namespace,
+            store_paths,
+            delete_namespace,
+            reason,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheDelete.as_str(), &report)?;
+    } else {
+        println!(
+            "deleted {} path(s) from namespace {} (manifests={}, chunks={}, bytes={}, tombstones={})",
+            report.paths_deleted.len(),
+            report.namespace,
+            report.manifests_removed,
+            report.chunks_removed,
+            report.bytes_reclaimed,
+            report.tombstones.len()
+        );
+    }
+    Ok(())
+}
+
+/// Executes `nod cache rebuild-index`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_rebuild_index(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    reset: bool,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_rebuild_index, CacheRebuildInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_rebuild_index(
+        &ctx,
+        CacheRebuildInput {
+            namespace,
+            reset,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheRebuildIndex.as_str(), &report)?;
+    } else {
+        println!(
+            "rebuilt index for {}: manifests={} chunks={} invalid={} reset={}",
+            report.namespace,
+            report.manifests_recovered,
+            report.chunks_recovered,
+            report.invalid_objects,
+            report.reset
+        );
+    }
     Ok(())
 }
 

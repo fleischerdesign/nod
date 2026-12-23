@@ -65,6 +65,7 @@ use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
 use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
@@ -1051,6 +1052,39 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let cache_runtime = if config.node_config.cache.enabled {
+            let audit: Option<Arc<dyn nod_domain::ports::audit_store::AuditStorePort>> =
+                config.audit_service.as_ref().map(|service| {
+                    service.clone() as Arc<dyn nod_domain::ports::audit_store::AuditStorePort>
+                });
+            let events: Option<Arc<dyn EventSink>> = Some(event_bus.clone() as Arc<dyn EventSink>);
+            match RuntimeCache::start(
+                &config.node_config,
+                config.node_keypair.clone(),
+                audit,
+                events,
+                None,
+            )
+            .await
+            {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    if let Err(flush_error) = event_bus.flush() {
+                        tracing::warn!(%flush_error, "cannot flush daemon journal after cache startup refusal");
+                    }
+                    if let Some(artifacts) = &artifacts {
+                        artifacts.shutdown().await;
+                    }
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         handle.set_live_transports(transports.clone());
         let transport_descriptors = transports.descriptors(&config.node_config);
 
@@ -1075,14 +1109,17 @@ impl DaemonRuntime {
             .read()
             .map(|current| current.node_descriptor.clone())
             .unwrap_or_default();
-        let handler_ctx = match &artifacts {
-            Some(artifacts) => Arc::new(
-                ctx.as_ref()
-                    .clone()
-                    .with_artifact_service(artifacts.service()),
-            ),
-            None => ctx.clone(),
-        };
+        let mut handler_app = ctx.as_ref().clone();
+        if let Some(artifacts) = &artifacts {
+            handler_app = handler_app.with_artifact_service(artifacts.service());
+        }
+        if let Some(cache) = &cache_runtime {
+            handler_app = handler_app
+                .with_cache_service(cache.service())
+                .with_cache_namespace(cache.namespace().clone())
+                .with_cache_http_listen(cache.http_addr().map(|addr| addr.to_string()));
+        }
+        let handler_ctx = Arc::new(handler_app);
         let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(
             LocalCapabilityHandler::new(
                 handler_ctx,
@@ -1104,6 +1141,9 @@ impl DaemonRuntime {
                     let _ = event_bus.flush();
                     if let Some(artifacts) = &artifacts {
                         artifacts.shutdown().await;
+                    }
+                    if let Some(cache) = &cache_runtime {
+                        cache.shutdown().await;
                     }
                     transports.shutdown().await;
                     event_bus.shutdown();
@@ -1136,6 +1176,9 @@ impl DaemonRuntime {
                         }
                         if let Some(artifacts) = &artifacts {
                             artifacts.shutdown().await;
+                        }
+                        if let Some(cache) = &cache_runtime {
+                            cache.shutdown().await;
                         }
                         transports.shutdown().await;
                         event_bus.shutdown();
@@ -1202,6 +1245,9 @@ impl DaemonRuntime {
                 }
                 if let Some(artifacts) = &artifacts {
                     artifacts.shutdown().await;
+                }
+                if let Some(cache) = &cache_runtime {
+                    cache.shutdown().await;
                 }
                 transports.shutdown().await;
                 event_bus.shutdown();
@@ -1754,6 +1800,9 @@ impl DaemonRuntime {
         }
         if let Some(artifacts) = &artifacts {
             artifacts.shutdown().await;
+        }
+        if let Some(cache) = &cache_runtime {
+            cache.shutdown().await;
         }
         transports.shutdown().await;
         Ok(())

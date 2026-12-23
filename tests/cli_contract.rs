@@ -139,7 +139,7 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 33);
+    assert_eq!(operations.len(), 42);
     assert_eq!(operations[0]["id"], "capabilities_list");
     assert_eq!(operations[27]["id"], "provider_rollback");
     assert_eq!(operations[27]["effect"], "destructive");
@@ -166,6 +166,20 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(operations[32]["effect"], "state_changing");
     assert_eq!(operations[32]["open_world"], true);
     assert_eq!(operations[32]["mcp_exposed"], true);
+    for (index, id) in [
+        (33, "cache_status"),
+        (34, "cache_push"),
+        (35, "cache_verify"),
+        (36, "cache_gc"),
+        (37, "cache_pin"),
+        (38, "cache_unpin"),
+        (39, "cache_export"),
+        (40, "cache_delete"),
+        (41, "cache_rebuild_index"),
+    ] {
+        assert_eq!(operations[index]["id"], id);
+        assert_eq!(operations[index]["mcp_exposed"], true);
+    }
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
@@ -691,4 +705,112 @@ fn canary_gate_flags_are_documented_on_lifecycle_sync_and_daemon_help() {
             "{command} help missing --require-canary-healthy: {text}"
         );
     }
+}
+
+#[test]
+fn cache_cli_operations_run_against_strict_node_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::write(
+        dir.path().join("flake.nix"),
+        "{ inputs = {}; outputs = { self }: { nixosConfigurations = {}; }; }\n",
+    )
+    .unwrap();
+    let node_config = dir.path().join("node.toml");
+    std::fs::write(
+        &node_config,
+        format!(
+            "[state]\nroot = \"{}\"\n\n[cache]\nenabled = true\n\n[cache.trust]\nrequire_manifest_signature = false\nrequire_nix_signatures = false\nallow_unsigned = true\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    let flake = dir.path().to_str().unwrap();
+    let config = node_config.to_str().unwrap();
+    let run_cache = |args: &[&str]| {
+        nod()
+            .env("NOD_STATE_DIR", dir.path().join("governance"))
+            .args(args)
+            .output()
+            .expect("nod binary runs")
+    };
+    let status = run_cache(&[
+        "--json",
+        "cache",
+        "status",
+        "--flake",
+        flake,
+        "--node-config",
+        config,
+    ]);
+    assert!(
+        status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let value = stdout_json(&status);
+    assert_eq!(value["operation"], "cache_status");
+    assert_eq!(value["data"]["namespace"], "default");
+    assert_eq!(value["data"]["manifests"], 0);
+
+    let verify = run_cache(&[
+        "--json",
+        "cache",
+        "verify",
+        "--flake",
+        flake,
+        "--node-config",
+        config,
+    ]);
+    assert!(
+        verify.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let value = stdout_json(&verify);
+    assert_eq!(value["operation"], "cache_verify");
+    assert_eq!(value["data"]["ok"], true);
+
+    let gc = run_cache(&[
+        "--json",
+        "cache",
+        "gc",
+        "--dry-run",
+        "--flake",
+        flake,
+        "--node-config",
+        config,
+    ]);
+    assert!(
+        gc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let value = stdout_json(&gc);
+    assert_eq!(value["operation"], "cache_gc");
+    assert_eq!(value["data"]["executed"], false);
+
+    // HTTP listener requires an explicit listen address.
+    let bad_config = dir.path().join("bad-node.toml");
+    std::fs::write(
+        &bad_config,
+        format!(
+            "[state]\nroot = \"{}\"\n\n[cache]\nenabled = true\n\n[cache.http]\nenabled = true\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    let bad = run_cache(&[
+        "--json",
+        "cache",
+        "status",
+        "--flake",
+        flake,
+        "--node-config",
+        bad_config.to_str().unwrap(),
+    ]);
+    assert_eq!(bad.status.code(), Some(2));
+    let value = stdout_json(&bad);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["kind"], "config");
 }

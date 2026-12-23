@@ -1173,6 +1173,27 @@ pub enum StoreCommands {
         #[arg(long, default_value = ".")]
         flake: String,
     },
+    /// Push built system closures to a remote binary cache
+    Push {
+        #[command(flatten)]
+        target_args: TargetArgs,
+
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Destination binary cache URI (for example s3://cache or https://cache.example.com)
+        #[arg(long)]
+        cache: Option<String>,
+
+        /// Maximum concurrent uploads
+        #[arg(long, default_value = "4")]
+        concurrency: usize,
+
+        /// Preview cache push operations without uploading
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Pull and verify a content-addressed store artifact over Iroh blobs
     Pull {
         /// Source Iroh endpoint ticket or HTTP cache base URL
@@ -1233,26 +1254,191 @@ pub enum StoreCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum CacheCommands {
-    /// Push built system closures to a remote binary cache
-    Push {
-        #[command(flatten)]
-        target_args: TargetArgs,
-
+    /// Report cache namespace status, quotas and usage metrics
+    Status {
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Destination binary cache URI (for example s3://cache or https://cache.example.com)
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Push Nix store paths or closures into the cache
+    Push {
+        /// Nix store path to push (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Push each path's full reference closure
         #[arg(long)]
-        cache: Option<String>,
-
-        /// Maximum concurrent uploads
-        #[arg(long, default_value = "4")]
-        concurrency: usize,
-
-        /// Preview cache push operations without uploading
+        closure: bool,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Verify cache manifests, chunks and HTTP variants
+    Verify {
+        /// Optional store path subset (repeatable; empty = all)
+        #[arg(long = "path", value_name = "PATH")]
+        store_paths: Vec<String>,
+        /// Skip verification of cached HTTP variants
+        #[arg(long)]
+        skip_variants: bool,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Plan or execute closure-aware cache garbage collection
+    Gc {
+        /// Compute the GC plan without deleting metadata/objects
         #[arg(long)]
         dry_run: bool,
+        /// Grace period override in seconds
+        #[arg(long)]
+        grace_secs: Option<u64>,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Pin a cached store path or closure against GC
+    Pin {
+        /// Nix store path to pin
+        #[arg(long = "path", value_name = "PATH")]
+        store_path: String,
+        /// Pin only the path instead of its reference closure
+        #[arg(long)]
+        no_closure: bool,
+        /// Owner label (defaults to the actor)
+        #[arg(long)]
+        owner: Option<String>,
+        /// Pin kind: manual, generation, rollout or desired_state
+        #[arg(long, default_value = "manual")]
+        kind: String,
+        /// Optional TTL in seconds
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Remove cache pins by id, path or owner
+    Unpin {
+        /// Pin id to remove (repeatable)
+        #[arg(long = "id", value_name = "UUID")]
+        ids: Vec<uuid::Uuid>,
+        /// Remove pins for this store path
+        #[arg(long = "path", value_name = "PATH")]
+        store_path: Option<String>,
+        /// Remove pins owned by this owner
+        #[arg(long)]
+        owner: Option<String>,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Export namespace metadata, manifests, chunks and variants
+    Export {
+        /// Destination directory
+        #[arg(long, value_name = "DIR")]
+        destination: PathBuf,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Delete cached paths or an entire namespace with tombstones
+    Delete {
+        /// Nix store path to delete (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        store_paths: Vec<String>,
+        /// Delete the entire namespace
+        #[arg(long)]
+        namespace_delete: bool,
+        /// Safe deletion reason recorded in tombstones
+        #[arg(long, default_value = "delete")]
+        reason: String,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Rebuild the embedded cache metadata index from stored objects
+    RebuildIndex {
+        /// Reset namespace index entries before repopulating
+        #[arg(long)]
+        reset: bool,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
     },
     /// Expose explicitly named cached artifacts or blob hashes for serving
     Serve {

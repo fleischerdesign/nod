@@ -426,14 +426,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tool_list_is_deterministic_and_read_only_filters_to_fourteen() {
+    fn tool_list_is_deterministic_and_read_only_filters() {
         let server = NodMcpServer::new("/tmp/flake", false);
         let tools: Vec<Tool> = catalog()
             .iter()
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 41);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = crate::application::catalog::catalog()
@@ -451,7 +451,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(read_only_tools.len(), 18);
+        assert_eq!(read_only_tools.len(), 20);
         assert!(!read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_trigger"));

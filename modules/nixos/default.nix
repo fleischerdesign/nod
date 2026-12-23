@@ -174,6 +174,63 @@ let
           timeout_secs = node.artifacts.httpCache.timeoutSecs;
         };
     };
+    cache = {
+      enabled = node.cache.enabled;
+      namespace = node.cache.namespace;
+      cache_dir = node.cache.cacheDir;
+      chunk_pool = node.cache.chunkPool;
+      compression = node.cache.compression;
+      compression_level = node.cache.compressionLevel;
+      default_compression = node.cache.defaultCompression;
+      upload_txn_ttl_secs = node.cache.uploadTxnTtlSecs;
+      gc_grace_secs = node.cache.gcGraceSecs;
+      signing_key_paths = node.cache.signingKeyPaths;
+      upstream_http_caches = map (entry: {
+        base_url = entry.baseUrl;
+        timeout_secs = entry.timeoutSecs;
+      }) node.cache.upstreamHttpCaches;
+      chunking = {
+        min = node.cache.chunking.min;
+        avg = node.cache.chunking.avg;
+        max = node.cache.chunking.max;
+      };
+      quota = {
+        max_bytes = node.cache.quota.maxBytes;
+        max_manifests = node.cache.quota.maxManifests;
+        max_chunks = node.cache.quota.maxChunks;
+        max_pins = node.cache.quota.maxPins;
+      };
+      limits = {
+        max_nar_bytes = node.cache.limits.maxNarBytes;
+        max_chunk_bytes = node.cache.limits.maxChunkBytes;
+        max_chunks = node.cache.limits.maxChunks;
+        max_manifest_bytes = node.cache.limits.maxManifestBytes;
+        max_narinfo_bytes = node.cache.limits.maxNarinfoBytes;
+        max_closure_paths = node.cache.limits.maxClosurePaths;
+      };
+      trust = {
+        trusted_nix_keys = node.cache.trust.trustedNixKeys;
+        trusted_builders = node.cache.trust.trustedBuilders;
+        require_manifest_signature = node.cache.trust.requireManifestSignature;
+        require_nix_signatures = node.cache.trust.requireNixSignatures;
+        allow_unsigned = node.cache.trust.allowUnsigned;
+        conflict_policy = node.cache.trust.conflictPolicy;
+        proof_of_possession = node.cache.trust.proofOfPossession;
+        require_closure_complete = node.cache.trust.requireClosureComplete;
+      };
+      http = {
+        enabled = node.cache.http.enabled;
+        listen = node.cache.http.listen;
+        read_policy = node.cache.http.readPolicy;
+        auth_file = node.cache.http.authFile;
+        allow_agent_tokens = node.cache.http.allowAgentTokens;
+        max_body_bytes = node.cache.http.maxBodyBytes;
+        rate_limit_per_sec = node.cache.http.rateLimitPerSec;
+        max_concurrent_requests = node.cache.http.maxConcurrentRequests;
+        staging_ttl_secs = node.cache.http.stagingTtlSecs;
+        priority = node.cache.http.priority;
+      };
+    };
     audit = {
       forward = {
         peer = node.audit.forward.peer;
@@ -1475,6 +1532,298 @@ in
             description = ''
               Artifact/store transfer, cache, trust and Nix import
               configuration.
+            '';
+          };
+          cache = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                enabled = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = ''
+                    Enable the namespace-scoped cache engine (chunk store,
+                    embedded redb metadata index, manifests, pins/GC, signing
+                    and cache capabilities). The HTTP listener remains off
+                    unless `cache.http.enabled` is explicitly set.
+                  '';
+                };
+                namespace = lib.mkOption {
+                  type = lib.types.strMatching "^[a-z0-9][a-z0-9._-]{0,63}$";
+                  default = "default";
+                  description = ''
+                    Cache namespace (tenant/trust domain) served by default.
+                  '';
+                };
+                cacheDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Absolute cache storage root (defaults to
+                    `<state.root>/shared/cache`).
+                  '';
+                };
+                chunkPool = lib.mkOption {
+                  type = lib.types.enum [ "isolated" "shared" ];
+                  default = "isolated";
+                  description = ''
+                    Chunk pool isolation mode (`shared` is opt-in for
+                    cross-namespace deduplication).
+                  '';
+                };
+                compression = lib.mkOption {
+                  type = lib.types.enum [ "zstd" "none" ];
+                  default = "zstd";
+                  description = "At-rest chunk compression codec.";
+                };
+                compressionLevel = lib.mkOption {
+                  type = lib.types.nullOr (lib.types.ints.between 1 22);
+                  default = 3;
+                  description = "Zstd compression level (1..=22) or null when uncompressed.";
+                };
+                defaultCompression = lib.mkOption {
+                  type = lib.types.enum [ "zstd" "none" ];
+                  default = "zstd";
+                  description = "Default HTTP NAR variant compression.";
+                };
+                uploadTxnTtlSecs = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 3600;
+                  description = "Pending upload transaction TTL in seconds.";
+                };
+                gcGraceSecs = lib.mkOption {
+                  type = lib.types.ints.unsigned;
+                  default = 86400;
+                  description = "GC grace period in seconds.";
+                };
+                signingKeyPaths = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = ''
+                    Absolute paths to Nix cache signing key files (mode 0600).
+                    Keys are read at runtime and never included in config
+                    output, logs or schemas.
+                  '';
+                };
+                upstreamHttpCaches = lib.mkOption {
+                  type = lib.types.listOf (
+                    lib.types.submodule {
+                      options = {
+                        baseUrl = lib.mkOption {
+                          type = lib.types.str;
+                          description = "Upstream HTTP binary-cache base URL.";
+                        };
+                        timeoutSecs = lib.mkOption {
+                          type = lib.types.nullOr lib.types.ints.positive;
+                          default = null;
+                          description = "Optional request timeout in seconds.";
+                        };
+                      };
+                    }
+                  );
+                  default = [ ];
+                  description = "Optional upstream HTTP binary caches (parse-only in I10a).";
+                };
+                chunking = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      min = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 65536;
+                        description = "Minimum FastCDC chunk size.";
+                      };
+                      avg = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 262144;
+                        description = "Average chunk size (power of two).";
+                      };
+                      max = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1048576;
+                        description = "Maximum FastCDC chunk size.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Versioned FastCDC v1 chunking parameters.";
+                };
+                quota = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 10737418240;
+                        description = "Maximum stored bytes per namespace.";
+                      };
+                      maxManifests = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 100000;
+                        description = "Maximum active manifests per namespace.";
+                      };
+                      maxChunks = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1000000;
+                        description = "Maximum distinct chunks per namespace.";
+                      };
+                      maxPins = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 10000;
+                        description = "Maximum pins per namespace.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Hard fail-closed namespace quotas.";
+                };
+                limits = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxNarBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 8589934592;
+                        description = "Maximum raw NAR size in bytes.";
+                      };
+                      maxChunkBytes = lib.mkOption {
+                        type = lib.types.ints.between 1 1048576;
+                        default = 1048576;
+                        description = "Maximum chunk size in bytes (<=1 MiB).";
+                      };
+                      maxChunks = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1000000;
+                        description = "Maximum chunks per manifest.";
+                      };
+                      maxManifestBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 67108864;
+                        description = "Maximum canonical manifest size in bytes.";
+                      };
+                      maxNarinfoBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1048576;
+                        description = "Maximum narinfo document size in bytes.";
+                      };
+                      maxClosurePaths = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 100000;
+                        description = "Maximum closure references per manifest.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Cache validation/storage bounds.";
+                };
+                trust = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      trustedNixKeys = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Trusted Nix public keys (`<name>:<base64>`).";
+                      };
+                      trustedBuilders = lib.mkOption {
+                        type = lib.types.listOf nodeIdType;
+                        default = [ ];
+                        description = "Trusted builder node ids (64 lowercase hex).";
+                      };
+                      requireManifestSignature = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Require a valid node/manifest signature.";
+                      };
+                      requireNixSignatures = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Require a trusted Nix signature on non-CA paths.";
+                      };
+                      allowUnsigned = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Explicit development-mode bypass for unsigned content.";
+                      };
+                      conflictPolicy = lib.mkOption {
+                        type = lib.types.enum [ "reject" "quarantine" "allow_content_addressed" ];
+                        default = "reject";
+                        description = "Same-path different-NAR conflict policy.";
+                      };
+                      proofOfPossession = lib.mkOption {
+                        type = lib.types.enum [ "disabled" "require_on_duplicate" ];
+                        default = "require_on_duplicate";
+                        description = "Proof-of-possession policy for deduplicated pushes.";
+                      };
+                      requireClosureComplete = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Require references to already exist in the namespace.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Namespace trust, conflict and proof-of-possession policy.";
+                };
+                http = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Enable the opt-in HTTP binary-cache listener.";
+                      };
+                      listen = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = "Explicit listen address (`IP:port`, required when enabled).";
+                      };
+                      readPolicy = lib.mkOption {
+                        type = lib.types.enum [ "public" "authenticated" ];
+                        default = "authenticated";
+                        description = "Read authentication policy (writes are always authenticated).";
+                      };
+                      authFile = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = "Absolute path to the hashed HTTP auth file (mode 0600).";
+                      };
+                      allowAgentTokens = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Allow daemon-issued agent tokens as bearer credentials.";
+                      };
+                      maxBodyBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 8589934592;
+                        description = "Maximum HTTP request body size in bytes.";
+                      };
+                      rateLimitPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 1000;
+                        description = "Global HTTP requests-per-second limit (0 disables).";
+                      };
+                      maxConcurrentRequests = lib.mkOption {
+                        type = lib.types.ints.between 1 1024;
+                        default = 64;
+                        description = "Maximum in-flight HTTP requests.";
+                      };
+                      stagingTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 3600;
+                        description = "HTTP upload staging TTL in seconds.";
+                      };
+                      priority = lib.mkOption {
+                        type = lib.types.ints.between (-32768) 32767;
+                        default = 30;
+                        description = "nix-cache-info Priority value.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Opt-in HTTP binary-cache frontend.";
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Namespace-scoped cache engine configuration (chunk store,
+              manifests, GC/pins, trust/signing and optional HTTP listener).
             '';
           };
           audit = lib.mkOption {

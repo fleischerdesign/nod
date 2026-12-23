@@ -877,6 +877,30 @@ async fn run(
                 )
                 .await?;
             }
+            StoreCommands::Push {
+                target_args,
+                flake,
+                cache,
+                concurrency,
+                dry_run,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path)?;
+                let options = nod::domain::cache::CachePushOptions {
+                    cache_uri: cache,
+                    dry_run,
+                    concurrency,
+                };
+                nod::commands::cache::execute_push(
+                    ctx,
+                    &flake_path,
+                    &target_args,
+                    options,
+                    verbose,
+                    output,
+                )
+                .await?;
+            }
             StoreCommands::Pull {
                 source,
                 transport,
@@ -923,26 +947,189 @@ async fn run(
             }
         },
         Commands::Cache { command } => match command {
-            nod::config::options::CacheCommands::Push {
-                target_args,
+            nod::config::options::CacheCommands::Status {
+                namespace,
                 flake,
-                cache,
-                concurrency,
-                dry_run,
+                node_config,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx = governance.production(&flake_path)?;
-                let options = nod::domain::cache::CachePushOptions {
-                    cache_uri: cache,
-                    dry_run,
-                    concurrency,
-                };
-                nod::commands::cache::execute_push(
-                    ctx,
+                nod::commands::cache::execute_status(
+                    governance,
                     &flake_path,
-                    &target_args,
-                    options,
-                    verbose,
+                    namespace,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Push {
+                paths,
+                closure,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_cache_push(
+                    governance,
+                    &flake_path,
+                    paths,
+                    closure,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Verify {
+                store_paths,
+                skip_variants,
+                namespace,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_verify(
+                    governance,
+                    &flake_path,
+                    store_paths,
+                    skip_variants,
+                    namespace,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Gc {
+                dry_run,
+                grace_secs,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_gc(
+                    governance,
+                    &flake_path,
+                    dry_run,
+                    grace_secs,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Pin {
+                store_path,
+                no_closure,
+                owner,
+                kind,
+                ttl_secs,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_pin(
+                    governance,
+                    &flake_path,
+                    store_path,
+                    no_closure,
+                    owner,
+                    kind,
+                    ttl_secs,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Unpin {
+                ids,
+                store_path,
+                owner,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_unpin(
+                    governance,
+                    &flake_path,
+                    ids,
+                    store_path,
+                    owner,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Export {
+                destination,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_export(
+                    governance,
+                    &flake_path,
+                    destination,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Delete {
+                store_paths,
+                namespace_delete,
+                reason,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_delete(
+                    governance,
+                    &flake_path,
+                    store_paths,
+                    namespace_delete,
+                    reason,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::RebuildIndex {
+                reset,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_rebuild_index(
+                    governance,
+                    &flake_path,
+                    reset,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
                     output,
                 )
                 .await?;

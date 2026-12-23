@@ -184,24 +184,33 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             command: StoreCommands::Optimize { .. },
         } => cli_op(cli_ops::STORE_OPTIMIZE, None),
         Commands::Store {
-            command: StoreCommands::Pull { .. },
-        } => already_catalog(CapabilityId::StorePull),
-        Commands::Store {
-            command: StoreCommands::Serve { .. },
-        } => already_catalog(CapabilityId::StoreServe),
-        Commands::Cache {
-            command: CacheCommands::Push { dry_run, .. },
+            command: StoreCommands::Push { dry_run, .. },
         } => cli_op(
-            cli_ops::CACHE_PUSH,
+            cli_ops::STORE_PUSH,
             if *dry_run {
                 Some(Effect::ReadOnly)
             } else {
                 None
             },
         ),
-        Commands::Cache {
-            command: CacheCommands::Serve { .. },
-        } => already_catalog(CapabilityId::CacheServe),
+        Commands::Store {
+            command: StoreCommands::Pull { .. },
+        } => already_catalog(CapabilityId::StorePull),
+        Commands::Store {
+            command: StoreCommands::Serve { .. },
+        } => already_catalog(CapabilityId::StoreServe),
+        Commands::Cache { command } => match command {
+            CacheCommands::Status { .. } => already_catalog(CapabilityId::CacheStatus),
+            CacheCommands::Push { .. } => already_catalog(CapabilityId::CachePush),
+            CacheCommands::Verify { .. } => already_catalog(CapabilityId::CacheVerify),
+            CacheCommands::Gc { .. } => already_catalog(CapabilityId::CacheGc),
+            CacheCommands::Pin { .. } => already_catalog(CapabilityId::CachePin),
+            CacheCommands::Unpin { .. } => already_catalog(CapabilityId::CacheUnpin),
+            CacheCommands::Export { .. } => already_catalog(CapabilityId::CacheExport),
+            CacheCommands::Delete { .. } => already_catalog(CapabilityId::CacheDelete),
+            CacheCommands::RebuildIndex { .. } => already_catalog(CapabilityId::CacheRebuildIndex),
+            CacheCommands::Serve { .. } => already_catalog(CapabilityId::CacheServe),
+        },
         Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
         Commands::Export { .. } => cli_op(cli_ops::EXPORT, None),
         Commands::Init { .. } => cli_op(cli_ops::INIT, None),
@@ -590,10 +599,53 @@ mod tests {
                 &["store", "optimize"],
                 cli("cli_store", Effect::StateChanging),
             ),
-            (&["cache", "push"], cli("cli_cache", Effect::StateChanging)),
+            (&["store", "push"], cli("cli_store", Effect::StateChanging)),
             (
-                &["cache", "push", "--dry-run"],
-                cli("cli_cache", Effect::ReadOnly),
+                &["store", "push", "--dry-run"],
+                cli("cli_store", Effect::ReadOnly),
+            ),
+            (&["cache", "status"], enforced("cache_status")),
+            (
+                &[
+                    "cache",
+                    "push",
+                    "--path",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                ],
+                enforced("cache_push"),
+            ),
+            (&["cache", "verify"], enforced("cache_verify")),
+            (&["cache", "gc", "--dry-run"], enforced("cache_gc")),
+            (
+                &[
+                    "cache",
+                    "pin",
+                    "--path",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                ],
+                enforced("cache_pin"),
+            ),
+            (
+                &["cache", "unpin", "--owner", "alice"],
+                enforced("cache_unpin"),
+            ),
+            (
+                &["cache", "export", "--destination", "/tmp/export"],
+                enforced("cache_export"),
+            ),
+            (
+                &["cache", "delete", "--namespace-delete"],
+                enforced("cache_delete"),
+            ),
+            (&["cache", "rebuild-index"], enforced("cache_rebuild_index")),
+            (
+                &[
+                    "cache",
+                    "serve",
+                    "--hash",
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ],
+                enforced("cache_serve"),
             ),
             (&["graph"], cli("cli_graph", Effect::ReadOnly)),
             (&["export", "json"], cli("cli_export", Effect::ReadOnly)),
