@@ -173,6 +173,15 @@ let
           timeout_secs = node.artifacts.httpCache.timeoutSecs;
         };
     };
+    audit = {
+      forward = {
+        peer = node.audit.forward.peer;
+        interval_secs = node.audit.forward.intervalSecs;
+        max_records = node.audit.forward.maxRecords;
+        retry_backoff_secs = node.audit.forward.retryBackoffSecs;
+        max_backoff_secs = node.audit.forward.maxBackoffSecs;
+      };
+    };
     policy = {
       system_path = node.policy.systemPath;
       local_path = node.policy.localPath;
@@ -1449,6 +1458,62 @@ in
             description = ''
               Artifact/store transfer, cache, trust and Nix import
               configuration.
+            '';
+          };
+          audit = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                forward = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      peer = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = ''
+                          Configured `[peers.<name>]` target for signed audit
+                          forwarding; null disables forwarding.
+                        '';
+                      };
+                      intervalSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 5;
+                        description = ''
+                          Background audit forwarding flush interval in seconds.
+                        '';
+                      };
+                      maxRecords = lib.mkOption {
+                        type = lib.types.ints.between 1 1024;
+                        default = 64;
+                        description = ''
+                          Maximum records per forwarding batch.
+                        '';
+                      };
+                      retryBackoffSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 5;
+                        description = ''
+                          Initial retry backoff in seconds.
+                        '';
+                      };
+                      maxBackoffSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 300;
+                        description = ''
+                          Maximum retry backoff in seconds.
+                        '';
+                      };
+                    };
+                  };
+                  default = { };
+                  description = ''
+                    Signed audit forwarding settings.
+                  '';
+                };
+              };
+            };
+            default = { };
+            description = ''
+              Audit forwarding configuration.
             '';
           };
           policy = lib.mkOption {
