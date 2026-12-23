@@ -952,10 +952,11 @@ impl SignedRequest {
             if last != &grant.subject {
                 return Err(TrustError::ScopeMismatch);
             }
-            if let Some(node_id) = last.node_id {
-                if node_id != self.signer {
-                    return Err(TrustError::InvalidSignature);
-                }
+            if last.kind != PrincipalKind::Node {
+                return Err(TrustError::ScopeMismatch);
+            }
+            if last.node_id != Some(self.signer) {
+                return Err(TrustError::InvalidSignature);
             }
         }
         let approval_id = if let Some(assertion) = &self.approval_assertion {
@@ -1247,6 +1248,15 @@ mod tests {
         assert_eq!(
             bad.verify(&anchors, &scope(), now()),
             Err(TrustError::WrongTenant)
+        );
+
+        // A non-anchor signer cannot delegate a grant to a non-node subject.
+        let platform_subject = Principal::platform("acme", "delegated", vec!["operator".into()]);
+        let platform_grant = grant(&issuer, platform_subject.clone());
+        let bad = request(&peer, vec![platform_subject], Some(platform_grant));
+        assert_eq!(
+            bad.verify(&anchors, &scope(), now()),
+            Err(TrustError::ScopeMismatch)
         );
 
         // Unknown grant issuer is rejected.

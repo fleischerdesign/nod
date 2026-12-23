@@ -191,6 +191,14 @@ impl NodeConfig {
         for peer in self.peers.values() {
             anchors.push(peer.node_id()?);
         }
+        if let Some(coordinator) = self.coordinator_node_id()? {
+            anchors.push(coordinator);
+        }
+        if let Some(anchor) = &self.enrollment.trust_anchor {
+            let node_id = NodeId::parse_hex(anchor)
+                .map_err(|error| NodError::config(format!("enrollment.trust_anchor: {error}")))?;
+            anchors.push(node_id);
+        }
         Ok(TrustAnchors::new(anchors))
     }
 
@@ -1538,6 +1546,15 @@ expected_capabilities = ["exec.build", "exec.activate"]
         );
         assert_eq!(peer.expected_capabilities.len(), 2);
         assert_eq!(config.peer_trust_anchors().unwrap().len(), 1);
+        let pinned = NodeConfig::parse(
+            r#"
+[enrollment]
+coordinator_node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+"#,
+        )
+        .unwrap();
+        assert_eq!(pinned.peer_trust_anchors().unwrap().len(), 2);
         assert!(NodeConfig::parse("[peers.control]\nnode_id = \"not-a-node-id\"\n").is_err());
         assert!(NodeConfig::parse(
             "[peers.control]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nexpected_capabilities = [\"exec.build\", \"exec.build\"]\n"

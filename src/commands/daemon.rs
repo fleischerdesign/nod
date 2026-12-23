@@ -132,6 +132,12 @@ pub async fn execute(
             enrolled_node = Some((enrolled.node_id, hostname));
         }
     }
+    let mut applied_revocation_version = None;
+    if let Some(path) = &node_config.trust.revocation_file {
+        let list = crate::infrastructure::identity_store::load_revocation_list(path)?;
+        identity_service.apply_revocation_list(&list, crate::domain::time::now())?;
+        applied_revocation_version = Some(list.version);
+    }
     let capability_registry =
         crate::infrastructure::capabilities::load_capability_registry(&node_config)?;
     let node_identity = match crate::infrastructure::identity_store::load_or_generate_node_identity(
@@ -164,6 +170,15 @@ pub async fn execute(
         audit_service
             .record_principal(Some(&principal), entry)
             .await?;
+    }
+    if let Some(version) = applied_revocation_version {
+        let entry = crate::domain::audit::AuditEntry::new(
+            "local",
+            crate::domain::audit::AuditOperation::identity(),
+            "completed",
+        )
+        .with_detail(format!("revocation list applied version={version}"));
+        audit_service.record_principal(None, entry).await?;
     }
     let authority_store = Arc::new(PrivateAuthorityStore::new(&options.state_dir));
     let platform_policy_store = Arc::new(PrivatePlatformPolicyStore::new(&options.state_dir));

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use nod_domain::errors::NodError;
 use nod_domain::idempotency::OperationJournal;
-use nod_domain::identity::{EnrollmentToken, IdentityState, NodeId, NodeKeypair};
+use nod_domain::identity::{EnrollmentToken, IdentityState, NodeId, NodeKeypair, RevocationList};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::identity::{IdentityStateStorePort, NodeKeyStorePort, OperationJournalPort};
 
@@ -234,6 +234,22 @@ pub fn load_enrollment_token(path: &Path) -> Result<EnrollmentToken, NodError> {
     })
 }
 
+/// Loads a signed revocation list document from `path`.
+pub fn load_revocation_list(path: &Path) -> Result<RevocationList, NodError> {
+    let raw = fs::read_to_string(path).map_err(|error| {
+        NodError::config(format!(
+            "cannot read revocation list {}: {error}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_str(&raw).map_err(|error| {
+        NodError::config(format!(
+            "invalid revocation list {}: {error}",
+            path.display()
+        ))
+    })
+}
+
 /// Loads or generates the node identity when the node config enables it.
 ///
 /// Identity is enabled when `identity.key_path` or `identity.node_id` is set.
@@ -387,5 +403,32 @@ mod tests {
         let path = dir.path().join("token.json");
         fs::write(&path, b"not-json").unwrap();
         assert!(load_enrollment_token(&path).is_err());
+    }
+    #[test]
+    fn revocation_list_file_loader_reads_signed_document_and_rejects_bad_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revocations.json");
+        let issuer = NodeKeypair::from_secret_bytes([7; 32]);
+        let revoked = NodeKeypair::from_secret_bytes([8; 32]);
+        let list = RevocationList {
+            version: 2,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issuer: issuer.node_id(),
+            issued_at: nod_domain::time::from_unix_secs(1_700_000_000),
+            expires_at: nod_domain::time::from_unix_secs(1_700_000_600),
+            entries: vec![nod_domain::identity::RevocationEntry {
+                node_id: revoked.node_id(),
+                revoked_at: nod_domain::time::from_unix_secs(1_700_000_000),
+                grace_until: None,
+                reason: "test".into(),
+            }],
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(load_revocation_list(&path).unwrap(), list);
+        fs::write(&path, b"{not json").unwrap();
+        assert!(load_revocation_list(&path).is_err());
+        assert!(load_revocation_list(&dir.path().join("missing.json")).is_err());
     }
 }
