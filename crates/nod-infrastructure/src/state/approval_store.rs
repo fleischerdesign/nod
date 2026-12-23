@@ -1,6 +1,6 @@
 //! Daemon-private approval store (P1 + H3).
 //!
-//! The store lives at `<state-dir>/private/approvals.json` (version 2, mode
+//! The store lives at `<state-dir>/private/approvals.json` (version 3, mode
 //! `0600`, daemon single writer, atomic replace) and holds both approvals and
 //! pending approval requests. There is no shared-file fallback or legacy
 //! migration: approvals are daemon-mediated.
@@ -18,14 +18,15 @@ use crate::state::shared::{
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
 use nod_domain::ports::approval_store::{
-    validate_approval, validate_request_approval, Approval, ApprovalAdminPort, ApprovalCheck,
-    ApprovalError, ApprovalRequest, ApprovalRequestStatus, ApprovalSnapshot, ApprovalStorePort,
-    MAX_PENDING_REQUESTS, MAX_PENDING_REQUESTS_PER_ACTOR,
+    validate_approval, validate_request_approval, Approval, ApprovalAdminPort,
+    ApprovalAssertionPort, ApprovalCheck, ApprovalError, ApprovalRequest, ApprovalRequestStatus,
+    ApprovalSnapshot, ApprovalStorePort, AssertionConsumption, MAX_PENDING_REQUESTS,
+    MAX_PENDING_REQUESTS_PER_ACTOR,
 };
 use nod_domain::time::Timestamp;
 
 /// On-disk daemon-private approvals document version.
-pub const PRIVATE_APPROVALS_FORMAT_VERSION: u32 = 2;
+pub const PRIVATE_APPROVALS_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,8 @@ struct PrivateApprovalFile {
     approvals: Vec<Approval>,
     #[serde(default)]
     requests: Vec<ApprovalRequest>,
+    #[serde(default)]
+    consumed_assertions: Vec<AssertionConsumption>,
 }
 
 /// Daemon-private approval store with pending requests (H3).
@@ -107,6 +110,7 @@ impl PrivateApprovalStore {
                 version: PRIVATE_APPROVALS_FORMAT_VERSION,
                 approvals: Vec::new(),
                 requests: Vec::new(),
+                consumed_assertions: Vec::new(),
             });
         }
         let raw = fs::read_to_string(&self.path).map_err(|error| {
@@ -271,6 +275,41 @@ impl PrivateApprovalStore {
         })
     }
 
+    fn consume_assertion_sync(
+        &self,
+        consumption: AssertionConsumption,
+    ) -> Result<(), ApprovalError> {
+        if consumption.approval_id.trim().is_empty() || consumption.approval_id.len() > 256 {
+            return Err(ApprovalError::InvalidInput(
+                "approval assertion id must be 1..=256 characters".to_string(),
+            ));
+        }
+        self.with_lock(|| {
+            let mut document = self
+                .read_unlocked()
+                .map_err(|error| ApprovalError::Io(error.to_string()))?;
+            document
+                .consumed_assertions
+                .retain(|entry| entry.expires_at > consumption.consumed_at);
+            if document
+                .consumed_assertions
+                .iter()
+                .any(|entry| entry.approval_id == consumption.approval_id)
+            {
+                return Err(ApprovalError::Used);
+            }
+            if document.consumed_assertions.len() >= 4096 {
+                return Err(ApprovalError::TooManyPending(
+                    "approval assertion replay cache is full".to_string(),
+                ));
+            }
+            document.consumed_assertions.push(consumption);
+            self.write_unlocked(document)
+                .map_err(|error| ApprovalError::Io(error.to_string()))?;
+            Ok(())
+        })
+    }
+
     fn snapshot_sync(&self) -> Result<ApprovalSnapshot, NodError> {
         self.with_lock(|| {
             let document = self.read_unlocked()?;
@@ -331,6 +370,16 @@ impl ApprovalAdminPort for PrivateApprovalStore {
 
     async fn snapshot(&self) -> Result<ApprovalSnapshot, NodError> {
         self.snapshot_sync()
+    }
+}
+
+#[async_trait]
+impl ApprovalAssertionPort for PrivateApprovalStore {
+    async fn consume_assertion(
+        &self,
+        consumption: AssertionConsumption,
+    ) -> Result<(), ApprovalError> {
+        self.consume_assertion_sync(consumption)
     }
 }
 

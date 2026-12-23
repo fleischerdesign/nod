@@ -13,10 +13,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nod_application::contract::ApiError;
 use nod_application::protocol_error::protocol_error_from_api;
+use nod_application::remote_security::NodeProtocolSecurity;
 use nod_domain::capability::{
     CapabilityDescriptor, EffectiveCapability, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
 use nod_domain::errors::NodError;
+use nod_domain::governance::SignedPolicyLayer;
 use nod_domain::host::NodePeer;
 use nod_domain::identity::{NodeId, NodeKeypair, TrustAnchors};
 use nod_domain::node_config::NodeConfig;
@@ -34,8 +36,8 @@ use nod_protocol::handshake::{
     SessionParameters,
 };
 use nod_protocol::messages::{
-    Envelope, Message, OperationAccepted, OperationError, OperationProgress, OperationRequest,
-    OperationResult,
+    AuditAck, Envelope, Message, OperationAccepted, OperationError, OperationProgress,
+    OperationRequest, OperationResult,
 };
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
@@ -208,6 +210,7 @@ impl NodeProtocolServer {
         keypair: Arc<NodeKeypair>,
         mut descriptor: NodeDescriptor,
         executor: Arc<dyn CapabilityExecutorPort>,
+        security: Arc<NodeProtocolSecurity>,
     ) -> Result<Self, NodError> {
         if descriptor.node_id.is_empty() {
             descriptor.node_id = keypair.node_id().to_hex();
@@ -240,6 +243,7 @@ impl NodeProtocolServer {
                             let limits = limits.clone();
                             let labels = labels.clone();
                             let executor = executor.clone();
+                            let security = security.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             connections.spawn(async move {
                                 let mut streams = JoinSet::new();
@@ -259,6 +263,7 @@ impl NodeProtocolServer {
                                                 let limits = limits.clone();
                                                 let labels = labels.clone();
                                                 let executor = executor.clone();
+                                                let security = security.clone();
                                                 streams.spawn(async move {
                                                     if let Err(error) = handle_server_stream(
                                                         stream,
@@ -268,6 +273,7 @@ impl NodeProtocolServer {
                                                         limits,
                                                         labels,
                                                         executor,
+                                                        security,
                                                     )
                                                     .await
                                                     {
@@ -314,6 +320,7 @@ async fn handle_server_stream(
     limits: NodeLimits,
     labels: BTreeMap<String, String>,
     executor: Arc<dyn CapabilityExecutorPort>,
+    security: Arc<NodeProtocolSecurity>,
 ) -> Result<(), NodError> {
     let hello = match recv_message(&mut stream).await? {
         Some(Message::Hello(hello)) => hello,
@@ -364,32 +371,14 @@ async fn handle_server_stream(
         let _ = stream.close().await;
         return Ok(());
     }
-    if !expectation.anchors.contains(&hello.node_id) {
-        let body = ProtocolErrorBody::new(
-            ProtocolErrorKind::Auth,
-            "handshake.unauthorized",
-            "peer node id is not a configured trust anchor or explicit peer",
-            false,
-        );
-        let _ = send_message(
-            &mut stream,
-            Message::OperationError(OperationError {
-                operation_id: "handshake".to_string(),
-                error: body,
-            }),
-            None,
-        )
-        .await;
-        let _ = stream.close().await;
-        return Ok(());
-    }
-    if hello.tenant != expectation.tenant || hello.trust_domain != expectation.trust_domain {
-        let body = ProtocolErrorBody::new(
-            ProtocolErrorKind::Auth,
-            "handshake.unauthorized",
-            "tenant or trust-domain binding mismatch",
-            false,
-        );
+    if let Err(error) = security.service.verify_peer_handshake(
+        hello.node_id,
+        hello.tenant.as_deref(),
+        hello.trust_domain.as_deref(),
+        now_ts,
+    ) {
+        let api = ApiError::from(error);
+        let body = protocol_error_from_api(&api);
         let _ = send_message(
             &mut stream,
             Message::OperationError(OperationError {
@@ -501,34 +490,182 @@ async fn handle_server_stream(
         let Some(message) = recv_message(&mut stream).await? else {
             break;
         };
-        let Message::OperationRequest(request) = message else {
-            let body = ProtocolErrorBody::new(
-                ProtocolErrorKind::Transport,
-                "protocol.invalid",
-                "expected OperationRequest",
-                false,
-            );
-            let _ = send_message(
-                &mut stream,
-                Message::OperationError(OperationError {
-                    operation_id: "unknown".to_string(),
-                    error: body,
-                }),
-                None,
-            )
-            .await;
-            let _ = stream.close().await;
-            break;
-        };
-        handle_server_operation(
-            &mut stream,
-            *request,
-            session.peer_node_id,
-            executor.clone(),
-        )
-        .await?;
+        match message {
+            Message::OperationRequest(request) => {
+                let now_ts = now();
+                if let Err(error) = request.verify_signature(now_ts) {
+                    send_operation_error(
+                        &mut stream,
+                        &request.operation_id,
+                        NodError::auth(error.to_string()),
+                    )
+                    .await;
+                    let _ = stream.close().await;
+                    break;
+                }
+                let signed = request.to_signed_request();
+                let policy = security
+                    .policy_slot
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Err(error) = security
+                    .service
+                    .authorize_signed_request_claims(
+                        &signed,
+                        policy.as_deref(),
+                        Some(session.peer_node_id),
+                        now_ts,
+                    )
+                    .await
+                {
+                    send_operation_error(&mut stream, &request.operation_id, error).await;
+                    let _ = stream.close().await;
+                    break;
+                }
+                handle_server_operation(
+                    &mut stream,
+                    *request,
+                    session.peer_node_id,
+                    executor.clone(),
+                )
+                .await?;
+            }
+            Message::PolicyUpdate(update) => {
+                let layer = SignedPolicyLayer {
+                    version: update.version,
+                    policy: update.policy.clone(),
+                    tenant: update.tenant.clone(),
+                    trust_domain: update.trust_domain.clone(),
+                    issued_at: update.issued_at,
+                    expires_at: update.expires_at,
+                    nonce: update.nonce,
+                    signer: update.signer,
+                    signature: update.signature,
+                };
+                match security.service.apply_policy_update(&layer, now()).await {
+                    Ok(applied) => {
+                        let base = security
+                            .policy_slot
+                            .read()
+                            .ok()
+                            .and_then(|guard| guard.clone());
+                        let next = base
+                            .as_deref()
+                            .cloned()
+                            .unwrap_or_default()
+                            .with_platform(applied);
+                        if let Ok(mut slot) = security.policy_slot.write() {
+                            *slot = Some(Arc::new(next));
+                        }
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "policy.update", error).await;
+                    }
+                }
+            }
+            Message::AuditForward(forward) => {
+                let batch_id = forward.batch_id.clone();
+                let ack = match &security.audit_forwarder {
+                    Some(forwarder) => {
+                        match forwarder.accept_forward(&forward, session.peer_node_id, now()) {
+                            Ok(ack) => ack,
+                            Err(error) => {
+                                let api = ApiError::from(error);
+                                let body = protocol_error_from_api(&api);
+                                AuditAck {
+                                    batch_id,
+                                    through_sequence: 0,
+                                    accepted: false,
+                                    error: Some(body),
+                                }
+                            }
+                        }
+                    }
+                    None => AuditAck {
+                        batch_id,
+                        through_sequence: 0,
+                        accepted: false,
+                        error: Some(ProtocolErrorBody::new(
+                            ProtocolErrorKind::Unavailable,
+                            "audit.forward_unavailable",
+                            "audit forwarding is not configured on this node",
+                            false,
+                        )),
+                    },
+                };
+                send_message(&mut stream, Message::AuditAck(ack), None).await?;
+            }
+            Message::KeyRotation(statement) => {
+                if let Err(error) = security.service.apply_rotation(&statement, now()).await {
+                    send_operation_error(&mut stream, "identity.rotation", error).await;
+                }
+            }
+            Message::TrustUpdate(update) => {
+                if let Err(error) = security.service.apply_trust_update(&update, now()).await {
+                    send_operation_error(&mut stream, "trust.update", error).await;
+                }
+            }
+            Message::KeyRevocation(list) => {
+                if let Err(error) = security.service.apply_revocation_list(&list, now()).await {
+                    send_operation_error(&mut stream, "identity.revocation", error).await;
+                }
+            }
+            Message::DesiredStateUpdate(update) => {
+                if let Err(error) = security.service.apply_desired_state(&update, now()).await {
+                    send_operation_error(&mut stream, "authority.desired_state", error).await;
+                }
+            }
+            Message::LeaseRenew(renew) => {
+                if let Err(error) = security.service.renew_lease(&renew, now()).await {
+                    send_operation_error(&mut stream, "authority.lease_renew", error).await;
+                }
+            }
+            Message::LeaseRevoke(revoke) => {
+                if let Err(error) = security.service.revoke_lease(&revoke, now()).await {
+                    send_operation_error(&mut stream, "authority.lease_revoke", error).await;
+                }
+            }
+            _ => {
+                let body = ProtocolErrorBody::new(
+                    ProtocolErrorKind::Transport,
+                    "protocol.invalid",
+                    "unexpected message for this session",
+                    false,
+                );
+                let _ = send_message(
+                    &mut stream,
+                    Message::OperationError(OperationError {
+                        operation_id: "unknown".to_string(),
+                        error: body,
+                    }),
+                    None,
+                )
+                .await;
+                let _ = stream.close().await;
+                break;
+            }
+        }
     }
     Ok(())
+}
+
+async fn send_operation_error(
+    stream: &mut Box<dyn StreamPort>,
+    operation_id: &str,
+    error: NodError,
+) {
+    let api = ApiError::from(error);
+    let body = protocol_error_from_api(&api);
+    let _ = send_message(
+        stream,
+        Message::OperationError(OperationError {
+            operation_id: operation_id.to_string(),
+            error: body,
+        }),
+        Some(operation_id.to_string()),
+    )
+    .await;
 }
 
 async fn handle_server_operation(
@@ -577,6 +714,9 @@ async fn handle_server_operation(
         arguments: request.arguments.clone(),
         actor_chain: request.actor_chain.clone(),
         plan_hash: request.plan_hash.clone(),
+        delegation_grant: request.delegation_grant.clone(),
+        approval_assertion: request.approval_assertion.clone(),
+        authority_epoch: request.authority_epoch,
         deadline: Some(request.deadline),
         peer: Some(peer),
     };
@@ -791,6 +931,31 @@ impl IrohRemoteNodePort {
     }
 }
 
+impl IrohRemoteNodePort {
+    /// Sends one audit forwarding batch and waits for the peer acknowledgement.
+    pub async fn send_audit_forward(
+        &self,
+        peer: &NodePeer,
+        forward: nod_protocol::messages::AuditForward,
+    ) -> Result<AuditAck, NodError> {
+        let (mut stream, _ack) = self.open_session(peer).await?;
+        send_message(&mut stream, Message::AuditForward(forward), None).await?;
+        loop {
+            let Some(message) = recv_message(&mut stream).await? else {
+                return Err(NodError::transport(
+                    "transport.unavailable",
+                    "peer closed the audit stream before acknowledgement",
+                ));
+            };
+            match message {
+                Message::AuditAck(ack) => return Ok(ack),
+                Message::OperationError(error) => return Err(protocol_error_to_nod(&error.error)),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl RemoteNodePort for IrohRemoteNodePort {
     async fn execute_capability(
@@ -822,14 +987,17 @@ impl RemoteNodePort for IrohRemoteNodePort {
             }
         }
         let actor_chain = if request.actor_chain.is_empty() {
-            vec![Principal::local_user("local", None, Vec::new())]
+            vec![Principal::node(
+                self.keypair.node_id(),
+                self.config.trust.tenant.clone(),
+            )]
         } else {
             request.actor_chain.clone()
         };
         let deadline = request
             .deadline
             .unwrap_or_else(|| now() + chrono::Duration::seconds(OPERATION_DEADLINE_SECS as i64));
-        let operation = OperationRequest {
+        let mut operation = OperationRequest {
             operation_id: request.operation_id.clone(),
             idempotency_key: request.idempotency_key.clone(),
             capability: request.capability.clone(),
@@ -837,14 +1005,20 @@ impl RemoteNodePort for IrohRemoteNodePort {
             target: request.target.clone(),
             arguments: request.arguments.clone(),
             actor_chain,
-            delegation_grant: None,
+            delegation_grant: request.delegation_grant.clone(),
             plan_hash: request.plan_hash.clone(),
-            approval_assertion: None,
-            authority_epoch: None,
+            approval_assertion: request.approval_assertion.clone(),
+            authority_epoch: request.authority_epoch,
+            tenant: self.config.trust.tenant.clone(),
+            trust_domain: self.config.trust.trust_domain.clone(),
+            issued_at: now(),
+            nonce: random_nonce()?,
+            signer: self.keypair.node_id(),
             deadline,
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
         };
         operation
-            .validate()
+            .sign(&self.keypair)
             .map_err(|error| NodError::transport("transport.protocol", error.to_string()))?;
         send_message(
             &mut stream,
@@ -921,7 +1095,7 @@ mod tests {
         builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
     };
     use nod_domain::node_config::{
-        CapabilitiesConfig, IrohTransportConfig, NodeConfig, TransportConfig, TrustConfig,
+        CapabilitiesConfig, IrohTransportConfig, NodeConfig, TransportConfig,
     };
     use nod_domain::ports::capability_executor::CapabilityResult;
     use serde_json::json;
@@ -961,6 +1135,11 @@ mod tests {
 
     fn iroh_config() -> NodeConfig {
         NodeConfig {
+            trust: nod_domain::node_config::TrustConfig {
+                tenant: Some("acme".into()),
+                trust_domain: Some("default".into()),
+                ..Default::default()
+            },
             capabilities: CapabilitiesConfig {
                 enabled: vec![
                     NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
@@ -1007,15 +1186,9 @@ mod tests {
         let server_key = Arc::new(NodeKeypair::from_secret_bytes([71; 32]));
         let client_key = Arc::new(NodeKeypair::from_secret_bytes([72; 32]));
         let mut server_config = iroh_config();
-        server_config.trust = TrustConfig {
-            trust_anchors: vec![client_key.node_id().to_hex()],
-            ..Default::default()
-        };
+        server_config.trust.trust_anchors = vec![client_key.node_id().to_hex()];
         let mut client_config = iroh_config();
-        client_config.trust = TrustConfig {
-            trust_anchors: vec![server_key.node_id().to_hex()],
-            ..Default::default()
-        };
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
         let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
             .await
             .unwrap();
@@ -1025,12 +1198,67 @@ mod tests {
             descriptor: server_descriptor.clone(),
             calls: Mutex::new(Vec::new()),
         });
+        let dir = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            dir.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([client_key.node_id()]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(dir.path()));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(dir.path()));
+        let policy = nod_domain::governance::PolicySet::from_document(
+            nod_domain::governance::PolicyDocument {
+                version: 1,
+                default: nod_domain::governance::PolicyEffect::Deny,
+                approvers: Vec::new(),
+                rules: vec![nod_domain::governance::PolicyRule {
+                    id: "peer".into(),
+                    actors: vec![format!("node:{}", client_key.node_id())],
+                    capabilities: vec!["exec.probe".into(), "exec.rollback".into()],
+                    scope: None,
+                    effect: nod_domain::governance::PolicyEffect::Allow,
+                    require_plan: false,
+                    max_hosts: None,
+                    windows: Vec::new(),
+                    canary_hold_secs: None,
+                    require_canary_healthy: false,
+                }],
+            },
+        );
+        let policy_slot = Arc::new(std::sync::RwLock::new(Some(Arc::new(policy))));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform,
+                None,
+                &server_config,
+            )
+            .unwrap(),
+        );
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context(
+            service,
+            policy_slot,
+            None,
+            None,
+        );
         let server = NodeProtocolServer::start(
             transport.clone(),
             server_config,
             server_key.clone(),
             server_descriptor,
             executor.clone(),
+            security,
         )
         .await
         .unwrap();
@@ -1097,6 +1325,384 @@ mod tests {
             matches!(error, NodError::Unauthorized { .. }),
             "got: {error:?}"
         );
+
+        server.shutdown().await;
+        transport.close().await.unwrap();
+    }
+    async fn recv_operation_outcome(
+        stream: &mut Box<dyn StreamPort>,
+    ) -> Result<OperationResult, OperationError> {
+        loop {
+            let Some(message) = recv_message(stream).await.unwrap() else {
+                panic!("stream closed before operation outcome");
+            };
+            match message {
+                Message::OperationResult(result) => return Ok(result),
+                Message::OperationError(error) => return Err(error),
+                Message::OperationAccepted(_) | Message::OperationProgress(_) => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    }
+
+    fn signed_operation(
+        keypair: &NodeKeypair,
+        capability: &str,
+        actor_chain: Vec<Principal>,
+        nonce: u8,
+        plan_hash: Option<&str>,
+        approval_assertion: Option<nod_domain::trust::ApprovalAssertion>,
+    ) -> OperationRequest {
+        let now_ts = now();
+        let mut request = OperationRequest {
+            operation_id: format!("op-{nonce}"),
+            idempotency_key: format!("key-{nonce}"),
+            capability: NodeCapabilityId::parse(capability).unwrap(),
+            capability_version: None,
+            target: "target".into(),
+            arguments: json!({"nonce": nonce}),
+            actor_chain,
+            delegation_grant: None,
+            plan_hash: plan_hash.map(str::to_string),
+            approval_assertion,
+            authority_epoch: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            nonce: nod_domain::identity::Nonce::from_bytes([nonce; 32]),
+            signer: keypair.node_id(),
+            deadline: nod_domain::time::from_unix_secs(now_ts.timestamp() as u64 + 60),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        request.sign(keypair).unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn iroh_server_enforces_peer_policy_approval_assertions_replay_and_audit_forwarding() {
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([81; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([82; 32]));
+        let platform_key = Arc::new(NodeKeypair::from_secret_bytes([83; 32]));
+        let approver_key = Arc::new(NodeKeypair::from_secret_bytes([84; 32]));
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![
+            client_key.node_id().to_hex(),
+            platform_key.node_id().to_hex(),
+            approver_key.node_id().to_hex(),
+        ];
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let server_descriptor = descriptor(&server_config, &server_key);
+        let executor = Arc::new(EchoExecutor {
+            descriptor: server_descriptor.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            dir.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([
+                    client_key.node_id(),
+                    platform_key.node_id(),
+                    approver_key.node_id(),
+                ]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(dir.path()));
+        let platform_policies = Arc::new(crate::state::PrivatePlatformPolicyStore::new(dir.path()));
+        let policy_slot = Arc::new(std::sync::RwLock::new(None));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform_policies,
+                None,
+                &server_config,
+            )
+            .unwrap(),
+        );
+        let forwarder = Arc::new(nod_application::remote_security::AuditForwardService::new(
+            server_key.clone(),
+            16,
+        ));
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context(
+            service,
+            policy_slot,
+            None,
+            Some(forwarder),
+        );
+        let server = NodeProtocolServer::start(
+            transport.clone(),
+            server_config,
+            server_key.clone(),
+            server_descriptor,
+            executor.clone(),
+            security,
+        )
+        .await
+        .unwrap();
+        let client = IrohRemoteNodePort::new(client_config, client_key.clone());
+        let peer = NodePeer {
+            host: "server".into(),
+            node_id: Some(server_key.node_id()),
+            endpoint: Some(ticket),
+            expected_capabilities: vec![
+                NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                NodeCapabilityId::parse(builtin::EXEC_ROLLBACK).unwrap(),
+            ],
+        };
+        let requester = Principal::platform("acme", "requester", vec!["operator".into()]);
+
+        // Default-deny peer access is refused before execution.
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            let request = signed_operation(
+                &client_key,
+                builtin::EXEC_PROBE,
+                vec![requester.clone()],
+                31,
+                None,
+                None,
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = recv_operation_outcome(&mut stream).await.unwrap_err();
+            assert_eq!(error.error.code, "policy.denied");
+            assert_eq!(executor.calls.lock().await.len(), 0);
+        }
+
+        // Signed platform policy update grants the peer operation.
+        let policy_doc = nod_domain::governance::PolicyDocument {
+            version: 1,
+            default: nod_domain::governance::PolicyEffect::Deny,
+            approvers: vec!["platform:acme/alice".into()],
+            rules: vec![
+                nod_domain::governance::PolicyRule {
+                    id: "probe".into(),
+                    actors: vec!["platform:acme/*".into()],
+                    capabilities: vec![builtin::EXEC_PROBE.into()],
+                    scope: None,
+                    effect: nod_domain::governance::PolicyEffect::Allow,
+                    require_plan: false,
+                    max_hosts: None,
+                    windows: Vec::new(),
+                    canary_hold_secs: None,
+                    require_canary_healthy: false,
+                },
+                nod_domain::governance::PolicyRule {
+                    id: "rollback".into(),
+                    actors: vec!["platform:acme/*".into()],
+                    capabilities: vec![builtin::EXEC_ROLLBACK.into()],
+                    scope: None,
+                    effect: nod_domain::governance::PolicyEffect::RequireApproval,
+                    require_plan: false,
+                    max_hosts: None,
+                    windows: Vec::new(),
+                    canary_hold_secs: None,
+                    require_canary_healthy: false,
+                },
+            ],
+        };
+        let issued = now();
+        let mut update = nod_protocol::messages::PolicyUpdate {
+            version: 1,
+            policy: policy_doc,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: issued,
+            expires_at: nod_domain::time::from_unix_secs(issued.timestamp() as u64 + 300),
+            nonce: nod_domain::identity::Nonce::from_bytes([32; 32]),
+            signer: platform_key.node_id(),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        update.sign(&platform_key).unwrap();
+
+        let probe_request = signed_operation(
+            &client_key,
+            builtin::EXEC_PROBE,
+            vec![requester.clone()],
+            33,
+            None,
+            None,
+        );
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            send_message(&mut stream, Message::PolicyUpdate(update), None)
+                .await
+                .unwrap();
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(probe_request.clone())),
+                None,
+            )
+            .await
+            .unwrap();
+            let result = recv_operation_outcome(&mut stream).await.unwrap();
+            assert_eq!(result.result["echo"]["nonce"], 33);
+            assert_eq!(executor.calls.lock().await.as_slice(), &["exec.probe"]);
+
+            // Replaying the same signed request nonce is refused.
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(probe_request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = recv_operation_outcome(&mut stream).await.unwrap_err();
+            assert_eq!(error.error.code, "policy.replay");
+        }
+
+        // Platform-signed approval assertion authorizes once and is consumed.
+        let assertion = |nonce: u8| {
+            let mut assertion = nod_domain::trust::ApprovalAssertion {
+                approval_id: format!("approval-{nonce}"),
+                requester: Some(requester.clone()),
+                approver: Principal::platform("acme", "alice", vec!["approver".into()]),
+                capability: NodeCapabilityId::parse(builtin::EXEC_ROLLBACK).unwrap(),
+                plan_hash: "sha256:plan".into(),
+                tenant: Some("acme".into()),
+                trust_domain: Some("default".into()),
+                issued_at: issued,
+                expires_at: nod_domain::time::from_unix_secs(issued.timestamp() as u64 + 300),
+                nonce: nod_domain::identity::Nonce::from_bytes([nonce; 32]),
+                signer: approver_key.node_id(),
+                signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+            };
+            assertion.sign(&approver_key).unwrap();
+            assertion
+        };
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            let request = signed_operation(
+                &client_key,
+                builtin::EXEC_ROLLBACK,
+                vec![requester.clone()],
+                41,
+                Some("sha256:plan"),
+                Some(assertion(42)),
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = recv_operation_outcome(&mut stream).await.unwrap_err();
+            assert_eq!(error.error.code, "capability.unavailable");
+        }
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            let request = signed_operation(
+                &client_key,
+                builtin::EXEC_ROLLBACK,
+                vec![requester.clone()],
+                43,
+                Some("sha256:plan"),
+                Some(assertion(42)),
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = recv_operation_outcome(&mut stream).await.unwrap_err();
+            assert_eq!(error.error.code, "policy.approval_invalid");
+            assert_eq!(
+                error
+                    .error
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("used")
+            );
+        }
+
+        // Node-signed audit forwarding acknowledges valid batches and rejects tampering.
+        let mut entry = nod_domain::audit::AuditEntry::at(
+            now(),
+            "atlas",
+            nod_domain::audit::AuditOperation::deploy(),
+            "completed",
+        )
+        .with_actor_chain(vec![requester.clone()]);
+        entry.version = Some(nod_domain::audit::AUDIT_ENTRY_VERSION);
+        entry.seq = Some(1);
+        entry.prev_hash = Some(nod_domain::audit::AUDIT_GENESIS_PREV_HASH.to_string());
+        entry.hash = Some("a".repeat(64));
+        entry.signature = Some("b".repeat(128));
+        entry.key_id = Some("c".repeat(64));
+        let signed_record =
+            nod_domain::audit_forward::SignedAuditRecord::from_entry(&client_key, entry).unwrap();
+        let record = nod_protocol::messages::AuditRecord {
+            node_id: signed_record.node_id,
+            sequence: signed_record.sequence,
+            entry: serde_json::to_value(&signed_record.entry).unwrap(),
+            signature: signed_record.signature,
+        };
+        let forward = nod_protocol::messages::AuditForward {
+            batch_id: "batch-1".into(),
+            node_id: client_key.node_id(),
+            from_sequence: 1,
+            to_sequence: 1,
+            records: vec![record.clone()],
+        };
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            send_message(&mut stream, Message::AuditForward(forward), None)
+                .await
+                .unwrap();
+            let Some(Message::AuditAck(ack)) = recv_message(&mut stream).await.unwrap() else {
+                panic!("expected audit ack");
+            };
+            assert!(ack.accepted);
+            assert_eq!(ack.through_sequence, 1);
+        }
+        let mut tampered = record;
+        tampered.entry["host"] = json!("tampered");
+        let tampered_forward = nod_protocol::messages::AuditForward {
+            batch_id: "batch-2".into(),
+            node_id: client_key.node_id(),
+            from_sequence: 1,
+            to_sequence: 1,
+            records: vec![tampered],
+        };
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            send_message(&mut stream, Message::AuditForward(tampered_forward), None)
+                .await
+                .unwrap();
+            let Some(Message::AuditAck(ack)) = recv_message(&mut stream).await.unwrap() else {
+                panic!("expected audit ack");
+            };
+            assert!(!ack.accepted);
+            assert_eq!(
+                ack.error.as_ref().map(|error| error.code.as_str()),
+                Some("audit.forward_invalid")
+            );
+        }
 
         server.shutdown().await;
         transport.close().await.unwrap();

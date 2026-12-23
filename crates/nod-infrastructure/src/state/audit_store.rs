@@ -76,6 +76,12 @@ struct CanonicalAuditEntry<'a> {
     duration_ms: Option<u64>,
     detail: Option<&'a str>,
     actor: Option<&'a nod_domain::actor::Actor>,
+    actor_chain: &'a [nod_domain::trust::Principal],
+    correlation_id: Option<&'a str>,
+    executor: Option<&'a str>,
+    capability: Option<&'a str>,
+    plan_hash: Option<&'a str>,
+    approval_id: Option<&'a str>,
     run_id: Option<&'a RunId>,
 }
 
@@ -131,6 +137,12 @@ fn canonical_bytes(
         duration_ms: entry.duration_ms,
         detail: entry.detail.as_deref(),
         actor: entry.actor.as_ref(),
+        actor_chain: &entry.actor_chain,
+        correlation_id: entry.correlation_id.as_deref(),
+        executor: entry.executor.as_deref(),
+        capability: entry.capability.as_deref(),
+        plan_hash: entry.plan_hash.as_deref(),
+        approval_id: entry.approval_id.as_deref(),
         run_id: entry.run_id.as_ref(),
     };
     serde_json::to_vec(&canonical)
@@ -143,6 +155,20 @@ fn validate_entry_sizes(entry: &AuditEntry) -> Result<(), NodError> {
         ("outcome", entry.outcome.len()),
         ("revision", entry.revision.as_deref().map_or(0, str::len)),
         ("detail", entry.detail.as_deref().map_or(0, str::len)),
+        (
+            "correlation_id",
+            entry.correlation_id.as_deref().map_or(0, str::len),
+        ),
+        ("executor", entry.executor.as_deref().map_or(0, str::len)),
+        (
+            "capability",
+            entry.capability.as_deref().map_or(0, str::len),
+        ),
+        ("plan_hash", entry.plan_hash.as_deref().map_or(0, str::len)),
+        (
+            "approval_id",
+            entry.approval_id.as_deref().map_or(0, str::len),
+        ),
         (
             "run_id",
             entry.run_id.as_ref().map_or(0, |run| run.as_str().len()),

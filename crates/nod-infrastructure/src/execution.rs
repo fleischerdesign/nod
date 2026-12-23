@@ -14,10 +14,11 @@ use tokio::sync::Mutex;
 
 use crate::identity_store::FileOperationJournalStore;
 use crate::source::{import_source, sync_source};
-use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::{ApiError, ErrorKind};
-use nod_application::governance::{enforce_destructive, DestructiveCheck};
+use nod_application::governance::{
+    enforce_destructive, policy_capability_for_node, DestructiveCheck,
+};
 use nod_application::observability::OperationEvents;
 use nod_application::operations::provider::{
     provider_apply, provider_plan, provider_rollback, provider_status_with, ProviderApplyInput,
@@ -31,6 +32,7 @@ use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{builtin, NodeDescriptor};
 use nod_domain::errors::NodError;
 use nod_domain::event::EventCursor;
+use nod_domain::governance::PolicySet;
 use nod_domain::host::HostEntity;
 use nod_domain::idempotency::{JournalOutcome, JournalState};
 use nod_domain::node_config::NodeConfig;
@@ -50,6 +52,7 @@ pub struct LocalCapabilityHandler {
     descriptor: NodeDescriptor,
     enforce_capabilities: bool,
     enforce_policy: bool,
+    policy_slot: Option<Arc<std::sync::RwLock<Option<Arc<PolicySet>>>>>,
     journal_enabled: bool,
     event_source: Option<Arc<dyn NodeEventQueryPort>>,
     journal: FileOperationJournalStore,
@@ -75,6 +78,7 @@ impl LocalCapabilityHandler {
             descriptor,
             enforce_capabilities: true,
             enforce_policy: false,
+            policy_slot: None,
             journal_enabled: true,
             event_source: None,
             journal,
@@ -103,42 +107,111 @@ impl LocalCapabilityHandler {
         self
     }
 
+    /// Binds the live daemon policy slot so reloads take effect immediately.
+    pub fn with_policy_slot(
+        mut self,
+        slot: Arc<std::sync::RwLock<Option<Arc<PolicySet>>>>,
+    ) -> Self {
+        self.policy_slot = Some(slot);
+        self
+    }
+
     /// Binds the local event journal query source used by `exec.events`.
     pub fn with_event_source(mut self, source: Arc<dyn NodeEventQueryPort>) -> Self {
         self.event_source = Some(source);
         self
     }
 
+    fn current_policy(&self) -> Option<Arc<PolicySet>> {
+        self.policy_slot
+            .as_ref()
+            .and_then(|slot| slot.read().ok().and_then(|guard| guard.clone()))
+            .or_else(|| self.ctx.policy())
+    }
+
     fn operations_context(&self) -> OperationsContext {
         OperationsContext::new(self.ctx.clone(), &self.flake_path)
+            .with_policy(self.current_policy())
             .with_state_dir(self.state_dir.clone())
             .with_provider_state_dir(self.state_dir.clone())
     }
 
-    fn policy_capability(capability: &str) -> &'static str {
-        match capability {
-            builtin::EXEC_EVAL | builtin::EXEC_BUILD => CapabilityId::FleetPlan.as_str(),
-            builtin::EXEC_ACTIVATE => CapabilityId::DeployApply.as_str(),
-            builtin::EXEC_ROLLBACK => CapabilityId::RollbackApply.as_str(),
-            builtin::EXEC_HEALTH
-            | builtin::EXEC_PROBE
-            | builtin::EXEC_STATUS
-            | builtin::EXEC_GENERATIONS
-            | builtin::EXEC_EVENTS => CapabilityId::FleetStatus.as_str(),
-            builtin::EXEC_STORE => CapabilityId::StoreServe.as_str(),
-            builtin::GIT_SYNC | builtin::SOURCE_IMPORT => CapabilityId::SyncApply.as_str(),
-            builtin::EXEC_COMMAND => builtin::EXEC_COMMAND,
-            _ => CapabilityId::FleetStatus.as_str(),
-        }
+    fn operations_context_for(&self, request: &CapabilityRequest) -> OperationsContext {
+        let principal = request.actor_chain.last().cloned();
+        self.operations_context()
+            .with_principal(principal)
+            .with_approval_assertion(request.approval_assertion.clone())
     }
 
-    fn authorize(&self, capability: &str) -> Result<(), NodError> {
+    fn authorize_request(
+        &self,
+        request: &CapabilityRequest,
+        capability: &str,
+    ) -> Result<(), NodError> {
         if !self.enforce_policy {
             return Ok(());
         }
-        let ops = self.operations_context();
-        ops.authorize(Self::policy_capability(capability), &[], now())
+        let ops = self.operations_context_for(request);
+        let mapped = policy_capability_for_node(capability);
+        let capabilities: Vec<&str> = if mapped == capability {
+            vec![capability]
+        } else {
+            vec![capability, mapped]
+        };
+        let hosts = vec![nod_domain::governance::PolicyHost {
+            name: request.target.clone(),
+            tags: self.node_config.tags.clone(),
+            roles: self.node_config.roles.clone(),
+        }];
+        let permit = ops
+            .authorize_candidates(&capabilities, &hosts, now())
             .map_err(api_to_nod_error)?;
+        if permit.constraints.plan_required && request.plan_hash.is_none() {
+            return Err(NodError::policy(
+                "plan.required",
+                format!("policy requires a plan hash for '{capability}'"),
+                false,
+            ));
+        }
+        if let Some(assertion) = &request.approval_assertion {
+            let assertion_capability = assertion.capability.as_str();
+            let matches_capability = assertion_capability == capability
+                || assertion_capability == mapped
+                || policy_capability_for_node(assertion_capability) == mapped;
+            if !matches_capability {
+                return Err(NodError::policy_with_reason(
+                    "policy.approval_invalid",
+                    format!(
+                        "approval capability '{}' does not match '{capability}'",
+                        assertion.capability
+                    ),
+                    "capability_mismatch",
+                ));
+            }
+            if let Some(plan_hash) = &request.plan_hash {
+                if plan_hash != &assertion.plan_hash {
+                    return Err(NodError::policy_with_reason(
+                        "policy.approval_invalid",
+                        "approval plan hash does not match the operation plan",
+                        "plan_mismatch",
+                    ));
+                }
+            }
+        }
+        if permit.requires_approval && request.approval_assertion.is_none() {
+            let has_local_approval = request
+                .arguments
+                .get("approval_id")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+            if !has_local_approval {
+                return Err(NodError::policy(
+                    "policy.approval_required",
+                    format!("capability '{capability}' requires an approval"),
+                    false,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -261,41 +334,47 @@ impl LocalCapabilityHandler {
         }
         let args = &request.arguments;
         match request.capability.as_str() {
-            builtin::EXEC_EVAL => self.exec_eval(args, progress).await,
-            builtin::EXEC_BUILD => self.exec_build(args, progress).await,
-            builtin::EXEC_ACTIVATE => self.exec_activate(args, progress).await,
-            builtin::EXEC_ROLLBACK => self.exec_rollback(args).await,
-            builtin::EXEC_HEALTH => self.exec_health(args).await,
-            builtin::EXEC_PROBE => Ok(json!({ "reachable": true })),
-            builtin::EXEC_STATUS => self.exec_status(args).await,
-            builtin::EXEC_GENERATIONS => self.exec_generations(args).await,
-            builtin::EXEC_STORE => self.exec_store(args, progress).await,
-            builtin::EXEC_EVENTS => self.exec_events(args).await,
-            builtin::EXEC_COMMAND => self.exec_command(&request.target, args, progress).await,
+            builtin::EXEC_EVAL => self.exec_eval(args, progress, request).await,
+            builtin::EXEC_BUILD => self.exec_build(args, progress, request).await,
+            builtin::EXEC_ACTIVATE => self.exec_activate(args, progress, request).await,
+            builtin::EXEC_ROLLBACK => self.exec_rollback(args, request).await,
+            builtin::EXEC_HEALTH => self.exec_health(args, request).await,
+            builtin::EXEC_PROBE => {
+                self.authorize_request(request, builtin::EXEC_PROBE)?;
+                Ok(json!({ "reachable": true }))
+            }
+            builtin::EXEC_STATUS => self.exec_status(args, request).await,
+            builtin::EXEC_GENERATIONS => self.exec_generations(args, request).await,
+            builtin::EXEC_STORE => self.exec_store(args, progress, request).await,
+            builtin::EXEC_EVENTS => self.exec_events(args, request).await,
+            builtin::EXEC_COMMAND => {
+                self.exec_command(&request.target, args, progress, request)
+                    .await
+            }
             builtin::GIT_SYNC => {
-                self.authorize(builtin::GIT_SYNC)?;
+                self.authorize_request(request, builtin::GIT_SYNC)?;
                 sync_source(args).await
             }
             builtin::SOURCE_IMPORT => {
-                self.authorize(builtin::SOURCE_IMPORT)?;
+                self.authorize_request(request, builtin::SOURCE_IMPORT)?;
                 import_source(args).await
             }
-            builtin::PROVIDER_RUN => self.provider_run(args, progress).await,
+            builtin::PROVIDER_RUN => self.provider_run(args, progress, request).await,
             builtin::STORE_PULL => {
                 let input: StorePullInput = parse_args(args)?;
-                let ops = self.operations_context();
+                let ops = self.operations_context_for(request);
                 let output = store_pull(&ops, input).await.map_err(api_to_nod_error)?;
                 serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
             }
             builtin::STORE_SERVE => {
                 let input: StoreServeInput = parse_args(args)?;
-                let ops = self.operations_context();
+                let ops = self.operations_context_for(request);
                 let output = store_serve(&ops, input).await.map_err(api_to_nod_error)?;
                 serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
             }
             builtin::CACHE_SERVE => {
                 let input: CacheServeInput = parse_args(args)?;
-                let ops = self.operations_context();
+                let ops = self.operations_context_for(request);
                 let output = cache_serve(&ops, input).await.map_err(api_to_nod_error)?;
                 serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
             }
@@ -310,8 +389,9 @@ impl LocalCapabilityHandler {
         &self,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_EVAL)?;
+        self.authorize_request(request, builtin::EXEC_EVAL)?;
         if let Some(callback) = &progress {
             callback("eval", Some("evaluating expression"), None);
         }
@@ -351,8 +431,9 @@ impl LocalCapabilityHandler {
         &self,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_BUILD)?;
+        self.authorize_request(request, builtin::EXEC_BUILD)?;
         if let Some(callback) = &progress {
             callback("build", Some("building toplevel closure"), None);
         }
@@ -442,8 +523,9 @@ impl LocalCapabilityHandler {
         &self,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_ACTIVATE)?;
+        self.authorize_request(request, builtin::EXEC_ACTIVATE)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let action = args
             .get("action")
@@ -483,22 +565,34 @@ impl LocalCapabilityHandler {
         }))
     }
 
-    async fn exec_rollback(&self, args: &Value) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_ROLLBACK)?;
+    async fn exec_rollback(
+        &self,
+        args: &Value,
+        request: &CapabilityRequest,
+    ) -> Result<Value, NodError> {
+        self.authorize_request(request, builtin::EXEC_ROLLBACK)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         self.ctx.local_deployer().rollback(&host).await?;
         Ok(json!({ "host": host.name, "rolled_back": true }))
     }
 
-    async fn exec_health(&self, args: &Value) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_HEALTH)?;
+    async fn exec_health(
+        &self,
+        args: &Value,
+        request: &CapabilityRequest,
+    ) -> Result<Value, NodError> {
+        self.authorize_request(request, builtin::EXEC_HEALTH)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let health = self.ctx.local_deployer().observe_health(&host).await?;
         Ok(json!({ "host": host.name, "health": health }))
     }
 
-    async fn exec_status(&self, args: &Value) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_STATUS)?;
+    async fn exec_status(
+        &self,
+        args: &Value,
+        request: &CapabilityRequest,
+    ) -> Result<Value, NodError> {
+        self.authorize_request(request, builtin::EXEC_STATUS)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or("status");
         match kind {
@@ -554,8 +648,12 @@ impl LocalCapabilityHandler {
         }
     }
 
-    async fn exec_generations(&self, args: &Value) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_GENERATIONS)?;
+    async fn exec_generations(
+        &self,
+        args: &Value,
+        request: &CapabilityRequest,
+    ) -> Result<Value, NodError> {
+        self.authorize_request(request, builtin::EXEC_GENERATIONS)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let store = self
             .ctx
@@ -569,8 +667,9 @@ impl LocalCapabilityHandler {
         &self,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_STORE)?;
+        self.authorize_request(request, builtin::EXEC_STORE)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let store = self
             .ctx
@@ -642,8 +741,12 @@ impl LocalCapabilityHandler {
         Ok(value)
     }
 
-    async fn exec_events(&self, args: &Value) -> Result<Value, NodError> {
-        self.authorize(builtin::EXEC_EVENTS)?;
+    async fn exec_events(
+        &self,
+        args: &Value,
+        request: &CapabilityRequest,
+    ) -> Result<Value, NodError> {
+        self.authorize_request(request, builtin::EXEC_EVENTS)?;
         let after = args
             .get("after")
             .and_then(Value::as_str)
@@ -669,6 +772,7 @@ impl LocalCapabilityHandler {
         target: &str,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
         if !self.node_config.exec.command.enabled {
             return Err(NodError::capability(
@@ -687,7 +791,7 @@ impl LocalCapabilityHandler {
             return Err(NodError::config("exec.command requires a non-empty argv"));
         }
         let now_ts = now();
-        let ops = self.operations_context();
+        let ops = self.operations_context_for(request);
         let permit = ops
             .authorize(builtin::EXEC_COMMAND, &[], now_ts)
             .map_err(api_to_nod_error)?;
@@ -702,6 +806,7 @@ impl LocalCapabilityHandler {
             computed_plan_hash: None,
             provided_plan_hash: None,
             approval_id,
+            approval_assertion: ops.approval_assertion(),
             plan_supported: false,
             now: now_ts,
             approvals: ops.approvals(),
@@ -748,7 +853,11 @@ impl LocalCapabilityHandler {
             if success { "completed" } else { "failed" },
         )
         .with_duration_ms(duration_ms)
-        .with_actor(self.ctx.actor())
+        .with_actor(Some(ops.actor()))
+        .with_actor_chain(request.actor_chain.clone())
+        .with_correlation_id(request.operation_id.clone())
+        .with_executor(self.descriptor.node_id.clone())
+        .with_capability(builtin::EXEC_COMMAND)
         .with_detail(format!(
             "exec.command argv={:?} exit_code={exit_code}",
             argv.first()
@@ -769,6 +878,7 @@ impl LocalCapabilityHandler {
         &self,
         args: &Value,
         progress: Option<CapabilityProgressCallback>,
+        request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
         if let Some(callback) = &progress {
             callback("provider", Some("running provider capability"), None);
@@ -777,7 +887,7 @@ impl LocalCapabilityHandler {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| NodError::config("provider.run requires `action`"))?;
-        let mut ops = self.operations_context();
+        let mut ops = self.operations_context_for(request);
         if let Some(config) = args.get("config").and_then(Value::as_str) {
             ops = ops.with_provider_config(Some(PathBuf::from(config)));
         }

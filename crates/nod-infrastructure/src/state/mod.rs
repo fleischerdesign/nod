@@ -3,10 +3,12 @@
 pub mod agent_store;
 pub mod approval_store;
 pub mod audit_store;
+pub mod authority_store;
 pub mod daemon_approval;
 pub mod daemon_audit;
 pub mod event_journal;
 pub mod json_sync_state;
+pub mod platform_policy_store;
 pub mod provider_lock;
 pub mod shared;
 pub mod sync_lock;
@@ -14,6 +16,7 @@ pub mod sync_lock;
 pub use agent_store::FileAgentCredentialStore;
 pub use approval_store::PrivateApprovalStore;
 pub use audit_store::{AuditPublicKeyFile, LocalAuditStore, PrivateAuditStore};
+pub use authority_store::PrivateAuthorityStore;
 pub use daemon_approval::DaemonApprovalStore;
 pub use daemon_audit::DaemonAuditStore;
 pub use event_journal::{
@@ -21,4 +24,5 @@ pub use event_journal::{
     EVENT_ARCHIVE_COUNT, MAX_EVENT_FILE_BYTES,
 };
 pub use json_sync_state::{JsonSyncStateStore, SyncLock};
+pub use platform_policy_store::PrivatePlatformPolicyStore;
 pub use sync_lock::FileSyncLock;
