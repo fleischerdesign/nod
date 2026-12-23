@@ -122,16 +122,19 @@ import as above. Nix remains the final safe importer.
 - Local cache configuration is explicit; no fleet-wide replication or
   automatic background pull is performed.
 
-### 5. Planned cache tiers (I10, not implemented here)
+### 5. Cache tiers (I10)
 
-The separate cache design defines future tiers — Tier 0 serving from the
-local Nix store with zero extra persistent bytes and GC-root leases, Tier 1
-bounded staging cleared after import, optional Tier 1b bounded peer cache and
-Tier 2 retained cache nodes/object storage, rollout-aware peer seeding,
-availability records and source selection. None of those tiers/APIs/CLI
-commands are shipped in this milestone; documentation must not present them as
-implemented. The current milestone's local content-addressed cache and store
-serve allowlist are the foundation they will build on.
+The separate cache design defines tiers — Tier 0 serving from the local Nix
+store with zero extra persistent bytes and GC-root leases, Tier 1 bounded
+staging cleared after import, optional Tier 1b bounded peer cache and Tier 2
+retained cache nodes/object storage, rollout-aware peer seeding, availability
+records and source selection. I10b1 implements Tier 0 on-demand serving with
+temporary GC-root leases, bounded Tier 1 staging, explicit peer namespace
+grants, multi-source fetch with explicit upstream HTTP read-through and the
+`nod cache peers`/`nod cache fetch` surfaces. Tier 1b peer cache, wave seeding,
+S3/object storage, build-through, key rotation and cache TLS termination remain
+deferred to I10b2/I10c; documentation must not present deferred tiers as
+implemented.
 
 ## Consequences
 

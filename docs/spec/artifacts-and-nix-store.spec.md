@@ -3,8 +3,9 @@
 > Gherkin feature specification for ADR-066
 > (`../adr/066-artifacts-iroh-blobs-and-nix-store.md`): manifests, chunking/
 > verification, trust policy, `iroh-blobs` serving/pull, Nix NAR export/import,
-> store/cache capabilities and configuration. The future I10 cache tiers are
-> explicitly out of scope and noted as planned. Scenarios are observable
+> store/cache capabilities and configuration. I10b1 peer cache serving
+> (Tier 0/Tier 1 staging/fetch) is covered below; deferred I10b2/I10c tiers
+> are noted as planned. Scenarios are observable
 > against domain/application artifact services and integration tests with real
 > Nix stores; real network is not required.
 
@@ -160,19 +161,58 @@ Feature: store.pull, store.serve and cache.serve are catalog operations
 
 ---
 
-## Feature: Planned cache tiers (not implemented)
+## Feature: Cache peer serving, staging and fetch (I10b1)
+
+```gherkin
+@artifacts @cache @adr-066
+Feature: Authorized peers serve and fetch cache closures by tier
+
+  Scenario: Tier 0 on-demand local-store serving
+    Given `[store.serve]` is enabled with allowed namespaces and an explicit
+      peer namespace grant under `[peers.<name>].namespaces`
+    When an authorized peer requests a manifest or chunks for a local store path
+    Then nod exports the path on demand under a temporary GC-root lease,
+      verifies NAR hash/size, chunks deterministically with FastCDC v1 parity
+      with upload scanning and returns bounded manifest metadata/chunks
+    And no persistent chunk copy is retained for the Tier 0 path
+    And unauthorized/denied peers, rate/concurrency/export/bandwidth limits
+      and store corruption fail closed with typed errors/events/audit
+
+  Scenario: Bounded Tier 1 staging
+    Given `[cache.stage]` configures a hard byte/disk quota, TTL and
+      concurrency limit
+    When chunks are downloaded or resumed into `<cache>/stage`
+    Then quota checks fail closed before writes, identical chunks are shared
+      by reference count, startup/crash/TTL cleanup removes scratch state and
+      successful import purges chunks referenced only by that closure
+    And partial failed transfers remain resumable until TTL
+
+  Scenario: Multi-source fetch and import
+    Given explicit trusted peer and upstream HTTP cache configuration
+    When a node fetches a store path/closure
+    Then it skips verified local Nix store paths, resumes staged chunks,
+      selects authorized Tier 0/Tier 2 peers then explicit upstream HTTP
+      caches deterministically with bounded parallelism/timeouts and
+      quarantines failed or corrupt sources
+    And it verifies manifest signatures/trust, per-chunk hashes and final
+      NAR/closure hashes, aligns per-source Tier 0 manifests, imports through
+      Nix with a persistent GC root, records metrics/events/audit and leaves
+      staging at zero after successful import
+
+  Scenario: CLI, catalog and configuration
+    Then `cache_peers`/`cache_fetch` are catalog/MCP operations with
+      `nod cache peers`/`nod cache fetch` CLI surfaces and policy/approval
+      classification
+    And `[store.serve]`, `[cache.stage]`, `[cache.fetch]`, peer grant/cap
+      fields and NixOS module options are strict and schema-snapshotted
+```
 
 ```gherkin
 @artifacts @cache @roadmap
-Feature: I10 peer cache tiers remain planned and are not shipped here
+Feature: Deferred I10b2/I10c cache tiers remain planned
 
-  Scenario: documentation and behavior do not claim cache tiers
-    Then Tier 0 on-demand local Nix store serving, Tier 1 staging, Tier 1b
-      peer cache, Tier 2 retained cache nodes/object storage, rollout-aware
-      seeding, availability records and source-selection engine are not
-      implemented
-    And there is no `nod cache status|peers|prefetch|gc|pin|verify` CLI
-      surface
-    And the current local content-addressed cache and store serve allowlist
-      are the only implemented pieces
+  Scenario: deferred scope is not claimed
+    Then Tier 1b bounded peer cache, rollout-aware wave seeding, Tier 2
+      object storage/S3, build-through via `exec.build`, key rotation and
+      cache TLS termination remain future work
 ```

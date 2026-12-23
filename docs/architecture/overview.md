@@ -153,8 +153,11 @@ read-only catalog operations and the CLI.
   delivery/rescue stay out of band.
 - **Cache**: I10a self-hosted namespace cache engine (FastCDC/BLAKE3 chunk
   store, redb index, Nix HTTP read/write compatibility, signing, trust,
-  conflicts, pins/GC, quotas, export/delete/rebuild) is implemented; I10b peer
-  tiers/S3/prefetch and I10c build-through/key rotation remain planned.
+  conflicts, pins/GC, quotas, export/delete/rebuild) and I10b1 peer serving
+  (Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
+  staging, explicit peer grants, multi-source fetch and explicit upstream HTTP
+  read-through) are implemented; Tier 1b/wave seeding/S3 (I10b2) and I10c
+  build-through/key rotation remain planned.
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
   implemented in this repository.

@@ -122,11 +122,13 @@
 
 ## Deferred / future roadmap
 
-- **I10 peer caching tiers** (future design only): Tier 0 local Nix-store
-  serving with GC-root leases, Tier 1 staging cleanup, optional Tier 1b peer
-  cache, Tier 2 retained cache/object storage, rollout-aware peer seeding,
-  availability records, source selection, cache CLI/metrics. Not implemented;
-  do not treat as shipped.
+- **I10b2/I10c peer caching tiers** (remaining future work): I10b1 Tier 0
+  local Nix-store serving with GC-root leases, bounded Tier 1 staging,
+  explicit trusted peer grants, multi-source fetch with peer/upstream HTTP
+  fallback and availability hints is implemented. Still deferred: Tier 1b
+  bounded peer cache, rollout-aware wave seeding, S3 backend, build-through,
+  key rotation, cache TLS termination, xz/bzip2 codecs and fuzz/performance
+  campaigns. Do not treat deferred tiers as shipped.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,
   hosted artifact/build service, secret vault, policy-signing service,

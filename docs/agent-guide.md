@@ -32,7 +32,7 @@ A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `coordinate.provider`, `peer.connect`, `transport.tls`, `transport.iroh`,
 `sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
 `cache.push`, `cache.verify`, `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`,
-`cache.delete`, `cache.rebuild`, plus
+`cache.delete`, `cache.rebuild`, `cache.fetch`, `cache.peers`, plus
 plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
 declares version, protocol features, requirements (nix, systemd, root,
 network, architecture, provider binary/plugin version, open transport and
@@ -90,7 +90,9 @@ rejected:
   path-only secret, `coordinator_node_id`, `coordinator_addresses`,
   `trust_anchor`); `[trust]` (`tenant`, `trust_domain`, `trust_anchors`,
   optional `revocation_file`); `[[peers]]` entries under `[peers.<name>]`
-  (`node_id`, optional `endpoint` ticket, `expected_capabilities`);
+  (`node_id`, optional `endpoint` ticket, `expected_capabilities`, explicit
+  `namespaces` grants and optional `max_concurrent_requests`/`max_bytes_per_sec`
+  caps; empty namespace grants are default-deny);
   `[capabilities]` (`enabled`, optional `descriptors`); `[transport.iroh]`;
   optional `[transport.tls_fallback]`; `[state]` (`root`, optional
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
@@ -102,8 +104,13 @@ rejected:
   `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
   `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
   FastCDC/compression/quota/limits, `[cache.trust]` keys/builders/precise
-  conflict/PoP policy, `[cache.http]` opt-in HTTP listener/auth/limits,
-  optional server signing key paths and upstream HTTP cache URLs); `[audit.forward]`.
+  conflict/PoP policy, `[cache.stage]` bounded Tier 1 staging quota/TTL/caps,
+  `[cache.fetch]` client source-selection bounds/timeouts/quarantine,
+  `[cache.http]` opt-in HTTP listener/auth/limits, optional server signing key
+  paths and explicit upstream HTTP cache URLs for read-through fallback);
+  `[store.serve]` Tier 0 on-demand local-store serving (`enabled`, namespace
+  grants, optional store-path allowlist, export/rate/bandwidth/manifest-cache
+  caps); `[audit.forward]`.
   The source of truth for every field and bound is
   `docs/reference/schemas/node-config.schema.json`.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
@@ -142,8 +149,9 @@ rejected:
   inbound TCP listener nod can open. Enabling `cache.enabled` plus
   `cache.http.enabled` requires an explicit `listen = "IP:port"`; it serves
   `/nix-cache-info`, `/<hash>.narinfo`, GET/HEAD/Range on `nar/<file>` and the
-  Nix PUT staging + narinfo atomic commit write flow. Authentication supports
-  netrc/basic, bearer tokens from a mode-0600 hashed auth file
+  Nix PUT staging + narinfo atomic commit write flow. Tier 0 peer serving
+  (`[store.serve]`) keeps this stock HTTP frontend unchanged. Authentication
+  supports netrc/basic, bearer tokens from a mode-0600 hashed auth file
   (`{"version":1,"credentials":[...]}`) and daemon agent tokens, scoped by
   namespace and read/write permission; `read_policy` is `public` or
   `authenticated` (default authenticated, writes always authenticated). Body
@@ -151,6 +159,19 @@ rejected:
   404 and secrets are never logged or included in responses. Listener state is
   the local sharded chunk store + redb metadata index under
   `<state.shared>/cache` (rebuildable from manifest/chunk objects).
+- **Cache peer transport and tiers** (`[store.serve]`, `[peers.<name>].namespaces`):
+  Tier 0 serves authorized paths already present in the node's local Nix
+  store on demand over Iroh (`nod-node/1` cache-peer messages requiring the
+  `cache-peer-v1` feature), exporting/chunking deterministically under a
+  temporary GC-root lease and retaining zero persistent chunk copies. Requests
+  are authorized per namespace by explicit peer grants (default-deny), bounded
+  by export/rate/bandwidth/concurrency limits and cached manifest metadata is
+  bounded. Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch under
+  `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
+  successful import; it is not a retention tier. Clients skip paths already
+  present locally, resume staged chunks, use authorized Tier 0/Tier 2 peers
+  and explicit upstream HTTP caches for read-through fallback, and quarantine
+  failed/corrupt sources with backoff.
 - **No SSH**: there is no SSH deployer/health/store adapter, no SSH bridge,
   no `ssh_args`, no remote script path, no `nod ssh`/`nod repl`, no
   `nix copy --to ssh://`, no Git-over-SSH inside nod, and no
@@ -184,7 +205,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, staging/tmp and `metadata.redb` |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, `tmp/` and `tier0-gc-root-leases/` temporary export roots |
 
 ## Discovery
 
@@ -201,7 +222,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **42 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **44 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -210,8 +231,9 @@ The v1 catalog contains **42 operations**: `capabilities_list`, `fleet_status`,
 `coordinator_leases`, `provider_status`, `provider_plan`, `provider_apply`,
 `provider_rollback`, `audit_list`, `approval_request`, `store_pull`,
 `store_serve`, `cache_serve`, `cache_status`, `cache_push`, `cache_verify`,
-`cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete` and
-`cache_rebuild_index`. They are also the MCP tool names.
+`cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete`,
+`cache_rebuild_index`, `cache_peers` and `cache_fetch`. They are also the MCP
+tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -307,11 +329,11 @@ not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the fourteen streaming operations
+- `--json-stream` prints NDJSON for the fifteen streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
   `provider_apply`, `store_pull`, `store_serve`, `cache_push`, `cache_verify`,
-  `cache_gc`) and for the CLI-only
+  `cache_gc`, `cache_fetch`) and for the CLI-only
   `nod daemon events --follow` mode; `daemon_events` itself has
   `streaming_events: false` and MCP never follows. Event lines are
   `{"type":"event","record":<EventRecord>}` and normally the final line is
@@ -554,7 +576,8 @@ Remote execution is capability-routed, not SSH: local node capabilities
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
 `git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
 `cache.serve`, `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
-`cache.pin`, `cache.unpin`, optional `exec.command`) execute on the node over the signed
+`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, optional
+`exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
 capability/transport errors and never fall back to a weaker executor.
 
@@ -763,7 +786,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (41 tools; 20
+- **Tools**: all catalog operations except `capabilities_list` (43 tools; 21
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -881,6 +904,8 @@ nod cache pin --path /nix/store/...-toplevel --ttl-secs 86400 --node-config /etc
 nod cache unpin --id <uuid> --node-config /etc/nod/node.toml --json
 nod cache export --destination /var/backups/nod-cache --node-config /etc/nod/node.toml --json
 nod cache rebuild-index --reset --node-config /etc/nod/node.toml --json
+nod cache peers --node-config /etc/nod/node.toml --json
+nod cache fetch --path /nix/store/...-toplevel --node-config /etc/nod/node.toml --json
 ```
 
 ## Intentionally not exposed
