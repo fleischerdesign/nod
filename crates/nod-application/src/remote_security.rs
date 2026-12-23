@@ -1238,11 +1238,12 @@ pub async fn run_audit_forward_loop(
             }
         }
     }
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        forwarder.flush_once(sender.as_ref()),
-    )
-    .await;
+    let drain = async {
+        while let Ok(AuditForwardFlush::Delivered { .. }) =
+            forwarder.flush_once(sender.as_ref()).await
+        {}
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), drain).await;
 }
 
 #[cfg(test)]
@@ -2278,7 +2279,7 @@ mod tests {
             Arc::new(NodeKeypair::from_secret_bytes([124; 32])),
             8,
         ));
-        let drain_forwarder = Arc::new(AuditForwarder::new(drain_service.clone(), peer, 16));
+        let drain_forwarder = Arc::new(AuditForwarder::new(drain_service.clone(), peer, 1));
         let drain_sender = Arc::new(RecordingForwardSender {
             calls: Mutex::new(Vec::new()),
             failures_remaining: Mutex::new(0),
@@ -2297,9 +2298,12 @@ mod tests {
         drain_service
             .enqueue_entry(signed_forward_entry(1))
             .unwrap();
+        drain_service
+            .enqueue_entry(signed_forward_entry(2))
+            .unwrap();
         let _ = drain_shutdown.send(true);
         drain_join.await.unwrap();
         assert_eq!(drain_service.outbox_len(), 0);
-        assert_eq!(drain_sender.calls.lock().unwrap().len(), 1);
+        assert_eq!(drain_sender.calls.lock().unwrap().len(), 2);
     }
 }
