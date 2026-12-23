@@ -61,8 +61,19 @@ impl ExecutionRouter {
         arguments: Value,
         progress: Option<CapabilityProgressCallback>,
     ) -> Result<Value, NodError> {
-        let request = CapabilityRequest::new(capability.clone(), host.name.clone(), arguments)
+        let request = CapabilityRequest::new(capability, host.name.clone(), arguments)
             .with_actor_chain(self.actor_chain.clone());
+        self.execute_request_for_host(host, request, progress).await
+    }
+
+    /// Executes a fully prepared capability request for `host`, preserving its
+    /// actor chain, plan hash, approval assertion, delegation grant and epoch.
+    pub async fn execute_request_for_host(
+        &self,
+        host: &HostEntity,
+        request: CapabilityRequest,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
         if host.is_self {
             // The local executor owns effective-capability enforcement (the
             // daemon-backed handler enforces its advertised set; the embedded
@@ -85,13 +96,13 @@ impl ExecutionRouter {
             ));
         }
         if !peer.expected_capabilities.is_empty()
-            && !peer.expected_capabilities.contains(&capability)
+            && !peer.expected_capabilities.contains(&request.capability)
         {
             return Err(NodError::capability(
                 "capability.unavailable",
                 format!(
-                    "host `{}` is not expected to provide capability `{capability}`",
-                    host.name
+                    "host `{}` is not expected to provide capability `{}`",
+                    host.name, request.capability
                 ),
             ));
         }

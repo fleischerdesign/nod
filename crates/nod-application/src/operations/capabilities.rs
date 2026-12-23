@@ -41,13 +41,13 @@ mod tests {
         let output = capabilities_list(&OperationsContext::bare("."), CapabilitiesListInput {})
             .await
             .unwrap();
-        assert_eq!(output.operations.len(), 29);
+        assert_eq!(output.operations.len(), 33);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);
-        assert_eq!(output.operations[23].id, CapabilityId::ProviderRollback);
-        assert_eq!(output.operations[24].id, CapabilityId::AuditList);
-        assert_eq!(output.operations[25].id, CapabilityId::ApprovalRequest);
-        assert_eq!(output.operations[26].id, CapabilityId::StorePull);
-        assert_eq!(output.operations[27].id, CapabilityId::StoreServe);
-        assert_eq!(output.operations[28].id, CapabilityId::CacheServe);
+        assert_eq!(output.operations[27].id, CapabilityId::ProviderRollback);
+        assert_eq!(output.operations[28].id, CapabilityId::AuditList);
+        assert_eq!(output.operations[29].id, CapabilityId::ApprovalRequest);
+        assert_eq!(output.operations[30].id, CapabilityId::StorePull);
+        assert_eq!(output.operations[31].id, CapabilityId::StoreServe);
+        assert_eq!(output.operations[32].id, CapabilityId::CacheServe);
     }
 }

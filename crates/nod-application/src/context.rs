@@ -18,6 +18,7 @@ use nod_domain::ports::capability_executor::CapabilityExecutorPort;
 use nod_domain::ports::capability_executor::CapabilityProgressCallback;
 use nod_domain::ports::closure_diff::ClosureDiffPort;
 use nod_domain::ports::config_store::ConfigStorePort;
+use nod_domain::ports::coordinator::CoordinatorSnapshotStorePort;
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::evaluator::EvaluatorPort;
 use nod_domain::ports::events::EventSink;
@@ -66,6 +67,7 @@ pub struct AppContext {
     actor: Option<Actor>,
     policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
+    coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     artifact_service: Option<Arc<ArtifactService>>,
     capability_executor: Option<Arc<dyn CapabilityExecutorPort>>,
     execution_router: Option<Arc<ExecutionRouter>>,
@@ -107,6 +109,7 @@ impl AppContext {
             actor: None,
             policy: None,
             approvals: None,
+            coordinator_snapshot_store: None,
             artifact_service: None,
             capability_executor: None,
             execution_router: None,
@@ -477,6 +480,20 @@ impl AppContext {
     pub fn with_approvals(mut self, approvals: Option<Arc<dyn ApprovalStorePort>>) -> Self {
         self.approvals = approvals;
         self
+    }
+
+    /// Binds the coordinator snapshot store used by status operations.
+    pub fn with_coordinator_snapshot_store(
+        mut self,
+        store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
+    ) -> Self {
+        self.coordinator_snapshot_store = store;
+        self
+    }
+
+    /// The coordinator snapshot store, when bound.
+    pub fn coordinator_snapshot_store(&self) -> Option<Arc<dyn CoordinatorSnapshotStorePort>> {
+        self.coordinator_snapshot_store.clone()
     }
 
     /// The bound approval store, when one was configured.

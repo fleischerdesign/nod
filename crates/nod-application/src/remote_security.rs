@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
+use async_trait::async_trait;
+
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::authority::{
     DesiredStateIntent, DesiredStateRecord, LeaseRenewIntent, LeaseRevokeIntent,
@@ -12,6 +14,7 @@ use nod_domain::authority::{
 use nod_domain::canonical::canonicalize_value;
 use nod_domain::errors::NodError;
 use nod_domain::governance::{PolicyDecision, PolicyHost, PolicySet, SignedPolicyLayer};
+use nod_domain::host::NodePeer;
 use nod_domain::identity::{
     IdentityState, NodeId, Nonce, RevocationList, RotationStatement, TrustAnchors,
 };
@@ -27,7 +30,9 @@ use nod_domain::trust::{
     ApprovalAssertion, ConsumedGrantSet, Principal, ReplayGuard, RequestScope, SignedRequest,
     TrustError, VerifiedRequest, DEFAULT_REPLAY_CAPACITY,
 };
-use nod_protocol::messages::{DesiredStateUpdate, LeaseRenew, LeaseRevoke, TrustUpdate};
+use nod_protocol::messages::{
+    AuditAck, AuditForward, DesiredStateUpdate, LeaseRenew, LeaseRevoke, TrustUpdate,
+};
 use sha2::{Digest, Sha256};
 
 use crate::audit::AuditService;
@@ -863,6 +868,8 @@ pub struct AuditForwardService {
     keypair: Arc<nod_domain::identity::NodeKeypair>,
     outbox: Mutex<nod_domain::audit_forward::AuditOutbox>,
     received: Mutex<BTreeMap<NodeId, u64>>,
+    collected: Mutex<Vec<(NodeId, AuditEntry)>>,
+    accepted_batches: Mutex<u64>,
 }
 
 impl std::fmt::Debug for AuditForwardService {
@@ -879,7 +886,51 @@ impl AuditForwardService {
             keypair,
             outbox: Mutex::new(nod_domain::audit_forward::AuditOutbox::new(capacity)),
             received: Mutex::new(BTreeMap::new()),
+            collected: Mutex::new(Vec::new()),
+            accepted_batches: Mutex::new(0),
         }
+    }
+
+    /// Number of newly accepted forwarding batches.
+    pub fn accepted_batches(&self) -> u64 {
+        *self
+            .accepted_batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Highest accepted sequence per node.
+    pub fn received_sequences(&self) -> BTreeMap<NodeId, u64> {
+        self.received
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Number of locally buffered records awaiting forwarding.
+    pub fn outbox_len(&self) -> usize {
+        self.outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Highest accepted forwarded sequence for `node_id`.
+    pub fn received_sequence(&self, node_id: &NodeId) -> u64 {
+        self.received
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(node_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Accepted forwarded entries in receipt order (bounded to the newest 4096).
+    pub fn collected_entries(&self) -> Vec<(NodeId, AuditEntry)> {
+        self.collected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Signs and enqueues one local audit entry for forwarding.
@@ -977,6 +1028,7 @@ impl AuditForwardService {
             ));
         }
         let mut expected = forward.from_sequence;
+        let mut verified = Vec::with_capacity(forward.records.len());
         for record in &forward.records {
             if record.sequence != expected {
                 return Err(NodError::policy(
@@ -1002,9 +1054,26 @@ impl AuditForwardService {
             domain_record.verify().map_err(|error| {
                 NodError::policy("audit.forward_invalid", error.to_string(), false)
             })?;
+            verified.push((record.node_id, domain_record.entry));
             expected = expected.saturating_add(1);
         }
         received.insert(expected_peer, forward.to_sequence);
+        {
+            let mut batches = self
+                .accepted_batches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *batches = batches.saturating_add(1);
+        }
+        let mut collected = self
+            .collected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        collected.extend(verified);
+        let excess = collected.len().saturating_sub(4096);
+        if excess > 0 {
+            collected.drain(0..excess);
+        }
         Ok(nod_protocol::messages::AuditAck {
             batch_id: forward.batch_id.clone(),
             through_sequence: forward.to_sequence,
@@ -1012,6 +1081,168 @@ impl AuditForwardService {
             error: None,
         })
     }
+}
+
+/// Transport port used by the background audit forwarder.
+#[async_trait]
+pub trait AuditForwardSender: Send + Sync {
+    /// Sends one signed audit forwarding batch and returns the peer ack.
+    async fn send_audit_forward(
+        &self,
+        peer: &NodePeer,
+        forward: AuditForward,
+    ) -> Result<AuditAck, NodError>;
+}
+
+/// Outcome of one audit forwarding flush attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditForwardFlush {
+    /// No buffered records were available.
+    Idle,
+    /// One batch was acknowledged and removed from the outbox.
+    Delivered {
+        /// Batch identifier.
+        batch_id: String,
+        /// Number of records acknowledged.
+        records: usize,
+        /// Highest acknowledged sequence.
+        through_sequence: u64,
+    },
+}
+
+/// Retrying single-batch audit forwarder with a stable pending batch.
+pub struct AuditForwarder {
+    service: Arc<AuditForwardService>,
+    peer: NodePeer,
+    max_records: usize,
+    pending: Mutex<Option<AuditForward>>,
+}
+
+impl std::fmt::Debug for AuditForwarder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditForwarder")
+            .field("peer", &self.peer.host)
+            .field("max_records", &self.max_records)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuditForwarder {
+    /// Builds a forwarder for one configured peer.
+    pub fn new(service: Arc<AuditForwardService>, peer: NodePeer, max_records: usize) -> Self {
+        Self {
+            service,
+            peer,
+            max_records: max_records.max(1),
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Target peer descriptor.
+    pub fn peer(&self) -> &NodePeer {
+        &self.peer
+    }
+
+    /// Number of records still buffered in the outbox.
+    pub fn buffered(&self) -> usize {
+        self.service.outbox_len()
+    }
+
+    /// Whether a batch is waiting for retry.
+    pub fn has_pending_batch(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Sends the current pending batch (or builds the next one) and applies the
+    /// acknowledgement. The same batch is retried until acknowledged.
+    pub async fn flush_once(
+        &self,
+        sender: &dyn AuditForwardSender,
+    ) -> Result<AuditForwardFlush, NodError> {
+        let batch = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.is_none() {
+                let Some(next) = self.service.next_batch(self.max_records)? else {
+                    return Ok(AuditForwardFlush::Idle);
+                };
+                *pending = Some(next);
+            }
+            pending.clone().expect("pending batch was just populated")
+        };
+        let ack = sender.send_audit_forward(&self.peer, batch.clone()).await?;
+        let removed = self.service.acknowledge(&ack)?;
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .as_ref()
+            .is_some_and(|current| current.batch_id == ack.batch_id)
+        {
+            *pending = None;
+        }
+        Ok(AuditForwardFlush::Delivered {
+            batch_id: ack.batch_id,
+            records: removed,
+            through_sequence: ack.through_sequence,
+        })
+    }
+}
+
+/// Runs the bounded background audit forwarding loop until `shutdown` is
+/// signalled, then attempts one final flush before returning.
+pub async fn run_audit_forward_loop(
+    forwarder: Arc<AuditForwarder>,
+    sender: Arc<dyn AuditForwardSender>,
+    interval: std::time::Duration,
+    retry_backoff: std::time::Duration,
+    max_backoff: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let interval = interval.max(std::time::Duration::from_millis(1));
+    let retry_backoff = retry_backoff.max(std::time::Duration::from_millis(1));
+    let max_backoff = max_backoff.max(retry_backoff);
+    let mut backoff = retry_backoff;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let wait = match forwarder.flush_once(sender.as_ref()).await {
+            Ok(AuditForwardFlush::Delivered { .. }) => {
+                backoff = interval;
+                interval
+            }
+            Ok(AuditForwardFlush::Idle) => {
+                backoff = interval;
+                interval
+            }
+            Err(error) => {
+                tracing::debug!(%error, peer = %forwarder.peer().host, "audit forwarding attempt failed");
+                let current = backoff;
+                backoff = (backoff * 2).min(max_backoff);
+                current
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        forwarder.flush_once(sender.as_ref()),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1910,5 +2141,165 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, NodError::Policy { ref code, .. } if code == "policy.replay"));
+    }
+    struct RecordingForwardSender {
+        calls: Mutex<Vec<AuditForward>>,
+        failures_remaining: Mutex<u32>,
+        ack_through: u64,
+    }
+
+    #[async_trait]
+    impl AuditForwardSender for RecordingForwardSender {
+        async fn send_audit_forward(
+            &self,
+            _peer: &NodePeer,
+            forward: AuditForward,
+        ) -> Result<AuditAck, NodError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(forward.clone());
+            let mut remaining = self
+                .failures_remaining
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(NodError::transport(
+                    "transport.unavailable",
+                    "simulated offline coordinator",
+                ));
+            }
+            Ok(AuditAck {
+                batch_id: forward.batch_id,
+                through_sequence: self.ack_through.max(forward.to_sequence),
+                accepted: true,
+                error: None,
+            })
+        }
+    }
+
+    fn signed_forward_entry(seq: u64) -> AuditEntry {
+        let mut entry = AuditEntry::at(
+            from_unix_secs(1_700_000_000 + seq),
+            "atlas",
+            AuditOperation::deploy(),
+            "completed",
+        );
+        entry.version = Some(nod_domain::audit::AUDIT_ENTRY_VERSION);
+        entry.seq = Some(seq);
+        entry.prev_hash = Some(nod_domain::audit::AUDIT_GENESIS_PREV_HASH.to_string());
+        entry.hash = Some("a".repeat(64));
+        entry.signature = Some("b".repeat(128));
+        entry.key_id = Some("c".repeat(64));
+        entry
+    }
+
+    #[tokio::test]
+    async fn audit_forwarder_retries_the_same_batch_until_acknowledged() {
+        let node = NodeKeypair::from_secret_bytes([120; 32]);
+        let service = Arc::new(AuditForwardService::new(Arc::new(node), 8));
+        service.enqueue_entry(signed_forward_entry(1)).unwrap();
+        service.enqueue_entry(signed_forward_entry(2)).unwrap();
+        let peer = NodePeer {
+            host: "coordinator".into(),
+            node_id: Some(NodeKeypair::from_secret_bytes([121; 32]).node_id()),
+            endpoint: Some("nod-iroh:v1:ticket".into()),
+            expected_capabilities: Vec::new(),
+        };
+        let forwarder = AuditForwarder::new(service.clone(), peer, 16);
+        let sender = RecordingForwardSender {
+            calls: Mutex::new(Vec::new()),
+            failures_remaining: Mutex::new(1),
+            ack_through: 2,
+        };
+        let error = forwarder.flush_once(&sender).await.unwrap_err();
+        assert!(matches!(error, NodError::Transport { .. }));
+        assert!(forwarder.has_pending_batch());
+        assert_eq!(forwarder.buffered(), 2);
+        let delivered = forwarder.flush_once(&sender).await.unwrap();
+        match delivered {
+            AuditForwardFlush::Delivered {
+                batch_id,
+                records,
+                through_sequence,
+            } => {
+                assert_eq!(records, 2);
+                assert_eq!(through_sequence, 2);
+                assert_eq!(batch_id, sender.calls.lock().unwrap()[0].batch_id);
+            }
+            other => panic!("unexpected flush outcome: {other:?}"),
+        }
+        assert!(!forwarder.has_pending_batch());
+        assert_eq!(forwarder.buffered(), 0);
+        let calls = sender.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].batch_id, calls[1].batch_id);
+    }
+
+    #[tokio::test]
+    async fn audit_forward_loop_retries_and_drains_on_shutdown() {
+        let node = NodeKeypair::from_secret_bytes([122; 32]);
+        let service = Arc::new(AuditForwardService::new(Arc::new(node), 8));
+        service.enqueue_entry(signed_forward_entry(1)).unwrap();
+        let peer = NodePeer {
+            host: "coordinator".into(),
+            node_id: Some(NodeKeypair::from_secret_bytes([123; 32]).node_id()),
+            endpoint: Some("nod-iroh:v1:ticket".into()),
+            expected_capabilities: Vec::new(),
+        };
+        let forwarder = Arc::new(AuditForwarder::new(service.clone(), peer.clone(), 16));
+        let sender = Arc::new(RecordingForwardSender {
+            calls: Mutex::new(Vec::new()),
+            failures_remaining: Mutex::new(1),
+            ack_through: 1,
+        });
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let join = tokio::spawn(run_audit_forward_loop(
+            forwarder.clone(),
+            sender.clone(),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while service.outbox_len() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(service.outbox_len(), 0);
+        let _ = shutdown.send(true);
+        join.await.unwrap();
+        assert!(sender.calls.lock().unwrap().len() >= 2);
+
+        // Shutdown drain: an entry enqueued while the loop sleeps is flushed
+        // once during shutdown before the task returns.
+        let drain_service = Arc::new(AuditForwardService::new(
+            Arc::new(NodeKeypair::from_secret_bytes([124; 32])),
+            8,
+        ));
+        let drain_forwarder = Arc::new(AuditForwarder::new(drain_service.clone(), peer, 16));
+        let drain_sender = Arc::new(RecordingForwardSender {
+            calls: Mutex::new(Vec::new()),
+            failures_remaining: Mutex::new(0),
+            ack_through: 1,
+        });
+        let (drain_shutdown, drain_rx) = tokio::sync::watch::channel(false);
+        let drain_join = tokio::spawn(run_audit_forward_loop(
+            drain_forwarder,
+            drain_sender.clone(),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+            drain_rx,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drain_service
+            .enqueue_entry(signed_forward_entry(1))
+            .unwrap();
+        let _ = drain_shutdown.send(true);
+        drain_join.await.unwrap();
+        assert_eq!(drain_service.outbox_len(), 0);
+        assert_eq!(drain_sender.calls.lock().unwrap().len(), 1);
     }
 }

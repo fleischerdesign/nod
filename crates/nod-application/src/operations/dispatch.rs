@@ -31,7 +31,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 29);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 33);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
     }
 

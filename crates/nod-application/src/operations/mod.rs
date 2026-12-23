@@ -19,6 +19,7 @@ use nod_domain::errors::NodError;
 use nod_domain::governance::{PolicyHost, PolicySet};
 use nod_domain::host::HostEntity;
 use nod_domain::ports::approval_store::ApprovalStorePort;
+use nod_domain::ports::coordinator::CoordinatorSnapshotStorePort;
 use nod_domain::ports::daemon_control::DaemonControlPort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
 use nod_domain::time::Timestamp;
@@ -28,6 +29,7 @@ use nod_domain::watch::SyncOptions;
 pub mod approval;
 pub mod audit;
 pub mod capabilities;
+pub mod coordinator;
 pub mod daemon;
 pub mod dispatch;
 pub mod fleet;
@@ -54,6 +56,7 @@ pub struct OperationsContext {
     approval_assertion: Option<ApprovalAssertion>,
     policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
+    coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     state_dir: PathBuf,
     system: Option<Arc<dyn SystemPort>>,
 }
@@ -95,6 +98,7 @@ impl OperationsContext {
             approval_assertion: None,
             policy: app.policy(),
             approvals: app.approvals(),
+            coordinator_snapshot_store: app.coordinator_snapshot_store(),
             state_dir: state_dir.clone(),
             app: Some(app),
             flake_path: flake_path.into(),
@@ -123,6 +127,7 @@ impl OperationsContext {
             approval_assertion: None,
             policy: None,
             approvals: None,
+            coordinator_snapshot_store: None,
             state_dir,
             system: None,
         }
@@ -261,6 +266,24 @@ impl OperationsContext {
     /// The approval store, when bound.
     pub fn approvals(&self) -> Option<Arc<dyn ApprovalStorePort>> {
         self.approvals.clone()
+    }
+
+    /// Binds the coordinator snapshot store used by status operations.
+    pub fn with_coordinator_snapshot_store(
+        mut self,
+        store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
+    ) -> Self {
+        self.coordinator_snapshot_store = store;
+        self
+    }
+
+    /// The coordinator snapshot store, when bound.
+    pub fn coordinator_snapshot_store(&self) -> Option<Arc<dyn CoordinatorSnapshotStorePort>> {
+        self.coordinator_snapshot_store.clone().or_else(|| {
+            self.app
+                .as_ref()
+                .and_then(|app| app.coordinator_snapshot_store())
+        })
     }
 
     /// Sets the shared governance state directory.

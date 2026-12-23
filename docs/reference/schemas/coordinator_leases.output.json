@@ -1,0 +1,350 @@
+{
+  "$defs": {
+    "CoordinatorLeaseRecord": {
+      "additionalProperties": false,
+      "description": "One tracked lease/authority outcome.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_at": {
+          "description": "Lease expiry.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "holder": {
+          "description": "Lease holder node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Lease issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "last_error": {
+          "default": null,
+          "description": "Last error detail, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_error_code": {
+          "default": null,
+          "description": "Last error code, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_id": {
+          "description": "Lease id.",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "Target node.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CoordinatorLeaseState",
+          "description": "Lease tracking state."
+        },
+        "updated_at": {
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "lease_id",
+        "authority_epoch",
+        "holder",
+        "issued_at",
+        "expires_at",
+        "state",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "CoordinatorLeaseState": {
+      "description": "Authority lease tracking state.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Lease is active at the recorded expiry.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Lease expired locally.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Lease was revoked.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Another holder/lease conflicted.",
+          "type": "string"
+        },
+        {
+          "const": "stale_epoch",
+          "description": "The requested epoch was stale.",
+          "type": "string"
+        },
+        {
+          "const": "offline",
+          "description": "The node was unreachable.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Another typed failure occurred.",
+          "type": "string"
+        }
+      ]
+    },
+    "CoordinatorLeasesOutput": {
+      "description": "Output for `coordinator_leases`.",
+      "properties": {
+        "leases": {
+          "description": "Tracked authority lease records.",
+          "items": {
+            "$ref": "#/$defs/CoordinatorLeaseRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "leases"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CoordinatorLeasesOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `coordinator_nodes`.",
+  "properties": {
+    "online": {
+      "default": null,
+      "description": "Filter by online state.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "tenant": {
+      "default": null,
+      "description": "Filter by tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CoordinatorNodesInput",
+  "type": "object"
+}

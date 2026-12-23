@@ -1,0 +1,477 @@
+{
+  "$defs": {
+    "CapabilityLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits advertised for a capability.",
+      "properties": {
+        "idle_timeout_secs": {
+          "default": null,
+          "description": "Idle timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_blob_bytes": {
+          "default": null,
+          "description": "Maximum blob size accepted, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrency": {
+          "default": null,
+          "description": "Maximum concurrent operations for this capability.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "operation_timeout_secs": {
+          "default": null,
+          "description": "Default operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CapabilityStability": {
+      "description": "Capability stability classification.",
+      "oneOf": [
+        {
+          "const": "stable",
+          "description": "Stable contract.",
+          "type": "string"
+        },
+        {
+          "const": "experimental",
+          "description": "Experimental, may change.",
+          "type": "string"
+        },
+        {
+          "const": "deprecated",
+          "description": "Deprecated, scheduled for removal.",
+          "type": "string"
+        }
+      ]
+    },
+    "CoordinatorNodeRecord": {
+      "additionalProperties": false,
+      "description": "One node known to a coordinator worker.",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "description": "Advertised effective capabilities.",
+          "items": {
+            "$ref": "#/$defs/EffectiveCapability"
+          },
+          "type": "array"
+        },
+        "endpoint": {
+          "description": "Current Iroh endpoint ticket / address.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Advertised labels.",
+          "type": "object"
+        },
+        "last_applied_revision": {
+          "default": null,
+          "description": "Last desired-state revision acknowledged for this node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_desired_version": {
+          "default": null,
+          "description": "Highest desired-state version acknowledged for this node.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_error": {
+          "default": null,
+          "description": "Last coordinator error observed for this node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_heartbeat_sequence": {
+          "default": 0,
+          "description": "Last accepted heartbeat sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_seen": {
+          "default": null,
+          "description": "Last successful presence/heartbeat time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Logical host/node name.",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "Node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "online": {
+          "description": "Whether the node is currently reachable.",
+          "type": "boolean"
+        },
+        "roles": {
+          "default": [],
+          "description": "Advertised roles.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "default": [],
+          "description": "Advertised tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "node_id",
+        "name",
+        "endpoint",
+        "online"
+      ],
+      "type": "object"
+    },
+    "CoordinatorNodesOutput": {
+      "description": "Output for `coordinator_nodes`.",
+      "properties": {
+        "nodes": {
+          "description": "Registered nodes in node-id order.",
+          "items": {
+            "$ref": "#/$defs/CoordinatorNodeRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "nodes"
+      ],
+      "type": "object"
+    },
+    "EffectiveCapability": {
+      "additionalProperties": false,
+      "description": "One effective capability advertised by a node.",
+      "properties": {
+        "id": {
+          "description": "Capability identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/$defs/CapabilityLimits",
+          "default": {
+            "idle_timeout_secs": null,
+            "max_blob_bytes": null,
+            "max_concurrency": null,
+            "operation_timeout_secs": null
+          },
+          "description": "Advertised limits."
+        },
+        "preconditions": {
+          "default": [],
+          "description": "Precondition labels verified for this capability.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "protocol_features": {
+          "default": [],
+          "description": "Protocol features offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stability": {
+          "$ref": "#/$defs/CapabilityStability",
+          "default": "stable",
+          "description": "Stability classification."
+        },
+        "version": {
+          "description": "Advertised descriptor version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CoordinatorNodesOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

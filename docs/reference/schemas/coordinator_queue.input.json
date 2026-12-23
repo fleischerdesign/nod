@@ -1,0 +1,52 @@
+{
+  "$defs": {
+    "CoordinatorQueueState": {
+      "description": "Delivery state of one queued desired-state version.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Waiting for delivery or retry.",
+          "type": "string"
+        },
+        {
+          "const": "acked",
+          "description": "Acknowledged by the node.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Terminal failure after bounded attempts or an authority rejection.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `coordinator_queue`.",
+  "properties": {
+    "node_id": {
+      "default": null,
+      "description": "Filter by target node.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CoordinatorQueueState"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Filter by queue state."
+    }
+  },
+  "title": "CoordinatorQueueInput",
+  "type": "object"
+}

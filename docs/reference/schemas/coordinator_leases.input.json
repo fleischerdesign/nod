@@ -1,0 +1,72 @@
+{
+  "$defs": {
+    "CoordinatorLeaseState": {
+      "description": "Authority lease tracking state.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Lease is active at the recorded expiry.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Lease expired locally.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Lease was revoked.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Another holder/lease conflicted.",
+          "type": "string"
+        },
+        {
+          "const": "stale_epoch",
+          "description": "The requested epoch was stale.",
+          "type": "string"
+        },
+        {
+          "const": "offline",
+          "description": "The node was unreachable.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Another typed failure occurred.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `coordinator_leases`.",
+  "properties": {
+    "node_id": {
+      "default": null,
+      "description": "Filter by target node.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CoordinatorLeaseState"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Filter by lease state."
+    }
+  },
+  "title": "CoordinatorLeasesInput",
+  "type": "object"
+}

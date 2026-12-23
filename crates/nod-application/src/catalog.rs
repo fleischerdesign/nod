@@ -13,6 +13,10 @@ use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
+use crate::operations::coordinator::{
+    CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
+    CoordinatorQueueInput, CoordinatorQueueOutput, CoordinatorStatusInput, CoordinatorStatusOutput,
+};
 use crate::operations::daemon::{
     DaemonDrainOutput, DaemonEventsInput, DaemonFleetStatusInput, DaemonFleetStatusOutput,
     DaemonMetricsOutput, DaemonOwnershipInput, DaemonOwnershipOutput, DaemonPauseOutput,
@@ -429,6 +433,70 @@ define_catalog! {
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonDrainOutput>(),
     }, handler: crate::operations::daemon::daemon_drain, input: DaemonTarget, output: DaemonDrainOutput;
+    CoordinatorStatus => "coordinator_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Coordinator status",
+        description: "Read the coordinator worker snapshot with presence, queue, lease and audit state.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        input_schema: || schema_of::<CoordinatorStatusInput>(),
+        output_schema: || envelope_schema::<CoordinatorStatusOutput>(),
+    }, handler: crate::operations::coordinator::coordinator_status, input: CoordinatorStatusInput, output: CoordinatorStatusOutput;
+    CoordinatorNodes => "coordinator_nodes", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Coordinator nodes",
+        description: "List registered coordinator nodes, optionally filtered by tenant or online state.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        input_schema: || schema_of::<CoordinatorNodesInput>(),
+        output_schema: || envelope_schema::<CoordinatorNodesOutput>(),
+    }, handler: crate::operations::coordinator::coordinator_nodes, input: CoordinatorNodesInput, output: CoordinatorNodesOutput;
+    CoordinatorQueue => "coordinator_queue", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Coordinator queue",
+        description: "List desired-state offline queue entries, optionally filtered by node or state.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        input_schema: || schema_of::<CoordinatorQueueInput>(),
+        output_schema: || envelope_schema::<CoordinatorQueueOutput>(),
+    }, handler: crate::operations::coordinator::coordinator_queue, input: CoordinatorQueueInput, output: CoordinatorQueueOutput;
+    CoordinatorLeases => "coordinator_leases", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Coordinator leases",
+        description: "List tracked authority lease records, optionally filtered by node or state.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        input_schema: || schema_of::<CoordinatorLeasesInput>(),
+        output_schema: || envelope_schema::<CoordinatorLeasesOutput>(),
+    }, handler: crate::operations::coordinator::coordinator_leases, input: CoordinatorLeasesInput, output: CoordinatorLeasesOutput;
     ProviderStatus => "provider_status", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Provider status",
@@ -638,6 +706,7 @@ pub enum CapabilityGroup {
     Deploy,
     Sync,
     Daemon,
+    Coordinator,
     Provider,
     Audit,
     Approval,
@@ -1278,14 +1347,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 29);
+        assert_eq!(entries.len(), 33);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 29);
+        assert_eq!(unique.len(), 33);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1321,7 +1390,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            28
+            32
         );
     }
 
@@ -1364,6 +1433,10 @@ mod tests {
             CapabilityId::CapabilitiesList,
             CapabilityId::AuditList,
             CapabilityId::ApprovalRequest,
+            CapabilityId::CoordinatorStatus,
+            CapabilityId::CoordinatorNodes,
+            CapabilityId::CoordinatorQueue,
+            CapabilityId::CoordinatorLeases,
         ]
         .into_iter()
         .collect();
