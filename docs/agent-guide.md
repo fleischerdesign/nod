@@ -7,8 +7,10 @@ CLI or the MCP server (`nod mcp`). It is self-contained; the machine contract
 is schema version 1.
 
 The core knows nothing about any agent vendor. The CLI, the MCP server, the
-Unix-socket control server and the SSH bridge are thin adapters over the same
-typed operations. SSH is the only remote transport; there is no TCP listener.
+Unix-socket control server and the node protocol adapters are thin adapters
+over the same typed operations. Node-to-node communication uses the nod node
+protocol over Iroh (with an optional TLS gateway fallback); SSH is not a nod
+transport and there is no inbound TCP listener by default.
 
 ## Discovery
 
@@ -24,13 +26,13 @@ typed operations. SSH is the only remote transport; there is no TCP listener.
   `"type": "object"` alongside the success/error branches for legacy MCP
   `outputSchema` compatibility.
 
-The v1 catalog contains 24 operations. Operation ids are stable names such as
+The v1 catalog contains 29 operations. Operation ids are stable names such as
 `fleet_status`, `fleet_plan`, `deploy_apply`, `sync_status`, `daemon_status`,
-`daemon_metrics`, `daemon_ownership` and `daemon_events`. They are also the
-MCP tool names. `open_world` is true for operations that may interact with
-external entities — SSH hosts, Nix builds or the store, provider APIs or remote
-daemon endpoints — and false only for purely local metadata, audit or catalog
-operations.
+`daemon_metrics`, `daemon_ownership`, `daemon_events`, `store_pull`,
+`store_serve` and `cache_serve`. They are also the MCP tool names.
+`open_world` is true for operations that may interact with external entities —
+node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
+and false only for purely local metadata, audit or catalog operations.
 
 ## Output contract
 
@@ -105,10 +107,11 @@ not). Branch on `kind`, `code` and `retryable`, not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the nine streaming operations
+- `--json-stream` prints NDJSON for the eleven streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
-  `provider_apply`) and for the CLI-only `nod daemon events --follow` mode;
+  `provider_apply`, `store_pull`, `store_serve`) and for the CLI-only
+  `nod daemon events --follow` mode;
   `daemon_events` itself has `streaming_events: false` and MCP never follows.
   Event lines are `{"type":"event","record":<EventRecord>}` and normally the
   final line is `{"type":"result", ...envelope fields...}`. With `nod daemon
@@ -124,11 +127,14 @@ not). Branch on `kind`, `code` and `retryable`, not on message text.
 - Broken pipes end the process cleanly.
 
 All public timestamps are RFC 3339 UTC strings (JSON Schema `format:
-date-time`). Audit entries (v3) have `at`, `host`, `operation`
-(`deploy|rollback|sync|provider|reconcile`), `outcome`, and optional
+date-time`). Audit entries (v4) have `at`, `host`, `operation` (open validated
+operation ids such as `deploy`, `rollback`, `sync`, `provider`, `reconcile`,
+`approval`, `store`, `cli` or a plugin id), `outcome`, and optional
 `revision`, `duration_ms`, `detail`, `actor` (`uid`, `user`, `groups`) and
-`run_id`. The audit store format is version 3; version 2 files remain readable
-with the new fields defaulting to null, while version 1 is rejected.
+`run_id`. Daemon-signed entries also carry `version`, `seq`, `prev_hash`,
+`hash`, `signature` and `key_id`. The audit log is the daemon-private signed
+chain at `<state-dir>/private/audit.jsonl`; legacy per-user JSON history files
+are not used.
 
 ## Scope rules
 
@@ -139,7 +145,10 @@ Most fleet operations take a target scope:
 ```
 
 `target` is a host name or glob; `tag` and `role` filter; selecting every host
-requires `all: true`. Scope kinds:
+requires `all: true`. Roles are open validated metadata labels (not a fixed
+enum); `--role` matches any role in a host's role list, case-insensitively.
+Capabilities, not roles, decide what a node may execute or authorize. Scope
+kinds:
 
 | Scope | Rule |
 |---|---|
@@ -198,14 +207,17 @@ nod approve --capability <id> --plan-hash <hash> [--ttl 15m] [--state-dir PATH]
 nod approvals [--state-dir PATH]
 ```
 
-`--ttl` accepts `<n>s|m|h|d`. `approve` requires a policy, requires the
-current process actor to match the policy's `approvers`, and requires a plan
-hash for every capability except `rollback_apply` (which must not carry one).
-An approval is single-use, bound to its capability and plan hash, expires, and
-is rejected if the approver is the requester (self-approval). The file store is
-`<state-dir>/approvals.json` (version 1, atomic replace) with an exclusive
-`approvals.lock` across validate/claim/write. The default state directory is
-`NOD_STATE_DIR` or `/var/lib/nod`.
+`--ttl` accepts `<n>s|m|h|d`. `approve` requires a policy and requires the
+current process actor to match the policy's `approvers`. Plan binding comes
+from the catalog descriptor: `deploy_apply`, `sync_apply` and `provider_apply`
+require a plan hash; `rollback_apply` and `provider_rollback` forbid one;
+open/plugin operation ids accept an optional plan hash. An approval is
+single-use, bound to its capability and plan hash, expires, and is rejected if
+the approver is the requester (self-approval). Approvals are daemon-mediated;
+the daemon stores them in `<state-dir>/private/approvals.json` (mode 0600,
+atomic replace). Without a mandatory system policy the embedded CLI may use the
+same private-store layout locally; legacy shared-file approval files are
+rejected. The default state directory is `NOD_STATE_DIR` or `/var/lib/nod`.
 
 The daemon evaluates policy for unattended sweeps and provider runs with its
 service actor and an empty host list (host-scoped rules do not match). A deny,
@@ -347,28 +359,29 @@ journal, removes the socket and releases the lock.
   schedule, metrics, providers, last cycle and up to six recent events, or
   `Daemon not running` with a diagnostic when unavailable.
 
-Control subcommands accept `--flake PATH` (default `.`) to resolve remote host
-profiles. `--socket` is optional on control subcommands: a named host falls
+Control subcommands accept `--flake PATH` (default `.`) to resolve host
+inventory. `--socket` is optional on control subcommands: a named host falls
 back to its configured `nod_config.daemon.socket`; local targets default to
-`/run/nod/daemon.sock`. `--host` resolves the host's SSH profile and runs the
-hidden `nod daemon bridge --socket PATH` over SSH; `local` or no host uses the
-socket directly. `--all` queries inventory hosts whose host `nod_config` has
-`daemon.enable == true` on each configured `daemon.socket` and reports
-per-host errors in the data (exit 0 if the query ran); overlapping repo,
-branch and scope combinations produce warnings. Unknown hosts are
-`scope.unknown_host` (`not_found`, exit 2); unreachable hosts or a missing
-daemon are `unavailable` (exit 4).
+`/run/nod/daemon.sock`. Remote daemon control is not tunnelled over SSH or the
+local socket; use node capabilities through the node protocol instead. Local
+or no host uses the socket directly. `--all` queries inventory hosts whose
+host `nod_config` has `daemon.enable == true` on each configured
+`daemon.socket` and reports per-host errors in the data (exit 0 if the query
+ran); overlapping repo, branch and scope combinations produce warnings.
+Unknown hosts are `scope.unknown_host` (`not_found`, exit 2); unreachable hosts
+or a missing daemon are `unavailable` (exit 4).
 
-`state.json` is internal reconciler memory, not a public contract. The public
-observation contract is the snapshot and the event journal (`events.jsonl`,
-rotated at 8 MiB with three archives). Deleting `state.json` costs one drift
-check.
+`state.json` and the event journal (`events.jsonl`, rotated at 8 MiB with three
+archives) live under `<state-dir>/shared`; daemon-private state lives under
+`<state-dir>/private`. Both are internal, not a public contract. Legacy
+pre-layout files at the state root are rejected. Deleting `state.json` costs
+one drift check.
 
 The NixOS module (`modules/nixos/default.nix`) exposes `options.nod.daemon`,
 including `policyFile`, `eventNotify`, `canaryHoldSecs`,
 `requireCanaryHealthy`, `targets`, `all`, `tag`, `role` and the existing
 endpoint/sync/service options. The rendered `nod-daemon` service has a PATH
-with bash, coreutils, gawk, git, nix and openssh.
+with bash, coreutils, gawk, git and nix.
 
 ## MCP server
 
@@ -378,13 +391,13 @@ Start the stdio MCP server:
 nod mcp [--flake PATH] [--read-only]
 ```
 
-It builds the application context from the effective flake, binds the daemon
-client (local default socket plus SSH for hosts) and speaks MCP over stdio.
+It builds the application context from the effective flake, binds the local
+daemon client (default socket) and speaks MCP over stdio.
 Each client spawns a stateless per-agent process bound to one flake; stdout is
 protocol only and logs go to stderr. Global governance flags such as
 `--policy` apply before the `mcp` subcommand.
 
-- **Tools**: all catalog operations except `capabilities_list` (23 tools; 14
+- **Tools**: all catalog operations except `capabilities_list` (28 tools; 14
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -471,12 +484,6 @@ nod daemon resume --json
 nod daemon drain --json
 ```
 
-Read a daemon's events over SSH:
-
-```text
-nod daemon events --host web-01 --follow --json-stream
-```
-
 Stream a deployment or provider plan:
 
 ```text
@@ -487,9 +494,12 @@ nod reconcile example --json-stream
 ## Intentionally not exposed
 
 The following stay CLI-only and are never MCP tools or catalog operations:
-`exec`, `ssh`, `repl`, `dashboard`, `bootstrap`, `iso`, `init`, `gc`,
-`update`, `secrets rekey`, `approve` and `approvals`. There is no generic
-shell, exec or interactive tool. There is no TCP listener; remote control is
-SSH-only. MCP exposes no tasks, prompts, resource subscriptions or HTTP/SSE
-transport; progress notifications are supported only when a client supplies a
-progress token. Secrets are never included in outputs, logs or error envelopes.
+`exec`, `dashboard`, `iso`, `init`, `gc`, `update`, `secrets rekey`,
+`approve` and `approvals`. There is no generic shell, interactive PTY or
+MCP-exposed command tool; the optional node `exec.command` capability is
+argv-only, disabled by default and policy/approval gated. There is no inbound
+TCP listener; node-to-node communication uses the nod node protocol over Iroh
+(with an optional TLS gateway fallback). MCP exposes no tasks, prompts,
+resource subscriptions or HTTP/SSE transport; progress notifications are
+supported only when a client supplies a progress token. Secrets are never
+included in outputs, logs or error envelopes.
