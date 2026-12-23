@@ -18,38 +18,30 @@ impl NixCliFlakeStore {
     }
 
     /// Formats an original input descriptor into a human-readable URL string.
+    ///
+    /// Forge types are open: any descriptor carrying `owner`/`repo` renders as
+    /// `<type>:<owner>/<repo>[/<ref>]`; URL/path/tarball descriptors use their
+    /// URL or path fields; unknown shapes fall back to the type name.
     fn format_original_descriptor(original: &serde_json::Value) -> String {
         let input_type = original["type"].as_str().unwrap_or("unknown");
-        match input_type {
-            "github" | "gitlab" | "sourcehut" => {
-                let owner = original["owner"].as_str().unwrap_or("");
-                let repo = original["repo"].as_str().unwrap_or("");
-                let ref_or_rev = original["ref"]
-                    .as_str()
-                    .or_else(|| original["rev"].as_str());
-                if let Some(r) = ref_or_rev {
-                    format!("{input_type}:{owner}/{repo}/{r}")
-                } else {
-                    format!("{input_type}:{owner}/{repo}")
-                }
-            }
-            "git" | "path" | "tarball" => {
-                if let Some(url) = original["url"].as_str() {
-                    url.to_string()
-                } else if let Some(path) = original["path"].as_str() {
-                    format!("path:{path}")
-                } else {
-                    input_type.to_string()
-                }
-            }
-            _ => {
-                if let Some(url) = original["url"].as_str() {
-                    url.to_string()
-                } else {
-                    input_type.to_string()
-                }
-            }
+        let owner = original["owner"].as_str().filter(|value| !value.is_empty());
+        let repo = original["repo"].as_str().filter(|value| !value.is_empty());
+        if let (Some(owner), Some(repo)) = (owner, repo) {
+            let ref_or_rev = original["ref"]
+                .as_str()
+                .or_else(|| original["rev"].as_str());
+            return match ref_or_rev {
+                Some(revision) => format!("{input_type}:{owner}/{repo}/{revision}"),
+                None => format!("{input_type}:{owner}/{repo}"),
+            };
         }
+        if let Some(url) = original["url"].as_str() {
+            return url.to_string();
+        }
+        if let Some(path) = original["path"].as_str() {
+            return format!("path:{path}");
+        }
+        input_type.to_string()
     }
 
     /// Parses the JSON output of `nix flake metadata --json` into `FlakeMetadata` and `Vec<FlakeInputNode>`.
@@ -313,6 +305,33 @@ mod tests {
         "revision": "e22212867d89909a438af05fbd9a9b3c9dbd3d0b",
         "lastModified": 1787600890
     }"#;
+
+    #[test]
+    fn any_forge_descriptor_with_owner_and_repo_is_formatted_generically() {
+        let codeberg = serde_json::json!({
+            "type": "codeberg",
+            "owner": "acme",
+            "repo": "widgets",
+            "ref": "main"
+        });
+        assert_eq!(
+            NixCliFlakeStore::format_original_descriptor(&codeberg),
+            "codeberg:acme/widgets/main"
+        );
+        let git = serde_json::json!({
+            "type": "git",
+            "url": "https://example.org/repo.git"
+        });
+        assert_eq!(
+            NixCliFlakeStore::format_original_descriptor(&git),
+            "https://example.org/repo.git"
+        );
+        let unknown = serde_json::json!({ "type": "custom-forge" });
+        assert_eq!(
+            NixCliFlakeStore::format_original_descriptor(&unknown),
+            "custom-forge"
+        );
+    }
 
     #[test]
     fn parse_metadata_json_extracts_root_and_inputs() {
