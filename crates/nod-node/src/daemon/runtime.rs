@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::daemon::event_bus::EventBus;
@@ -23,7 +23,9 @@ use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::governance::evaluate_policy;
-use nod_application::remote_security::{AuditForwardService, RemoteSecurityService};
+use nod_application::remote_security::{
+    run_audit_forward_loop, AuditForwardService, AuditForwarder, RemoteSecurityService,
+};
 use nod_application::use_cases::provider_schedule::ProviderSchedule;
 use nod_application::use_cases::reconcile::{self, Desired, ReconcileOptions};
 use nod_application::use_cases::self_check;
@@ -40,6 +42,7 @@ use nod_domain::control::{
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
 use nod_domain::governance::PolicySet;
+use nod_domain::host::NodePeer;
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ownership::{Ownership, OwnershipSink};
@@ -63,7 +66,7 @@ use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
 use nod_infrastructure::artifacts::RuntimeArtifacts;
 use nod_infrastructure::execution::LocalCapabilityHandler;
-use nod_infrastructure::node_protocol::NodeProtocolServer;
+use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
 /// Configuration for one daemon runtime.
@@ -967,6 +970,26 @@ impl DaemonRuntime {
             return Ok(());
         }
 
+        if config.node_config.audit.forward.peer.is_some() {
+            if !config.node_config.transport.iroh.enabled {
+                event_bus.emit(Event::DaemonStopped {});
+                let _ = event_bus.flush();
+                event_bus.shutdown();
+                drain_event_notifications(&event_bus).await;
+                return Err(NodError::config(
+                    "audit.forward.peer requires transport.iroh to be enabled",
+                ));
+            }
+            if config.node_keypair.is_none() {
+                event_bus.emit(Event::DaemonStopped {});
+                let _ = event_bus.flush();
+                event_bus.shutdown();
+                drain_event_notifications(&event_bus).await;
+                return Err(NodError::config(
+                    "audit.forward.peer requires a configured node identity keypair",
+                ));
+            }
+        }
         let transports = match RuntimeTransports::start(
             &config.node_config,
             config.node_keypair.as_deref(),
@@ -1101,6 +1124,42 @@ impl DaemonRuntime {
             }
             _ => None,
         };
+        let mut audit_forward_task = match config.node_config.audit.forward.peer.as_deref() {
+            Some(peer_name) => {
+                let peer = configured_audit_peer(&config.node_config, peer_name)?;
+                let iroh = transports.iroh().cloned().ok_or_else(|| {
+                    NodError::config("audit.forward.peer requires an active Iroh transport")
+                })?;
+                let keypair = config.node_keypair.clone().ok_or_else(|| {
+                    NodError::config("audit.forward.peer requires a node identity keypair")
+                })?;
+                let forwarder_service = config.audit_forwarder.clone().ok_or_else(|| {
+                    NodError::config("audit.forward.peer requires the audit forwarder service")
+                })?;
+                let sender: Arc<dyn nod_application::remote_security::AuditForwardSender> =
+                    Arc::new(IrohRemoteNodePort::new_with_transport(
+                        config.node_config.clone(),
+                        keypair,
+                        iroh,
+                    ));
+                let forwarder = Arc::new(AuditForwarder::new(
+                    forwarder_service,
+                    peer,
+                    config.node_config.audit.forward.max_records,
+                ));
+                let (shutdown, shutdown_rx) = watch::channel(false);
+                let join = tokio::spawn(run_audit_forward_loop(
+                    forwarder,
+                    sender,
+                    Duration::from_secs(config.node_config.audit.forward.interval_secs),
+                    Duration::from_secs(config.node_config.audit.forward.retry_backoff_secs),
+                    Duration::from_secs(config.node_config.audit.forward.max_backoff_secs),
+                    shutdown_rx,
+                ));
+                Some(AuditForwardTask { shutdown, join })
+            }
+            None => None,
+        };
         event_bus.emit(Event::DaemonStarted {
             pid: std::process::id(),
             version: config.version.clone(),
@@ -1113,6 +1172,9 @@ impl DaemonRuntime {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
+                if let Some(task) = audit_forward_task.take() {
+                    task.shutdown().await;
+                }
                 if let Some(server) = protocol_server {
                     server.shutdown().await;
                 }
@@ -1665,11 +1727,40 @@ impl DaemonRuntime {
                 }
             }
         }
+        if let Some(task) = audit_forward_task.take() {
+            task.shutdown().await;
+        }
         if let Some(artifacts) = &artifacts {
             artifacts.shutdown().await;
         }
         transports.shutdown().await;
         Ok(())
+    }
+}
+
+fn configured_audit_peer(config: &NodeConfig, name: &str) -> Result<NodePeer, NodError> {
+    let peer = config.peers.get(name).ok_or_else(|| {
+        NodError::config(format!(
+            "audit.forward.peer `{name}` is not configured under [peers]"
+        ))
+    })?;
+    Ok(NodePeer {
+        host: name.to_string(),
+        node_id: Some(peer.node_id()?),
+        endpoint: peer.endpoint.clone(),
+        expected_capabilities: Vec::new(),
+    })
+}
+
+struct AuditForwardTask {
+    shutdown: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl AuditForwardTask {
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
     }
 }
 
