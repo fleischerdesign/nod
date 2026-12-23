@@ -162,6 +162,7 @@ in
     import time
 
     nod = "${nodBin}"
+    harness = "${harnessBin}"
     runuser = "${runuser}"
     env_bin = "${envBin}"
     example_provider = "${exampleProviderBin}"
