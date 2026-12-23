@@ -70,7 +70,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs`/`keepalive_interval_secs` (>0), `alpn` (default `nod-node/1`) |
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
-| `[policy]` | optional absolute `system_path`, `local_path` (strict-schema fields not consumed by the current file policy loader, which uses `/etc/nod/policy.toml` plus CLI/config local policy), `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers) |
+| `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
 | `[providers]` | optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
 | `[gitops]` | optional `remote`, `branch`, `interval_secs` (>0), `flake_path` |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
@@ -82,10 +82,12 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 
 Node config caveats verified against the current runtime:
 
-- The daemon's policy loader uses `FilePolicyLoader` with fixed system path
-  `/etc/nod/policy.toml` and the CLI/config local path; `node.policy.system_path`
-  and `node.policy.local_path` are validated but not read at runtime.
-  `node.policy.trust_anchors` is used to verify signed platform policy layers.
+- Policy files are selected only by the runtime sources: fixed system
+  `/etc/nod/policy.toml` (the NixOS module installs `daemon.policyFile` there
+  when set and not already that path), local `--policy`/`NOD_POLICY` >
+  `.nod.toml [defaults].policy`, and `node.policy.trust_anchors` verifies
+  signed platform policy layers. Node configuration carries only
+  `policy.trust_anchors`.
 
 ## NixOS module (`modules/nixos/default.nix`)
 

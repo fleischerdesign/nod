@@ -82,11 +82,13 @@ from ADR-058.
   rejected. The platform layer is loaded at daemon startup and on reload; a
   stored invalid or expired layer fails closed.
 
-The node configuration fields `policy.system_path` and `policy.local_path`
-remain part of the strict config schema for configuration capture, but current
-runtime policy loading uses the fixed system path, the CLI/config local path
-and `policy.trust_anchors`; documentation must describe the wired behavior,
-not promise runtime use of those two fields.
+Node configuration contributes only `policy.trust_anchors` to policy
+loading, as the signer anchors for the signed platform layer; policy file
+paths are not node configuration. The complete set of policy sources is the
+fixed system path `/etc/nod/policy.toml` (installed by the NixOS module from
+`daemon.policyFile` when set), the local `--policy`/`NOD_POLICY` >
+`.nod.toml [defaults].policy` file, and the signed platform layer verified
+against those anchors.
 
 ### 3. Atomic, fail-closed reload
 

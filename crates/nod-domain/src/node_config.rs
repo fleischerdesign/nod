@@ -2,9 +2,9 @@
 //! NixOS module options.
 //!
 //! The document is intentionally strict (`deny_unknown_fields` at every
-//! level) and validated in pure Rust. Paths that define durable state must be
-//! absolute; identity/enrollment/trust fields are placeholders for I2 while
-//! their shape and validation are fixed here.
+//! level) and validated in pure Rust. Identity, enrollment, trust and policy
+//! fields are parsed and validated here; paths that define durable state must
+//! be absolute.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -39,13 +39,13 @@ pub struct NodeConfig {
     /// Role presets advertised in the node descriptor.
     #[serde(default)]
     pub roles: Vec<String>,
-    /// Identity key path and pinned node id placeholder.
+    /// Node identity key path and pinned node id.
     #[serde(default)]
     pub identity: IdentityConfig,
-    /// Enrollment placeholders.
+    /// Coordinator enrollment settings.
     #[serde(default)]
     pub enrollment: EnrollmentConfig,
-    /// Tenant/trust-domain and trust-anchor placeholders.
+    /// Tenant/trust-domain binding, trust anchors and revocation list.
     #[serde(default)]
     pub trust: TrustConfig,
     /// Enabled capabilities.
@@ -60,7 +60,7 @@ pub struct NodeConfig {
     /// State directory layout.
     #[serde(default)]
     pub state: StateConfig,
-    /// Policy file paths and trust anchors.
+    /// Policy trust anchors.
     #[serde(default)]
     pub policy: PolicyConfig,
     /// Provider runner configuration.
@@ -227,14 +227,14 @@ impl NodeConfig {
     }
 }
 
-/// Identity key path and pinned node id placeholder.
+/// Node identity key path and pinned node id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
-    /// Path to the node Ed25519 key (placeholder until I2).
+    /// Path to the node Ed25519 key.
     #[serde(default)]
     pub key_path: Option<PathBuf>,
-    /// Pinned/advertised node id placeholder.
+    /// Pinned/advertised node id (64 lowercase hex Ed25519 public key).
     #[serde(default)]
     pub node_id: Option<String>,
 }
@@ -251,7 +251,7 @@ impl IdentityConfig {
     }
 }
 
-/// Enrollment placeholders.
+/// Coordinator enrollment settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentConfig {
@@ -288,7 +288,7 @@ impl EnrollmentConfig {
     }
 }
 
-/// Tenant/trust-domain and trust-anchor placeholders.
+/// Tenant/trust-domain binding, trust anchors and revocation list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustConfig {
@@ -932,29 +932,17 @@ impl StateConfig {
     }
 }
 
-/// Policy paths and trust anchors.
+/// Policy trust anchors.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Mandatory system policy path.
-    #[serde(default)]
-    pub system_path: Option<PathBuf>,
-    /// Local policy path.
-    #[serde(default)]
-    pub local_path: Option<PathBuf>,
-    /// Trusted policy signer anchors.
+    /// Trusted policy signer anchors (unique 64-hex Ed25519 public keys).
     #[serde(default)]
     pub trust_anchors: Vec<String>,
 }
 
 impl PolicyConfig {
     fn validate(&self) -> Result<(), NodError> {
-        if let Some(path) = &self.system_path {
-            validate_absolute_path("policy.system_path", path)?;
-        }
-        if let Some(path) = &self.local_path {
-            validate_absolute_path("policy.local_path", path)?;
-        }
         validate_node_ids("policy.trust_anchors", &self.trust_anchors)?;
         Ok(())
     }
@@ -1581,8 +1569,6 @@ private_dir = "/var/lib/nod/private"
 shared_dir = "/var/lib/nod/shared"
 
 [policy]
-system_path = "/etc/nod/policy.toml"
-local_path = "/etc/nod/local-policy.toml"
 trust_anchors = ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]
 
 [providers]
@@ -1813,7 +1799,24 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
             NodeConfig::parse("[state]\nroot = \"/var/lib/nod\"\nprivate_dir = \"private\"\n")
                 .is_err()
         );
-        assert!(NodeConfig::parse("[policy]\nsystem_path = \"policy.toml\"\n").is_err());
+    }
+
+    #[test]
+    fn legacy_policy_path_fields_are_rejected() {
+        assert!(NodeConfig::parse(
+            "[policy]\ntrust_anchors = [\"6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1\"]\n"
+        )
+        .is_ok());
+        for raw in [
+            "[policy]\nsystem_path = \"/etc/nod/policy.toml\"\n",
+            "[policy]\nlocal_path = \"/etc/nod/local-policy.toml\"\n",
+        ] {
+            let error = NodeConfig::parse(raw).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field"),
+                "unexpected error for {raw}: {error}"
+            );
+        }
     }
 
     #[test]

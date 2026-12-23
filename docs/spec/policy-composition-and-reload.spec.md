@@ -133,6 +133,13 @@ Feature: Policy sources have explicit precedence and the platform layer is signe
     And a local path equal to or byte-identical with the system file is
       deduplicated
 
+  Scenario: node config contributes only platform policy anchors
+    Given node config `policy.trust_anchors`
+    When policy sources are resolved
+    Then those anchors verify signed platform policy layers
+    And policy file paths come only from the fixed system path and the local
+      CLI/config source
+
   Scenario: an invalid system policy fails closed
     Given a malformed or unsupported-version system policy file
     When the policy set is loaded

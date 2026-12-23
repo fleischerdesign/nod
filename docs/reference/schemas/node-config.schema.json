@@ -529,7 +529,7 @@
     },
     "EnrollmentConfig": {
       "additionalProperties": false,
-      "description": "Enrollment placeholders.",
+      "description": "Coordinator enrollment settings.",
       "properties": {
         "coordinator_addresses": {
           "default": [],
@@ -663,11 +663,11 @@
     },
     "IdentityConfig": {
       "additionalProperties": false,
-      "description": "Identity key path and pinned node id placeholder.",
+      "description": "Node identity key path and pinned node id.",
       "properties": {
         "key_path": {
           "default": null,
-          "description": "Path to the node Ed25519 key (placeholder until I2).",
+          "description": "Path to the node Ed25519 key.",
           "type": [
             "string",
             "null"
@@ -675,7 +675,7 @@
         },
         "node_id": {
           "default": null,
-          "description": "Pinned/advertised node id placeholder.",
+          "description": "Pinned/advertised node id (64 lowercase hex Ed25519 public key).",
           "type": [
             "string",
             "null"
@@ -900,27 +900,11 @@
     },
     "PolicyConfig": {
       "additionalProperties": false,
-      "description": "Policy paths and trust anchors.",
+      "description": "Policy trust anchors.",
       "properties": {
-        "local_path": {
-          "default": null,
-          "description": "Local policy path.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "system_path": {
-          "default": null,
-          "description": "Mandatory system policy path.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "trust_anchors": {
           "default": [],
-          "description": "Trusted policy signer anchors.",
+          "description": "Trusted policy signer anchors (unique 64-hex Ed25519 public keys).",
           "items": {
             "type": "string"
           },
@@ -1119,7 +1103,7 @@
     },
     "TrustConfig": {
       "additionalProperties": false,
-      "description": "Tenant/trust-domain and trust-anchor placeholders.",
+      "description": "Tenant/trust-domain binding, trust anchors and revocation list.",
       "properties": {
         "revocation_file": {
           "default": null,
@@ -1235,7 +1219,7 @@
         "token_file": null,
         "trust_anchor": null
       },
-      "description": "Enrollment placeholders."
+      "description": "Coordinator enrollment settings."
     },
     "exec": {
       "$ref": "#/$defs/ExecConfig",
@@ -1265,7 +1249,7 @@
         "key_path": null,
         "node_id": null
       },
-      "description": "Identity key path and pinned node id placeholder."
+      "description": "Node identity key path and pinned node id."
     },
     "labels": {
       "additionalProperties": {
@@ -1298,11 +1282,9 @@
     "policy": {
       "$ref": "#/$defs/PolicyConfig",
       "default": {
-        "local_path": null,
-        "system_path": null,
         "trust_anchors": []
       },
-      "description": "Policy file paths and trust anchors."
+      "description": "Policy trust anchors."
     },
     "providers": {
       "$ref": "#/$defs/ProvidersConfig",
@@ -1371,7 +1353,7 @@
         "trust_anchors": [],
         "trust_domain": null
       },
-      "description": "Tenant/trust-domain and trust-anchor placeholders."
+      "description": "Tenant/trust-domain binding, trust anchors and revocation list."
     }
   },
   "title": "NodeConfig",

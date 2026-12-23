@@ -92,9 +92,8 @@ rejected:
   `[capabilities]` (`enabled`, optional `descriptors`); `[transport.iroh]`;
   optional `[transport.tls_fallback]`; `[state]` (`root`, optional
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
-  platform-policy signers; `system_path`/`local_path` are accepted
-  strict-schema fields but are not read by the current policy loader, which
-  uses `/etc/nod/policy.toml` plus the CLI/config local path); `[providers]`
+  platform-policy signers; policy file paths are not selected by node
+  configuration); `[providers]`
   (`config_dir`,
   `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
   `capability_descriptors`); optional `[gitops]`, `[coordinator]`,

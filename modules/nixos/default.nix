@@ -184,8 +184,6 @@ let
       };
     };
     policy = {
-      system_path = node.policy.systemPath;
-      local_path = node.policy.localPath;
       trust_anchors = node.policy.trustAnchors;
     };
     providers = {
@@ -682,7 +680,9 @@ in
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = ''
-              Governance policy file passed as `--policy`.
+              Governance policy file passed as `--policy` and installed as the
+              mandatory system policy `/etc/nod/policy.toml` (mode 0644) when
+              it is not already that path.
             '';
           };
           eventNotify = lib.mkOption {
@@ -955,22 +955,23 @@ in
                   type = lib.types.nullOr lib.types.str;
                   default = null;
                   description = ''
-                    Path to the node Ed25519 key in private state (placeholder
-                    until I2; never stored in the world-readable config).
+                    Path to the node Ed25519 key in private state (never stored
+                    in the world-readable config).
                   '';
                 };
                 nodeId = lib.mkOption {
                   type = lib.types.nullOr nodeIdType;
                   default = null;
                   description = ''
-                    Pinned/advertised node id (64 lowercase hex Ed25519 key).
+                    Pinned/advertised node id (64 lowercase hex Ed25519 public
+                    key).
                   '';
                 };
               };
             };
             default = { };
             description = ''
-              Node identity placeholders (key path and NodeId).
+              Node identity key path and pinned node id.
             '';
           };
           enrollment = lib.mkOption {
@@ -1009,8 +1010,8 @@ in
             };
             default = { };
             description = ''
-              Enrollment placeholders (token file, coordinator NodeId and trust
-              anchor).
+              Enrollment token file, coordinator node id/addresses and trust
+              anchor.
             '';
           };
           trust = lib.mkOption {
@@ -1048,7 +1049,7 @@ in
             };
             default = { };
             description = ''
-              Tenant/trust-domain and trust-anchor placeholders.
+              Tenant/trust-domain binding, trust anchors and revocation list.
             '';
           };
           capabilities = lib.mkOption {
@@ -1529,20 +1530,6 @@ in
           policy = lib.mkOption {
             type = lib.types.submodule {
               options = {
-                systemPath = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  description = ''
-                    Mandatory system policy path.
-                  '';
-                };
-                localPath = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  description = ''
-                    Local policy path.
-                  '';
-                };
                 trustAnchors = lib.mkOption {
                   type = lib.types.listOf nodeIdType;
                   default = [ ];
@@ -1554,7 +1541,7 @@ in
             };
             default = { };
             description = ''
-              Policy paths and trust anchors.
+              Policy trust anchors.
             '';
           };
           providers = lib.mkOption {
