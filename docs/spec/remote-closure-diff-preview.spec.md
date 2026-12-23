@@ -9,7 +9,7 @@ Approved (ADR-012)
 ## Acceptance Criteria
 
 ### AC1: Polymorphic Active Closure Resolution
-- `nod diff` must resolve the target host's active closure using `DeployerPort::current_closure(&host, &profile)`.
+- `nod diff` must resolve the target host's active closure using `DeployerPort::current_closure(&host)` (the deployer/execution router uses `exec.status` kind `current_closure` for remote nodes).
 - The presentation layer must not branch on `host.is_self` for retrieving active closure paths.
 
 ### AC2: In-Sync Short-Circuiting

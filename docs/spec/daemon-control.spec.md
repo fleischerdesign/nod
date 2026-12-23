@@ -23,6 +23,8 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And it binds the UDS and serves control with lifecycle `starting`
     And it runs the ownership preflight before the local self-check
     And it runs the local self-check before loading providers
+    And it requires the node identity/optional enrollment/revocation config
+      to initialize security and transports before serving
     And it sets lifecycle `running` and emits `daemon_started`
     And it enters the event loop
 
@@ -47,6 +49,9 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `scope` has `targets`, `all`, `tag` and `role`
     And `metrics` has cycle, host, provider, gate, event and uptime counters
     And it has `repo`, `branch`, `flake_path` and `state_dir`
+    And `node_descriptor` carries the secret-free node id, labels/tags/roles,
+      protocol versions, effective capabilities, limits and transport
+      readiness (Iroh ticket/relay state, optional TLS fallback)
 
   Scenario: snapshot deadlines are wall-clock timestamps
     Given the runtime schedules the next sweep using a monotonic instant
@@ -90,10 +95,13 @@ Feature: Events are recorded in a durable cursor-addressed journal
     Then the `EventRecord` has `instance_id` `I`, `seq` 1 and an RFC 3339 `at`
     And the next event has `seq` 2
 
-  Scenario: events are written as JSONL to the state directory
+  Scenario: events are written as JSONL to the shared state directory
     Given a daemon with state directory `S`
     When events are emitted
-    Then `S/events.jsonl` contains one JSON `EventRecord` per line
+    Then `S/shared/events.jsonl` contains one JSON `EventRecord` per line
+    And private state (node key, identity, audit, approvals, agents,
+      authority, platform policy, journal) lives under `S/private` (0700)
+    And old pre-layout files at `S/` are rejected at startup
 
   Scenario: reading after a cursor returns later records only
     Given records with seq 1, 2 and 3 in the journal
@@ -375,10 +383,20 @@ Feature: Reload applies provider and declaration changes, deferred on SIGHUP
     Then the reload runs
     And the outcome is emitted
 
-  Scenario: a failed reload is observable
+  Scenario: a failed reload is observable and keeps last-known-good policy
     Given a reload fails
     Then the failure is logged and emitted as `daemon_reload_failed`
-    And the daemon keeps running with the previous configuration
+    And the daemon keeps running with the previous configuration and policy
+    And an invalid/replayed/expired platform policy layer also fails closed
+      without swapping the live policy slot
+
+  Scenario: reload recomposes policy atomically
+    Given system/local policy or a signed platform policy layer changes
+    When control reload or SIGHUP applies while idle
+    Then the complete policy set is verified before the live slot is swapped
+    And operations after the reload evaluate the new policy
+    And a daemon sweep that the new policy denies defers with
+      `cycle_deferred`
 ```
 
 ---
@@ -450,7 +468,10 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     Then the result has `protocol_version` 1
     And it has `server_version`, `instance_id` and `methods`
     And `methods` lists status, events.read, events.follow, events.unsubscribe,
-      trigger, pause, resume, reload, drain and ping
+      trigger, pause, resume, reload, drain, ping, auth.resolve, agent.add,
+      agent.list, agent.revoke, agent.rotate, approval.create,
+      approval.request, approval.list, approval.consume, audit.record,
+      audit.list, audit.verify, audit.info and capability.execute
 
   Scenario: a repeated initialize is a protocol error
     Given the connection is already initialized
@@ -463,6 +484,16 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     When the client calls `ping`
     Then the result is `{}`
     And no daemon state changes
+
+  Scenario: status snapshot carries private/shared state layout
+    Given a daemon state directory `S`
+    Then `S` is `0750`, `S/private` is `0700` (`0600` files for node key,
+      identity state, approvals, agents, journal, signed audit/key/head,
+      authority state, platform policy)
+    And `S/audit.pub` is `0644`
+    And `S/shared` is `2770` with `0660` files (`state.json`, `sync.lock`,
+      `events.jsonl`, `providers/`, `coordinator-state.json`)
+    And legacy root-level state/layout files are rejected at startup
 
   Scenario: a protocol version mismatch is rejected
     When the client sends `initialize` with `protocol_version` 2
@@ -519,16 +550,25 @@ Feature: The daemon socket is private, peer-authorized and cleaned up
     When it calls `status`, `events.read`, `events.follow` or `ping`
     Then the call is allowed
 
-  Scenario: mutating methods require matching peer UID
-    Given a connected peer whose UID equals the daemon process UID
-    When it calls `trigger`, `pause`, `resume`, `reload` or `drain`
+  Scenario: mutating methods require matching peer authorization
+    Given a connected peer that is root or the daemon process UID
+    When it calls a mutating method (`trigger`, `pause`, `resume`, `reload`,
+      `drain`, agent.*, `approval.request` or `capability.execute`)
     Then the call is allowed
-
-  Scenario: a different UID is unauthorized for mutating methods
-    Given a connected peer whose UID differs from the daemon process UID
-    When it calls `trigger`
+    Given a different UID with a loaded daemon policy allowing the mapped
+      capability unscoped
+    Then the call is allowed
+    Given a different UID without such a policy grant (or with a closed
+      window/require_approval)
     Then the error kind is `auth`
     And the error code is `control.unauthorized`
+
+  Scenario: read-only and approval/audit methods follow the socket permissions
+    Given a socket-permitted peer
+    When it calls status, events.read/follow, auth.resolve, approval.create/
+      list/consume, audit.record/list/verify/info or ping
+    Then the call is permitted by socket permissions
+    And service-level approval/audit validation still applies
 
   Scenario: a live stale-socket candidate is not removed
     Given a socket path where a live daemon answers
@@ -593,7 +633,7 @@ Feature: A restarted daemon preserves the journal and reports stale cursors
     When a new daemon starts
     Then the new daemon has a new `instance_id`
     And the journal still contains the previous instance's records
-    And `state.json` still has `in_progress`
+    And `S/shared/state.json` still has `in_progress`
     And the new run performs a drift check instead of assuming success
 
   Scenario: a cursor from a previous instance replays from the journal
@@ -700,11 +740,15 @@ Feature: options.nod.daemon renders the daemon unit and endpoint metadata
     Given `options.nod.daemon` configures enable, socket, targets, all, tag and role
     Then `config.nod.daemon` carries enable, socket, targets, all, tag and role
 
-  Scenario: governance, canary and notify options render flags
-    Given `policyFile`, `eventNotify`, `canaryHoldSecs` and `requireCanaryHealthy`
+  Scenario: options.nod.daemon renders flags including node config
+    Given `policyFile`, `eventNotify`, `canaryHoldSecs`, `requireCanaryHealthy`
+      and `node` options are configured
     When the unit is rendered
-    Then ExecStart contains `--policy`, `--event-notify`, `--canary-hold-secs`
-      and `--require-canary-healthy` with the configured values
+    Then ExecStart contains `--policy`, `--event-notify`, `--canary-hold-secs`,
+      `--require-canary-healthy` and `--node-config /etc/nod/node.toml`
+    And the module installs `/etc/nod/node.toml` (0644) from the strict node
+      config schema and `/etc/nod/policy.toml` when policyFile differs
+    And state dirs tmpfiles are `0750`/`0700`/`2770` and UMask is `0007`
 
   Scenario: the service path includes the runtime tools
     When the unit is rendered

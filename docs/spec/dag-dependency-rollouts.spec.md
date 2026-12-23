@@ -7,7 +7,7 @@ Support declarative deployment dependencies between fleet hosts, generating topo
 
 ### 1. Configuration Surface
 - **AC1**: `options.nod.dependsOn` and `options.nod.rollout.dependsOn` in `modules/nixos/default.nix` accept a list of host names.
-- **AC2**: `NodConfig` and `RolloutConfig` in `src/domain/config.rs` deserialize `dependsOn` (and `depends_on`).
+- **AC2**: `NodConfig` (flake JSON, camelCase, no aliases) and `RolloutConfig` deserialize `dependsOn`; the `.nod.toml` adapter's `TomlRollout` parses snake_case `depends_on`. Snake_case aliases on `NodConfig` are not accepted.
 - **AC3**: `TargetPlan` in `src/domain/plan.rs` carries `depends_on: Vec<String>`.
 
 ### 2. Topological Wave Partitioning (DAG)

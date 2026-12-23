@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 23 tools
+    Then there are 32 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -79,12 +79,22 @@ Feature: Tools are derived from the capability catalog
       | daemon_pause        | false     | false       | true       | true       |
       | daemon_events       | true      | false       | true       | true       |
       | provider_status     | true      | false       | true       | true       |
+      | provider_plan       | true      | false       | true       | true       |
       | audit_list          | true      | false       | true       | false      |
+      | coordinator_status  | true      | false       | true       | false      |
+      | coordinator_nodes   | true      | false       | true       | false      |
+      | coordinator_queue   | true      | false       | true       | false      |
+      | coordinator_leases  | true      | false       | true       | false      |
+      | store_serve         | false     | false       | true       | true       |
+      | cache_serve         | false     | false       | true       | true       |
+      | provider_rollback   | false     | true        | false      | true       |
+      | approval_request    | false     | false       | false      | false      |
 
   Scenario: no shell or interactive tools exist
     When the client calls `tools/list`
     Then no tool is named `exec`, `ssh`, `repl`, `dashboard`, `bootstrap`,
-      `iso`, `init`, `gc`, `update` or `secrets rekey`
+      `iso`, `init`, `gc`, `update`, `secrets rekey`, `approve`, `approvals`
+      or `agent add|list|revoke|rotate`
 ```
 
 ---
@@ -165,14 +175,16 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 14 tools
+    And there are 18 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
-      `daemon_trigger`, `daemon_pause`, `daemon_resume`, `daemon_reload` and
-      `daemon_drain` are absent
+      `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
+      `cache_serve`, `daemon_trigger`, `daemon_pause`, `daemon_resume`,
+      `daemon_reload` and `daemon_drain` are absent
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `sync_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
       `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
-      `provider_status`, `provider_plan` and `audit_list`
+      `provider_status`, `provider_plan`, `audit_list`, `coordinator_status`,
+      `coordinator_nodes`, `coordinator_queue` and `coordinator_leases`
       are present
 
   Scenario: read-only mode rejects a call to a filtered tool
@@ -208,7 +220,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 24 catalog operations in deterministic order
+    And it lists the 33 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts
@@ -310,6 +322,38 @@ Feature: The server stays protocol-clean and bounded
     Then the server does not advertise MCP Tasks in v1
     And asynchronous control is available through `daemon_trigger` and
       `daemon_events`
+```
+
+---
+
+## Feature: Per-call governance, policy reload and agent tokens
+
+```gherkin
+@mcp @governance @adr-049 @adr-058 @adr-059 @adr-062
+Feature: Each tool call resolves policy and identity freshly through the same governance engine
+
+  Scenario: policy is discovered from the flake root and reloaded per call
+    Given `nod mcp --flake PATH` runs from another working directory
+    Then `.nod.toml` policy discovery starts at the flake root
+    And CLI/persistent `--policy`/`NOD_POLICY` still wins over `.nod.toml`
+    When the policy file changes between tool calls
+    Then the next call uses the reloaded policy
+    And an invalid policy fails the call closed before the operation runs
+
+  Scenario: caller-supplied state directories are ignored
+    Given a tool input contains `state_dir`
+    Then the governance/configured state directory and sync defaults are used
+
+  Scenario: NOD_AGENT_TOKEN is resolved per tool call through the daemon
+    Given `NOD_AGENT_TOKEN` is set
+    When a tool call runs
+    Then the server calls the local daemon `auth.resolve` method
+    And binds the returned actor (including agent identity) to policy and audit
+    And an invalid/revoked token yields an auth error envelope
+    And an unavailable daemon fails closed with `auth.unavailable`
+
+  Scenario: read-only and policy refusals never leak data or secrets
+    Then any refusal returns the standard error envelope without secret values
 ```
 
 ---

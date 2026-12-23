@@ -1,31 +1,40 @@
 # nod — Governance Policy, Approvals and Actor Audit Specification
 
 > Gherkin feature specification for ADR-051
-> (`../adr/051-governance-policy-approvals-and-actor-audit.md`): policy
-> documents, actor identity, operation authorization, plan binding, single-use
-> approvals, audit v3 and daemon policy deferral. Scenarios are observable
-> against the operation functions, the approval file store and mock adapters;
-> no real Nix/network is required.
+> (`../adr/051-governance-policy-approvals-and-actor-audit.md`), refined by
+> ADR-058 (`agent:` actors), ADR-059 (system/local/platform policy composition
+> and atomic reload), ADR-060 (daemon-mediated approvals and state layout) and
+> ADR-061 (signed audit chain). Scenarios are observable against the policy
+> evaluation functions, approval service/store, audit store and daemon/MCP
+> governance wrappers; no real Nix/network is required. Detailed scenarios for
+> the refinements live in `policy-composition-and-reload.spec.md`,
+> `approvals-and-state-layout.spec.md`, `agent-credentials-and-auth.spec.md`
+> and `signed-audit-chain.spec.md`.
 
 ---
 
 ## Feature: Policy documents and evaluation
 
 ```gherkin
-@governance @policy @adr-051
+@governance @policy @adr-051 @adr-059
 Feature: A TOML policy document controls who may invoke which capability on which hosts
 
   Scenario: a policy document is parsed and validated
-    Given a policy with version 1, default allow, approvers and ordered rules
+    Given a policy with version 1, default allow/deny/require_approval,
+      approvers and ordered rules
     When the policy is loaded
     Then it parses and validates
     And unknown fields are rejected
     And an unsupported version is rejected
+    And empty/duplicate rule ids, empty actors/capabilities or invalid actor,
+      approver or window definitions fail at load
 
-  Scenario: an absent policy allows every request
+  Scenario: an absent policy allows local requests but denies remote peers
     Given no policy file is configured
-    When any catalog operation is authorized
+    When a local catalog operation is authorized
     Then the permit has no plan requirement and no approval requirement
+    And a platform, peer or node principal is denied with an explicit-grant
+      requirement
 
   Scenario: first matching rule wins and the default applies otherwise
     Given rules in file order
@@ -33,12 +42,13 @@ Feature: A TOML policy document controls who may invoke which capability on whic
     Then that rule's effect and constraints apply
     And a request matching no rule uses the document default
 
-  Scenario: actor patterns match user, uid and group
-    Given an actor with uid, user and groups
+  Scenario: actor patterns match user, uid, group and agent
+    Given an actor with uid, user, groups and optional agent
     Then `*` matches
     And `user:<name>` matches the login name
     And `uid:<n>` matches the numeric uid
     And `group:<name>` matches a group
+    And `agent:<name>`/`agent:*` match the resolved agent identity (ADR-058)
     And malformed or unknown patterns never match
 
   Scenario: capability patterns are globs
@@ -54,6 +64,7 @@ Feature: A TOML policy document controls who may invoke which capability on whic
     And when one host fails a dimension the rule does not match
     And a restricted scope never matches an empty host set
     And an unrestricted scope matches an empty host set
+    And roles are open case-insensitive labels
 
   Scenario: max_hosts is enforced
     Given a matching rule with max_hosts 2
@@ -73,11 +84,24 @@ Feature: A TOML policy document controls who may invoke which capability on whic
     When the policy is validated
     Then loading fails with a configuration error
 
-  Scenario: policy path precedence
+  Scenario: policy path precedence and system baseline
     Given a global `--policy PATH` flag or `NOD_POLICY`
     Then it wins over `.nod.toml` `[defaults].policy`
-    And a relative `[defaults].policy` resolves against the config file directory
-    And with neither configured no policy is loaded
+    And a relative `[defaults].policy` resolves against the config file
+      directory
+    And with neither configured no local policy is loaded
+    And when `/etc/nod/policy.toml` exists it is always composed as the
+      mandatory system layer (ADR-059)
+    And a byte-identical local/system file is deduplicated
+
+  Scenario: composite strict conjunction
+    Given system, local and signed platform policy documents
+    When a request is evaluated
+    Then every present matching document must allow
+    And a hard deny wins in document order (system first)
+    And closed windows across documents use the latest next_open
+    And constraints combine as tightenings (plan OR, max_hosts min,
+      canary hold max, healthy canary OR)
 ```
 
 ---
@@ -118,6 +142,7 @@ Feature: Every catalog operation is authorized before it acts
       | plan required but missing        | plan.required              | false     |
       | plan hash mismatch               | plan.mismatch              | false     |
       | rollback requires a plan         | plan.unsupported           | false     |
+      | stale platform policy or version | `policy.platform_invalid`/`policy.platform_expired`/`policy.stale_version` | false |
 
   Scenario: a closed window carries next_open in details
     Given a request outside a maintenance window
@@ -130,6 +155,12 @@ Feature: Every catalog operation is authorized before it acts
     When the operation fails
     Then `error.code` is `policy.approval_invalid`
     And `error.details.reason` is `self_approval`
+
+  Scenario: remote/platform policy requires explicit peer grants
+    Given a node or platform principal
+    Then policy default effects never grant peer access
+    And at least one matching document must have an explicit matching
+      allow/require-approval rule and every matching document must permit it
 ```
 
 ---
@@ -165,8 +196,13 @@ Feature: Destructive operations can be bound to the reviewed plan digest
   Scenario: provider_plan returns the provider plan hash
     When `provider_plan` runs
     Then its output includes `plan_hash`
-    And `provider_apply` computes the digest from observe and plan before any write
+    And `provider_apply` computes the digest from observe and plan before any
+      write
     And verifies a supplied hash before writing
+
+  Scenario: provider_rollback cannot be bound to a plan hash
+    Then `provider_rollback` accepts an approval_id but no plan hash
+    And a plan hash is refused as `plan.unsupported`
 
   Scenario: missing required plan is refused
     Given a policy with require_plan
@@ -191,14 +227,17 @@ Feature: Destructive operations can be bound to the reviewed plan digest
 ## Feature: Approvals
 
 ```gherkin
-@governance @approval @adr-051
-Feature: Approvals are single-use, bound to a capability and plan, and distinct from the requester
+@governance @approval @adr-051 @adr-060
+Feature: Approvals are daemon-mediated, single-use, bound to capability/plan and distinct from requester
 
-  Scenario: nod approve creates an approval
+  Scenario: nod approve creates an approval or approves a pending request
     Given a loaded policy whose approvers match the current actor
     When `nod approve --capability deploy_apply --plan-hash sha256:... --ttl 15m` runs
-    Then an approval with a UUID is stored in the state directory
-    And its capability, plan hash, creator, creation time and expiry are recorded
+    Then an approval with a UUID is created through the daemon (or embedded
+      private fallback only without a mandatory system policy)
+    And its capability, plan hash, creator, creation time and expiry are
+      recorded
+    And `--request ID` approves a pending request by id
     And JSON output is an envelope with operation `approve`
 
   Scenario: approve requires a policy and an approver match
@@ -230,6 +269,18 @@ Feature: Approvals are single-use, bound to a capability and plan, and distinct 
       | plan hash differs              | plan_mismatch        |
       | creator is not a policy approver | not_approver       |
       | creator is the requester       | self_approval        |
+      | capability does not accept approvals | unsupported_capability |
+      | TTL outside 1..=604800          | invalid_ttl          |
+      | too many pending requests      | pending_limit        |
+
+  Scenario: pending request flow
+    Given a requester creates a request with capability, optional plan hash,
+      reason and TTL (`approval_request`)
+    Then a request id/UUID is stored as pending
+    When an approver approves it by id
+    Then approver policy, capability/plan match, pending/unexpired state and
+      distinct identity are checked
+    And an approval with the same id is stored and the request is approved
 
   Scenario: plan verification happens before approval consumption
     Given a destructive request with both a bad plan hash and an approval id
@@ -239,45 +290,49 @@ Feature: Approvals are single-use, bound to a capability and plan, and distinct 
 
   Scenario: approval consumption is atomic
     Given two concurrent operations try to consume one approval
-    When both call the file store
+    When both call the approval store
     Then exactly one succeeds
     And the other sees `used`
 
-  Scenario: approvals are stored in the shared state directory
+  Scenario: approvals are stored in the daemon-private state directory
     Given a state directory (or `NOD_STATE_DIR`, default `/var/lib/nod`)
     When an approval is created
-    Then `<state-dir>/approvals.json` has version 1 and the approval
-    And consumption holds `<state-dir>/approvals.lock` across read/validate/claim/write
+    Then `<state-dir>/private/approvals.json` has version 3 and mode 0600
+      with private directory mode 0700
+    And the document holds approvals, pending requests and consumed assertions
+    And no shared-file `<state-dir>/approvals.json` or `approvals.lock` is used
 
-  Scenario: nod approvals lists stored approvals
+  Scenario: nod approvals lists stored approvals and requests
     When `nod approvals --state-dir PATH --json` runs
-    Then stdout is an envelope with operation `approvals` and the stored approvals
+    Then stdout is an envelope with operation `approvals`, approvals and
+      pending/approved requests
 ```
 
 ---
 
-## Feature: Audit v3
+## Feature: Signed audit v5
 
 ```gherkin
-@governance @audit @adr-051
-Feature: Audit entries record the authenticated actor and run id
+@governance @audit @adr-051 @adr-061
+Feature: Audit entries identify the actor, run and integrity chain
 
-  Scenario: an audit entry carries actor and run_id
+  Scenario: an audit entry carries actor, run and signed v5 context
     Given a recorded operation
     When the audit entry is serialized
     Then it has `at`, `host`, `operation`, `outcome`
     And it has optional `revision`, `duration_ms`, `detail`
-    And it has optional `actor` with uid, user and groups
-    And it has optional `run_id`
+    And it has optional `actor` with uid, user, groups and optional agent
+    And it has optional `actor_chain`, `correlation_id`, `executor`,
+      `capability`, `plan_hash`, `approval_id` and `run_id`
+    And daemon-signed entries add `version` 5, `seq`, `prev_hash`, `hash`,
+      `signature` and `key_id`
 
-  Scenario: the audit store is version 3 and reads version 2
-    Given an audit file with version 3
-    When the store reads it
-    Then entries round-trip unchanged
-    Given an audit file with version 2
-    Then it remains readable and new fields default to null
-    Given an audit file with version 1
-    Then it is rejected as unsupported
+  Scenario: the audit log is a signed private chain
+    Then entries are appended to `<state-dir>/private/audit.jsonl` (0600)
+      and Ed25519-signed with `<state-dir>/private/audit.key`
+    And `<state-dir>/audit.pub` is published (0644)
+    And `nod audit --verify` verifies chain, signatures and head anchor
+    And legacy per-user JSON history files are not used
 
   Scenario: nod audit renders actor and run
     Given an audit entry with actor `alice` (uid 1000) and run id `run-123`
@@ -290,14 +345,15 @@ Feature: Audit entries record the authenticated actor and run id
 ## Feature: Daemon policy deferral
 
 ```gherkin
-@governance @daemon @adr-051
+@governance @daemon @adr-051 @adr-059
 Feature: Unattended daemon activities defer when policy forbids them
 
   Scenario: a denied sweep does not start
     Given a daemon with a policy denying `sync_apply`
     When a sweep is due
     Then no sweep starts
-    And `cycle_deferred` is emitted with the policy reason and an `until` timestamp
+    And `cycle_deferred` is emitted with the policy reason and an `until`
+      timestamp
     And the next sweep is scheduled after the deferral
 
   Scenario: a closed window defers to next_open
@@ -319,6 +375,12 @@ Feature: Unattended daemon activities defer when policy forbids them
     When a sweep or provider run is due
     Then it does not start
     And `cycle_deferred` names the policy/plan requirement
+
+  Scenario: daemon reload is atomic and fail-closed
+    Given the policy file becomes invalid during reload
+    When control reload or SIGHUP runs
+    Then the previous policy remains active and `daemon_reload_failed` is
+      emitted
 ```
 
 ---
@@ -326,21 +388,25 @@ Feature: Unattended daemon activities defer when policy forbids them
 ## Feature: Configuration surface
 
 ```gherkin
-@governance @config @adr-051
+@governance @config @adr-051 @adr-059
 Feature: Policy and state paths are configurable
 
   Scenario: global policy flag and environment
     Given `--policy PATH` or `NOD_POLICY`
     When a CLI or MCP process starts
-    Then the policy is loaded once and bound to every operation
+    Then the policy is loaded for the local layer and bound to every operation
+    And a mandatory system policy at `/etc/nod/policy.toml` is also composed
+    And `nod mcp --flake PATH` discovers `.nod.toml` from the flake root
+    And MCP reloads policy per tool call
 
   Scenario: daemon policy via module
     Given `options.nod.daemon.policyFile = "/etc/nod/policy.toml"`
     When the module renders `nod-daemon`
-    Then `ExecStart` contains `--policy /etc/nod/policy.toml`
+    Then the file is installed at `/etc/nod/policy.toml` when it differs
+    And `ExecStart` contains `--policy /etc/nod/policy.toml`
 
   Scenario: approvals state directory
     Given `NOD_STATE_DIR` is set
-    Then the approval store and CLI default use that directory
+    Then the state root and private/shared layout use that directory
     And otherwise `/var/lib/nod` is used
 ```

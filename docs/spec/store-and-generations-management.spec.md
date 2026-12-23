@@ -25,7 +25,8 @@ Provide operators with comprehensive management of NixOS profiles, generation hi
 - Results must be summarized with host names and freed space.
 
 ### AC3: Closure Copying (`nod copy`)
-- `nod copy` must evaluate and build the target system closure and copy it to the target host (`nix copy --to`) without activating or changing the boot profile.
+- `nod copy` must evaluate and build the target system closure and copy it to the target without activating or changing the boot profile.
+- For remote nodes the operation is executed through node capabilities (`exec.store` `copy_closure` via the execution router / node protocol), not over SSH; closure transfer for deployments uses the content-addressed artifact data plane (`store.serve`/`store.pull`).
 - When `--from URL` or `--to URL` is provided, it must copy to/from the custom binary cache / remote store URI.
 
 ### AC4: Quality Gate

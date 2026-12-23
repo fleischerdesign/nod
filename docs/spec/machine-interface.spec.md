@@ -3,9 +3,11 @@
 > Gherkin feature specification for ADR-047
 > (`../adr/047-machine-interface-contract.md`): the capability catalog, JSON
 > envelope, error taxonomy, exit codes, stdout/stderr discipline, global
-> output flags, schema snapshots, audit v3 and offline sync status. Scenarios
-> are observable against the operation functions and mock adapters; no real
-> Nix/network is required.
+> output flags, schema snapshots, signed audit v5 and offline sync status.
+> Scenarios are observable against the operation functions and mock adapters;
+> no real Nix/network is required. Governance/signed-audit details live in
+> `governance-policy.spec.md`, `policy-composition-and-reload.spec.md`,
+> `approvals-and-state-layout.spec.md` and `signed-audit-chain.spec.md`.
 
 ---
 
@@ -62,6 +64,10 @@ Feature: Every machine-facing operation returns one envelope shape
       | Provider             | provider      | false     |
       | RateLimited          | rate_limited  | true      |
       | Busy                 | busy          | true      |
+      | Capability           | capability    | false     |
+      | Transport            | transport     | true      |
+      | Conflict             | conflict      | true      |
+      | Timeout              | timeout       | true      |
       | Unavailable          | unavailable   | true      |
       | CursorExpired        | not_found     | false     |
 
@@ -84,6 +90,12 @@ Feature: Every machine-facing operation returns one envelope shape
       | daemon.cursor_expired     | not_found   | false     |
       | daemon.subscription_lagged| unavailable | true      |
       | control.unauthorized      | auth        | false     |
+      | auth.invalid_token        | auth        | false     |
+      | auth.owner_mismatch       | auth        | false     |
+      | auth.unavailable          | auth        | false     |
+      | audit.unavailable         | unavailable | true      |
+      | audit.forward_invalid     | refused     | false     |
+      | audit.forward_rejected    | refused     | true      |
       | mcp.read_only             | refused     | false     |
       | host.busy                 | busy        | true      |
       | scope.required            | invalid_input | false   |
@@ -95,6 +107,14 @@ Feature: Every machine-facing operation returns one envelope shape
       | policy.max_hosts          | refused     | false     |
       | policy.approval_required  | refused     | false     |
       | policy.approval_invalid   | refused     | false     |
+      | policy.replay             | refused     | false     |
+      | policy.platform_invalid   | refused     | false     |
+      | policy.platform_expired   | refused     | false     |
+      | policy.stale_version      | refused     | false     |
+      | authority.stale_epoch     | refused     | false     |
+      | authority.stale_version   | refused     | false     |
+      | authority.lease_conflict  | refused     | false     |
+      | authority.lease_not_found | refused     | false     |
       | plan.required             | refused     | false     |
       | plan.mismatch             | refused     | false     |
       | plan.unsupported          | refused     | false     |
@@ -106,6 +126,12 @@ Feature: Every machine-facing operation returns one envelope shape
     And the error kind is `refused`
     And the error is not retryable
     And the mapped exit code is 3
+
+  Scenario: error kinds cover input, operation, refusal and availability classes
+    Then `ErrorKind` has exactly `invalid_input`, `config`, `evaluation`,
+      `deployment`, `health_check`, `auth`, `secret`, `refused`, `provider`,
+      `rate_limited`, `unavailable`, `busy`, `not_found`, `protocol`,
+      `capability`, `transport`, `conflict`, `timeout` and `internal`
 
   Scenario: daemon.subscription_lagged is a stream-close error mapping
     Given a follow stream closes with reason `lagged`
@@ -146,6 +172,10 @@ Feature: Process exit codes are a function of the error kind
       | unavailable   | 4    |
       | busy          | 4    |
       | protocol      | 4    |
+      | capability    | 4    |
+      | transport     | 4    |
+      | conflict      | 4    |
+      | timeout       | 4    |
 
   Scenario: a successful operation exits zero
     Given the operation succeeds
@@ -257,13 +287,13 @@ Feature: Global output flags replace per-command JSON flags
     And `rollback` is internal/event-only and not accepted by CLI `--action` parsing
     And CLI `--action` accepts only `switch`, `test` and `boot`
 
-  Scenario: streaming operations include query and provider operations
+  Scenario: streaming operations include query, provider and store operations
     Given the catalog entries `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `deploy_apply`, `rollback_apply`, `sync_plan`, `sync_apply`,
-      `provider_plan` and `provider_apply`
-    Then all nine declare `streaming_events: true`
-    And query/provider operations emit operation_started, operation_progress
-      and operation_finished events
+      `provider_plan`, `provider_apply`, `store_pull` and `store_serve`
+    Then all eleven declare `streaming_events: true`
+    And query/provider/store operations emit operation_started,
+      operation_progress and operation_finished events
     And deploy/rollback/sync keep their deployment/cycle events
     And `daemon_events` declares `streaming_events: false`
 
@@ -285,7 +315,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 24 operations
+    And the data contains 33 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags
@@ -321,7 +351,16 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | provider_status    | read_only      | none        | pure            | true       | false     |
       | provider_plan      | read_only      | none        | pure            | true       | true      |
       | provider_apply     | destructive    | none        | idempotent      | true       | true      |
+      | provider_rollback  | destructive    | none        | non_idempotent  | true       | false     |
       | audit_list         | read_only      | none        | pure            | false      | false     |
+      | approval_request   | state_changing | none        | non_idempotent  | false      | false     |
+      | coordinator_status | read_only      | none        | pure            | false      | false     |
+      | coordinator_nodes  | read_only      | none        | pure            | false      | false     |
+      | coordinator_queue  | read_only      | none        | pure            | false      | false     |
+      | coordinator_leases | read_only      | none        | pure            | false      | false     |
+      | store_pull         | state_changing | none        | idempotent      | true       | true      |
+      | store_serve        | state_changing | none        | idempotent      | true       | true      |
+      | cache_serve        | state_changing | none        | idempotent      | true       | false     |
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
     Given the schema for `SyncRunInput` is generated with `schemars`
@@ -372,7 +411,8 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: operations outside the catalog are not listed
     When the catalog is inspected
     Then it contains no operation named `exec`, `ssh`, `repl`, `dashboard`,
-      `bootstrap`, `iso`, `init`, `gc`, `update` or `secrets rekey`
+      `bootstrap`, `iso`, `init`, `gc`, `update`, `secrets rekey`, `approve`,
+      `approvals` or `agent add|list|revoke|rotate`
 ```
 
 ---
@@ -427,37 +467,33 @@ Feature: Target scope is validated in one place for CLI and MCP
 
 ---
 
-## Feature: Audit v3
+## Feature: Signed audit v5
 
 ```gherkin
-@audit @adr-047 @adr-051
-Feature: The audit store records v3 entries with RFC 3339 timestamps and actor identity
+@audit @adr-061 @adr-051
+Feature: The audit store records signed v5 entries with actor identity and chain context
 
-  Scenario: an audit entry carries the v3 fields
+  Scenario: an audit entry carries the v5 fields
     Given a deployment outcome is recorded for host `atlas`
     When the entry is serialized
     Then it has `at` as an RFC 3339 UTC timestamp
     And it has `host` "atlas"
-    And `operation` is one of `deploy`, `rollback`, `sync`, `provider`, `reconcile`
+    And `operation` is an open validated id (for example deploy, rollback,
+      sync, provider, reconcile, agent, approval, store, cli, command, policy,
+      identity, authority, audit)
     And it has `outcome`
-    And `revision` is optional
-    And `duration_ms` is optional
-    And `detail` is optional
-    And `actor` is an optional object with `uid`, `user` and `groups`
-    And `run_id` is optional
+    And optional `revision`, `duration_ms`, `detail`, `actor`, `actor_chain`,
+      `correlation_id`, `executor`, `capability`, `plan_hash`, `approval_id`
+      and `run_id`
+    And daemon-signed entries carry `version` 5, `seq`, `prev_hash`, `hash`,
+      `signature` and `key_id`
 
-  Scenario: audit entries round-trip through the versioned store
-    Given an audit store with v3 entries
-    When the store is reopened
-    Then the entries deserialize unchanged
-    And the store format declares its version
-    Given an audit store with v2 entries
-    Then it remains readable and the actor/run_id fields default to null
-
-  Scenario: a v1 audit file is not silently accepted
-    Given a store file written in v1 format
-    When the v3 store reads it
-    Then it reports a configuration error rather than guessing fields
+  Scenario: audit entries are signed and stored privately
+    Given the daemon audit log
+    Then it is `<state-dir>/private/audit.jsonl` with mode 0600
+    And each entry's hash chains to the previous hash and is Ed25519 signed
+    And `nod audit --verify` verifies chain, signatures and head anchor
+    And legacy per-user JSON history files are not used
 
   Scenario: nod audit --json returns the audit list envelope
     Given two recorded audit entries

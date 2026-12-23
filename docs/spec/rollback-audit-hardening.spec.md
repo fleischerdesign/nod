@@ -1,99 +1,78 @@
 # Spec: Audit Error Propagation, Rollback Fleet Semantics, Generation Flag (B2-B4)
 
-**Module:** `src/infrastructure/storage/json_audit_store.rs`,
-`src/application/use_cases/rollback.rs`, `src/commands/rollback.rs`, `src/main.rs`,
-`src/config/options.rs`.
-**References:** ADR-003 (observability), ADR-006 (target selection).
-**Depends on:** Welle 1 (B1, ADR-007) already merged — its `AppContext::resolved_profile`
-is available.
+**Module (current):** `crates/nod-infrastructure/src/state/audit_store.rs`,
+`crates/nod-application/src/use_cases/rollback.rs`,
+`src/commands/rollback.rs`, `src/config/options.rs`.
+**References:** ADR-003 (observability), ADR-006 (target selection),
+ADR-061 (signed audit chain). **Historical note:** original paths
+(`src/infrastructure/storage/json_audit_store.rs`) were replaced by the
+daemon-private signed audit store; the acceptance criteria remain binding.
 
 ## B2 — Audit persistence must not silently lose outcomes
 
 ### Problem (audit BLOCKER B2)
-`JsonAuditStore::append` swallows read errors (`if all.is_err() { all = Ok(Vec::new()) }`)
-and write errors (`let _ = self.write(all)`), and `record` unconditionally returns
-`Ok(())`. A disk-full / permission / IO error silently discards the deployment outcome
-while the caller believes it was recorded. `AuditStorePort::record` returns
-`Result<(), NodError>` precisely to let persistence failures propagate (ADR-003).
+The original JSON audit store swallowed read errors and ignored write errors,
+recording success even when disk-full/permission/IO failures discarded the
+outcome. `AuditStorePort::record` returns `Result<(), NodError>` so persistence
+failures propagate.
 
 ### Acceptance Criteria
-- **AC-B2.1** — `append` returns `Result<(), NodError>`; read and write failures are
-  propagated as `NodError::config` (or an `NodError` classification the caller can act
-  on), never swallowed.
-- **AC-B2.2** — `record` propagates the append error instead of unconditionally
-  returning `Ok(())`.
-- **AC-B2.3** — A corrupt existing history (unparseable JSON) is **not** silently
-  truncated-and-rewritten. Corrupt history surfaces as an error (or is preserved), so
-  prior records are not silently discarded. (Preference: fail the write with a clear
-  message; do not overwrite a corrupt file with a single fresh entry.)
-- **AC-B2.4** — Tests: (a) a successful append writes and reads back; (b) an
-  unreadable/unwritable path yields an `Err` from `record` (not `Ok`); (c) corrupt input
-  history yields an error rather than silent truncation. Existing `entries` behaviour
-  (missing file = empty history) is unchanged.
+- **AC-B2.1** — Append/record returns a typed error on read/write failures
+  (never silently swallowed).
+- **AC-B2.2** — `record` propagates the append/signing/storage error instead
+  of unconditionally returning `Ok(())`.
+- **AC-B2.3** — Corrupt existing history is **not** silently truncated and
+  overwritten; it surfaces as an error and is preserved for inspection.
+- **AC-B2.4** — Tests cover successful append/readback, unreadable/unwritable
+  or unwritable path yielding `Err` from `record`, and corrupt input
+  yielding an error rather than truncation. Missing files read as empty
+  history.
+
+Current implementation: `PrivateAuditStore` (daemon) and `LocalAuditStore`
+(lazy embedded fallback) validate sizes, sign/hash each entry, append with
+`flock` + `sync_data` and fail on corrupt lines or I/O; the daemon-first
+wrapper adds preflight availability checks.
 
 ## B3 — Rollback must not silently operate on a subset of the matched fleet
 
 ### Problem (audit BLOCKER B3)
-`src/commands/rollback.rs:63` selects via `TargetSelection::select` (plural, honours
-`--all`/tag/role) then unconditionally does `let host = targets[0].clone()` — so
-`nod rollback --all` on a 5-host fleet silently rolls back exactly one host. Rolling back
-is state-changing; silent truncation is a correctness defect.
+`rollback.rs` selected via the plural selector and then used `targets[0]`;
+rolling back `--all` on a fleet silently rolled back only one host.
 
 ### Decision
-Rollback currently supports **exactly one host** (the `RollbackUseCase` and the target
-deployer's `rollback` operate per-host on one target). Fleet rollback is not built; advertising fleet semantics while truncating is the
-defect. The clean, minimal, honest fix is:
-- Rollback accepts **exactly one** target (reject multi-match rather than silently
-  truncating).
-- The CLI help text and spec are corrected to state single-host semantics.
+Rollback supports **exactly one host** (`TargetSelection::select_exact_one` /
+catalog scope `single_host`). Matching 0 or >1 hosts is an error; no silent
+truncation. The CLI help and specs state single-host semantics.
 
 ### Acceptance Criteria
-- **AC-B3.1** — `rollback::execute` uses `TargetSelection::select_exact_one` (or
-  equivalent that errors on 0 *and* on >1 matches) instead of `select` +
-  `targets[0]`.
-- **AC-B3.2** — Matching >1 hosts (e.g. `--all` on a fleet, or a glob matching several)
-  yields a clear `NodError` ("rollback supports exactly one host target; got N" — or the
-  existing not_found/config classification with an actionable message), never a silent
-  `[0]` selection.
-- **AC-B3.3** — `--all`/`--tag`/`--role` remain accepted in the CLI but their effect with
-  rollback is single-target enforced by `select_exact_one`; the help text documents that
-  rollback targets exactly one host. Update `docs/spec/lifecycle-commands.spec.md` and
-  the `options.rs` doc comment to match.
-- **AC-B3.4** — Tests: a single-match succeeds; a multi-match returns the documented
-  error; an empty match returns the existing not-found error. Existing single-host tests
-  still pass.
+- **AC-B3.1** — The rollback command resolves exactly one target and errors on
+  0 or >1 matches.
+- **AC-B3.2** — Multi-match reports a clear error ("rollback supports exactly
+  one host target ..."), never a silent `[0]` selection.
+- **AC-B3.3** — `--all`/`--tag`/`--role` remain accepted but the single-target
+  rule is enforced; help text states one host.
+- **AC-B3.4** — Tests cover single match success, multi-match error and empty
+  match error.
 
 ## B4 — Remove the inert `--generation` flag
 
-### Problem (audit BLOCKER B4)
-`main.rs:240` destructures `generation: _` (never forwarded), and `rollback::execute`
-has no `generation` parameter. The help promises "Roll back to a specific prior
-generation", but the flag is a silent no-op. `RollbackUseCase`/deployer do not model
-generation selection at all.
-
 ### Decision
-Choose **remove** over half-wiring, per the Minimality principle: the flag advertises a
-feature that does not exist; keeping a documented-but-inert switch is worse than removing
-it. Generation-targeted rollback is a real feature to build later (tracked separately),
-at which point the flag returns with a working implementation.
+The flag promised generation-targeted rollback that does not exist; it was
+removed rather than left inert. The rollback `commands::rollback::execute`
+signature has no generation parameter.
 
 ### Acceptance Criteria
-- **AC-B4.1** — The `generation` field is removed from `Commands::Rollback` in
-  `src/config/options.rs`.
-- **AC-B4.2** — The `main.rs` rollback arm no longer destructures or forwards a
-  `generation`.
-- **AC-B4.3** — `rollback::execute` signature is unchanged otherwise; update the
-  `options.rs` rollback doc comment and any spec text that referenced `--generation`.
-- **AC-B4.4** — Clap parsing tests are updated for the removed field.
+- **AC-B4.1** — No `generation` field exists on `Commands::Rollback`.
+- **AC-B4.2** — `main.rs` does not destructure/forward a generation flag.
+- **AC-B4.3** — Help/spec text does not advertise `--generation`.
+- **AC-B4.4** — CLI parsing tests reflect the removed field.
 
 ## Out of Scope
-- Fleet rollback (multi-host) — a future feature; B3 only prevents silent truncation.
-- Generation-targeted rollback — a future feature; B4 only removes the inert flag.
-- P2 wiring (central composition root) and P4/P5 cleanups — separate waves.
+- Fleet rollback (multi-host) — future feature; B3 only prevents silent
+  truncation.
+- Generation-targeted rollback — future feature; B4 removed the inert flag.
 
 ## Verification (all gates must pass)
-- `cargo test` — all existing tests + new B2/B3/B4 tests pass.
+- `cargo test` — existing + new B2/B3/B4 tests pass.
 - `cargo clippy --all-targets -- -D warnings` — zero warnings.
 - `cargo fmt --check`.
-- Review the B3 help/destructure and audit-store error paths manually with the quality
-  gate (review subagent) before merge.

@@ -15,8 +15,10 @@ Equip operators with tools to optimize disk space via Nix store hardlink dedupli
 
 ### AC2: Binary Cache Push (`nod cache push`)
 - `nod cache push [TARGET/GLOB]` must compile the target host closure and push it to the configured or `--cache <URI>` destination.
+- It routes to the target's local `exec.store` `push_cache` capability when remote (node protocol), not SSH.
 - When `--cache` is omitted, it must fallback to `config.nod.build.cache` or `config.nix.settings.substituters`.
 - When `--json` is provided, output must be structured JSON reporting the pushed closures.
+- The CLI leaf is policy-classified as `cli_cache` (`state_changing`; `read_only` with `--dry-run`).
 
 ### AC3: Quality Gate
 - 100% test pass on `cargo test`.

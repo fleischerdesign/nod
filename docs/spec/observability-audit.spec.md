@@ -43,6 +43,9 @@ Feature: A deployed host passes or fails post-activation health probes
     When the local systemd health checker is asked to verify it
     Then a typed health-check error is raised
     And no systemctl command runs on the remote host
+    When `exec.health` is invoked on the remote node through the node
+      protocol
+    Then that node observes its own local health and returns the verdict
 ```
 
 ---
@@ -76,21 +79,23 @@ Feature: A host exposes drift when its live closure differs from the flake
     When drift detection resolves the live closure
     Then the local deployer reads the active system profile (`/run/current-system`)
     When the host is remote
-    Then the remote node deployer reads the live closure over the node transport
+    Then the router resolves the live closure through the node protocol
+      (`exec.status` kind `current_closure`)
 ```
 
 ---
 
-## Feature: Audit Logging (`nod audit`)
+## Feature: Signed Audit Log (`nod audit`)
 
 ```gherkin
-@audit
-Feature: `nod audit` reads back recorded deployment outcomes (v3 audit entries)
+@audit @adr-061
+Feature: `nod audit` reads back signed deployment and operation outcomes (v5 audit entries)
 
   Scenario: a deployment outcome is recorded
-    Given an audit store bound to a writable path
+    Given a signed audit store bound to the daemon-private state directory
     When `AuditStorePort::record` is called for a host with outcome `completed`
-    Then the entry is appended to the store
+    Then the entry is appended to `<state-dir>/private/audit.jsonl` (0600)
+    And it is hash-chained and Ed25519-signed by the daemon audit key
 
   Scenario: audit lists recorded entries newest-first
     Given an audit store with several recorded outcomes
@@ -112,11 +117,15 @@ Feature: `nod audit` reads back recorded deployment outcomes (v3 audit entries)
     When `entries` is called
     Then an empty audit is returned (no error)
 
-  Scenario: audit entries carry actor and run identity
-    Given a recorded deployment outcome with an actor and run id
+  Scenario: audit entries carry actor, chain and run identity
+    Given a recorded operation outcome with an actor, actor chain and run id
     When the audit entry is read back
-    Then the entry retains the actor (uid, user, groups) and run id
+    Then the entry retains the actor (uid, user, groups, optional agent),
+      actor_chain, correlation id, executor, capability, plan hash, approval
+      id and run id
     And entries without them default those fields to null
+    And daemon-signed entries carry version, seq, prev_hash, hash, signature
+      and key_id
 ```
 
 ---
@@ -124,5 +133,6 @@ Feature: `nod audit` reads back recorded deployment outcomes (v3 audit entries)
 > **Conventions:** the health probe maps to `HealthCheckUseCase` over the
 > `HealthCheckerPort::verify_health` seam; drift maps to `DetectDriftUseCase`
 > over `EvaluatorPort::build_toplevel` + `DeployerPort::current_closure`; the
-> audit log maps to `AuditLogUseCase` over `AuditStorePort::entries`.
-> Tag names (`@drift`, `@audit`, `@health`) are stable anchors for the runner.
+> audit log maps to `AuditLogUseCase` over `AuditStorePort::entries` (signed
+> v5 chain, see `signed-audit-chain.spec.md`). Tag names (`@drift`, `@audit`,
+> `@health`) are stable anchors for the runner.

@@ -15,7 +15,7 @@
 
 ### AC2 — Thin Command Delegates
 - `src/commands/switch.rs`, `src/commands/test.rs`, and `src/commands/boot.rs` delegate to `execute_lifecycle`.
-- Preserve existing CLI interface, parameter signatures, and error semantics (100% backward compatible with existing unit and integration tests).
+- Preserve existing CLI interface, parameter signatures, and error semantics; tests are updated for the current catalog/contract (no legacy mode-specific behavior).
 
 ## Verification
 - `cargo test` — all existing test suites continue to pass.
