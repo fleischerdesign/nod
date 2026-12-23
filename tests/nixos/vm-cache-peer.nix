@@ -209,174 +209,174 @@ in
     root_keep(peer, "c", fixture_c)
 
     source_config = f"""
-[identity]
-key_path = "/root/source-node.key"
+    [identity]
+    key_path = "/root/source-node.key"
 
-[trust]
-tenant = "vm"
-trust_domain = "default"
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
 
-[state]
-root = "/var/lib/nod"
+    [state]
+    root = "/var/lib/nod"
 
-[capabilities]
-enabled = [
-  "transport.iroh",
-  "store.serve",
-  "cache.serve",
-  "cache.status",
-  "cache.push",
-  "cache.verify",
-  "cache.gc",
-  "cache.pin",
-  "cache.unpin",
-  "cache.export",
-  "cache.delete",
-  "cache.rebuild",
-  "cache.fetch",
-  "cache.peers",
-]
+    [capabilities]
+    enabled = [
+    "transport.iroh",
+    "store.serve",
+    "cache.serve",
+    "cache.status",
+    "cache.push",
+    "cache.verify",
+    "cache.gc",
+    "cache.pin",
+    "cache.unpin",
+    "cache.export",
+    "cache.delete",
+    "cache.rebuild",
+    "cache.fetch",
+    "cache.peers",
+    ]
 
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{source_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{source_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
 
-[peers.target]
-node_id = "{target_id}"
-expected_capabilities = ["cache.fetch"]
-namespaces = ["default"]
+    [peers.target]
+    node_id = "{target_id}"
+    expected_capabilities = ["cache.fetch"]
+    namespaces = ["default"]
 
-[peers.peer]
-node_id = "{peer_id}"
-expected_capabilities = ["cache.fetch"]
+    [peers.peer]
+    node_id = "{peer_id}"
+    expected_capabilities = ["cache.fetch"]
 
-[peers.denied]
-node_id = "{denied_id}"
-expected_capabilities = ["cache.fetch"]
+    [peers.denied]
+    node_id = "{denied_id}"
+    expected_capabilities = ["cache.fetch"]
 
-[store.serve]
-enabled = true
-namespaces = ["default"]
-max_concurrent_exports = 2
-max_requests_per_sec = 0
-max_bandwidth_bytes_per_sec = 524288
-manifest_cache_entries = 64
+    [store.serve]
+    enabled = true
+    namespaces = ["default"]
+    max_concurrent_exports = 2
+    max_requests_per_sec = 0
+    max_bandwidth_bytes_per_sec = 524288
+    manifest_cache_entries = 64
 
-[cache]
-enabled = true
-namespace = "default"
-signing_key_paths = ["/root/cache-signing.key"]
-default_compression = "zstd"
+    [cache]
+    enabled = true
+    namespace = "default"
+    signing_key_paths = ["/root/cache-signing.key"]
+    default_compression = "zstd"
 
-[cache.chunking]
-min = 4096
-avg = 8192
-max = 16384
+    [cache.chunking]
+    min = 4096
+    avg = 8192
+    max = 16384
 
-[cache.quota]
-max_bytes = 1073741824
-max_manifests = 1000
-max_chunks = 100000
-max_pins = 100
+    [cache.quota]
+    max_bytes = 1073741824
+    max_manifests = 1000
+    max_chunks = 100000
+    max_pins = 100
 
-[cache.limits]
-max_nar_bytes = 104857600
-max_chunk_bytes = 1048576
-max_chunks = 100000
-max_manifest_bytes = 1048576
-max_narinfo_bytes = 1048576
-max_closure_paths = 1000
+    [cache.limits]
+    max_nar_bytes = 104857600
+    max_chunk_bytes = 1048576
+    max_chunks = 100000
+    max_manifest_bytes = 1048576
+    max_narinfo_bytes = 1048576
+    max_closure_paths = 1000
 
-[cache.http]
-enabled = true
-listen = "{source_ip}:18080"
-read_policy = "public"
-allow_agent_tokens = false
-max_body_bytes = 104857600
-rate_limit_per_sec = 0
-max_concurrent_requests = 16
-staging_ttl_secs = 60
-priority = 40
-""" + cache_trust_enabled()
+    [cache.http]
+    enabled = true
+    listen = "{source_ip}:18080"
+    read_policy = "public"
+    allow_agent_tokens = false
+    max_body_bytes = 104857600
+    rate_limit_per_sec = 0
+    max_concurrent_requests = 16
+    staging_ttl_secs = 60
+    priority = 40
+    """ + cache_trust_enabled()
 
     peer_config = f"""
-[identity]
-key_path = "/root/peer-node.key"
+    [identity]
+    key_path = "/root/peer-node.key"
 
-[trust]
-tenant = "vm"
-trust_domain = "default"
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
 
-[state]
-root = "/var/lib/nod"
+    [state]
+    root = "/var/lib/nod"
 
-[capabilities]
-enabled = [
-  "transport.iroh",
-  "store.serve",
-  "cache.serve",
-  "cache.status",
-  "cache.push",
-  "cache.verify",
-  "cache.gc",
-  "cache.pin",
-  "cache.unpin",
-  "cache.export",
-  "cache.delete",
-  "cache.rebuild",
-  "cache.fetch",
-  "cache.peers",
-]
+    [capabilities]
+    enabled = [
+    "transport.iroh",
+    "store.serve",
+    "cache.serve",
+    "cache.status",
+    "cache.push",
+    "cache.verify",
+    "cache.gc",
+    "cache.pin",
+    "cache.unpin",
+    "cache.export",
+    "cache.delete",
+    "cache.rebuild",
+    "cache.fetch",
+    "cache.peers",
+    ]
 
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{peer_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{peer_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
 
-[peers.target]
-node_id = "{target_id}"
-expected_capabilities = ["cache.fetch"]
-namespaces = ["default"]
+    [peers.target]
+    node_id = "{target_id}"
+    expected_capabilities = ["cache.fetch"]
+    namespaces = ["default"]
 
-[store.serve]
-enabled = true
-namespaces = ["default"]
-max_concurrent_exports = 2
-max_requests_per_sec = 0
-max_bandwidth_bytes_per_sec = 0
-manifest_cache_entries = 64
+    [store.serve]
+    enabled = true
+    namespaces = ["default"]
+    max_concurrent_exports = 2
+    max_requests_per_sec = 0
+    max_bandwidth_bytes_per_sec = 0
+    manifest_cache_entries = 64
 
-[cache]
-enabled = true
-namespace = "default"
-default_compression = "zstd"
+    [cache]
+    enabled = true
+    namespace = "default"
+    default_compression = "zstd"
 
-[cache.chunking]
-min = 4096
-avg = 8192
-max = 16384
+    [cache.chunking]
+    min = 4096
+    avg = 8192
+    max = 16384
 
-[cache.quota]
-max_bytes = 1073741824
-max_manifests = 1000
-max_chunks = 100000
-max_pins = 100
+    [cache.quota]
+    max_bytes = 1073741824
+    max_manifests = 1000
+    max_chunks = 100000
+    max_pins = 100
 
-[cache.limits]
-max_nar_bytes = 104857600
-max_chunk_bytes = 1048576
-max_chunks = 100000
-max_manifest_bytes = 1048576
-max_narinfo_bytes = 1048576
-max_closure_paths = 1000
-""" + cache_trust_enabled()
+    [cache.limits]
+    max_nar_bytes = 104857600
+    max_chunk_bytes = 1048576
+    max_chunks = 100000
+    max_manifest_bytes = 1048576
+    max_narinfo_bytes = 1048576
+    max_closure_paths = 1000
+    """ + cache_trust_enabled()
 
     source_push_config = source_config.replace(
         "[cache.http]\nenabled = true", "[cache.http]\nenabled = false"
@@ -423,112 +423,112 @@ max_closure_paths = 1000
 
     def target_config_text(peers_text):
         return f"""
-[identity]
-key_path = "/root/target-node.key"
+    [identity]
+    key_path = "/root/target-node.key"
 
-[trust]
-tenant = "vm"
-trust_domain = "default"
-trust_anchors = ["{source_id}", "{peer_id}"]
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{source_id}", "{peer_id}"]
 
-[state]
-root = "/var/lib/nod"
+    [state]
+    root = "/var/lib/nod"
 
-[capabilities]
-enabled = ["transport.iroh", "cache.fetch", "cache.peers", "cache.status"]
+    [capabilities]
+    enabled = ["transport.iroh", "cache.fetch", "cache.peers", "cache.status"]
 
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{target_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
-""" + peers_text + """
-[cache]
-enabled = true
-namespace = "default"
-default_compression = "zstd"
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{target_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """ + peers_text + """
+    [cache]
+    enabled = true
+    namespace = "default"
+    default_compression = "zstd"
 
-[cache.chunking]
-min = 4096
-avg = 8192
-max = 16384
+    [cache.chunking]
+    min = 4096
+    avg = 8192
+    max = 16384
 
-[cache.fetch]
-max_parallel_chunks = 4
-max_parallel_sources = 2
-availability_ttl_secs = 300
-availability_max_entries = 256
-request_timeout_secs = 5
-quarantine_secs = 30
-""" + cache_trust_enabled()
+    [cache.fetch]
+    max_parallel_chunks = 4
+    max_parallel_sources = 2
+    availability_ttl_secs = 300
+    availability_max_entries = 256
+    request_timeout_secs = 5
+    quarantine_secs = 30
+    """ + cache_trust_enabled()
 
     source_peer = f"""
-[peers.source]
-node_id = "{source_id}"
-endpoint = "{source_ticket}"
-expected_capabilities = ["store.serve"]
-namespaces = ["default"]
-max_concurrent_requests = 4
-"""
+    [peers.source]
+    node_id = "{source_id}"
+    endpoint = "{source_ticket}"
+    expected_capabilities = ["store.serve"]
+    namespaces = ["default"]
+    max_concurrent_requests = 4
+    """
     peer_peer = f"""
-[peers.peer]
-node_id = "{peer_id}"
-endpoint = "{peer_ticket}"
-expected_capabilities = ["store.serve"]
-namespaces = ["default"]
-max_concurrent_requests = 4
-"""
+    [peers.peer]
+    node_id = "{peer_id}"
+    endpoint = "{peer_ticket}"
+    expected_capabilities = ["store.serve"]
+    namespaces = ["default"]
+    max_concurrent_requests = 4
+    """
     write_file(target, "/root/target-source.toml", target_config_text(source_peer))
     write_file(target, "/root/target-both.toml", target_config_text(source_peer + peer_peer))
 
     denied_config = f"""
-[identity]
-key_path = "/root/denied-node.key"
+    [identity]
+    key_path = "/root/denied-node.key"
 
-[trust]
-tenant = "vm"
-trust_domain = "default"
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
 
-[state]
-root = "/var/lib/nod-denied"
+    [state]
+    root = "/var/lib/nod-denied"
 
-[capabilities]
-enabled = ["transport.iroh", "cache.fetch", "cache.peers", "cache.status"]
+    [capabilities]
+    enabled = ["transport.iroh", "cache.fetch", "cache.peers", "cache.status"]
 
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{target_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{target_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
 
-[peers.source]
-node_id = "{source_id}"
-endpoint = "{source_ticket}"
-expected_capabilities = ["store.serve"]
-namespaces = ["default"]
+    [peers.source]
+    node_id = "{source_id}"
+    endpoint = "{source_ticket}"
+    expected_capabilities = ["store.serve"]
+    namespaces = ["default"]
 
-[cache]
-enabled = true
-namespace = "default"
-default_compression = "zstd"
+    [cache]
+    enabled = true
+    namespace = "default"
+    default_compression = "zstd"
 
-[cache.chunking]
-min = 4096
-avg = 8192
-max = 16384
+    [cache.chunking]
+    min = 4096
+    avg = 8192
+    max = 16384
 
-[cache.fetch]
-max_parallel_chunks = 4
-max_parallel_sources = 2
-availability_ttl_secs = 300
-availability_max_entries = 256
-request_timeout_secs = 5
-quarantine_secs = 30
-""" + cache_trust_enabled()
+    [cache.fetch]
+    max_parallel_chunks = 4
+    max_parallel_sources = 2
+    availability_ttl_secs = 300
+    availability_max_entries = 256
+    request_timeout_secs = 5
+    quarantine_secs = 30
+    """ + cache_trust_enabled()
     write_file(target, "/root/denied-node.toml", denied_config)
 
     # The stock HTTP frontend still serves a stock Nix client while Tier 0
