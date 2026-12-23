@@ -232,7 +232,16 @@ pub async fn import_source(arguments: &Value) -> Result<Value, NodError> {
         )));
     }
     let bundle_text = bundle.to_str().unwrap_or_default();
-    git(None, &["bundle", "verify", bundle_text]).await?;
+    // `git bundle verify` requires an existing repository; `list-heads`
+    // validates the bundle format and refs from any working directory. The
+    // clone/fetch below and the commit/tree verification validate objects.
+    let heads = git(None, &["bundle", "list-heads", bundle_text]).await?;
+    if heads.trim().is_empty() {
+        return Err(NodError::deployment(format!(
+            "source bundle {} contains no refs",
+            bundle.display()
+        )));
+    }
     let target_clean = ensure_destination_clean(&destination).await?;
     if !target_clean {
         if let Some(parent) = destination.parent() {
