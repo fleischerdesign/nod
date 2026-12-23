@@ -14,11 +14,11 @@ use crate::handshake::{HandshakeFinish, NodeHello, NodeHelloAck, SessionParamete
 use crate::messages::{
     ArtifactChunk, ArtifactChunkData, ArtifactManifest, ArtifactPull, ArtifactVerify,
     ArtifactVerifyResult, AuditAck, AuditForward, AuditRecord, BlobServe, BlobServeChunk,
-    BuildRequest, BuildResult, CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate,
+    BuildRequest, BuildResult, CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate, DesiredStateAck,
     DesiredStateUpdate, Envelope, EventMessage, EventSubscribe, EventUnsubscribe, HealthProbe,
-    HealthResult, Heartbeat, LeaseRenew, LeaseRevoke, Message, OperationAccepted, OperationCancel,
-    OperationCancelled, OperationError, OperationProgress, OperationRequest, OperationResult,
-    PolicyUpdate, Presence, SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
+    HealthResult, Heartbeat, LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted,
+    OperationCancel, OperationCancelled, OperationError, OperationProgress, OperationRequest,
+    OperationResult, PolicyUpdate, Presence, SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -74,8 +74,10 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("audit_forward", schema::<AuditForward>()),
         ("audit_ack", schema::<AuditAck>()),
         ("desired_state_update", schema::<DesiredStateUpdate>()),
+        ("desired_state_ack", schema::<DesiredStateAck>()),
         ("lease_renew", schema::<LeaseRenew>()),
         ("lease_revoke", schema::<LeaseRevoke>()),
+        ("lease_ack", schema::<LeaseAck>()),
         ("health_probe", schema::<HealthProbe>()),
         ("health_result", schema::<HealthResult>()),
         ("principal", schema::<Principal>()),

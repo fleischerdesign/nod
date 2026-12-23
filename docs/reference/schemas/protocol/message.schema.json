@@ -1226,6 +1226,51 @@
       ],
       "type": "object"
     },
+    "DesiredStateAck": {
+      "additionalProperties": false,
+      "description": "Desired-state update acknowledgement.",
+      "properties": {
+        "accepted": {
+          "description": "Whether the update was accepted.",
+          "type": "boolean"
+        },
+        "authority_epoch": {
+          "description": "Authority epoch of the accepted update.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional error body when rejected."
+        },
+        "revision": {
+          "description": "Accepted desired-state revision.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Accepted desired-state version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "authority_epoch",
+        "revision",
+        "accepted"
+      ],
+      "type": "object"
+    },
     "DesiredStateUpdate": {
       "additionalProperties": false,
       "description": "Signed desired-state update.",
@@ -1637,6 +1682,44 @@
         "node_id",
         "sequence",
         "sent_at"
+      ],
+      "type": "object"
+    },
+    "LeaseAck": {
+      "additionalProperties": false,
+      "description": "Lease renewal/revocation acknowledgement.",
+      "properties": {
+        "accepted": {
+          "description": "Whether the lease operation was accepted.",
+          "type": "boolean"
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional error body when rejected."
+        },
+        "lease_id": {
+          "description": "Lease id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "authority_epoch",
+        "accepted"
       ],
       "type": "object"
     },
@@ -3821,6 +3904,23 @@
       "type": "object"
     },
     {
+      "description": "Desired-state update acknowledgement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/DesiredStateAck"
+        },
+        "type": {
+          "const": "desired_state_ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Lease renewal.",
       "properties": {
         "data": {
@@ -3845,6 +3945,23 @@
         },
         "type": {
           "const": "lease_revoke",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Lease renewal/revocation acknowledgement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/LeaseAck"
+        },
+        "type": {
+          "const": "lease_ack",
           "type": "string"
         }
       },

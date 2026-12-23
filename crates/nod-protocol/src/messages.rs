@@ -142,10 +142,14 @@ pub enum Message {
     AuditAck(AuditAck),
     /// Desired-state update.
     DesiredStateUpdate(DesiredStateUpdate),
+    /// Desired-state update acknowledgement.
+    DesiredStateAck(DesiredStateAck),
     /// Lease renewal.
     LeaseRenew(LeaseRenew),
     /// Lease revocation.
     LeaseRevoke(LeaseRevoke),
+    /// Lease renewal/revocation acknowledgement.
+    LeaseAck(LeaseAck),
     /// Health probe.
     HealthProbe(HealthProbe),
     /// Health result.
@@ -207,8 +211,10 @@ impl Message {
             Message::AuditForward(value) => value.validate(),
             Message::AuditAck(value) => value.validate(),
             Message::DesiredStateUpdate(value) => value.validate(),
+            Message::DesiredStateAck(value) => value.validate(),
             Message::LeaseRenew(value) => value.validate(),
             Message::LeaseRevoke(value) => value.validate(),
+            Message::LeaseAck(value) => value.validate(),
             Message::HealthProbe(value) => value.validate(),
             Message::HealthResult(value) => value.validate(),
         }
@@ -1581,6 +1587,70 @@ impl LeaseRevoke {
         self.validate()?;
         verify_fields(self, &self.signer, &self.signature, &["signature"])?;
         check_window(self.issued_at, self.expires_at, now)
+    }
+}
+
+/// Desired-state update acknowledgement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredStateAck {
+    /// Accepted desired-state version.
+    pub version: u64,
+    /// Authority epoch of the accepted update.
+    pub authority_epoch: u64,
+    /// Accepted desired-state revision.
+    pub revision: String,
+    /// Whether the update was accepted.
+    pub accepted: bool,
+    /// Optional error body when rejected.
+    #[serde(default)]
+    pub error: Option<ProtocolErrorBody>,
+}
+
+impl DesiredStateAck {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        if self.version == 0 || self.authority_epoch == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "desired-state ack version/authority_epoch must be greater than zero".into(),
+            ));
+        }
+        validate_text("revision", &self.revision, MAX_ID_LEN, false)?;
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Lease renewal/revocation acknowledgement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseAck {
+    /// Lease id.
+    pub lease_id: String,
+    /// Authority epoch.
+    pub authority_epoch: u64,
+    /// Whether the lease operation was accepted.
+    pub accepted: bool,
+    /// Optional error body when rejected.
+    #[serde(default)]
+    pub error: Option<ProtocolErrorBody>,
+}
+
+impl LeaseAck {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("lease_id", &self.lease_id, MAX_ID_LEN, false)?;
+        if self.authority_epoch == 0 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "lease ack authority_epoch must be greater than zero".into(),
+            ));
+        }
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
     }
 }
 
