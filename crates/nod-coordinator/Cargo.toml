@@ -2,7 +2,7 @@
 name = "nod-coordinator"
 version = "3.0.0"
 edition = "2021"
-description = "nod coordinator worker library (I1 skeleton)"
+description = "nod coordinator worker library: node registry, desired-state queue, leases and fleet routing over node transports"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -11,5 +11,16 @@ nod-application = { path = "../nod-application" }
 nod-infrastructure = { path = "../nod-infrastructure" }
 nod-engine = { path = "../nod-engine" }
 nod-protocol = { path = "../nod-protocol" }
+nod-testkit = { path = "../nod-testkit" }
+tempfile = "3.10"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.38", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

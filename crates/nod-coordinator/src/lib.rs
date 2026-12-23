@@ -1,8 +1,17 @@
-//! nod coordinator worker library (I1 skeleton).
+//! nod coordinator worker library.
 //!
-//! The coordinator embeds `nod-engine` and routes fleet operations to node
-//! peers over the node protocol. I1 reserves the workspace boundary; the
-//! worker, node registry and transport routing land in later phases (I6/I7).
+//! Provides the reusable coordinator worker over node transports and a
+//! minimal in-repo Iroh/TLS test harness for direct and customer-gateway
+//! topologies. This crate is not a SaaS control-plane product: tenant API/UI,
+//! authentication, billing, database and hosted gateway deployment live
+//! outside the nod core.
+
+pub mod harness;
+pub mod worker;
+
+pub use worker::{
+    CoordinatorNodeRegistration, CoordinatorPorts, CoordinatorWorker, CoordinatorWorkerConfig,
+};
 
 /// Marker describing the coordinator crate's role.
 pub const COORDINATOR_ROLE: &str = "nod-coordinator";

@@ -2746,13 +2746,21 @@ dependencies = [
 name = "nod-coordinator"
 version = "3.0.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "nod-application",
  "nod-domain",
  "nod-engine",
  "nod-infrastructure",
  "nod-protocol",
+ "nod-testkit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
