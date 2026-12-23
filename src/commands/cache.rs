@@ -121,16 +121,22 @@ mod cache_runtime_support {
     use crate::domain::node_config::NodeConfig;
     use crate::infrastructure::cache::RuntimeCache;
     use crate::infrastructure::identity_store::load_or_generate_node_identity;
+    use crate::infrastructure::transport::{IrohBindOptions, IrohTransport};
+    use nod_domain::ports::transport::TransportPort;
 
     pub struct CacheRuntimeGuard {
         pub runtime: RuntimeCache,
         pub ctx: OperationsContext,
         pub config: NodeConfig,
+        iroh: Option<Arc<IrohTransport>>,
     }
 
     impl CacheRuntimeGuard {
         pub async fn shutdown(self) {
             self.runtime.shutdown().await;
+            if let Some(iroh) = self.iroh {
+                let _ = iroh.close().await;
+            }
         }
     }
 
@@ -167,9 +173,29 @@ mod cache_runtime_support {
         let audit = app.audit_store().ok();
         let events = app.event_sink();
         let keypair = load_or_generate_node_identity(&config)?.map(Arc::new);
-        let runtime = RuntimeCache::start(&config, keypair, audit, events, None).await?;
+        let iroh = if config.transport.iroh.enabled {
+            let keypair_ref = keypair.as_ref().ok_or_else(|| {
+                ApiError::config("transport.iroh is enabled but no node identity keypair is loaded")
+            })?;
+            Some(
+                IrohTransport::bind_with_options(
+                    &config.transport.iroh,
+                    keypair_ref,
+                    IrohBindOptions::default(),
+                )
+                .await
+                .map_err(|error| {
+                    ApiError::config(format!("cannot start Iroh transport: {error}"))
+                })?,
+            )
+        } else {
+            None
+        };
+        let runtime =
+            RuntimeCache::start(&config, keypair, audit, events, None, iroh.as_ref()).await?;
         let app = app
             .with_cache_service(runtime.service())
+            .with_cache_peer_service(runtime.peer_service())
             .with_cache_namespace(runtime.namespace().clone())
             .with_cache_http_listen(runtime.http_addr().map(|addr| addr.to_string()));
         let ctx = OperationsContext::new(Arc::new(app), flake_path).with_verbose(output.verbose);
@@ -177,6 +203,7 @@ mod cache_runtime_support {
             runtime,
             ctx,
             config,
+            iroh,
         })
     }
 
@@ -236,6 +263,124 @@ pub async fn execute_status(
             report.metrics.gc_runs,
             report.metrics.bytes_reclaimed
         );
+    }
+    Ok(())
+}
+
+/// Executes `nod cache peers`.
+pub async fn execute_peers(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    namespace: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_peers, CachePeersInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_peers(&ctx, CachePeersInput { namespace }).await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CachePeers.as_str(), &report)?;
+    } else {
+        println!(
+            "namespace {}: {} peer(s), {} availability hint(s), staging {} / {} used, {} owned chunks",
+            report.namespace,
+            report.peers.len(),
+            report.availability.len(),
+            report.staging.used_bytes,
+            report.staging.effective_max_bytes,
+            report.staging.chunks
+        );
+        for peer in &report.peers {
+            println!(
+                "  peer {} {} tiers={:?} namespaces={:?} available={} max_concurrent={} max_bytes_per_sec={}",
+                peer.name,
+                peer.node_id,
+                peer.tiers,
+                peer.namespaces,
+                peer.available,
+                peer.max_concurrent_requests,
+                peer.max_bytes_per_sec
+            );
+        }
+        println!(
+            "  tier0 enabled={} active_exports={} served_bytes={} served_chunks={} failures={}",
+            report.tier0.enabled,
+            report.tier0.active_exports,
+            report.metrics.peer.tier0_served_bytes,
+            report.metrics.peer.tier0_served_chunks,
+            report.metrics.peer.tier0_failures
+        );
+        println!(
+            "  fetch sources: tier0={}B/{} tier1={}B/{} tier2={}B/{} upstream={}B/{} fetched={}B/{} local_skips={}",
+            report.metrics.peer.source_tier0_bytes,
+            report.metrics.peer.source_tier0_chunks,
+            report.metrics.peer.source_tier1_bytes,
+            report.metrics.peer.source_tier1_chunks,
+            report.metrics.peer.source_tier2_bytes,
+            report.metrics.peer.source_tier2_chunks,
+            report.metrics.peer.source_upstream_bytes,
+            report.metrics.peer.source_upstream_chunks,
+            report.metrics.peer.fetches,
+            report.metrics.peer.imported_paths,
+            report.metrics.peer.local_store_skips
+        );
+    }
+    Ok(())
+}
+
+/// Executes `nod cache fetch`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cache_fetch(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_path: String,
+    no_closure: bool,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_fetch, CacheFetchInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_fetch(
+        &ctx,
+        CacheFetchInput {
+            namespace,
+            store_path: store_path.clone(),
+            closure: !no_closure,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheFetch.as_str(), &report)?;
+    } else {
+        println!(
+            "fetched {} ({}): imported={} skipped_local={} chunks_fetched={} bytes_fetched={} staging_reclaimed={}",
+            report.store_path,
+            report.namespace,
+            report.imported_paths.len(),
+            report.local_store_skips,
+            report.chunks_fetched,
+            report.bytes_fetched,
+            report.staging_bytes_reclaimed
+        );
+        for source in &report.sources {
+            println!(
+                "  source {:?} node={:?} chunks={} bytes={}",
+                source.tier, source.node_id, source.chunks, source.bytes
+            );
+        }
     }
     Ok(())
 }

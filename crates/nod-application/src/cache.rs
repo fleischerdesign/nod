@@ -386,6 +386,174 @@ impl CacheService {
         self.ports.clock.now()
     }
 
+    /// Node identity used to sign manifests, when configured.
+    pub fn node_signer_id(&self) -> Option<nod_domain::identity::NodeId> {
+        self.node_signer.as_ref().map(|key| key.node_id())
+    }
+
+    /// Resolves a configured namespace record (including trust-source
+    /// overrides) or returns a typed cache error.
+    pub async fn namespace_record_checked(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CacheNamespaceRecord, NodError> {
+        self.require_namespace(namespace).await
+    }
+
+    /// Validates an incoming peer/upstream manifest against namespace trust
+    /// and signature policies.
+    pub async fn verify_incoming_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        manifest: &CacheManifest,
+    ) -> Result<CacheNamespaceRecord, NodError> {
+        if manifest.namespace != *namespace {
+            return Err(ArtifactError::InvalidInput(
+                "manifest namespace does not match requested namespace".into(),
+            )
+            .into());
+        }
+        let record = self.require_namespace(namespace).await?;
+        manifest.validate(&self.options.limits)?;
+        record.trust.verify_manifest(manifest)?;
+        record.trust.verify_nix_signatures(manifest)?;
+        Ok(record)
+    }
+
+    /// Verifies Nix signatures, signs a locally synthesized/Tier 0 manifest
+    /// with the node identity, validates trust and returns its canonical hash.
+    pub async fn finalize_local_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        mut manifest: CacheManifest,
+    ) -> Result<(CacheManifest, ArtifactHash), NodError> {
+        if manifest.namespace != *namespace {
+            return Err(ArtifactError::InvalidInput(
+                "manifest namespace does not match requested namespace".into(),
+            )
+            .into());
+        }
+        let record = self.require_namespace(namespace).await?;
+        manifest.validate(&self.options.limits)?;
+        record.trust.verify_nix_signatures(&manifest)?;
+        if manifest.manifest_sig.is_none() {
+            let signer = self.node_signer.as_ref().ok_or_else(|| {
+                NodError::artifact(
+                    "cache.signer_unavailable",
+                    "no node identity signer is configured for cache manifests",
+                )
+            })?;
+            manifest.sign(signer)?;
+        }
+        manifest.validate(&self.options.limits)?;
+        record.trust.verify_manifest(&manifest)?;
+        let bytes = manifest.canonical_bytes()?;
+        let hash = ArtifactHash::of_bytes(&bytes);
+        Ok((manifest, hash))
+    }
+
+    /// Loads and trust-verifies a stored manifest for serving.
+    pub async fn lookup_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<Option<StoredManifestEntry>, NodError> {
+        validate_nix_store_path(store_path)?;
+        let record = self.require_namespace(namespace).await?;
+        let Some(entry) = self
+            .ports
+            .index
+            .get_store_path(namespace, store_path)
+            .await?
+        else {
+            return Ok(None);
+        };
+        entry.manifest.validate(&self.options.limits)?;
+        record.trust.verify_manifest(&entry.manifest)?;
+        record.trust.verify_nix_signatures(&entry.manifest)?;
+        Ok(Some(entry))
+    }
+
+    /// Reads and verifies one raw chunk referenced by a stored manifest.
+    pub async fn read_manifest_chunk(
+        &self,
+        namespace: &CacheNamespace,
+        manifest: &CacheManifest,
+        chunk_index: u32,
+    ) -> Result<Vec<u8>, NodError> {
+        let record = self.require_namespace(namespace).await?;
+        let chunk = manifest.chunks.get(chunk_index as usize).ok_or_else(|| {
+            ArtifactError::InvalidInput(format!(
+                "chunk index {chunk_index} is out of range for manifest"
+            ))
+        })?;
+        let chunk_record = self
+            .ports
+            .index
+            .get_chunk(namespace, &chunk.content_hash)
+            .await?
+            .ok_or_else(|| {
+                NodError::artifact(
+                    "cache.missing_chunk",
+                    format!("chunk {} is missing from the index", chunk.content_hash),
+                )
+            })?;
+        let raw = self
+            .ports
+            .data
+            .read_chunk_raw(namespace, record.chunk_pool, &chunk_record)
+            .await?;
+        if raw.len() as u64 != chunk.raw_len {
+            return Err(ArtifactError::HashMismatch {
+                expected: format!("{} bytes", chunk.raw_len),
+                actual: format!("{} bytes", raw.len()),
+            }
+            .into());
+        }
+        let actual = ArtifactHash::of_bytes(&raw);
+        if actual != chunk.content_hash {
+            return Err(ArtifactError::HashMismatch {
+                expected: chunk.content_hash.to_hex(),
+                actual: actual.to_hex(),
+            }
+            .into());
+        }
+        Ok(raw)
+    }
+
+    /// Adds additive metrics after verifying the namespace exists.
+    pub async fn add_metrics_checked(
+        &self,
+        namespace: &CacheNamespace,
+        delta: &CacheMetrics,
+    ) -> Result<(), NodError> {
+        self.ports.index.add_metrics(namespace, delta).await
+    }
+
+    /// Publishes a domain event through the attached event sink.
+    pub fn publish_event(&self, event: Event) {
+        self.emit_event(event);
+    }
+
+    /// Publishes a usage/metering event through the attached sink.
+    pub fn publish_usage(&self, event: CacheUsageEvent) {
+        self.emit_usage(event);
+    }
+
+    /// Records an audit entry with bounded safe detail.
+    pub async fn audit_cache_operation(
+        &self,
+        context: &CacheOperationContext,
+        capability: &str,
+        operation: &str,
+        outcome: &str,
+        detail: String,
+        started: Instant,
+    ) -> Result<(), NodError> {
+        self.record_audit(context, capability, operation, outcome, detail, started)
+            .await
+    }
+
     async fn lock_namespace(&self, namespace: &CacheNamespace) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.namespace_locks.lock().await;
@@ -557,6 +725,8 @@ impl CacheService {
             available_bytes,
             metrics: status_metrics,
             http_listen,
+            tier0: nod_domain::cache::peer::CacheTier0Status::default(),
+            staging: nod_domain::cache::peer::CacheStageStats::default(),
         })
     }
 

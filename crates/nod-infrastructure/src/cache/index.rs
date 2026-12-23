@@ -399,6 +399,7 @@ impl RedbCacheIndex {
         current.verify_failures = current
             .verify_failures
             .saturating_add(delta.verify_failures);
+        current.peer.merge(&delta.peer);
         let bytes = encode(&current)?;
         table
             .insert(namespace.as_str(), bytes.as_slice())

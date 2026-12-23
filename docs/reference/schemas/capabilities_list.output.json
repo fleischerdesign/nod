@@ -244,7 +244,9 @@
         "cache_unpin",
         "cache_export",
         "cache_delete",
-        "cache_rebuild_index"
+        "cache_rebuild_index",
+        "cache_peers",
+        "cache_fetch"
       ],
       "type": "string"
     },

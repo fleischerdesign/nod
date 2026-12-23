@@ -1134,6 +1134,42 @@ async fn run(
                 )
                 .await?;
             }
+            nod::config::options::CacheCommands::Peers {
+                namespace,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_peers(
+                    governance,
+                    &flake_path,
+                    namespace,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Fetch {
+                store_path,
+                no_closure,
+                namespace,
+                approval_id,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                nod::commands::cache::execute_cache_fetch(
+                    governance,
+                    &flake_path,
+                    store_path,
+                    no_closure,
+                    namespace,
+                    approval_id,
+                    node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
             nod::config::options::CacheCommands::Serve {
                 artifact_ids,
                 hashes,

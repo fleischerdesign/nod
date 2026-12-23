@@ -8,6 +8,7 @@ pub mod artifacts;
 pub mod audit;
 pub mod build_placement;
 pub mod cache;
+pub mod cache_peer;
 pub mod catalog;
 pub mod concurrency;
 pub mod context;

@@ -1053,7 +1053,7 @@ async fn runtime_starts_without_http_listener_by_default() {
     assert!(!config.cache.http.enabled);
     assert!(config.cache.http.listen.is_none());
     assert!(HttpCacheServerConfig::from_node_config(&config).is_err());
-    let runtime = RuntimeCache::start(&config, None, None, None, None)
+    let runtime = RuntimeCache::start(&config, None, None, None, None, None)
         .await
         .unwrap();
     assert!(runtime.http_addr().is_none());

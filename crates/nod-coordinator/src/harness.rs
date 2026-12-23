@@ -293,6 +293,7 @@ impl TestNode {
             node_descriptor(&self.config, &self.keypair),
             self.executor.clone(),
             security,
+            None,
         )
         .await?;
         self.transport = Some(transport);
@@ -509,6 +510,7 @@ impl TestCoordinator {
             node_descriptor(&config, &keypair),
             executor,
             security,
+            None,
         )
         .await?;
         Ok(Self {
@@ -970,6 +972,7 @@ pub async fn start_tls_node(
         descriptor,
         executor,
         security,
+        None,
     )
     .await?;
     let tls_transport = TlsFallbackTransport::new(

@@ -1,0 +1,1096 @@
+{
+  "$defs": {
+    "CacheAvailabilityRecord": {
+      "additionalProperties": false,
+      "description": "TTL-bound availability / manifest hint.",
+      "properties": {
+        "authoritative": {
+          "default": false,
+          "description": "Whether the hint comes from explicit authoritative configuration.",
+          "type": "boolean"
+        },
+        "capacity_hint": {
+          "default": null,
+          "description": "Optional remaining capacity hint in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "Expiry time (fail-closed at `now >= expires_at`).",
+          "format": "date-time",
+          "type": "string"
+        },
+        "manifest_hash": {
+          "description": "Manifest hash the hint applies to.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace scope."
+        },
+        "node_id": {
+          "description": "Node advertising availability.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "store_path": {
+          "default": null,
+          "description": "Store path the hint applies to, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "$ref": "#/$defs/CacheTier",
+          "description": "Tier available at the node."
+        }
+      },
+      "required": [
+        "node_id",
+        "namespace",
+        "manifest_hash",
+        "tier",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "CacheMetrics": {
+      "additionalProperties": false,
+      "description": "Aggregate usage counters per namespace for status/metrics.",
+      "properties": {
+        "bytes_deduplicated": {
+          "default": 0,
+          "description": "Bytes saved by chunk dedup.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_reclaimed": {
+          "default": 0,
+          "description": "Bytes reclaimed by GC/deletion.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_served": {
+          "default": 0,
+          "description": "Bytes served/read.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_uploaded": {
+          "default": 0,
+          "description": "Bytes uploaded/accepted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "default": 0,
+          "description": "Chunks currently stored.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_deduplicated": {
+          "default": 0,
+          "description": "Chunks deduplicated.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_written": {
+          "default": 0,
+          "description": "Chunks written.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conflicts": {
+          "default": 0,
+          "description": "Conflict rejections/quarantines.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gc_runs": {
+          "default": 0,
+          "description": "GC runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifests": {
+          "default": 0,
+          "description": "Manifests currently active.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer": {
+          "$ref": "#/$defs/CachePeerMetrics",
+          "default": {
+            "corrupt_chunks": 0,
+            "fetch_failures": 0,
+            "fetches": 0,
+            "imported_paths": 0,
+            "imports": 0,
+            "local_store_bytes_skipped": 0,
+            "local_store_skips": 0,
+            "peer_chunk_requests": 0,
+            "peer_denied": 0,
+            "peer_failures": 0,
+            "peer_fallbacks": 0,
+            "peer_manifest_requests": 0,
+            "quarantined_chunks": 0,
+            "source_tier0_bytes": 0,
+            "source_tier0_chunks": 0,
+            "source_tier1_bytes": 0,
+            "source_tier1_chunks": 0,
+            "source_tier2_bytes": 0,
+            "source_tier2_chunks": 0,
+            "source_upstream_bytes": 0,
+            "source_upstream_chunks": 0,
+            "tier0_denied": 0,
+            "tier0_exports": 0,
+            "tier0_failures": 0,
+            "tier0_served_bytes": 0,
+            "tier0_served_chunks": 0,
+            "tier2_served_bytes": 0,
+            "tier2_served_chunks": 0,
+            "upstream_http_failures": 0,
+            "upstream_http_requests": 0
+          },
+          "description": "Peer/Tier 0/Tier 1/source metrics (additive counters)."
+        },
+        "pins": {
+          "default": 0,
+          "description": "Pins currently active (including unexpired future expiries).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests": {
+          "default": 0,
+          "description": "Total handled requests (HTTP and internal operations).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_bytes": {
+          "default": 0,
+          "description": "Used storage bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "variants": {
+          "default": 0,
+          "description": "Variants currently stored.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verify_failures": {
+          "default": 0,
+          "description": "Verification failures/corruption detections.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "CachePeerMetrics": {
+      "additionalProperties": false,
+      "description": "Peer cache metrics nested in [`CacheMetrics`] (additive counters).",
+      "properties": {
+        "corrupt_chunks": {
+          "default": 0,
+          "description": "Corrupt/wrong chunks rejected from a peer/upstream.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fetch_failures": {
+          "default": 0,
+          "description": "Failed fetch operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fetches": {
+          "default": 0,
+          "description": "Completed fetch operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "imported_paths": {
+          "default": 0,
+          "description": "Total imported paths (closure included).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "imports": {
+          "default": 0,
+          "description": "Paths imported via cache fetch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "local_store_bytes_skipped": {
+          "default": 0,
+          "description": "Bytes skipped because present in the local Nix store.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "local_store_skips": {
+          "default": 0,
+          "description": "Paths skipped because verified present in the local Nix store.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_chunk_requests": {
+          "default": 0,
+          "description": "Authorized peer chunk requests served.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_denied": {
+          "default": 0,
+          "description": "Peer requests denied by authorization/policy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_failures": {
+          "default": 0,
+          "description": "Peer fetch failures (timeouts, protocol, offline).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_fallbacks": {
+          "default": 0,
+          "description": "Fallbacks from one source to the next.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_manifest_requests": {
+          "default": 0,
+          "description": "Authorized peer manifest requests served.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quarantined_chunks": {
+          "default": 0,
+          "description": "Sources placed in quarantine/backoff.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier0_bytes": {
+          "default": 0,
+          "description": "Bytes/chunks fetched from Tier 0 peers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier0_chunks": {
+          "default": 0,
+          "description": "Chunks fetched from Tier 0 peers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier1_bytes": {
+          "default": 0,
+          "description": "Bytes resumed from local Tier 1 staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier1_chunks": {
+          "default": 0,
+          "description": "Chunks resumed from local Tier 1 staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier2_bytes": {
+          "default": 0,
+          "description": "Bytes fetched from Tier 2 cache nodes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier2_chunks": {
+          "default": 0,
+          "description": "Chunks fetched from Tier 2 cache nodes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_upstream_bytes": {
+          "default": 0,
+          "description": "Bytes fetched from upstream HTTP caches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_upstream_chunks": {
+          "default": 0,
+          "description": "Chunks fetched from upstream HTTP caches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier0_denied": {
+          "default": 0,
+          "description": "Tier 0 requests denied by authorization/policy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier0_exports": {
+          "default": 0,
+          "description": "Tier 0 on-demand NAR exports performed for serving.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier0_failures": {
+          "default": 0,
+          "description": "Tier 0 export/serve failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier0_served_bytes": {
+          "default": 0,
+          "description": "Tier 0 served bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier0_served_chunks": {
+          "default": 0,
+          "description": "Tier 0 served chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier2_served_bytes": {
+          "default": 0,
+          "description": "Bytes served to peers from Tier 2 storage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier2_served_chunks": {
+          "default": 0,
+          "description": "Chunks served to peers from Tier 2 storage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_http_failures": {
+          "default": 0,
+          "description": "Upstream HTTP failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_http_requests": {
+          "default": 0,
+          "description": "Upstream HTTP narinfo/NAR requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CachePeerStatus": {
+      "additionalProperties": false,
+      "description": "Configured peer grant and status exposed by the peer directory port.",
+      "properties": {
+        "authoritative": {
+          "default": false,
+          "description": "Whether configuration is authoritative (not a TTL hint).",
+          "type": "boolean"
+        },
+        "available": {
+          "default": false,
+          "description": "Whether an explicit endpoint is configured and the entry is usable.",
+          "type": "boolean"
+        },
+        "endpoint": {
+          "default": null,
+          "description": "Explicit endpoint/ticket, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_bytes_per_sec": {
+          "default": 0,
+          "description": "Per-peer bandwidth cap in bytes/sec (0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_requests": {
+          "default": 0,
+          "description": "Per-peer concurrent request cap.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Operator-configured peer name.",
+          "type": "string"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Explicitly granted cache namespaces.",
+          "items": {
+            "$ref": "#/$defs/CacheNamespace"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "description": "Peer node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tiers": {
+          "default": [],
+          "description": "Cache tiers this peer is expected to serve.",
+          "items": {
+            "$ref": "#/$defs/CacheTier"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "node_id"
+      ],
+      "type": "object"
+    },
+    "CachePeersReport": {
+      "additionalProperties": false,
+      "description": "Status listing for peers, tiers, quotas and source metrics.",
+      "properties": {
+        "availability": {
+          "default": [],
+          "description": "Active TTL-bound availability/manifest hints.",
+          "items": {
+            "$ref": "#/$defs/CacheAvailabilityRecord"
+          },
+          "type": "array"
+        },
+        "metrics": {
+          "$ref": "#/$defs/CacheMetrics",
+          "default": {
+            "bytes_deduplicated": 0,
+            "bytes_reclaimed": 0,
+            "bytes_served": 0,
+            "bytes_uploaded": 0,
+            "chunks": 0,
+            "chunks_deduplicated": 0,
+            "chunks_written": 0,
+            "conflicts": 0,
+            "gc_runs": 0,
+            "manifests": 0,
+            "peer": {
+              "corrupt_chunks": 0,
+              "fetch_failures": 0,
+              "fetches": 0,
+              "imported_paths": 0,
+              "imports": 0,
+              "local_store_bytes_skipped": 0,
+              "local_store_skips": 0,
+              "peer_chunk_requests": 0,
+              "peer_denied": 0,
+              "peer_failures": 0,
+              "peer_fallbacks": 0,
+              "peer_manifest_requests": 0,
+              "quarantined_chunks": 0,
+              "source_tier0_bytes": 0,
+              "source_tier0_chunks": 0,
+              "source_tier1_bytes": 0,
+              "source_tier1_chunks": 0,
+              "source_tier2_bytes": 0,
+              "source_tier2_chunks": 0,
+              "source_upstream_bytes": 0,
+              "source_upstream_chunks": 0,
+              "tier0_denied": 0,
+              "tier0_exports": 0,
+              "tier0_failures": 0,
+              "tier0_served_bytes": 0,
+              "tier0_served_chunks": 0,
+              "tier2_served_bytes": 0,
+              "tier2_served_chunks": 0,
+              "upstream_http_failures": 0,
+              "upstream_http_requests": 0
+            },
+            "pins": 0,
+            "requests": 0,
+            "used_bytes": 0,
+            "variants": 0,
+            "verify_failures": 0
+          },
+          "description": "Namespace metrics including peer/tier counters."
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace scope."
+        },
+        "peers": {
+          "default": [],
+          "description": "Configured trusted peers and grants.",
+          "items": {
+            "$ref": "#/$defs/CachePeerStatus"
+          },
+          "type": "array"
+        },
+        "quota": {
+          "$ref": "#/$defs/CacheQuota",
+          "description": "Namespace quota."
+        },
+        "staging": {
+          "$ref": "#/$defs/CacheStageStats",
+          "default": {
+            "active_operations": 0,
+            "bytes_evicted": 0,
+            "chunks": 0,
+            "cleanup_interval_secs": 0,
+            "cleanup_runs": 0,
+            "effective_max_bytes": 0,
+            "evicted_chunks": 0,
+            "max_bytes": 0,
+            "max_concurrent_transfers": 0,
+            "max_disk_percent": null,
+            "peak_bytes": 0,
+            "reserved_bytes": 0,
+            "ttl_secs": 0,
+            "used_bytes": 0
+          },
+          "description": "Tier 1 runtime status."
+        },
+        "tier0": {
+          "$ref": "#/$defs/CacheTier0Status",
+          "default": {
+            "active_exports": 0,
+            "allow_all_paths": false,
+            "allowed_store_paths": 0,
+            "cached_manifests": 0,
+            "enabled": false,
+            "gc_root_leases_active": 0,
+            "manifest_cache_entries": 0,
+            "max_bandwidth_bytes_per_sec": 0,
+            "max_concurrent_exports": 0,
+            "max_requests_per_sec": 0,
+            "namespaces": []
+          },
+          "description": "Tier 0 runtime status."
+        }
+      },
+      "required": [
+        "namespace",
+        "quota"
+      ],
+      "type": "object"
+    },
+    "CacheQuota": {
+      "additionalProperties": false,
+      "description": "Namespace quota (hard, fail-closed).",
+      "properties": {
+        "max_bytes": {
+          "description": "Maximum stored bytes (chunks + variants + manifests).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "description": "Maximum distinct chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifests": {
+          "description": "Maximum active manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_pins": {
+          "description": "Maximum pins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_bytes",
+        "max_manifests",
+        "max_chunks",
+        "max_pins"
+      ],
+      "type": "object"
+    },
+    "CacheStageStats": {
+      "additionalProperties": false,
+      "description": "Runtime snapshot of the bounded Tier 1 staging cache.",
+      "properties": {
+        "active_operations": {
+          "default": 0,
+          "description": "Active staging operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_evicted": {
+          "default": 0,
+          "description": "Bytes removed by TTL cleanup or success purge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "default": 0,
+          "description": "Distinct staged raw chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cleanup_interval_secs": {
+          "default": 0,
+          "description": "Periodic cleanup interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cleanup_runs": {
+          "default": 0,
+          "description": "Cleanup passes performed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effective_max_bytes": {
+          "default": 0,
+          "description": "Effective hard quota after applying the percentage cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evicted_chunks": {
+          "default": 0,
+          "description": "Chunks removed by TTL cleanup or success purge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes": {
+          "default": 0,
+          "description": "Configured hard byte quota.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_transfers": {
+          "default": 0,
+          "description": "Maximum concurrent staging transfers allowed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_disk_percent": {
+          "default": null,
+          "description": "Optional filesystem percentage cap applied on top of `max_bytes`.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "peak_bytes": {
+          "default": 0,
+          "description": "Peak used+reserved bytes observed by this adapter instance.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reserved_bytes": {
+          "default": 0,
+          "description": "Bytes reserved for missing chunks of in-flight operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl_secs": {
+          "default": 0,
+          "description": "Staging entry TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_bytes": {
+          "default": 0,
+          "description": "Staged bytes currently on disk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheTier": {
+      "description": "Storage/serving tier involved in an operation.",
+      "oneOf": [
+        {
+          "const": "tier0",
+          "description": "Tier 0: on-demand serving from the local Nix store (zero extra\npersistent bytes).",
+          "type": "string"
+        },
+        {
+          "const": "tier1",
+          "description": "Tier 1: bounded ephemeral staging for in-flight/resumable pulls.",
+          "type": "string"
+        },
+        {
+          "const": "tier2",
+          "description": "Tier 2: retained namespace cache node (pins/GC/quota).",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "Explicitly configured upstream HTTP binary cache read-through.",
+          "type": "string"
+        }
+      ]
+    },
+    "CacheTier0Status": {
+      "additionalProperties": false,
+      "description": "Runtime status of the Tier 0 local-store serving policy.",
+      "properties": {
+        "active_exports": {
+          "default": 0,
+          "description": "Active exports at snapshot time.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "allow_all_paths": {
+          "default": false,
+          "description": "Whether any local store path in an allowed namespace may be served.",
+          "type": "boolean"
+        },
+        "allowed_store_paths": {
+          "default": 0,
+          "description": "Configured count of explicitly allowed store paths.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cached_manifests": {
+          "default": 0,
+          "description": "Cached manifest metadata entries at snapshot time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether Tier 0 on-demand serving is enabled.",
+          "type": "boolean"
+        },
+        "gc_root_leases_active": {
+          "default": 0,
+          "description": "Active temporary GC-root leases.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest_cache_entries": {
+          "default": 0,
+          "description": "Bounded manifest metadata cache capacity.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bandwidth_bytes_per_sec": {
+          "default": 0,
+          "description": "Per-peer bandwidth cap in bytes/sec (0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_exports": {
+          "default": 0,
+          "description": "Maximum concurrent on-demand NAR exports.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_sec": {
+          "default": 0,
+          "description": "Per-peer request rate cap (0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces allowed to be served from the local store.",
+          "items": {
+            "$ref": "#/$defs/CacheNamespace"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CachePeersReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -20,6 +20,7 @@ use uuid::Uuid;
 use nod_domain::artifact::{nix_base32_encode, ArtifactError, ArtifactHash};
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::NixSha256;
+use nod_domain::cache::peer::CacheNarScan;
 use nod_domain::errors::NodError;
 use nod_domain::ports::cache::{CacheDataPort, CacheNarIngestRequest, CacheStoragePort};
 
@@ -86,7 +87,7 @@ impl OpenOptionsModeExt for OpenOptions {
     }
 }
 
-fn set_shared_permissions(path: &Path) -> Result<(), NodError> {
+pub(crate) fn set_shared_permissions(path: &Path) -> Result<(), NodError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -145,7 +146,7 @@ fn parse_codec_tag(tag: &str) -> Option<(CacheCompression, Option<i32>)> {
     Some((CacheCompression::Zstd, Some(level)))
 }
 
-fn cleanup_files_recursive(dir: &Path) -> Result<(), NodError> {
+pub(crate) fn cleanup_files_recursive(dir: &Path) -> Result<(), NodError> {
     if !dir.exists() {
         return Ok(());
     }
@@ -1075,6 +1076,22 @@ impl CacheStoragePort for LocalCacheStorage {
         Ok((stat.f_frsize as u64).saturating_mul(stat.f_bavail as u64))
     }
 
+    async fn read_temp_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, NodError> {
+        if !path.starts_with(&self.tmp_dir) {
+            return Err(ArtifactError::PathTraversal(format!(
+                "refusing to read non-temp path {}",
+                path.display()
+            ))
+            .into());
+        }
+        read_file_range(path, offset, len)
+    }
+
     async fn cleanup_tmp(&self) -> Result<(), NodError> {
         self.cleanup_tmp_sync()
     }
@@ -1189,6 +1206,131 @@ impl CacheDataPort for LocalCacheStorage {
         };
         let _ = fs::remove_file(&sidecar);
         Ok(removed)
+    }
+
+    async fn scan_nar_file(
+        &self,
+        path: &Path,
+        chunking: ChunkingSpec,
+        limits: &CacheLimits,
+        expected_nar_hash: Option<NixSha256>,
+        expected_nar_size: Option<u64>,
+    ) -> Result<CacheNarScan, NodError> {
+        chunking.validate()?;
+        limits.validate()?;
+        validate_nar_file(path)?;
+        let (nar_hash, nar_size) = sha256_file(path)?;
+        if let Some(expected) = expected_nar_hash {
+            if expected != nar_hash {
+                return Err(ArtifactError::HashMismatch {
+                    expected: expected.to_narinfo(),
+                    actual: nar_hash.to_narinfo(),
+                }
+                .into());
+            }
+        }
+        if let Some(expected) = expected_nar_size {
+            if expected != nar_size {
+                return Err(ArtifactError::HashMismatch {
+                    expected: format!("{expected} bytes"),
+                    actual: format!("{nar_size} bytes"),
+                }
+                .into());
+            }
+        }
+        let file = File::open(path)
+            .map_err(|error| storage_error("cannot open NAR for chunk scan", error))?;
+        let mut reader = FastCdcReader::new(file, chunking);
+        let mut chunks = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = reader
+                .next_chunk()
+                .map_err(|error| storage_error("cannot read NAR for chunk scan", error))?;
+            let Some(chunk) = chunk else { break };
+            if chunk.is_empty() {
+                continue;
+            }
+            if chunk.len() as u64 > limits.max_chunk_bytes {
+                return Err(ArtifactError::LimitExceeded(format!(
+                    "scanned chunk length {} exceeds {}",
+                    chunk.len(),
+                    limits.max_chunk_bytes
+                ))
+                .into());
+            }
+            if chunks.len() >= limits.max_chunks {
+                return Err(ArtifactError::LimitExceeded(format!(
+                    "scanned chunk count exceeds {}",
+                    limits.max_chunks
+                ))
+                .into());
+            }
+            let content_hash = ArtifactHash::of_bytes(&chunk);
+            chunks.push(NarChunk {
+                content_hash,
+                offset,
+                raw_len: chunk.len() as u64,
+            });
+            offset = offset.saturating_add(chunk.len() as u64);
+            if offset > limits.max_nar_bytes {
+                return Err(ArtifactError::LimitExceeded(format!(
+                    "scanned NAR exceeds {} bytes",
+                    limits.max_nar_bytes
+                ))
+                .into());
+            }
+        }
+        if offset != nar_size {
+            return Err(ArtifactError::HashMismatch {
+                expected: format!("{nar_size} scanned bytes"),
+                actual: format!("{offset} bytes"),
+            }
+            .into());
+        }
+        if chunks.is_empty() {
+            return Err(ArtifactError::InvalidInput("NAR scan produced no chunks".into()).into());
+        }
+        Ok(CacheNarScan {
+            nar_hash,
+            nar_size,
+            chunks,
+        })
+    }
+
+    async fn read_chunk_raw(
+        &self,
+        namespace: &CacheNamespace,
+        pool: ChunkPoolMode,
+        record: &ChunkRecord,
+    ) -> Result<Vec<u8>, NodError> {
+        record.validate()?;
+        let encoding = record
+            .encodings
+            .iter()
+            .find(|encoding| encoding.codec == CacheCompression::None)
+            .or_else(|| record.encodings.first())
+            .ok_or_else(|| NodError::artifact("cache.io", "chunk record has no stored encoding"))?;
+        let encoded = self
+            .get_encoded_chunk(namespace, pool, encoding, encoding.encoded_len)
+            .await?;
+        let raw = decompress_bytes(encoding.codec, &encoded, record.raw_len.saturating_add(1))?;
+        if raw.len() as u64 != record.raw_len {
+            return Err(ArtifactError::HashMismatch {
+                expected: format!("{} raw bytes", record.raw_len),
+                actual: format!("{} raw bytes", raw.len()),
+            }
+            .into());
+        }
+        let actual = ArtifactHash::of_bytes(&raw);
+        if actual != record.content_hash {
+            return Err(ArtifactError::HashMismatch {
+                expected: record.content_hash.to_hex(),
+                actual: actual.to_hex(),
+            }
+            .into());
+        }
+        Ok(raw)
     }
 
     async fn verify_chunk(

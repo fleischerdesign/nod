@@ -13,8 +13,9 @@ use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
 use crate::operations::cache::{
-    CacheDeleteInput, CacheExportInput, CacheGcInput, CachePinInput, CachePushInput,
-    CachePushOutput, CacheRebuildInput, CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
+    CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CachePeersInput,
+    CachePinInput, CachePushInput, CachePushOutput, CacheRebuildInput, CacheStatusInput,
+    CacheUnpinInput, CacheVerifyInput,
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::coordinator::{
@@ -797,6 +798,40 @@ define_catalog! {
         input_schema: || schema_of::<CacheRebuildInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheRebuildReport>(),
     }, handler: crate::operations::cache::cache_rebuild_index, input: CacheRebuildInput, output: nod_domain::cache::model::CacheRebuildReport;
+    CachePeers => "cache_peers", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Cache peers",
+        description:
+        "List configured trusted cache peers, explicit namespace grants, TTL-bound availability hints, Tier 0/Tier 1 snapshots and source metrics.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.peers"],
+        input_schema: || schema_of::<CachePeersInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::peer::CachePeersReport>(),
+    }, handler: crate::operations::cache::cache_peers, input: CachePeersInput, output: nod_domain::cache::peer::CachePeersReport;
+    CacheFetch => "cache_fetch", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache fetch",
+        description:
+        "Fetch a store path or closure from authorized Tier 0/Tier 2 peers, local staging resume or explicit upstream HTTP caches, verify every chunk/manifest/signature and import it into the local Nix store.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.fetch"],
+        input_schema: || schema_of::<CacheFetchInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::peer::CacheFetchReport>(),
+    }, handler: crate::operations::cache::cache_fetch, input: CacheFetchInput, output: nod_domain::cache::peer::CacheFetchReport;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1499,14 +1534,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 42);
+        assert_eq!(entries.len(), 44);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 42);
+        assert_eq!(unique.len(), 44);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1542,7 +1577,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            41
+            43
         );
     }
 
@@ -1597,6 +1632,7 @@ mod tests {
             CapabilityId::CacheExport,
             CapabilityId::CacheDelete,
             CapabilityId::CacheRebuildIndex,
+            CapabilityId::CachePeers,
         ]
         .into_iter()
         .collect();
@@ -1635,6 +1671,7 @@ mod tests {
                 CapabilityId::CachePush,
                 CapabilityId::CacheVerify,
                 CapabilityId::CacheGc,
+                CapabilityId::CacheFetch,
             ]
             .into_iter()
             .collect()

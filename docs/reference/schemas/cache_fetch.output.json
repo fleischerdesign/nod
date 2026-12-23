@@ -1,0 +1,429 @@
+{
+  "$defs": {
+    "CacheFetchReport": {
+      "additionalProperties": false,
+      "description": "Result of a client-side cache fetch/import.",
+      "properties": {
+        "already_present": {
+          "description": "Whether the root was already verified present in the local store.",
+          "type": "boolean"
+        },
+        "bytes_fetched": {
+          "description": "Bytes fetched from remote/upstream sources.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_from_staging": {
+          "description": "Bytes resumed from local Tier 1 staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_skipped_local": {
+          "description": "Bytes skipped because verified present locally.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_fetched": {
+          "description": "Chunks fetched from remote/upstream sources.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_from_staging": {
+          "description": "Chunks resumed from local Tier 1 staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_total": {
+          "description": "Unique chunks across imported manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "closure_paths": {
+          "default": [],
+          "description": "Complete closure paths resolved for the request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gc_root": {
+          "default": null,
+          "description": "GC root path for the imported root, when imported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "imported_paths": {
+          "description": "Paths imported into the local Nix store.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "local_store_skips": {
+          "description": "Paths skipped because verified present locally.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest_hash": {
+          "default": null,
+          "description": "Resolved manifest hash, when a manifest was required/resolved.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace fetched."
+        },
+        "nar_hash": {
+          "description": "Root NAR SHA-256.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Root NAR size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources": {
+          "default": [],
+          "description": "Per-source fetch breakdown.",
+          "items": {
+            "$ref": "#/$defs/CacheSourceUsage"
+          },
+          "type": "array"
+        },
+        "staging_bytes_reclaimed": {
+          "description": "Tier 1 bytes reclaimed after successful import.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "staging_chunks_reclaimed": {
+          "description": "Chunks reclaimed after successful import.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "store_path": {
+          "description": "Root store path requested.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespace",
+        "store_path",
+        "nar_hash",
+        "nar_size",
+        "already_present",
+        "chunks_total",
+        "chunks_from_staging",
+        "bytes_from_staging",
+        "chunks_fetched",
+        "bytes_fetched",
+        "local_store_skips",
+        "bytes_skipped_local",
+        "imported_paths",
+        "staging_bytes_reclaimed",
+        "staging_chunks_reclaimed"
+      ],
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "CacheSourceUsage": {
+      "additionalProperties": false,
+      "description": "One source used while fetching a closure.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes fetched from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "description": "Chunks fetched from this source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Peer node id when the source was a peer.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "$ref": "#/$defs/CacheTier",
+          "description": "Tier/source class."
+        }
+      },
+      "required": [
+        "tier",
+        "chunks",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "CacheTier": {
+      "description": "Storage/serving tier involved in an operation.",
+      "oneOf": [
+        {
+          "const": "tier0",
+          "description": "Tier 0: on-demand serving from the local Nix store (zero extra\npersistent bytes).",
+          "type": "string"
+        },
+        {
+          "const": "tier1",
+          "description": "Tier 1: bounded ephemeral staging for in-flight/resumable pulls.",
+          "type": "string"
+        },
+        {
+          "const": "tier2",
+          "description": "Tier 2: retained namespace cache node (pins/GC/quota).",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "Explicitly configured upstream HTTP binary cache read-through.",
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CacheFetchReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

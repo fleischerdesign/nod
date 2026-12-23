@@ -12,6 +12,7 @@ use crate::cache::{
     CacheOperationContext, CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest,
     CacheUnpinRequest, CacheVerifyRequest,
 };
+use crate::cache_peer::{CacheFetchRequest, CachePeersRequest};
 use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::governance::{enforce_destructive, DestructiveCheck};
@@ -21,6 +22,7 @@ use nod_domain::cache::model::{
     CacheDeleteReport, CacheExportReport, CacheGcReport, CachePinReport, CacheRebuildReport,
     CacheStatus, CacheVerifyReport,
 };
+use nod_domain::cache::peer::{CacheFetchReport, CachePeersReport};
 use nod_domain::cache::CacheNamespace;
 use nod_domain::time::now;
 
@@ -31,6 +33,32 @@ pub struct CacheStatusInput {
     /// Namespace (defaults to the runtime namespace).
     #[serde(default)]
     pub namespace: Option<String>,
+}
+
+/// Input for `cache_peers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePeersInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// Input for `cache_fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheFetchInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Root Nix store path to fetch and import.
+    pub store_path: String,
+    /// Fetch the complete reference closure (default true).
+    #[serde(default = "default_true")]
+    pub closure: bool,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 /// Input for `cache_push`.
@@ -250,13 +278,76 @@ pub async fn cache_status(
 ) -> Result<CacheStatus, ApiError> {
     authorize_cache(ctx, CapabilityId::CacheStatus, None, false).await?;
     let app = ctx.app()?;
-    let service = app.cache_service().map_err(ApiError::from)?;
     let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
     let listen = app.cache_http_listen();
+    if let Some(peer) = app.cache_peer_service_opt() {
+        return peer
+            .status(&namespace, listen)
+            .await
+            .map_err(ApiError::from);
+    }
+    let service = app.cache_service().map_err(ApiError::from)?;
     service
         .status(&namespace, listen)
         .await
         .map_err(ApiError::from)
+}
+
+/// Lists configured trusted cache peers, namespace grants and TTL-bound
+/// availability hints for a namespace.
+pub async fn cache_peers(
+    ctx: &OperationsContext,
+    input: CachePeersInput,
+) -> Result<CachePeersReport, ApiError> {
+    authorize_cache(ctx, CapabilityId::CachePeers, None, false).await?;
+    let app = ctx.app()?;
+    let service = app.cache_peer_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    service
+        .peers(CachePeersRequest { namespace })
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Fetches, verifies and imports one cached store path/closure from authorized
+/// peers or explicit upstream HTTP caches.
+pub async fn cache_fetch(
+    ctx: &OperationsContext,
+    input: CacheFetchInput,
+) -> Result<CacheFetchReport, ApiError> {
+    if input.store_path.trim().is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_fetch requires a non-empty store_path",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheFetch,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_peer_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheFetch.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .fetch(CacheFetchRequest {
+            namespace,
+            store_path: input.store_path,
+            closure: input.closure,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(
+            true,
+            Some(format!("imported {}", report.imported_paths.len())),
+        ),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
 }
 
 /// Pushes Nix store paths into the cache.

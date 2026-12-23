@@ -1440,6 +1440,39 @@ pub enum CacheCommands {
         #[arg(long, value_name = "PATH")]
         node_config: Option<PathBuf>,
     },
+    /// List configured trusted cache peers, grants, availability and tier status
+    Peers {
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
+    /// Fetch and import a cached store path or closure over Iroh/upstream
+    Fetch {
+        /// Nix store path to fetch
+        #[arg(long = "path", value_name = "PATH")]
+        store_path: String,
+        /// Fetch only the path (references must already exist locally)
+        #[arg(long)]
+        no_closure: bool,
+        /// Namespace (defaults to the configured namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Approval id when policy requires one
+        #[arg(long)]
+        approval_id: Option<String>,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Strict node configuration TOML file
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+    },
     /// Expose explicitly named cached artifacts or blob hashes for serving
     Serve {
         /// Cached artifact id to expose (repeatable)

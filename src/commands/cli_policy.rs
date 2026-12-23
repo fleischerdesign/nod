@@ -209,6 +209,8 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             CacheCommands::Export { .. } => already_catalog(CapabilityId::CacheExport),
             CacheCommands::Delete { .. } => already_catalog(CapabilityId::CacheDelete),
             CacheCommands::RebuildIndex { .. } => already_catalog(CapabilityId::CacheRebuildIndex),
+            CacheCommands::Peers { .. } => already_catalog(CapabilityId::CachePeers),
+            CacheCommands::Fetch { .. } => already_catalog(CapabilityId::CacheFetch),
             CacheCommands::Serve { .. } => already_catalog(CapabilityId::CacheServe),
         },
         Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
@@ -638,6 +640,16 @@ mod tests {
                 enforced("cache_delete"),
             ),
             (&["cache", "rebuild-index"], enforced("cache_rebuild_index")),
+            (&["cache", "peers"], enforced("cache_peers")),
+            (
+                &[
+                    "cache",
+                    "fetch",
+                    "--path",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                ],
+                enforced("cache_fetch"),
+            ),
             (
                 &[
                     "cache",

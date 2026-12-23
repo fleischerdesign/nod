@@ -1,46 +1,63 @@
-//! Runtime assembly for the namespace-scoped cache engine, opt-in HTTP
-//! binary-cache listener and local adapters.
+//! Runtime assembly for the namespace-scoped cache engine, bounded Tier 1
+//! staging, explicit peer directory, opt-in HTTP listener and peer serving.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nod_application::cache::{CacheOperationContext, CacheService, CacheServiceOptions};
+use nod_application::cache_peer::{CachePeerService, CachePeerServiceOptions};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::agent_store::AgentCredentialStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::cache::{
-    CacheClockPort, CacheNixSignerPort, CachePorts, CacheStoragePort, SystemCacheClock,
+    CacheClockPort, CacheNixExportPort, CacheNixSignerPort, CachePorts, CacheStoragePort,
+    SystemCacheClock,
 };
+use nod_domain::ports::cache_peer::{CachePeerClientPort, CacheStagingPort, CacheUpstreamHttpPort};
 use nod_domain::ports::events::EventSink;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::cache::http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 use crate::cache::index::RedbCacheIndex;
+use crate::cache::iroh_peer::IrohCachePeerClient;
 use crate::cache::nix_export::LocalCacheNixExport;
+use crate::cache::peer_directory::ConfiguredCachePeerDiscovery;
 use crate::cache::signer::FileCacheSigner;
+use crate::cache::staging::LocalCacheStaging;
 use crate::cache::storage::LocalCacheStorage;
+use crate::cache::upstream_http::HttpUpstreamCache;
 use crate::state::shared::ensure_state_layout;
 use crate::state::FileAgentCredentialStore;
+use crate::transport::IrohTransport;
 
 /// Running cache runtime owned by the daemon or a CLI cache command.
 pub struct RuntimeCache {
     storage: Arc<LocalCacheStorage>,
     index: Arc<RedbCacheIndex>,
     service: Arc<CacheService>,
+    peer_service: Arc<CachePeerService>,
+    staging: Arc<LocalCacheStaging>,
     http: tokio::sync::Mutex<Option<HttpBinaryCacheServer>>,
     http_addr: Option<std::net::SocketAddr>,
     namespace: nod_domain::cache::CacheNamespace,
+    cleanup_shutdown: watch::Sender<bool>,
+    cleanup_join: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RuntimeCache {
     /// Opens the configured cache storage/index, wires ports, configures the
-    /// namespace and starts the opt-in HTTP listener when enabled.
+    /// namespace, starts the opt-in HTTP listener and optional Iroh peer
+    /// client/server wiring.
     pub async fn start(
         config: &NodeConfig,
         keypair: Option<Arc<NodeKeypair>>,
         audit: Option<Arc<dyn AuditStorePort>>,
         events: Option<Arc<dyn EventSink>>,
         usage: Option<Arc<dyn nod_domain::ports::cache::CacheUsageSinkPort>>,
+        iroh: Option<&Arc<IrohTransport>>,
     ) -> Result<Self, NodError> {
         if !config.cache.enabled {
             return Err(NodError::config(
@@ -48,6 +65,7 @@ impl RuntimeCache {
             ));
         }
         config.cache.validate()?;
+        config.store.serve.validate()?;
         ensure_state_layout(&config.state.root).map_err(|error| {
             NodError::config(format!(
                 "cannot prepare state directory {}: {error}",
@@ -57,6 +75,12 @@ impl RuntimeCache {
         let cache_dir = config.cache.resolved_cache_dir(&config.state);
         let storage = Arc::new(LocalCacheStorage::open(&cache_dir)?);
         let index = Arc::new(RedbCacheIndex::open(cache_dir.join("metadata.redb"))?);
+        let clock: Arc<dyn CacheClockPort> = Arc::new(SystemCacheClock);
+        let staging = Arc::new(LocalCacheStaging::open(
+            cache_dir.join("stage"),
+            config.cache.stage.clone(),
+            clock.clone(),
+        )?);
         let signer = if config.cache.signing_key_paths.is_empty() {
             None
         } else {
@@ -65,18 +89,23 @@ impl RuntimeCache {
                     as Arc<dyn CacheNixSignerPort>,
             )
         };
+        let nix_export = Arc::new(LocalCacheNixExport::new(
+            config.artifacts.nix_store_root.clone(),
+            cache_dir.join("gc-roots"),
+            cache_dir.join("tier0-gc-root-leases"),
+        ));
+        let _ = nix_export.cleanup_stale_gc_roots().await;
+        let discovery = ConfiguredCachePeerDiscovery::from_config(config)?;
         let ports = CachePorts {
             index: index.clone(),
             storage: storage.clone(),
             data: storage.clone(),
-            nix_export: Some(Arc::new(LocalCacheNixExport::new(
-                config.artifacts.nix_store_root.clone(),
-            ))),
+            nix_export: Some(nix_export),
             signer,
-            clock: Arc::new(SystemCacheClock),
+            clock,
             usage: usage.unwrap_or_else(|| Arc::new(nod_domain::ports::cache::NoopCacheUsageSink)),
             trust_source: None,
-            peer_discovery: None,
+            peer_discovery: Some(discovery),
         };
         let options = CacheServiceOptions {
             limits: config.cache.limits()?,
@@ -88,8 +117,8 @@ impl RuntimeCache {
         };
         options.validate()?;
         let mut service = CacheService::new(ports, options);
-        if let Some(keypair) = keypair {
-            service = service.with_node_signer(keypair);
+        if let Some(keypair) = &keypair {
+            service = service.with_node_signer(keypair.clone());
         }
         if let Some(audit) = audit {
             service = service.with_audit_store(audit);
@@ -104,6 +133,50 @@ impl RuntimeCache {
             .await?;
         let _ = service.cleanup_expired().await;
         let service = Arc::new(service);
+
+        let peer_options = CachePeerServiceOptions::from_node_config(config)?;
+        let peer_client: Option<Arc<dyn CachePeerClientPort>> = match (&iroh, &keypair) {
+            (Some(iroh), Some(keypair)) => Some(Arc::new(IrohCachePeerClient::new(
+                config.clone(),
+                keypair.clone(),
+                (*iroh).clone(),
+                Duration::from_secs(config.cache.fetch.request_timeout_secs),
+            ))),
+            _ => None,
+        };
+        let upstream: Option<Arc<dyn CacheUpstreamHttpPort>> =
+            if peer_options.upstream_http_caches.is_empty() {
+                None
+            } else {
+                Some(Arc::new(HttpUpstreamCache::new()?))
+            };
+        let peer_service = Arc::new(CachePeerService::new(
+            service.clone(),
+            staging.clone() as Arc<dyn CacheStagingPort>,
+            peer_client,
+            upstream,
+            peer_options,
+        )?);
+        let (cleanup_shutdown, mut cleanup_rx) = watch::channel(false);
+        let cleanup_peer = peer_service.clone();
+        let cleanup_interval = config.cache.stage.cleanup_interval_secs.max(1);
+        let cleanup_join = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(cleanup_interval));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let _ = cleanup_peer.cleanup_expired().await;
+                    }
+                    changed = cleanup_rx.changed() => {
+                        if changed.is_err() || *cleanup_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let mut http_server = None;
         let mut http_addr = None;
         if config.cache.http.enabled {
@@ -134,15 +207,34 @@ impl RuntimeCache {
             storage,
             index,
             service,
+            peer_service,
+            staging,
             http: tokio::sync::Mutex::new(http_server),
             http_addr,
             namespace: config.cache.parsed_namespace()?,
+            cleanup_shutdown,
+            cleanup_join: tokio::sync::Mutex::new(Some(cleanup_join)),
         })
     }
 
     /// Cache use-case service.
     pub fn service(&self) -> Arc<CacheService> {
         self.service.clone()
+    }
+
+    /// Peer serving/fetch/status service.
+    pub fn peer_service(&self) -> Arc<CachePeerService> {
+        self.peer_service.clone()
+    }
+
+    /// Local staging adapter.
+    pub fn staging(&self) -> Arc<LocalCacheStaging> {
+        self.staging.clone()
+    }
+
+    /// Local storage adapter (typed as the storage port for generic callers).
+    pub fn storage_port(&self) -> Arc<dyn CacheStoragePort> {
+        self.storage.clone()
     }
 
     /// Local storage adapter.
@@ -165,8 +257,13 @@ impl RuntimeCache {
         &self.namespace
     }
 
-    /// Shuts down the HTTP listener, cleans staging files and flushes storage.
+    /// Shuts down the HTTP listener, cleanup task, cleans temporary files and
+    /// flushes storage.
     pub async fn shutdown(&self) {
+        let _ = self.cleanup_shutdown.send(true);
+        if let Some(join) = self.cleanup_join.lock().await.take() {
+            let _ = join.await;
+        }
         if let Some(server) = self.http.lock().await.take() {
             server.shutdown().await;
         }

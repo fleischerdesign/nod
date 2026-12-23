@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::artifacts::ArtifactService;
 use crate::cache::CacheService;
+use crate::cache_peer::CachePeerService;
 use crate::execution::ExecutionRouter;
 use nod_domain::actor::Actor;
 use nod_domain::cache::CacheNamespace;
@@ -73,6 +74,7 @@ pub struct AppContext {
     coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     artifact_service: Option<Arc<ArtifactService>>,
     cache_service: Option<Arc<CacheService>>,
+    cache_peer_service: Option<Arc<CachePeerService>>,
     cache_namespace: Option<CacheNamespace>,
     cache_http_listen: Option<String>,
     capability_executor: Option<Arc<dyn CapabilityExecutorPort>>,
@@ -118,6 +120,7 @@ impl AppContext {
             coordinator_snapshot_store: None,
             artifact_service: None,
             cache_service: None,
+            cache_peer_service: None,
             cache_namespace: None,
             cache_http_listen: None,
             capability_executor: None,
@@ -629,6 +632,24 @@ impl AppContext {
     /// The local cache engine service, when bound.
     pub fn cache_service_opt(&self) -> Option<Arc<CacheService>> {
         self.cache_service.clone()
+    }
+
+    /// Binds the peer cache serving/fetch service.
+    pub fn with_cache_peer_service(mut self, service: Arc<CachePeerService>) -> Self {
+        self.cache_peer_service = Some(service);
+        self
+    }
+
+    /// Resolves the bound peer cache service.
+    pub fn cache_peer_service(&self) -> Result<Arc<CachePeerService>, NodError> {
+        self.cache_peer_service
+            .clone()
+            .ok_or_else(|| NodError::config("cache peer service is not configured"))
+    }
+
+    /// The bound peer cache service, when present.
+    pub fn cache_peer_service_opt(&self) -> Option<Arc<CachePeerService>> {
+        self.cache_peer_service.clone()
     }
 
     /// Binds the default cache namespace for operations that omit one.

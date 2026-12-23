@@ -1064,6 +1064,7 @@ impl DaemonRuntime {
                 audit,
                 events,
                 None,
+                transports.iroh(),
             )
             .await
             {
@@ -1116,6 +1117,7 @@ impl DaemonRuntime {
         if let Some(cache) = &cache_runtime {
             handler_app = handler_app
                 .with_cache_service(cache.service())
+                .with_cache_peer_service(cache.peer_service())
                 .with_cache_namespace(cache.namespace().clone())
                 .with_cache_http_listen(cache.http_addr().map(|addr| addr.to_string()));
         }
@@ -1158,6 +1160,10 @@ impl DaemonRuntime {
                     config.audit_service.clone(),
                     config.audit_forwarder.clone(),
                 );
+                let cache_peer = cache_runtime.as_ref().map(|cache| {
+                    cache.peer_service()
+                        as Arc<dyn nod_domain::ports::cache_peer::CachePeerServePort>
+                });
                 match NodeProtocolServer::start(
                     iroh.clone(),
                     config.node_config.clone(),
@@ -1165,6 +1171,7 @@ impl DaemonRuntime {
                     runtime_descriptor,
                     handler,
                     security,
+                    cache_peer,
                 )
                 .await
                 {
