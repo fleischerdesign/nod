@@ -58,7 +58,7 @@ pub struct GcReport {
 /// Parameters controlling closure copying to/from a host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyOptions {
-    /// Target destination URL (e.g. `ssh://user@host` or S3/HTTP binary cache).
+    /// Target destination URL (for example an S3 or HTTP binary cache).
     pub to: Option<String>,
     /// Source URL to copy closures from.
     pub from: Option<String>,

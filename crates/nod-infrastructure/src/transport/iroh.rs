@@ -1035,6 +1035,7 @@ enum StreamCommand {
 }
 
 struct IrohStream {
+    _connection: Arc<IrohConnectionInner>,
     outbound: Option<mpsc::Sender<StreamCommand>>,
     incoming: mpsc::Receiver<Result<Vec<u8>, TransportError>>,
     writer: Option<JoinHandle<()>>,
@@ -1044,7 +1045,7 @@ struct IrohStream {
 }
 
 fn start_stream(
-    _connection: Arc<IrohConnectionInner>,
+    connection: Arc<IrohConnectionInner>,
     send: IrohSendStream,
     recv: IrohRecvStream,
     permit: Option<OwnedSemaphorePermit>,
@@ -1054,6 +1055,7 @@ fn start_stream(
     let writer = tokio::spawn(stream_writer(send, outbound_rx));
     let reader = tokio::spawn(stream_reader(recv, incoming_tx));
     IrohStream {
+        _connection: connection,
         outbound: Some(outbound_tx),
         incoming: incoming_rx,
         writer: Some(writer),

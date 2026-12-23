@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use crate::application::contract::ApiError;
 use crate::commands::output::OutputOptions;
-use crate::domain::config::CliOverrides;
 use crate::domain::runtime_config::RuntimeConfig;
 use crate::infrastructure::config::runtime::{resolve, RuntimeCli};
 use crate::infrastructure::config::toml_config::TomlConfigStore;
@@ -29,11 +28,8 @@ pub async fn execute(
     };
 
     let store = match &config {
-        Some(path) => TomlConfigStore::from_file(path, CliOverrides::default())?,
-        None => TomlConfigStore::new(
-            Path::new(flake.as_deref().unwrap_or(".")),
-            CliOverrides::default(),
-        )?,
+        Some(path) => TomlConfigStore::from_file(path)?,
+        None => TomlConfigStore::new(Path::new(flake.as_deref().unwrap_or(".")))?,
     };
 
     let runtime = resolve(

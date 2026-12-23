@@ -44,20 +44,13 @@ impl DetectDriftUseCase {
         flake_path: &Path,
         verbose: bool,
     ) -> Result<DriftReport, NodError> {
-        let evaluator = self.ctx.evaluator();
-        let flake_closure = evaluator
-            .build_toplevel(
-                flake_path,
-                &host.name,
-                host.closure_attr.clone(),
-                None,
-                verbose,
-            )
+        let flake_closure = self
+            .ctx
+            .build_toplevel_for(host, flake_path, host.closure_attr.clone(), None, verbose)
             .await?;
 
         let deployer = self.ctx.deployer_for(host);
-        let profile = self.ctx.resolved_profile(host).await?;
-        let active_closure = deployer.current_closure(host, &profile).await?;
+        let active_closure = deployer.current_closure(host).await?;
 
         let drifted = match &active_closure {
             Some(active) => active != &flake_closure,
@@ -78,7 +71,7 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::{BuilderHost, SshProfile};
+    use nod_domain::host::BuilderHost;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
 
@@ -87,9 +80,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -126,7 +119,7 @@ mod tests {
         local
             .expect_current_closure()
             .times(1)
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/bbb-live"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/bbb-live"))));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -158,7 +151,7 @@ mod tests {
         local
             .expect_current_closure()
             .times(1)
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/aaa-flake"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/aaa-flake"))));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -182,7 +175,7 @@ mod tests {
         local
             .expect_current_closure()
             .times(1)
-            .returning(|_, _| Ok(None));
+            .returning(|_| Ok(None));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -206,7 +199,7 @@ mod tests {
         let mut ssh = MockFakeDeployer::new();
         ssh.expect_current_closure()
             .times(1)
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/bbb-live"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/bbb-live"))));
 
         let ctx = ctx_with(eval, MockFakeDeployer::new(), ssh);
         let host = HostEntity::new("atlas", "10.0.0.8", false);
@@ -230,7 +223,7 @@ mod tests {
         local
             .expect_current_closure()
             .times(1)
-            .returning(|_, _| Err(NodError::deployment("query failed")));
+            .returning(|_| Err(NodError::deployment("query failed")));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);

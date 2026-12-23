@@ -3,7 +3,6 @@
 
 pub mod adopt;
 pub mod audit_log;
-pub mod bootstrap_host;
 pub mod check_secrets;
 pub mod collect_garbage;
 pub mod copy_closure;

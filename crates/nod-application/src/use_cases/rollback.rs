@@ -52,8 +52,7 @@ impl RollbackUseCase {
         let started = Instant::now();
         let result = async {
             let deployer = self.ctx.deployer_for(host);
-            let profile = self.ctx.resolved_profile(host).await?;
-            deployer.rollback(host, &profile).await
+            deployer.rollback(host).await
         }
         .await;
         let duration_ms = elapsed_ms(started);

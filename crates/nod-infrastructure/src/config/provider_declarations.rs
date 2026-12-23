@@ -6,7 +6,6 @@ use async_trait::async_trait;
 
 use crate::config::fleet;
 use crate::config::toml_config::TomlConfigStore;
-use nod_domain::config::CliOverrides;
 use nod_domain::desired::{Desired, DesiredSource};
 use nod_domain::errors::NodError;
 use nod_domain::ports::provider_runtime::{ProviderDeclaration, ProviderDeclarationPort};
@@ -30,8 +29,8 @@ impl ProviderDeclarationPort for FleetProviderDeclarations {
         config: Option<&Path>,
     ) -> Result<Vec<ProviderDeclaration>, NodError> {
         let store = match config {
-            Some(path) => TomlConfigStore::from_file(path, CliOverrides::default())?,
-            None => TomlConfigStore::new(flake_path, CliOverrides::default())?,
+            Some(path) => TomlConfigStore::from_file(path)?,
+            None => TomlConfigStore::new(flake_path)?,
         };
         let loaded = fleet::load(flake_path, &store).await?;
         let mut declarations: Vec<ProviderDeclaration> = loaded

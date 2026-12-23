@@ -16,7 +16,7 @@ use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::event::{CycleId, RunId};
 use nod_domain::governance::PolicySet;
-use nod_domain::host::{HostEntity, TargetKind};
+use nod_domain::host::HostEntity;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::sync::{SyncHostResult, SyncReport};
 use nod_domain::watch::SyncOptions;
@@ -105,11 +105,10 @@ pub async fn cycle_with_authorization(
 /// There is no implicit scope: `--all`, at least one target, or tag/role
 /// filters must name the fleet explicitly (ADR-028).
 pub fn select_hosts(
-    mut hosts: Vec<HostEntity>,
+    hosts: Vec<HostEntity>,
     options: &SyncOptions,
     local_hostname: &str,
 ) -> Result<Vec<HostEntity>, NodError> {
-    hosts.retain(|host| host.target_kind == TargetKind::Nixos);
     let mut selected = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |host: HostEntity| {
@@ -289,23 +288,5 @@ mod tests {
         let mut too_jittery = options();
         too_jittery.jitter_percent = 80;
         assert!(validate_options(&too_jittery).is_err());
-    }
-
-    #[test]
-    fn agentless_targets_are_not_part_of_the_sync_scope() {
-        let mut agentless = HostEntity::new("cloudflare", "api.cloudflare.com", false);
-        agentless.target_kind = TargetKind::Agentless;
-        let nixos = HostEntity::new("atlas", "10.0.0.8", false);
-
-        let mut everything = options();
-        everything.all = true;
-        let selected = select_hosts(vec![agentless.clone(), nixos], &everything, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
-
-        let mut explicit = options();
-        explicit.targets = vec!["cloudflare".to_string()];
-        let error = select_hosts(vec![agentless], &explicit, "atlas").unwrap_err();
-        assert!(error.to_string().contains("cloudflare"), "got: {error}");
     }
 }

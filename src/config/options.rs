@@ -26,8 +26,7 @@ pub enum ColorChoice {
 /// Common target-selection flags shared by the commands that scope a fleet:
 /// a positional target plus `--tag`/`--role`/`--all` filters (DRY — these
 /// were previously re-declared per command). Only the long flag forms live
-/// here; `ssh`/`exec` keep their own short forms (`-t`/`-r`/`-a`) and inline
-/// declarations to preserve their exact CLI surface.
+/// here; `exec` keeps its own short forms (`-t`/`-r`/`-a`).
 #[derive(clap::Args, Debug, Default)]
 pub struct TargetArgs {
     /// Target host: 'local', a host name or glob (e.g. 'web-*'), or 'all'
@@ -155,35 +154,6 @@ pub struct SyncArgs {
     pub notify: Vec<String>,
 }
 
-/// Common SSH connection overrides shared by the deploy/preview/diff
-/// commands (DRY — previously re-declared per command). Rollback deliberately
-/// keeps its own `--user`/`--port` (it has no `--identity-file`), so only
-/// commands that genuinely accept all three flatten this in.
-#[derive(clap::Args, Debug, Default)]
-pub struct SshArgs {
-    /// Override the SSH user for every targeted host
-    #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
-
-    /// Override the SSH port for every targeted host
-    #[arg(long, value_name = "PORT")]
-    pub port: Option<u16>,
-
-    /// Override the SSH identity file for every targeted host
-    #[arg(long, value_name = "PATH")]
-    pub identity_file: Option<PathBuf>,
-}
-
-impl From<SshArgs> for crate::domain::config::CliOverrides {
-    fn from(args: SshArgs) -> Self {
-        Self {
-            user: args.user,
-            port: args.port,
-            identity_file: args.identity_file,
-        }
-    }
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "nod",
@@ -230,9 +200,6 @@ pub enum Commands {
     Switch {
         #[command(flatten)]
         target_args: TargetArgs,
-
-        #[command(flatten)]
-        ssh_args: SshArgs,
 
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
@@ -292,9 +259,6 @@ pub enum Commands {
         #[command(flatten)]
         target_args: TargetArgs,
 
-        #[command(flatten)]
-        ssh_args: SshArgs,
-
         /// Custom path to flake root directory
         #[arg(long)]
         flake: Option<PathBuf>,
@@ -340,9 +304,6 @@ pub enum Commands {
     Boot {
         #[command(flatten)]
         target_args: TargetArgs,
-
-        #[command(flatten)]
-        ssh_args: SshArgs,
 
         /// Custom path to flake root directory
         #[arg(long)]
@@ -490,9 +451,6 @@ pub enum Commands {
         #[command(flatten)]
         target_args: TargetArgs,
 
-        #[command(flatten)]
-        ssh_args: SshArgs,
-
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
@@ -504,9 +462,6 @@ pub enum Commands {
     Plan {
         #[command(flatten)]
         target_args: TargetArgs,
-
-        #[command(flatten)]
-        ssh_args: SshArgs,
 
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
@@ -524,14 +479,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-
-        /// Override the SSH user for the target
-        #[arg(long, value_name = "USER")]
-        user: Option<String>,
-
-        /// Override the SSH port for the target
-        #[arg(long, value_name = "PORT")]
-        port: Option<u16>,
 
         /// Approval id for a policy that requires approval
         #[arg(long, value_name = "ID")]
@@ -572,37 +519,7 @@ pub enum Commands {
         socket: Option<String>,
     },
 
-    /// Open an interactive SSH session or execute a remote command on a host
-    ///
-    /// For one command across many hosts, use `exec`.
-    Ssh {
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
-
-        /// Target host name or selector
-        target: Option<String>,
-
-        /// Filter by tag
-        #[arg(short, long)]
-        tag: Option<String>,
-
-        /// Filter by role
-        #[arg(short, long)]
-        role: Option<String>,
-
-        /// Run remote command with sudo or open root shell
-        #[arg(long)]
-        sudo: bool,
-
-        /// Trailing command and arguments to execute remotely
-        #[arg(last = true)]
-        command: Vec<String>,
-    },
-
-    /// Execute an arbitrary shell command across resolved target hosts
-    ///
-    /// For a single host, use `ssh`.
+    /// Execute an argv-only `exec.command` capability across resolved target hosts
     Exec {
         /// Target host name or glob pattern
         target: Option<String>,
@@ -623,10 +540,6 @@ pub enum Commands {
         #[arg(short, long)]
         all: bool,
 
-        /// Run command with sudo on remote host
-        #[arg(long)]
-        sudo: bool,
-
         /// Maximum concurrent remote executions
         #[arg(short, long)]
         concurrency: Option<usize>,
@@ -635,7 +548,11 @@ pub enum Commands {
         #[arg(long)]
         fail_fast: bool,
 
-        /// Shell command and trailing arguments to execute
+        /// Approval id for a policy that requires approval for exec.command
+        #[arg(long, value_name = "UUID")]
+        approval_id: Option<String>,
+
+        /// Command and trailing arguments to execute
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -716,7 +633,7 @@ pub enum Commands {
         #[arg(long, default_value = ".")]
         flake: String,
 
-        /// Destination store URI (e.g. 'ssh://user@host')
+        /// Destination store URI (for example an HTTP binary cache)
         #[arg(long, value_name = "URI")]
         to: Option<String>,
 
@@ -740,16 +657,6 @@ pub enum Commands {
         /// Output raw unquoted string representation
         #[arg(long)]
         raw: bool,
-    },
-
-    /// Launch interactive Nix REPL with host configuration pre-loaded
-    Repl {
-        /// Target host name (defaults to local host if omitted)
-        target: Option<String>,
-
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
     },
 
     /// Inspect comprehensive configuration and live host diagnostics
@@ -915,40 +822,6 @@ pub enum Commands {
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,
-    },
-
-    /// Bootstrap a bare-metal machine from live ISO using nixos-anywhere and disko
-    Bootstrap {
-        /// Target host defined in flake
-        target: String,
-
-        /// IP address or hostname of machine in live installer environment
-        #[arg(long)]
-        ip: String,
-
-        /// SSH username for live target (default: root)
-        #[arg(long, default_value = "root")]
-        user: String,
-
-        /// SSH port on live target
-        #[arg(long, default_value = "22")]
-        port: u16,
-
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
-
-        /// Bypass disko partitioning phase
-        #[arg(long)]
-        no_disko: bool,
-
-        /// Skip kexec and assume machine is already in an installer kernel
-        #[arg(long)]
-        no_kexec: bool,
-
-        /// Enable verbose debug output from nixos-anywhere
-        #[arg(long)]
-        debug: bool,
     },
 
     /// Scaffold a new Nix flake repository with nod configuration templates
@@ -1187,13 +1060,6 @@ pub enum DaemonCommands {
         #[command(flatten)]
         endpoint: DaemonEndpointArgs,
     },
-    /// Relay stdin/stdout to a local daemon socket byte-for-byte (SSH bridge)
-    #[command(hide = true)]
-    Bridge {
-        /// Path to the local daemon control socket
-        #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
-        socket: String,
-    },
 }
 
 impl DaemonCommands {
@@ -1209,7 +1075,6 @@ impl DaemonCommands {
             | DaemonCommands::Resume { endpoint }
             | DaemonCommands::Reload { endpoint }
             | DaemonCommands::Drain { endpoint } => Some(&endpoint.flake),
-            DaemonCommands::Bridge { .. } => None,
         }
     }
 }
@@ -1312,7 +1177,7 @@ pub enum CacheCommands {
         #[arg(long, default_value = ".")]
         flake: String,
 
-        /// Destination binary cache URI (e.g. s3://cache, ssh://cache, https://cache.example.com)
+        /// Destination binary cache URI (for example s3://cache or https://cache.example.com)
         #[arg(long)]
         cache: Option<String>,
 
@@ -1487,12 +1352,6 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 dry_run,
                 concurrency,
@@ -1512,9 +1371,6 @@ mod tests {
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("desktop".to_string()));
                 assert!(all);
-                assert_eq!(user, None);
-                assert_eq!(port, None);
-                assert_eq!(identity_file, None);
                 assert!(!dry_run);
                 assert_eq!(concurrency, 4);
                 assert_eq!(strategy, "batch");
@@ -1540,12 +1396,6 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 dry_run,
                 concurrency,
@@ -1566,9 +1416,6 @@ mod tests {
                 assert!(!all);
                 let _ = (
                     flake,
-                    user,
-                    port,
-                    identity_file,
                     dry_run,
                     concurrency,
                     strategy,
@@ -1609,12 +1456,6 @@ mod tests {
                         tag,
                         role,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 dry_run,
                 concurrency,
@@ -1638,7 +1479,7 @@ mod tests {
                 assert_eq!(on_error, None);
                 assert_eq!(action, "boot");
                 assert!(!all);
-                let _ = (target, flake, tag, role, user, port, identity_file);
+                let _ = (target, flake, tag, role);
             }
             _ => panic!("expected a switch command"),
         }
@@ -1655,12 +1496,6 @@ mod tests {
                         target,
                         tag,
                         role,
-                    },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
                     },
                 flake,
                 dry_run,
@@ -1683,9 +1518,6 @@ mod tests {
                     flake,
                     tag,
                     role,
-                    user,
-                    port,
-                    identity_file,
                     dry_run,
                     concurrency,
                     strategy,
@@ -1714,19 +1546,13 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("desktop".to_string()));
                 assert!(all);
-                let _ = (flake, user, port, identity_file);
+                let _ = flake;
             }
             _ => panic!("expected a plan command"),
         }
@@ -1747,19 +1573,13 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
             } => {
                 assert_eq!(target, Some("web-*".to_string()));
                 assert_eq!(tag, Some("prod".to_string()));
                 assert_eq!(role, Some("server".to_string()));
                 assert!(all);
-                let _ = (flake, user, port, identity_file);
+                let _ = flake;
             }
             _ => panic!("expected a diff command"),
         }
@@ -1829,15 +1649,13 @@ mod tests {
                         all,
                     },
                 flake,
-                user,
-                port,
                 approval_id: _,
             } => {
                 assert_eq!(target, Some("atlas".to_string()));
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("db".to_string()));
                 assert!(all);
-                let _ = (flake, user, port);
+                let _ = flake;
             }
             _ => panic!("expected a rollback command"),
         }
@@ -1959,130 +1777,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ssh_bare_with_defaults() {
-        let ssh = Cli::parse_from(vec!["nod", "ssh"]);
-        match ssh.command {
-            Commands::Ssh {
-                flake,
-                target,
-                tag,
-                role,
-                sudo,
-                command,
-            } => {
-                assert_eq!(flake, ".");
-                assert_eq!(target, None);
-                assert_eq!(tag, None);
-                assert_eq!(role, None);
-                assert!(!sudo);
-                assert!(command.is_empty());
-            }
-            _ => panic!("expected an ssh command"),
-        }
-    }
-
-    #[test]
-    fn parses_ssh_target_sudo_and_filters() {
-        let ssh = Cli::try_parse_from(vec![
-            "nod", "ssh", "atlas", "--sudo", "--tag", "prod", "--role", "api",
-        ])
-        .expect("valid ssh invocation should parse");
-        match ssh.command {
-            Commands::Ssh {
-                flake,
-                target,
-                tag,
-                role,
-                sudo,
-                command,
-            } => {
-                assert_eq!(flake, ".");
-                assert_eq!(target, Some("atlas".to_string()));
-                assert_eq!(tag, Some("prod".to_string()));
-                assert_eq!(role, Some("api".to_string()));
-                assert!(sudo);
-                assert!(command.is_empty());
-            }
-            _ => panic!("expected an ssh command"),
-        }
-    }
-
-    #[test]
-    fn parses_ssh_trailing_command_after_separator() {
-        let ssh = Cli::try_parse_from(vec![
-            "nod", "ssh", "atlas", "--", "uname", "-a", "-o", "flag",
-        ])
-        .expect("valid ssh command should parse");
-        match ssh.command {
-            Commands::Ssh {
-                flake,
-                target,
-                tag,
-                role,
-                sudo,
-                command,
-            } => {
-                assert_eq!(flake, ".");
-                assert_eq!(target, Some("atlas".to_string()));
-                assert_eq!(command, ["uname", "-a", "-o", "flag"]);
-                assert!(!sudo);
-                let _ = (tag, role);
-            }
-            _ => panic!("expected an ssh command"),
-        }
-    }
-
-    #[test]
-    fn parses_ssh_short_tag_and_role_flags() {
-        let ssh = Cli::try_parse_from(vec![
-            "nod", "ssh", "atlas", "-t", "prod", "-r", "db", "--sudo", "--", "uname", "-a",
-        ])
-        .expect("valid ssh short flags should parse");
-        match ssh.command {
-            Commands::Ssh {
-                flake,
-                target,
-                tag,
-                role,
-                sudo,
-                command,
-            } => {
-                assert_eq!(flake, ".");
-                assert_eq!(target, Some("atlas".to_string()));
-                assert_eq!(tag, Some("prod".to_string()));
-                assert_eq!(role, Some("db".to_string()));
-                assert!(sudo);
-                assert_eq!(command, ["uname", "-a"]);
-            }
-            _ => panic!("expected an ssh command"),
-        }
-    }
-
-    #[test]
-    fn parses_ssh_with_flake() {
-        let ssh = Cli::try_parse_from(vec!["nod", "ssh", "--flake", "/srv/nixos", "atlas"])
-            .expect("valid ssh invocation with the flake flag should parse");
-        match ssh.command {
-            Commands::Ssh {
-                flake,
-                target,
-                tag,
-                role,
-                sudo,
-                command,
-            } => {
-                assert_eq!(flake, "/srv/nixos");
-                assert_eq!(target, Some("atlas".to_string()));
-                assert_eq!(tag, None);
-                assert_eq!(role, None);
-                assert!(!sudo);
-                assert!(command.is_empty());
-            }
-            _ => panic!("expected an ssh command"),
-        }
-    }
-
-    #[test]
     fn parses_test_target_tag_role_and_all() {
         let cli = Cli::try_parse_from(vec![
             "nod",
@@ -2095,12 +1789,6 @@ mod tests {
             "--role",
             "desktop",
             "--all",
-            "--user",
-            "root",
-            "--port",
-            "2222",
-            "--identity-file",
-            "/tmp/key",
             "--concurrency",
             "2",
             "--strategy",
@@ -2120,12 +1808,6 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 concurrency,
                 strategy,
@@ -2142,9 +1824,6 @@ mod tests {
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("desktop".to_string()));
                 assert!(all);
-                assert_eq!(user, Some("root".to_string()));
-                assert_eq!(port, Some(2222));
-                assert_eq!(identity_file, Some(PathBuf::from("/tmp/key")));
                 assert_eq!(concurrency, Some(2));
                 assert_eq!(strategy, Some("canary".to_string()));
                 assert_eq!(batch_size, Some(3));
@@ -2167,12 +1846,6 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 concurrency,
                 strategy,
@@ -2189,9 +1862,6 @@ mod tests {
                 assert_eq!(tag, None);
                 assert_eq!(role, None);
                 assert!(!all);
-                assert_eq!(user, None);
-                assert_eq!(port, None);
-                assert_eq!(identity_file, None);
                 assert_eq!(concurrency, None);
                 assert_eq!(strategy, None);
                 assert_eq!(batch_size, None);
@@ -2226,12 +1896,6 @@ mod tests {
                         role,
                         all,
                     },
-                ssh_args:
-                    SshArgs {
-                        user,
-                        port,
-                        identity_file,
-                    },
                 flake,
                 concurrency,
                 strategy,
@@ -2248,9 +1912,6 @@ mod tests {
                 assert_eq!(tag, Some("server".to_string()));
                 assert_eq!(role, Some("desktop".to_string()));
                 assert!(all);
-                assert_eq!(user, None);
-                assert_eq!(port, None);
-                assert_eq!(identity_file, None);
                 assert_eq!(concurrency, None);
                 assert_eq!(strategy, None);
                 assert_eq!(batch_size, None);
@@ -2352,7 +2013,6 @@ mod tests {
             "--role",
             "server",
             "--all",
-            "--sudo",
             "--concurrency",
             "2",
             "--fail-fast",
@@ -2370,9 +2030,9 @@ mod tests {
                 tag,
                 role,
                 all,
-                sudo,
                 concurrency,
                 fail_fast,
+                approval_id: _,
                 command,
             } => {
                 assert_eq!(target, Some("web-*".to_string()));
@@ -2380,7 +2040,6 @@ mod tests {
                 assert_eq!(tag, Some("prod".to_string()));
                 assert_eq!(role, Some("server".to_string()));
                 assert!(all);
-                assert!(sudo);
                 assert_eq!(concurrency, Some(2));
                 assert!(fail_fast);
                 assert_eq!(command, ["uptime", "-p"]);
@@ -2400,9 +2059,9 @@ mod tests {
                 tag,
                 role,
                 all,
-                sudo,
                 concurrency,
                 fail_fast,
+                approval_id: _,
                 command,
             } => {
                 assert_eq!(target, None);
@@ -2410,7 +2069,6 @@ mod tests {
                 assert_eq!(tag, None);
                 assert_eq!(role, None);
                 assert!(!all);
-                assert!(!sudo);
                 assert_eq!(concurrency, None);
                 assert!(!fail_fast);
                 assert_eq!(command, ["echo", "hi"]);
@@ -2448,9 +2106,9 @@ mod tests {
                 tag,
                 role,
                 all,
-                sudo,
                 concurrency,
                 fail_fast,
+                approval_id: _,
                 command,
             } => {
                 assert_eq!(target, Some("db-*".to_string()));
@@ -2458,30 +2116,12 @@ mod tests {
                 assert_eq!(tag, Some("prod".to_string()));
                 assert_eq!(role, Some("db".to_string()));
                 assert!(all);
-                assert!(!sudo);
                 assert_eq!(concurrency, Some(3));
                 assert!(!fail_fast);
                 assert_eq!(command, ["systemctl", "status", "postgres"]);
             }
             _ => panic!("expected an exec command"),
         }
-    }
-
-    #[test]
-    fn ssh_args_converts_into_cli_overrides() {
-        use crate::domain::config::CliOverrides;
-        let args = SshArgs {
-            user: Some("philipp".to_string()),
-            port: Some(2222),
-            identity_file: Some(PathBuf::from("/home/philipp/.ssh/id_ed25519")),
-        };
-        let overrides: CliOverrides = args.into();
-        assert_eq!(overrides.user, Some("philipp".to_string()));
-        assert_eq!(overrides.port, Some(2222));
-        assert_eq!(
-            overrides.identity_file,
-            Some(PathBuf::from("/home/philipp/.ssh/id_ed25519"))
-        );
     }
 
     #[test]

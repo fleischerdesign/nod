@@ -8,8 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use colored::Colorize;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::application::agent::AgentService;
@@ -146,48 +144,6 @@ pub async fn execute(
     result
 }
 
-/// Hidden `nod daemon bridge --socket PATH`: relays stdin/stdout to the local
-/// Unix socket byte-for-byte.
-pub async fn bridge(socket: &str) -> Result<(), crate::application::contract::ApiError> {
-    let stream = UnixStream::connect(socket).await.map_err(|error| {
-        crate::application::contract::ApiError::from(DaemonControlError::Unavailable(format!(
-            "cannot connect to daemon socket {socket}: {error}"
-        )))
-    })?;
-    let (mut socket_read, mut socket_write) = tokio::io::split(stream);
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-
-    let to_socket = async {
-        let result = tokio::io::copy(&mut stdin, &mut socket_write).await;
-        let _ = socket_write.shutdown().await;
-        result
-    };
-    let from_socket = async {
-        let result = tokio::io::copy(&mut socket_read, &mut stdout).await;
-        let _ = stdout.flush().await;
-        result
-    };
-    tokio::pin!(to_socket);
-    tokio::pin!(from_socket);
-
-    // On stdin EOF half-close the socket and keep relaying the response until
-    // the peer closes; on socket EOF stop immediately.
-    let io_result = tokio::select! {
-        result = &mut to_socket => match result {
-            Ok(_) => from_socket.await,
-            Err(error) => Err(error),
-        },
-        result = &mut from_socket => result,
-    };
-    io_result.map_err(|error| {
-        crate::application::contract::ApiError::from(DaemonControlError::Unavailable(format!(
-            "bridge I/O failed: {error}"
-        )))
-    })?;
-    Ok(())
-}
-
 /// Runs one daemon control subcommand.
 pub async fn execute_subcommand(
     ctx: AppContext,
@@ -200,7 +156,6 @@ pub async fn execute_subcommand(
         .with_daemon(Arc::new(DaemonClient::from_env()) as Arc<dyn DaemonControlPort>);
 
     match command {
-        DaemonCommands::Bridge { socket } => bridge(&socket).await,
         DaemonCommands::Status { endpoint, all } => {
             if all && endpoint.host.is_some() {
                 return Err(crate::application::contract::ApiError::invalid_input(

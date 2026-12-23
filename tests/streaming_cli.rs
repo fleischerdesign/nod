@@ -1,6 +1,6 @@
 //! CLI `--json-stream` tests for long-running operations (P4).
 //!
-//! These run the real `nod` binary with fake `nix`/`ssh`/`nvd` tools on PATH
+//! These run the real `nod` binary with fake `nix`/`nvd` tools on PATH
 //! so the NDJSON event lines and final result envelope are exercised through
 //! the same evaluator/deployer/provider adapters as production.
 
@@ -18,13 +18,18 @@ fn write_script(path: &Path, body: &str) {
     std::fs::set_permissions(path, permissions).unwrap();
 }
 
+fn local_host() -> String {
+    hostname::get()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "localhost".to_string())
+}
+
 fn host_nod() -> Value {
     json!({
         "enable": true,
-        "targetHost": "10.0.0.8",
-        "role": "server",
+        "peerEndpoint": "127.0.0.1",
+        "roles": ["server"],
         "tags": [],
-        "ssh": {},
         "build": {},
         "rollout": {},
         "healthChecks": {"systemd": {}},
@@ -34,14 +39,13 @@ fn host_nod() -> Value {
 }
 
 fn fleet_json() -> String {
+    let name = local_host();
     json!({
-        "atlas": {
-            "targetHost": "10.0.0.8",
-            "role": "server",
+        name.clone(): {
+            "peerEndpoint": "127.0.0.1",
+            "roles": ["server"],
             "tags": [],
-            "user": null,
-            "port": null,
-            "closureAttr": "#nixosConfigurations.atlas.config.system.build.toplevel",
+            "closureAttr": format!("#nixosConfigurations.{name}.config.system.build.toplevel"),
             "nod": host_nod()
         }
     })
@@ -60,12 +64,8 @@ fn fake_tools(dir: &Path) -> String {
         ),
     );
     write_script(
-        &bin.join("ssh"),
-        "#!/bin/sh\nprintf '%s\\n' '/nix/store/fake-old'\n",
-    );
-    write_script(
         &bin.join("nvd"),
-        "#!/bin/sh\nprintf '%s\\n' '- old\\n+ new'\n",
+        "#!/bin/sh\nprintf '%s\\n' '- old' '+ new'\n",
     );
     format!(
         "{}:{}",
@@ -140,7 +140,7 @@ fn cli_plan_streams_operation_events_and_result() {
         &[
             "--json-stream",
             "plan",
-            "atlas",
+            "local",
             "--flake",
             flake.to_str().unwrap(),
         ],
@@ -152,7 +152,7 @@ fn cli_plan_streams_operation_events_and_result() {
     );
     let lines = parse_lines(&output);
     let result = assert_operation_stream(&lines, "fleet_plan");
-    assert_eq!(result["data"]["hosts"][0]["host"], "atlas");
+    assert_eq!(result["data"]["hosts"][0]["host"], local_host());
     let progress_steps: Vec<&str> = lines
         .iter()
         .filter_map(|line| {
@@ -175,7 +175,7 @@ fn cli_diff_streams_operation_events_and_result() {
         &[
             "--json-stream",
             "diff",
-            "atlas",
+            "local",
             "--flake",
             flake.to_str().unwrap(),
         ],
@@ -187,7 +187,15 @@ fn cli_diff_streams_operation_events_and_result() {
     );
     let lines = parse_lines(&output);
     let result = assert_operation_stream(&lines, "fleet_diff");
-    assert_eq!(result["data"]["hosts"][0]["status"], "changed");
+    let host = &result["data"]["hosts"][0];
+    let status = host["status"].as_str().unwrap();
+    assert!(
+        status == "changed" || status == "no_active_closure",
+        "unexpected diff status: {host}"
+    );
+    if status == "changed" {
+        assert_eq!(host["diff"], "- old\n+ new");
+    }
 }
 
 #[test]
@@ -201,7 +209,7 @@ fn cli_drift_streams_operation_events_and_result() {
         &[
             "--json-stream",
             "drift",
-            "atlas",
+            "local",
             "--flake",
             flake.to_str().unwrap(),
         ],
@@ -213,7 +221,7 @@ fn cli_drift_streams_operation_events_and_result() {
     );
     let lines = parse_lines(&output);
     let result = assert_operation_stream(&lines, "fleet_drift");
-    assert_eq!(result["data"]["rows"][0]["host"], "atlas");
+    assert_eq!(result["data"]["rows"][0]["host"], local_host());
     assert_eq!(result["data"]["rows"][0]["drifted"], true);
 }
 

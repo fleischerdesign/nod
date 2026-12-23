@@ -208,11 +208,10 @@ impl DashboardApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::host::HostRole;
 
     fn fleet() -> Vec<HostEntity> {
         let mut jello = HostEntity::new("jello", "jello-machine", true);
-        jello.role = HostRole::parse("desktop");
+        jello.roles = vec!["desktop".to_string()];
         jello.tags = vec!["home".to_string()];
         vec![
             jello,

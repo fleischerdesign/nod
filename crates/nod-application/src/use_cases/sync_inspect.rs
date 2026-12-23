@@ -82,13 +82,11 @@ pub async fn inspect_hosts(
     verbose: bool,
     policy: &ProbePolicy,
 ) -> Result<Vec<HostInspection>, NodError> {
-    let evaluator = ctx.evaluator();
     let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut tasks: tokio::task::JoinSet<Result<HostInspection, NodError>> =
         tokio::task::JoinSet::new();
 
     for host in hosts {
-        let evaluator = evaluator.clone();
         let ctx = ctx.clone();
         let permits = permits.clone();
         let flake = flake_path.to_path_buf();
@@ -98,7 +96,7 @@ pub async fn inspect_hosts(
             let started = Instant::now();
             let result: Result<HostInspection, NodError> = async {
                 // A host whose retry is not due is not probed at all: an offline
-                // laptop must not cost one SSH timeout per cycle.
+                // laptop must not cost one transport timeout per cycle.
                 if let Some(reason) = policy.reason(&host.name) {
                     return Ok(HostInspection {
                         host,
@@ -129,11 +127,10 @@ pub async fn inspect_hosts(
                     });
                 }
 
-                let target = evaluator
-                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                let target = ctx
+                    .build_toplevel_for(&host, &flake, host.closure_attr.clone(), None, verbose)
                     .await?;
-                let profile = ctx.resolved_profile(&host).await?;
-                let current = match deployer.current_closure(&host, &profile).await {
+                let current = match deployer.current_closure(&host).await {
                     Ok(current) => current,
                     Err(error) => {
                         // The host answered the probe but its live closure could not

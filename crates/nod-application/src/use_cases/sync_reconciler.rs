@@ -1119,7 +1119,7 @@ mod tests {
     use nod_domain::actor::Actor;
     use nod_domain::governance::PolicyDocument;
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::{BuilderHost, SshProfile};
+    use nod_domain::host::BuilderHost;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::git::GitPort;
@@ -1154,9 +1154,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for Deployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -1409,11 +1409,11 @@ mod tests {
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         deployer
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let ctx = context(git, store, evaluator, deployer);
         let report = SyncReconcilerUseCase::new(ctx)
@@ -1510,7 +1510,7 @@ mod tests {
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
 
         let mut options = options();
         options.dry_run = true;
@@ -1752,7 +1752,7 @@ mod tests {
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/current"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current"))));
 
         let ctx = context(git, store, evaluator, deployer);
         let report = SyncReconcilerUseCase::new(ctx)
@@ -1950,11 +1950,11 @@ mod tests {
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         deployer
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let sink = Arc::new(RecordingSink {
             events: std::sync::Mutex::new(Vec::new()),
@@ -2086,7 +2086,7 @@ effect = "deny"
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         deployer.expect_deploy_and_activate().times(0);
 
         let ctx = context(git, store, evaluator, deployer);
@@ -2224,11 +2224,11 @@ effect = "deny"
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         deployer
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
+            .returning(|_, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
         deployer.expect_rollback().times(0);
 
         let ctx = context(git, store, evaluator, deployer);

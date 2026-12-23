@@ -32,9 +32,9 @@ impl RenderGraphUseCase {
             .into_iter()
             .map(|h| FleetNode {
                 name: h.name,
-                target_host: h.target_host,
+                target_host: h.peer_endpoint,
                 tags: h.tags,
-                role: Some(h.role.to_str()),
+                roles: h.roles.clone(),
                 system: None,
                 is_self: h.is_self,
             })
@@ -60,7 +60,6 @@ mod tests {
     use mockall::mock;
     use nod_domain::health::DeploymentReport;
     use nod_domain::host::HostEntity;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use std::path::PathBuf;
@@ -79,9 +78,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 

@@ -100,7 +100,7 @@ pub async fn execute(
 mod tests {
     use super::*;
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::{HostEntity, SshProfile};
+    use crate::domain::host::HostEntity;
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
     use async_trait::async_trait;
@@ -121,10 +121,10 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
-            async fn reboot(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
+            async fn reboot(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -135,7 +135,7 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("yorke", "127.0.0.1", true)]));
 
         let mut deployer = MockFakeDeployer::new();
-        deployer.expect_reboot().returning(|_, _| Ok(()));
+        deployer.expect_reboot().returning(|_| Ok(()));
         deployer.expect_check_reachability().returning(|_| Ok(true));
 
         let ctx = AppContext::new(

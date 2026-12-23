@@ -1,6 +1,6 @@
 //! Typed client port for daemon control and observation.
 //!
-//! Implemented later by the local UDS client and the SSH bridge client; the
+//! Implemented by the local UDS client; remote node operations use the node protocol; the
 //! application operations depend only on this shape so they remain testable
 //! with mocks. Event following is added with the runtime in Phase B.
 

@@ -57,7 +57,11 @@ pub async fn execute(
         };
         println!(
             "{:<14} {:<22} {:<10} {:<16} {:<10}",
-            host.host, host.target, host.role, tags, status_str
+            host.host,
+            host.target,
+            host.roles.join(", "),
+            tags,
+            status_str
         );
     }
     Ok(())

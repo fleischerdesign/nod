@@ -39,6 +39,8 @@ pub enum AuditOperation {
     Store,
     /// CLI-only utility command.
     Cli,
+    /// Optional argv-only `exec.command` invocation.
+    Command,
 }
 
 impl AuditOperation {
@@ -54,6 +56,7 @@ impl AuditOperation {
             AuditOperation::Approval => "approval",
             AuditOperation::Store => "store",
             AuditOperation::Cli => "cli",
+            AuditOperation::Command => "command",
         }
     }
 }

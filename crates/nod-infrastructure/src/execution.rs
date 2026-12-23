@@ -1,0 +1,1201 @@
+//! Local capability provider: executes node capabilities locally behind the
+//! domain `CapabilityExecutorPort`, used by the daemon's local UDS API, the
+//! node protocol server and embedded CLI fallback.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+use crate::identity_store::FileOperationJournalStore;
+use crate::source::{import_source, sync_source};
+use nod_application::context::AppContext;
+use nod_application::contract::{ApiError, ErrorKind};
+use nod_application::governance::{enforce_destructive, DestructiveCheck};
+use nod_application::observability::OperationEvents;
+use nod_application::operations::provider::{
+    provider_apply, provider_plan, provider_rollback, provider_status_with, ProviderApplyInput,
+    ProviderPlanInput, ProviderRollbackInput, ProviderStatusRequest,
+};
+use nod_application::operations::store::{
+    cache_serve, store_pull, store_serve, CacheServeInput, StorePullInput, StoreServeInput,
+};
+use nod_application::operations::OperationsContext;
+use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::capability::{builtin, NodeDescriptor};
+use nod_domain::errors::NodError;
+use nod_domain::event::EventCursor;
+use nod_domain::host::HostEntity;
+use nod_domain::idempotency::{JournalOutcome, JournalState};
+use nod_domain::node_config::NodeConfig;
+use nod_domain::ports::capability_executor::{
+    CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
+    NodeEventQueryPort,
+};
+use nod_domain::ports::identity::OperationJournalPort;
+use nod_domain::time::now;
+
+/// Local node capability executor.
+pub struct LocalCapabilityHandler {
+    ctx: Arc<AppContext>,
+    flake_path: PathBuf,
+    state_dir: PathBuf,
+    node_config: NodeConfig,
+    descriptor: NodeDescriptor,
+    enforce_capabilities: bool,
+    enforce_policy: bool,
+    journal_enabled: bool,
+    event_source: Option<Arc<dyn NodeEventQueryPort>>,
+    journal: FileOperationJournalStore,
+    journal_lock: Mutex<()>,
+}
+
+impl LocalCapabilityHandler {
+    /// Builds a handler for one node.
+    pub fn new(
+        ctx: Arc<AppContext>,
+        flake_path: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        node_config: NodeConfig,
+        descriptor: NodeDescriptor,
+    ) -> Self {
+        let state_dir = state_dir.into();
+        let journal = FileOperationJournalStore::for_state(&state_dir);
+        Self {
+            ctx,
+            flake_path: flake_path.into(),
+            state_dir,
+            node_config,
+            descriptor,
+            enforce_capabilities: true,
+            enforce_policy: false,
+            journal_enabled: true,
+            event_source: None,
+            journal,
+            journal_lock: Mutex::new(()),
+        }
+    }
+
+    /// Enables or disables the persisted operation idempotency journal.
+    /// Embedded single-shot CLI contexts run without a daemon state lock and
+    /// may not be able to write the system state directory.
+    pub fn with_journal(mut self, enabled: bool) -> Self {
+        self.journal_enabled = enabled;
+        self
+    }
+
+    /// Enables or disables effective-capability enforcement (daemon nodes
+    /// enforce; embedded single-shot CLI contexts may opt out).
+    pub fn with_enforce_capabilities(mut self, enforce: bool) -> Self {
+        self.enforce_capabilities = enforce;
+        self
+    }
+
+    /// Enables local policy enforcement for capability execution.
+    pub fn with_enforce_policy(mut self, enforce: bool) -> Self {
+        self.enforce_policy = enforce;
+        self
+    }
+
+    /// Binds the local event journal query source used by `exec.events`.
+    pub fn with_event_source(mut self, source: Arc<dyn NodeEventQueryPort>) -> Self {
+        self.event_source = Some(source);
+        self
+    }
+
+    fn operations_context(&self) -> OperationsContext {
+        OperationsContext::new(self.ctx.clone(), &self.flake_path)
+            .with_state_dir(self.state_dir.clone())
+            .with_provider_state_dir(self.state_dir.clone())
+    }
+
+    fn policy_capability(capability: &str) -> &'static str {
+        match capability {
+            builtin::EXEC_EVAL | builtin::EXEC_BUILD => "fleet_plan",
+            builtin::EXEC_ACTIVATE => "deploy_apply",
+            builtin::EXEC_ROLLBACK => "rollback_apply",
+            builtin::EXEC_HEALTH
+            | builtin::EXEC_PROBE
+            | builtin::EXEC_STATUS
+            | builtin::EXEC_GENERATIONS
+            | builtin::EXEC_EVENTS => "fleet_status",
+            builtin::EXEC_STORE => "store_serve",
+            builtin::GIT_SYNC | builtin::SOURCE_IMPORT => "sync_apply",
+            builtin::EXEC_COMMAND => "exec.command",
+            _ => "fleet_status",
+        }
+    }
+
+    fn authorize(&self, capability: &str) -> Result<(), NodError> {
+        if !self.enforce_policy {
+            return Ok(());
+        }
+        let ops = self.operations_context();
+        ops.authorize(Self::policy_capability(capability), &[], now())
+            .map_err(api_to_nod_error)?;
+        Ok(())
+    }
+
+    fn check_advertised(&self, request: &CapabilityRequest) -> Result<(), NodError> {
+        if !self.enforce_capabilities {
+            return Ok(());
+        }
+        let Some(advertised) = self.descriptor.capability(&request.capability) else {
+            return Err(NodError::capability(
+                "capability.unavailable",
+                format!(
+                    "capability `{}` is not effective on this node",
+                    request.capability
+                ),
+            ));
+        };
+        if let Some(version) = &request.capability_version {
+            if version != &advertised.version {
+                return Err(NodError::capability(
+                    "capability.version_mismatch",
+                    format!(
+                        "capability `{}` requires version {version}, node advertises {}",
+                        request.capability, advertised.version
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn begin_journal(&self, request: &CapabilityRequest) -> Result<Option<Value>, NodError> {
+        if !self.journal_enabled {
+            return Ok(None);
+        }
+        let _guard = self.journal_lock.lock().await;
+        let mut journal = self.journal.load()?;
+        let outcome = journal
+            .begin(
+                &request.operation_id,
+                &request.idempotency_key,
+                request.peer,
+                request.capability.as_str(),
+                now(),
+            )
+            .map_err(|error| NodError::conflict(error.to_string()))?;
+        match outcome {
+            JournalOutcome::Accepted(_) => {
+                self.journal.save(&journal)?;
+                Ok(None)
+            }
+            JournalOutcome::InProgress(_) => Err(NodError::conflict(format!(
+                "operation `{}` is already in progress",
+                request.operation_id
+            ))),
+            JournalOutcome::Duplicate(record) => match record.state {
+                JournalState::Completed => record
+                    .result
+                    .ok_or_else(|| NodError::internal("completed journal record has no result"))
+                    .map(Some),
+                JournalState::Failed => {
+                    let message = record
+                        .error
+                        .as_ref()
+                        .and_then(|value| value.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("previous operation failed");
+                    Err(NodError::capability(
+                        "capability.idempotency_replay_failed",
+                        message.to_string(),
+                    ))
+                }
+                JournalState::Cancelled => Err(NodError::conflict(format!(
+                    "operation `{}` was cancelled",
+                    request.operation_id
+                ))),
+                JournalState::InProgress => Err(NodError::conflict(format!(
+                    "operation `{}` is already in progress",
+                    request.operation_id
+                ))),
+            },
+        }
+    }
+
+    async fn finish_journal(&self, request: &CapabilityRequest, result: &Result<Value, NodError>) {
+        if !self.journal_enabled {
+            return;
+        }
+        let _guard = self.journal_lock.lock().await;
+        let Ok(mut journal) = self.journal.load() else {
+            return;
+        };
+        let now_ts = now();
+        match result {
+            Ok(value) => {
+                let _ = journal.complete(&request.operation_id, value.clone(), now_ts);
+            }
+            Err(error) => {
+                let payload = json!({
+                    "code": error_code(error),
+                    "message": error.to_string(),
+                });
+                let _ = journal.fail(&request.operation_id, payload, now_ts);
+            }
+        }
+        let _ = self.journal.save(&journal);
+    }
+
+    async fn execute_inner(
+        &self,
+        request: &CapabilityRequest,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        if let Some(deadline) = request.deadline {
+            if now() > deadline {
+                return Err(NodError::timeout(format!(
+                    "operation `{}` deadline elapsed",
+                    request.operation_id
+                )));
+            }
+        }
+        let args = &request.arguments;
+        match request.capability.as_str() {
+            builtin::EXEC_EVAL => self.exec_eval(args, progress).await,
+            builtin::EXEC_BUILD => self.exec_build(args, progress).await,
+            builtin::EXEC_ACTIVATE => self.exec_activate(args, progress).await,
+            builtin::EXEC_ROLLBACK => self.exec_rollback(args).await,
+            builtin::EXEC_HEALTH => self.exec_health(args).await,
+            builtin::EXEC_PROBE => Ok(json!({ "reachable": true })),
+            builtin::EXEC_STATUS => self.exec_status(args).await,
+            builtin::EXEC_GENERATIONS => self.exec_generations(args).await,
+            builtin::EXEC_STORE => self.exec_store(args, progress).await,
+            builtin::EXEC_EVENTS => self.exec_events(args).await,
+            builtin::EXEC_COMMAND => self.exec_command(&request.target, args, progress).await,
+            builtin::GIT_SYNC => {
+                self.authorize(builtin::GIT_SYNC)?;
+                sync_source(args).await
+            }
+            builtin::SOURCE_IMPORT => {
+                self.authorize(builtin::SOURCE_IMPORT)?;
+                import_source(args).await
+            }
+            builtin::PROVIDER_RUN => self.provider_run(args, progress).await,
+            builtin::STORE_PULL => {
+                let input: StorePullInput = parse_args(args)?;
+                let ops = self.operations_context();
+                let output = store_pull(&ops, input).await.map_err(api_to_nod_error)?;
+                serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
+            }
+            builtin::STORE_SERVE => {
+                let input: StoreServeInput = parse_args(args)?;
+                let ops = self.operations_context();
+                let output = store_serve(&ops, input).await.map_err(api_to_nod_error)?;
+                serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
+            }
+            builtin::CACHE_SERVE => {
+                let input: CacheServeInput = parse_args(args)?;
+                let ops = self.operations_context();
+                let output = cache_serve(&ops, input).await.map_err(api_to_nod_error)?;
+                serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
+            }
+            other => Err(NodError::capability(
+                "capability.unavailable",
+                format!("capability `{other}` is not implemented by this node"),
+            )),
+        }
+    }
+
+    async fn exec_eval(
+        &self,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_EVAL)?;
+        if let Some(callback) = &progress {
+            callback("eval", Some("evaluating expression"), None);
+        }
+        let flake_path = args
+            .get("flake_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.flake_path.clone());
+        let host_name = args
+            .get("host_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.eval requires `host_name`"))?;
+        let expr = args
+            .get("expr")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.eval requires `expr`"))?;
+        let json_output = args.get("json").and_then(Value::as_bool).unwrap_or(false);
+        let raw_output = self
+            .ctx
+            .evaluator()
+            .eval_expr(&flake_path, host_name, expr, json_output)
+            .await?;
+        let json_value = if json_output {
+            serde_json::from_str::<Value>(&raw_output).ok()
+        } else {
+            None
+        };
+        Ok(json!({
+            "host": host_name,
+            "expression": expr,
+            "output": raw_output,
+            "json_value": json_value,
+        }))
+    }
+
+    async fn exec_build(
+        &self,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_BUILD)?;
+        if let Some(callback) = &progress {
+            callback("build", Some("building toplevel closure"), None);
+        }
+        let flake_path = args
+            .get("flake_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.flake_path.clone());
+        let host_name = args
+            .get("host_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.build requires `host_name`"))?;
+        let closure_attr = args
+            .get("closure_attr")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let verbose = args
+            .get("verbose")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(3600)
+            .max(1);
+        let closure = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            self.ctx.evaluator().build_toplevel(
+                &flake_path,
+                host_name,
+                closure_attr,
+                None,
+                verbose,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            NodError::timeout(format!(
+                "exec.build for `{host_name}` exceeded {timeout_secs}s"
+            ))
+        })??;
+        let closure_str = closure.display().to_string();
+        let mut result = json!({
+            "host": host_name,
+            "closure": closure_str,
+        });
+        if let Some(service) = self.ctx.artifact_service_opt() {
+            if let Some(callback) = &progress {
+                callback(
+                    "publish",
+                    Some("exporting build output for store.serve"),
+                    None,
+                );
+            }
+            let artifact = service
+                .export_store_path(&closure_str, None, true, None)
+                .await?;
+            result["artifact"] = serde_json::to_value(&artifact)
+                .map_err(|error| NodError::internal(error.to_string()))?;
+            if let Some(ticket) = service.local_ticket() {
+                result["source_ticket"] = Value::String(ticket.to_string());
+            }
+        }
+        Ok(result)
+    }
+
+    fn local_host(&self, args: &Value, target: &str) -> Result<HostEntity, NodError> {
+        if let Some(host_value) = args.get("host") {
+            if let Ok(mut host) = serde_json::from_value::<HostEntity>(host_value.clone()) {
+                host.is_self = true;
+                host.peer_endpoint = "local".to_string();
+                host.validate_roles()?;
+                return Ok(host);
+            }
+            if let Some(name) = host_value.as_str() {
+                let mut host = HostEntity::new(name, "local", true);
+                host.roles = vec!["server".to_string()];
+                return Ok(host);
+            }
+        }
+        let mut host = HostEntity::new(target, "local", true);
+        host.roles = vec!["server".to_string()];
+        Ok(host)
+    }
+
+    async fn exec_activate(
+        &self,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_ACTIVATE)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.activate requires `action`"))?;
+        let verbose = args
+            .get("verbose")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let deployer = self.ctx.local_deployer();
+        if action == "reboot" {
+            deployer.reboot(&host).await?;
+            return Ok(json!({ "rebooted": true, "action": action }));
+        }
+        let closure = args
+            .get("closure")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.activate requires `closure`"))?;
+        if let Some(callback) = &progress {
+            callback(
+                "activate",
+                Some("activating closure under target lock"),
+                None,
+            );
+        }
+        let report = deployer
+            .deploy_and_activate(&host, Path::new(closure), action, verbose)
+            .await?;
+        if let Some(callback) = &progress {
+            callback("health", Some("recording health verdict"), None);
+        }
+        Ok(json!({
+            "host": host.name,
+            "closure": closure,
+            "action": action,
+            "health": report.health,
+        }))
+    }
+
+    async fn exec_rollback(&self, args: &Value) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_ROLLBACK)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        self.ctx.local_deployer().rollback(&host).await?;
+        Ok(json!({ "host": host.name, "rolled_back": true }))
+    }
+
+    async fn exec_health(&self, args: &Value) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_HEALTH)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        let health = self.ctx.local_deployer().observe_health(&host).await?;
+        Ok(json!({ "host": host.name, "health": health }))
+    }
+
+    async fn exec_status(&self, args: &Value) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_STATUS)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("status");
+        match kind {
+            "current_closure" => {
+                let closure = self.ctx.local_deployer().current_closure(&host).await?;
+                Ok(json!({
+                    "host": host.name,
+                    "current_closure": closure.map(|path| path.display().to_string()),
+                }))
+            }
+            "info" => {
+                let closure = self.ctx.local_deployer().current_closure(&host).await?;
+                let booted = std::fs::canonicalize("/run/booted-system").ok();
+                let kernel_version = Command::new("uname")
+                    .arg("-r")
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+                let uptime = Command::new("uptime")
+                    .arg("-p")
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+                let health_status = Command::new("systemctl")
+                    .arg("is-system-running")
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+                Ok(json!({
+                    "host": host.name,
+                    "current_closure": closure.map(|path| path.display().to_string()),
+                    "booted_closure": booted.map(|path| path.display().to_string()),
+                    "kernel_version": kernel_version,
+                    "uptime": uptime,
+                    "health_status": health_status,
+                    "descriptor": self.descriptor,
+                }))
+            }
+            _ => {
+                let closure = self.ctx.local_deployer().current_closure(&host).await?;
+                Ok(json!({
+                    "host": host.name,
+                    "current_closure": closure.map(|path| path.display().to_string()),
+                    "descriptor": self.descriptor,
+                }))
+            }
+        }
+    }
+
+    async fn exec_generations(&self, args: &Value) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_GENERATIONS)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        let store = self
+            .ctx
+            .local_store_opt()
+            .ok_or_else(|| NodError::missing_binding("StorePort"))?;
+        let generations = store.list_generations(&host).await?;
+        Ok(json!({ "host": host.name, "generations": generations }))
+    }
+
+    async fn exec_store(
+        &self,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_STORE)?;
+        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+        let store = self
+            .ctx
+            .local_store_opt()
+            .ok_or_else(|| NodError::missing_binding("StorePort"))?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.store requires `action`"))?;
+        if let Some(callback) = &progress {
+            callback(action, Some("running local store operation"), None);
+        }
+        let value = match action {
+            "collect_garbage" => {
+                let options = args
+                    .get("options")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| NodError::config(error.to_string()))?
+                    .unwrap_or_default();
+                serde_json::to_value(store.collect_garbage(&host, &options).await?)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "copy_closure" => {
+                let closure = args.get("closure").and_then(Value::as_str).ok_or_else(|| {
+                    NodError::config("exec.store copy_closure requires `closure`")
+                })?;
+                let options = args
+                    .get("options")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| NodError::config(error.to_string()))?
+                    .unwrap_or_default();
+                serde_json::to_value(
+                    store
+                        .copy_closure(&host, Path::new(closure), &options)
+                        .await?,
+                )
+                .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "optimize_store" => serde_json::to_value(store.optimize_store(&host).await?)
+                .map_err(|error| NodError::internal(error.to_string()))?,
+            "push_cache" => {
+                let closure = args
+                    .get("closure")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NodError::config("exec.store push_cache requires `closure`"))?;
+                let cache_uri = args
+                    .get("cache_uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        NodError::config("exec.store push_cache requires `cache_uri`")
+                    })?;
+                serde_json::to_value(
+                    store
+                        .push_cache(&host, Path::new(closure), cache_uri)
+                        .await?,
+                )
+                .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            other => {
+                return Err(NodError::config(format!(
+                    "unknown exec.store action `{other}`"
+                )))
+            }
+        };
+        Ok(value)
+    }
+
+    async fn exec_events(&self, args: &Value) -> Result<Value, NodError> {
+        self.authorize(builtin::EXEC_EVENTS)?;
+        let after = args
+            .get("after")
+            .and_then(Value::as_str)
+            .map(EventCursor::parse)
+            .transpose()
+            .map_err(|error| NodError::config(error.to_string()))?;
+        let tail = args.get("tail").and_then(Value::as_u64).map(|v| v as u32);
+        let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as u32);
+        let Some(source) = &self.event_source else {
+            return Ok(json!({
+                "records": [],
+                "next_cursor": null,
+                "latest_cursor": null,
+                "truncated": false,
+            }));
+        };
+        let page = source.read_events(after, tail, limit)?;
+        serde_json::to_value(page).map_err(|error| NodError::internal(error.to_string()))
+    }
+
+    async fn exec_command(
+        &self,
+        target: &str,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        if !self.node_config.exec.command.enabled {
+            return Err(NodError::capability(
+                "capability.precondition",
+                "exec.command is disabled in node configuration",
+            ));
+        }
+        let argv: Vec<String> = args
+            .get("argv")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| NodError::config(format!("exec.command argv: {error}")))?
+            .unwrap_or_default();
+        if argv.is_empty() || argv[0].trim().is_empty() {
+            return Err(NodError::config("exec.command requires a non-empty argv"));
+        }
+        let now_ts = now();
+        let ops = self.operations_context();
+        let permit = ops
+            .authorize("exec.command", &[], now_ts)
+            .map_err(api_to_nod_error)?;
+        let approval_id = args
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        enforce_destructive(DestructiveCheck {
+            capability: "exec.command".to_string(),
+            permit,
+            approvers: ops.approvers(),
+            computed_plan_hash: None,
+            provided_plan_hash: None,
+            approval_id,
+            plan_supported: false,
+            now: now_ts,
+            approvals: ops.approvals(),
+        })
+        .await
+        .map_err(|failure| failure.to_nod_error())?;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .or(self.node_config.exec.command.timeout_secs)
+            .unwrap_or(60)
+            .max(1);
+        if let Some(callback) = &progress {
+            callback("command", Some("running argv-only command"), None);
+        }
+        let started = Instant::now();
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
+            command.current_dir(cwd);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), command.output())
+            .await
+            .map_err(|_| {
+                NodError::timeout(format!("exec.command timed out after {timeout_secs}s"))
+            })?
+            .map_err(|error| {
+                NodError::deployment(format!("cannot launch exec.command `{}`: {error}", argv[0]))
+            })?;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let success = output.status.success();
+        let audit_host = if target.is_empty() { "local" } else { target };
+        let audit = AuditEntry::new(
+            audit_host,
+            AuditOperation::Command,
+            if success { "completed" } else { "failed" },
+        )
+        .with_duration_ms(duration_ms)
+        .with_actor(self.ctx.actor())
+        .with_detail(format!(
+            "exec.command argv={:?} exit_code={exit_code}",
+            argv.first()
+        ));
+        if let Ok(store) = self.ctx.audit_store() {
+            store.record(audit).await?;
+        }
+        Ok(json!({
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "success": success,
+            "duration_ms": duration_ms,
+        }))
+    }
+
+    async fn provider_run(
+        &self,
+        args: &Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<Value, NodError> {
+        if let Some(callback) = &progress {
+            callback("provider", Some("running provider capability"), None);
+        }
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("provider.run requires `action`"))?;
+        let mut ops = self.operations_context();
+        if let Some(config) = args.get("config").and_then(Value::as_str) {
+            ops = ops.with_provider_config(Some(PathBuf::from(config)));
+        }
+        let result = match action {
+            "status" => {
+                let request = ProviderStatusRequest {
+                    provider: args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    state_dir: self.state_dir.clone(),
+                    config: args
+                        .get("config")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                };
+                let output = provider_status_with(&ops, request)
+                    .await
+                    .map_err(api_to_nod_error)?;
+                serde_json::to_value(output)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "plan" => {
+                let input: ProviderPlanInput = parse_args(args)?;
+                let output = provider_plan(&ops, input).await.map_err(api_to_nod_error)?;
+                serde_json::to_value(output)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "apply" => {
+                let input: ProviderApplyInput = parse_args(args)?;
+                let output = provider_apply(&ops, input)
+                    .await
+                    .map_err(api_to_nod_error)?;
+                serde_json::to_value(output)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "rollback" => {
+                let input: ProviderRollbackInput = parse_args(args)?;
+                let output = provider_rollback(&ops, input)
+                    .await
+                    .map_err(api_to_nod_error)?;
+                serde_json::to_value(output)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            other => {
+                return Err(NodError::config(format!(
+                    "unknown provider.run action `{other}`"
+                )))
+            }
+        };
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl CapabilityExecutorPort for LocalCapabilityHandler {
+    async fn execute_capability(
+        &self,
+        request: CapabilityRequest,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<CapabilityResult, NodError> {
+        self.check_advertised(&request)?;
+        if let Some(replayed) = self.begin_journal(&request).await? {
+            return Ok(CapabilityResult {
+                result: replayed,
+                duration_ms: Some(0),
+            });
+        }
+        let started = Instant::now();
+        let events = self.ctx.event_sink().map(|_| {
+            OperationEvents::start(
+                &self.ctx,
+                request.capability.as_str(),
+                vec![request.target.clone()],
+            )
+        });
+        if let Some(events) = &events {
+            events.progress(None, "capability", Some(request.capability.as_str()));
+        }
+        let result = self.execute_inner(&request, progress).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.finish_journal(&request, &result).await;
+        if let Some(events) = &events {
+            events.finish(
+                result.is_ok(),
+                result.as_ref().err().map(ToString::to_string),
+            );
+        }
+        match result {
+            Ok(value) => Ok(CapabilityResult {
+                result: value,
+                duration_ms: Some(duration_ms),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn descriptor(&self) -> NodeDescriptor {
+        self.descriptor.clone()
+    }
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, NodError> {
+    serde_json::from_value(args.clone()).map_err(|error| NodError::config(error.to_string()))
+}
+
+fn error_code(error: &NodError) -> &str {
+    match error {
+        NodError::Capability { code, .. } => code,
+        NodError::Transport { code, .. } => code,
+        NodError::Artifact { code, .. } => code,
+        NodError::Policy { code, .. } => code,
+        NodError::Busy { .. } => "host.busy",
+        _ => "internal",
+    }
+}
+
+fn api_to_nod_error(error: ApiError) -> NodError {
+    let detail = error.body.message.clone();
+    match error.body.kind {
+        ErrorKind::Capability => NodError::capability(error.body.code, detail),
+        ErrorKind::Transport => NodError::transport(error.body.code, detail),
+        ErrorKind::Conflict => NodError::conflict(detail),
+        ErrorKind::Timeout => NodError::timeout(detail),
+        ErrorKind::Busy => NodError::busy(detail),
+        ErrorKind::Auth => {
+            if error.body.code == "control.unauthorized" || error.body.code == "auth.unauthorized" {
+                NodError::unauthorized(detail)
+            } else {
+                NodError::auth(detail)
+            }
+        }
+        ErrorKind::Refused => NodError::policy(error.body.code, detail, error.body.retryable),
+        ErrorKind::Unavailable => NodError::unavailable(detail),
+        ErrorKind::InvalidInput | ErrorKind::Config | ErrorKind::NotFound => {
+            NodError::config(detail)
+        }
+        ErrorKind::Deployment => NodError::deployment(detail),
+        ErrorKind::Evaluation => NodError::evaluation(detail),
+        ErrorKind::HealthCheck => NodError::health_check(detail),
+        ErrorKind::Secret => NodError::secret(detail),
+        ErrorKind::Provider => NodError::provider(detail),
+        ErrorKind::RateLimited => NodError::rate_limited(detail, None),
+        ErrorKind::Protocol => NodError::transport("transport.protocol", detail),
+        ErrorKind::Internal => NodError::internal(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_domain::capability::{
+        builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
+    };
+    use nod_domain::health::DeploymentReport;
+    use nod_domain::health::HealthVerdict;
+    use nod_domain::ports::deployer::DeployerPort;
+    use nod_domain::ports::evaluator::EvaluatorPort;
+    use std::sync::Mutex;
+
+    struct NoEvaluator;
+
+    #[async_trait]
+    impl EvaluatorPort for NoEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(Vec::new())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            host: &str,
+            _: Option<String>,
+            _: Option<&'a nod_domain::host::BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Ok(PathBuf::from(format!("/nix/store/{host}-closure")))
+        }
+    }
+
+    struct FakeDeployer {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DeployerPort for FakeDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok(Some(PathBuf::from("/run/current-system")))
+        }
+        async fn deploy_and_activate(
+            &self,
+            host: &HostEntity,
+            _: &Path,
+            action: &str,
+            _: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("activate:{}:{}", host.name, action));
+            Ok(DeploymentReport::healthy())
+        }
+        async fn rollback(&self, host: &HostEntity) -> Result<(), NodError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("rollback:{}", host.name));
+            Ok(())
+        }
+        async fn observe_health(&self, _: &HostEntity) -> Result<HealthVerdict, NodError> {
+            Ok(HealthVerdict::Healthy)
+        }
+    }
+
+    fn descriptor(enabled: &[&str]) -> NodeDescriptor {
+        let config = NodeConfig {
+            capabilities: nod_domain::node_config::CapabilitiesConfig {
+                enabled: enabled
+                    .iter()
+                    .map(|id| NodeCapabilityId::parse(id).unwrap())
+                    .collect(),
+            },
+            exec: nod_domain::node_config::ExecConfig {
+                command: nod_domain::node_config::ExecCommandConfig {
+                    enabled: enabled.contains(&builtin::EXEC_COMMAND),
+                    timeout_secs: Some(5),
+                },
+            },
+            ..Default::default()
+        };
+        let mut env = CapabilityEnvironment {
+            nix: true,
+            systemd: true,
+            root: true,
+            network: true,
+            arch: "x86_64".into(),
+            ..Default::default()
+        };
+        env.transports.insert("uds".into());
+        config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".into()],
+            &NodeCapabilitySet::builtin(),
+            &env,
+        )
+    }
+
+    fn handler(
+        deployer: Arc<FakeDeployer>,
+        enabled: &[&str],
+        enforce: bool,
+    ) -> LocalCapabilityHandler {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let ctx = AppContext::new(Arc::new(NoEvaluator), deployer.clone(), deployer)
+            .with_state_dir(path.clone());
+        LocalCapabilityHandler::new(
+            Arc::new(ctx),
+            &path,
+            &path,
+            NodeConfig::default(),
+            descriptor(enabled),
+        )
+        .with_enforce_capabilities(enforce)
+        .with_enforce_policy(false)
+    }
+
+    #[tokio::test]
+    async fn build_activate_rollback_and_health_handlers_run_locally() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let handler = handler(
+            deployer.clone(),
+            &[
+                builtin::EXEC_BUILD,
+                builtin::EXEC_ACTIVATE,
+                builtin::EXEC_ROLLBACK,
+                builtin::EXEC_HEALTH,
+            ],
+            true,
+        );
+        let build = handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_BUILD).unwrap(),
+                    "target",
+                    json!({"flake_path": "/flake", "host_name": "target"}),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(build.result["closure"], "/nix/store/target-closure");
+
+        let activate = handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_ACTIVATE).unwrap(),
+                    "target",
+                    json!({"host": "target", "closure": "/nix/store/target-closure", "action": "switch"}),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(activate.result["health"]["verdict"], "healthy");
+        handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_ROLLBACK).unwrap(),
+                    "target",
+                    json!({"host": "target"}),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let health = handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_HEALTH).unwrap(),
+                    "target",
+                    json!({"host": "target"}),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.result["health"]["verdict"], "healthy");
+        assert_eq!(
+            *deployer.calls.lock().unwrap(),
+            vec!["activate:target:switch", "rollback:target"]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_command_is_disabled_by_default_and_requires_explicit_capability() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let disabled = handler(deployer, &[builtin::EXEC_STATUS], true);
+        let error = disabled
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_COMMAND).unwrap(),
+                    "local",
+                    json!({"argv": ["true"]}),
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.unavailable")
+        );
+
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let enabled = handler(deployer, &[builtin::EXEC_COMMAND], true);
+        let error = enabled
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_COMMAND).unwrap(),
+                    "local",
+                    json!({"argv": ["true"]}),
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.precondition")
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_replay_returns_recorded_result_without_reexecuting() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let handler = handler(deployer.clone(), &[builtin::EXEC_ACTIVATE], true);
+        let request = CapabilityRequest::new(
+            NodeCapabilityId::parse(builtin::EXEC_ACTIVATE).unwrap(),
+            "target",
+            json!({"host": "target", "closure": "/nix/store/x", "action": "switch"}),
+        )
+        .with_idempotency_key("same-key");
+        let first = handler
+            .execute_capability(request.clone(), None)
+            .await
+            .unwrap();
+        let second = handler.execute_capability(request, None).await.unwrap();
+        assert_eq!(first.result, second.result);
+        assert_eq!(deployer.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unavailable_capability_is_a_typed_error() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let disabled = handler(deployer, &[builtin::EXEC_STATUS], true);
+        let error = disabled
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_BUILD).unwrap(),
+                    "target",
+                    json!({}),
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.unavailable")
+        );
+    }
+}

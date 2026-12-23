@@ -82,7 +82,7 @@ mod tests {
     use crate::config::options::{ColorChoice, LogFormat};
     use crate::domain::errors::NodError;
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::{BuilderHost, HostEntity, SshProfile};
+    use crate::domain::host::{BuilderHost, HostEntity};
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
     use async_trait::async_trait;
@@ -94,9 +94,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -163,7 +163,7 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
 
         let mut local = MockFakeDeployer::new();
-        local.expect_rollback().returning(|_, _| Ok(()));
+        local.expect_rollback().returning(|_| Ok(()));
 
         let ctx = AppContext::new(
             Arc::new(eval),

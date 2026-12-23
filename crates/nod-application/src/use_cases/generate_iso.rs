@@ -24,8 +24,8 @@ impl GenerateIsoUseCase {
         flake_path: &Path,
         options: &IsoOptions,
     ) -> Result<IsoReport, NodError> {
-        let provisioner = self.ctx.provisioner_port()?;
-        provisioner.build_iso(target, flake_path, options).await
+        let builder = self.ctx.iso_builder()?;
+        builder.build_iso(target, flake_path, options).await
     }
 }
 
@@ -35,11 +35,9 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
-    use nod_domain::ports::provisioner::ProvisionerPort;
-    use nod_domain::provision::{BootstrapOptions, BootstrapReport};
+    use nod_domain::ports::iso_builder::IsoBuilderPort;
     use std::path::PathBuf;
 
     mock! {
@@ -56,24 +54,23 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
     mock! {
-        FakeProvisionerPort {}
+        FakeIsoBuilderPort {}
         #[async_trait]
-        impl ProvisionerPort for FakeProvisionerPort {
-            async fn bootstrap(&self, host: &HostEntity, flake_path: &Path, options: &BootstrapOptions) -> Result<BootstrapReport, NodError>;
+        impl IsoBuilderPort for FakeIsoBuilderPort {
             async fn build_iso(&self, host: &HostEntity, flake_path: &Path, options: &IsoOptions) -> Result<IsoReport, NodError>;
         }
     }
 
     #[tokio::test]
     async fn generate_iso_executes_build() {
-        let mut prov_mock = MockFakeProvisionerPort::new();
+        let mut prov_mock = MockFakeIsoBuilderPort::new();
         prov_mock.expect_build_iso().returning(|host, _, _| {
             Ok(IsoReport {
                 host_name: host.name.clone(),
@@ -89,7 +86,7 @@ mod tests {
                 Arc::new(MockFakeDeployer::new()),
                 Arc::new(MockFakeDeployer::new()),
             )
-            .with_provisioner_port(Arc::new(prov_mock)),
+            .with_iso_builder(Arc::new(prov_mock)),
         );
 
         let use_case = GenerateIsoUseCase::new(ctx);

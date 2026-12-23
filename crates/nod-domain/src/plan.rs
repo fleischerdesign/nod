@@ -511,15 +511,15 @@ mod tests {
     fn deployment_options_round_trip_with_builder() {
         let mut options = DeploymentOptions::default_policy();
         options.builder = Some(BuilderHost {
-            target_host: "buildy".to_string(),
-            profile: crate::host::SshProfile::new("dep", 2200),
+            name: "buildy".to_string(),
+            node_id: None,
+            peer_endpoint: Some("nod-iroh:v1:ticket".to_string()),
         });
         let json = serde_json::to_string(&options).unwrap();
         let back: DeploymentOptions = serde_json::from_str(&json).unwrap();
         if let Some(builder) = back.builder {
-            assert_eq!(builder.target_host, "buildy");
-            assert_eq!(builder.profile.user(), "dep");
-            assert_eq!(builder.profile.port(), 2200);
+            assert_eq!(builder.name, "buildy");
+            assert_eq!(builder.peer_endpoint.as_deref(), Some("nod-iroh:v1:ticket"));
         } else {
             panic!("expected the builder to survive serialization");
         }

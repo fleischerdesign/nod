@@ -255,15 +255,7 @@ impl DeployFleetUseCase {
         let mut hold_note = String::new();
         if options.canary_hold_secs > 0 {
             tokio::time::sleep(Duration::from_secs(options.canary_hold_secs)).await;
-            let observed = match self.ctx.resolved_profile(host).await {
-                Ok(profile) => {
-                    self.ctx
-                        .deployer_for(host)
-                        .observe_health(host, &profile)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
+            let observed = self.ctx.deployer_for(host).observe_health(host).await;
             verdict = Some(match observed {
                 Ok(verdict) => verdict,
                 Err(error) => HealthVerdict::Unverified {
@@ -346,11 +338,11 @@ impl DeployFleetUseCase {
         let out_link = options.out_link.clone();
         let verbose = options.verbose;
         let builder = options.builder.clone();
-        let evaluator = self.ctx.evaluator();
+        let ctx = self.ctx.clone();
 
         let mut tasks: Vec<Pin<Box<dyn Future<Output = HostOutcome> + Send>>> = Vec::new();
         for host in hosts {
-            let evaluator_c = evaluator.clone();
+            let ctx_c = ctx.clone();
             let flake_c = flake.clone();
             let out_link_c = out_link.clone();
             let builder_c = builder.clone();
@@ -358,10 +350,10 @@ impl DeployFleetUseCase {
             let closure_attr_c = host.closure_attr.clone();
             tasks.push(Box::pin(async move {
                 let started = Instant::now();
-                let built = evaluator_c
-                    .build_toplevel(
+                let built = ctx_c
+                    .build_toplevel_for(
+                        &host,
                         Path::new(&flake_c),
-                        &name_c,
                         closure_attr_c.clone(),
                         builder_c.as_ref(),
                         verbose,
@@ -539,11 +531,10 @@ async fn run_host_inner(
         &host.name,
     );
 
-    let evaluator = ctx.evaluator();
-    let closure = evaluator
-        .build_toplevel(
+    let closure = ctx
+        .build_toplevel_for(
+            &host,
             std::path::Path::new(&flake),
-            &host.name,
             host.closure_attr.clone(),
             None,
             options.verbose,
@@ -586,24 +577,9 @@ async fn run_host_inner(
 
     let deployer = ctx.deployer_for(&host);
     let activation_action = options.action.to_str();
-    let profile = match ctx.resolved_profile(&host).await {
-        Ok(profile) => profile,
-        Err(_) => {
-            return end_host(
-                &mut machine,
-                DeploymentEvent::SwitchFail,
-                &host,
-                &options,
-                &ctx,
-                &run_id,
-            )
-            .await
-        }
-    };
     let report = match deployer
         .deploy_and_activate(
             &host,
-            &profile,
             &closure.unwrap(),
             &activation_action,
             options.verbose,
@@ -754,20 +730,7 @@ async fn end_host(
     tick_and_emit(ctx, machine, event, run_id, &host.name);
     let deployer = ctx.deployer_for(host);
     if options.auto_rollback {
-        let profile = match ctx.resolved_profile(host).await {
-            Ok(profile) => profile,
-            Err(_) => {
-                tick_and_emit(
-                    ctx,
-                    machine,
-                    DeploymentEvent::RollbackFail,
-                    run_id,
-                    &host.name,
-                );
-                return HostOutcome::new(host.name.clone(), machine.state());
-            }
-        };
-        let rollback = deployer.rollback(host, &profile).await;
+        let rollback = deployer.rollback(host).await;
         if rollback.is_ok() {
             tick_and_emit(
                 ctx,
@@ -794,7 +757,7 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::health::{DeploymentReport, HealthVerdict};
-    use nod_domain::host::{BuilderHost, SshProfile};
+    use nod_domain::host::BuilderHost;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use std::path::PathBuf;
@@ -804,10 +767,10 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
-            async fn observe_health(&self, host: &HostEntity, profile: &SshProfile) -> Result<HealthVerdict, NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
+            async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError>;
         }
     }
 
@@ -853,8 +816,8 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .withf(|_, _, _, action, _| action == "test")
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .withf(|_, _, action, _| action == "test")
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -886,8 +849,8 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .withf(|_, _, _, action, _| action == "boot")
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .withf(|_, _, action, _| action == "boot")
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -1008,9 +971,7 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_build_toplevel()
             .times(1)
-            .withf(|_, _, _, builder, _| {
-                builder.map(|b| b.target_host == "buildy").unwrap_or(false)
-            })
+            .withf(|_, _, _, builder, _| builder.map(|b| b.name == "buildy").unwrap_or(false))
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-remote")));
 
         let local = MockFakeDeployer::new();
@@ -1018,8 +979,9 @@ mod tests {
         let host = HostEntity::new("jello", "jello-machine", true);
         let mut options = options_with(DeploymentAction::Build);
         options.builder = Some(BuilderHost {
-            target_host: "buildy".to_string(),
-            profile: nod_domain::host::SshProfile::new("builder", 22),
+            name: "buildy".to_string(),
+            node_id: None,
+            peer_endpoint: Some("nod-iroh:v1:ticket".to_string()),
         });
 
         let use_case = DeployFleetUseCase::new(ctx);
@@ -1044,7 +1006,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("probe failed")));
+            .returning(|_, _, _, _| Ok(DeploymentReport::unverified("probe failed")));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -1080,7 +1042,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| {
+            .returning(|_, _, _, _| {
                 Err(NodError::busy(
                     "host jello is being deployed by another process",
                 ))
@@ -1118,7 +1080,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| {
+            .returning(|_, _, _, _| {
                 Ok(DeploymentReport {
                     health: nod_domain::health::HealthVerdict::Degraded {
                         units: vec!["crowdsec.service".to_string()],
@@ -1161,7 +1123,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
@@ -1255,7 +1217,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let sink = Arc::new(RecordingSink {
             events: std::sync::Mutex::new(Vec::new()),
@@ -1346,7 +1308,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Err(NodError::deployment("activation failed")));
+            .returning(|_, _, _, _| Err(NodError::deployment("activation failed")));
 
         let sink = Arc::new(RecordingSink {
             events: std::sync::Mutex::new(Vec::new()),
@@ -1441,7 +1403,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(2)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         local.expect_observe_health().times(0);
 
         let sink = Arc::new(RecordingSink {
@@ -1527,18 +1489,15 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(2)
-            .returning(move |_, _, _, _, _| {
+            .returning(move |_, _, _, _| {
                 deploy_order.lock().unwrap().push("deploy");
                 Ok(DeploymentReport::healthy())
             });
         let observe_order = order.clone();
-        local
-            .expect_observe_health()
-            .times(1)
-            .returning(move |_, _| {
-                observe_order.lock().unwrap().push("observe");
-                Ok(HealthVerdict::Healthy)
-            });
+        local.expect_observe_health().times(1).returning(move |_| {
+            observe_order.lock().unwrap().push("observe");
+            Ok(HealthVerdict::Healthy)
+        });
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());
         let hosts = vec![
@@ -1577,9 +1536,9 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         local.expect_rollback().times(0);
-        local.expect_observe_health().times(1).returning(|_, _| {
+        local.expect_observe_health().times(1).returning(|_| {
             Ok(HealthVerdict::DegradedPreExisting {
                 units: vec!["old.service".to_string()],
             })
@@ -1661,7 +1620,7 @@ mod tests {
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
+            .returning(|_, _, _, _| Ok(DeploymentReport::unverified("probe disabled")));
         local.expect_observe_health().times(0);
 
         let ctx = ctx_with(eval, local, MockFakeDeployer::new());

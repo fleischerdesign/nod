@@ -25,25 +25,16 @@ impl CopyClosureUseCase {
         options: CopyOptions,
         verbose: bool,
     ) -> Result<Vec<CopyReport>, NodError> {
-        let evaluator = self.ctx.evaluator();
         let mut reports = Vec::with_capacity(targets.len());
 
         for host in targets {
-            let closure = evaluator
-                .build_toplevel(
-                    flake_path,
-                    &host.name,
-                    host.closure_attr.clone(),
-                    None,
-                    verbose,
-                )
+            let closure = self
+                .ctx
+                .build_toplevel_for(&host, flake_path, host.closure_attr.clone(), None, verbose)
                 .await?;
 
             let store = self.ctx.store_for(&host)?;
-            let profile = self.ctx.resolved_profile(&host).await?;
-            let report = store
-                .copy_closure(&host, &profile, &closure, &options)
-                .await?;
+            let report = store.copy_closure(&host, &closure, &options).await?;
             reports.push(report);
         }
 
@@ -58,7 +49,6 @@ mod tests {
     use mockall::mock;
     use nod_domain::generation::{GcOptions, GcReport, SystemGeneration};
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::store::StorePort;
@@ -68,9 +58,9 @@ mod tests {
         FakeStorePort {}
         #[async_trait]
         impl StorePort for FakeStorePort {
-            async fn list_generations(&self, host: &HostEntity, profile: &SshProfile) -> Result<Vec<SystemGeneration>, NodError>;
-            async fn collect_garbage(&self, host: &HostEntity, profile: &SshProfile, options: &GcOptions) -> Result<GcReport, NodError>;
-            async fn copy_closure(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
+            async fn list_generations(&self, host: &HostEntity) -> Result<Vec<SystemGeneration>, NodError>;
+            async fn collect_garbage(&self, host: &HostEntity, options: &GcOptions) -> Result<GcReport, NodError>;
+            async fn copy_closure(&self, host: &HostEntity, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
         }
     }
 
@@ -79,9 +69,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -103,15 +93,13 @@ mod tests {
             });
 
         let mut store = MockFakeStorePort::new();
-        store
-            .expect_copy_closure()
-            .returning(|host, _, closure, _| {
-                Ok(CopyReport {
-                    host_name: host.name.clone(),
-                    closure_path: closure.to_path_buf(),
-                    success: true,
-                })
-            });
+        store.expect_copy_closure().returning(|host, closure, _| {
+            Ok(CopyReport {
+                host_name: host.name.clone(),
+                closure_path: closure.to_path_buf(),
+                success: true,
+            })
+        });
 
         let store_arc = Arc::new(store);
         let ctx = Arc::new(

@@ -11,7 +11,6 @@ use std::time::Duration;
 use crate::application::contract::ApiError;
 use crate::application::use_cases::adopt::{self, AdoptOptions};
 use crate::commands::output::OutputOptions;
-use crate::domain::config::CliOverrides;
 use crate::domain::errors::NodError;
 use crate::infrastructure::config::toml_config::TomlConfigStore;
 use crate::infrastructure::provider::process::ProcessProviderFactory;
@@ -34,8 +33,8 @@ pub async fn execute(
     config: Option<&Path>,
 ) -> Result<(), ApiError> {
     let store = match config {
-        Some(path) => TomlConfigStore::from_file(path, CliOverrides::default())?,
-        None => TomlConfigStore::new(Path::new(flake), CliOverrides::default())?,
+        Some(path) => TomlConfigStore::from_file(path)?,
+        None => TomlConfigStore::new(Path::new(flake))?,
     };
 
     let fleet = match provider {

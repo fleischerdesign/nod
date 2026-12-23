@@ -67,10 +67,18 @@ pub async fn execute(
             if info.is_self {
                 "local".green()
             } else {
-                "remote (SSH)".cyan()
+                "remote node".cyan()
             }
         );
-        println!("{:<24} {}", "Role:".bold(), info.role);
+        println!(
+            "{:<24} {}",
+            "Roles:".bold(),
+            if info.roles.is_empty() {
+                "-".to_string()
+            } else {
+                info.roles.join(", ")
+            }
+        );
 
         let tags_str = if info.tags.is_empty() {
             "-".to_string()
@@ -78,14 +86,6 @@ pub async fn execute(
             info.tags.join(", ")
         };
         println!("{:<24} {}", "Tags:".bold(), tags_str);
-
-        println!(
-            "{:<24} {}@{} (port: {})",
-            "SSH Connection:".bold(),
-            info.ssh_user,
-            info.target_host,
-            info.ssh_port
-        );
 
         if let Some(builder) = info.builder {
             println!("{:<24} {}", "Remote Builder:".bold(), builder);
@@ -144,7 +144,7 @@ mod tests {
     use super::*;
     use crate::domain::errors::NodError;
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::{HostEntity, SshProfile};
+    use crate::domain::host::HostEntity;
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
     use async_trait::async_trait;
@@ -165,9 +165,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -179,7 +179,7 @@ mod tests {
 
         let mut deployer = MockFakeDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
-        deployer.expect_current_closure().returning(|_, _| Ok(None));
+        deployer.expect_current_closure().returning(|_| Ok(None));
 
         let ctx = AppContext::new(
             Arc::new(eval),

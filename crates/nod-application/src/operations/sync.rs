@@ -242,7 +242,7 @@ fn map_selection_error(error: NodError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nod_domain::host::{HostEntity, TargetKind};
+    use nod_domain::host::HostEntity;
 
     fn options() -> SyncOptions {
         SyncOptions {
@@ -295,21 +295,27 @@ mod tests {
     }
 
     #[test]
-    fn agentless_targets_are_not_part_of_the_sync_scope() {
-        let mut agentless = HostEntity::new("cloudflare", "api.cloudflare.com", false);
-        agentless.target_kind = TargetKind::Agentless;
-        let nixos = HostEntity::new("atlas", "10.0.0.8", false);
+    fn sync_scope_filters_by_open_roles_case_insensitively() {
+        let mut cache = HostEntity::new("cache-01", "10.0.0.5", false);
+        cache.roles = vec!["cache".to_string(), "gpu-builder".to_string()];
+        let atlas = HostEntity::new("atlas", "10.0.0.8", false);
 
         let mut everything = options();
         everything.all = true;
-        let selected = select_hosts(vec![agentless.clone(), nixos], &everything, "atlas").unwrap();
+        everything.role = Some("GPU-BUILDER".to_string());
+        let selected = select_hosts(vec![cache.clone(), atlas], &everything, "atlas").unwrap();
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
+        assert_eq!(selected[0].name, "cache-01");
 
         let mut explicit = options();
-        explicit.targets = vec!["cloudflare".to_string()];
-        let error = select_hosts(vec![agentless], &explicit, "atlas").unwrap_err();
-        assert!(error.to_string().contains("cloudflare"), "got: {error}");
+        explicit.targets = vec!["cache-01".to_string()];
+        let error = select_hosts(
+            vec![HostEntity::new("atlas", "10.0.0.8", false)],
+            &explicit,
+            "atlas",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cache-01"), "got: {error}");
     }
 }
 
@@ -322,7 +328,6 @@ mod operation_tests {
     use nod_domain::audit::{AuditEntry, AuditOperation};
     use nod_domain::health::HealthVerdict;
     use nod_domain::host::HostEntity;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::audit_store::AuditStorePort;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
@@ -370,9 +375,9 @@ mod operation_tests {
         #[async_trait]
         impl DeployerPort for Deployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<nod_domain::health::DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<nod_domain::health::DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -578,7 +583,7 @@ mod operation_tests {
         let mut ssh = MockDeployer::new();
         ssh.expect_check_reachability().returning(|_| Ok(true));
         ssh.expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
 
         let app = AppContext::new(Arc::new(eval), Arc::new(MockDeployer::new()), Arc::new(ssh))
             .with_git_port(Arc::new(git))

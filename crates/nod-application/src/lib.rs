@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod concurrency;
 pub mod context;
 pub mod contract;
+pub mod execution;
 pub mod governance;
 pub mod identity;
 pub mod observability;

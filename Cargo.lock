@@ -2815,6 +2815,7 @@ dependencies = [
  "mockall",
  "nod-application",
  "nod-domain",
+ "nod-protocol",
  "pem",
  "rcgen",
  "reqwest",

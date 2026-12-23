@@ -144,7 +144,7 @@ mod tests {
     use crate::config::options::{ColorChoice, LogFormat};
     use crate::domain::config::{FleetDefaults, HostOverrides};
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::{HostEntity, SshProfile};
+    use crate::domain::host::HostEntity;
     use crate::domain::ports::config_store::ConfigStorePort;
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
@@ -157,9 +157,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -176,7 +176,6 @@ mod tests {
         FakeConfigStore {}
         #[async_trait]
         impl ConfigStorePort for FakeConfigStore {
-            async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError>;
             async fn host_overrides(&self, name: &str) -> Result<HostOverrides, NodError>;
             async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError>;
             async fn apply_to(&self, host: HostEntity) -> Result<HostEntity, NodError>;
@@ -328,13 +327,10 @@ mod tests {
         local.expect_check_reachability().returning(|_| Ok(true));
         local
             .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
 
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|h| Ok(SshProfile::for_host(h)));
 
         let ctx = test_ctx(eval, local, MockFakeDeployer::new(), store);
         let mut params = dummy_params();

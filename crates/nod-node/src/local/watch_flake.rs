@@ -66,7 +66,6 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use std::path::PathBuf;
@@ -85,9 +84,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -107,7 +106,7 @@ mod tests {
         let mut deploy_mock = MockFakeDeployer::new();
         deploy_mock
             .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old-closure"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old-closure"))));
 
         let ctx = Arc::new(AppContext::new(
             Arc::new(eval_mock),

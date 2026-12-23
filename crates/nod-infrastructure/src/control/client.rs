@@ -1,15 +1,11 @@
 //! JSON-RPC client and concrete [`DaemonControlPort`] implementation.
 
-use std::process::Stdio;
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use crate::control::protocol::{
@@ -17,7 +13,6 @@ use crate::control::protocol::{
     EventsClosedNotification, EventsEventNotification, IncomingMessage, InitializeParams,
     InitializeResult, RequestAuth, RequestId, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
-use crate::deployment::ssh_cli_deployer::looks_like_auth_failure;
 use nod_domain::actor::Actor;
 use nod_domain::agent::{AgentCredentialMetadata, IssuedAgentCredential};
 use nod_domain::control::{
@@ -25,11 +20,9 @@ use nod_domain::control::{
     TriggerOutcome, DEFAULT_DAEMON_SOCKET,
 };
 use nod_domain::event::{EventCursor, EventsPage};
-use nod_domain::host::SshProfile;
 use nod_domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
 use nod_domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
-use nod_domain::ssh_args::build_ssh_bridge_args;
 
 /// Client name sent in the handshake.
 const CLIENT_NAME: &str = "nod";
@@ -214,53 +207,6 @@ where
 
 type LocalClient = JsonRpcClient<ReadHalf<UnixStream>, WriteHalf<UnixStream>>;
 
-struct SshSession {
-    client: JsonRpcClient<ChildStdout, ChildStdin>,
-    child: Child,
-    stderr: tokio::task::JoinHandle<String>,
-}
-
-impl SshSession {
-    async fn finish(self) {
-        let SshSession {
-            client: _,
-            mut child,
-            stderr,
-        } = self;
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        let _ = stderr.await;
-    }
-
-    async fn classify(self, error: DaemonControlError) -> DaemonControlError {
-        let SshSession {
-            client: _,
-            mut child,
-            stderr,
-        } = self;
-        let transport_failure = matches!(error, DaemonControlError::Unavailable(_));
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        let stderr_text = match tokio::time::timeout(Duration::from_secs(2), stderr).await {
-            Ok(Ok(text)) => text,
-            Ok(Err(_)) | Err(_) => String::new(),
-        };
-        if !transport_failure {
-            return error;
-        }
-        if looks_like_auth_failure(&stderr_text) {
-            return DaemonControlError::Unauthorized(format!(
-                "ssh authentication failed: {}",
-                stderr_text.trim()
-            ));
-        }
-        if !stderr_text.trim().is_empty() {
-            return DaemonControlError::Unavailable(format!("{error}: {}", stderr_text.trim()));
-        }
-        error
-    }
-}
-
 async fn connect_local(
     socket: &str,
     agent_token: Option<&str>,
@@ -281,66 +227,6 @@ async fn connect_local(
         JsonRpcClient::new(read_half, write_half).with_agent_token(agent_token.map(str::to_string));
     client.initialize(CLIENT_NAME, CLIENT_VERSION).await?;
     Ok(client)
-}
-
-async fn spawn_ssh(
-    host: &str,
-    profile: &SshProfile,
-    socket: &str,
-) -> Result<SshSession, DaemonControlError> {
-    let args = build_ssh_bridge_args(profile, host, socket);
-    let mut command = Command::new("ssh");
-    command
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| {
-        DaemonControlError::Unavailable(format!("cannot launch ssh for {host}: {error}"))
-    })?;
-    let stdin = child.stdin.take().ok_or_else(|| {
-        DaemonControlError::Unavailable(format!("ssh for {host} has no stdin pipe"))
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        DaemonControlError::Unavailable(format!("ssh for {host} has no stdout pipe"))
-    })?;
-    let mut stderr_pipe = child.stderr.take().ok_or_else(|| {
-        DaemonControlError::Unavailable(format!("ssh for {host} has no stderr pipe"))
-    })?;
-    let stderr = tokio::spawn(async move {
-        let mut text = String::new();
-        let mut buffer = [0u8; 4096];
-        loop {
-            match stderr_pipe.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => text.push_str(&String::from_utf8_lossy(&buffer[..read])),
-                Err(_) => break,
-            }
-        }
-        text
-    });
-    Ok(SshSession {
-        client: JsonRpcClient::new(stdout, stdin),
-        child,
-        stderr,
-    })
-}
-
-async fn connect_ssh(
-    host: &str,
-    profile: &SshProfile,
-    socket: &str,
-    agent_token: Option<&str>,
-) -> Result<SshSession, DaemonControlError> {
-    let mut session = spawn_ssh(host, profile, socket).await?;
-    session.client = session
-        .client
-        .with_agent_token(agent_token.map(str::to_string));
-    match session.client.initialize(CLIENT_NAME, CLIENT_VERSION).await {
-        Ok(_) => Ok(session),
-        Err(error) => Err(session.classify(error).await),
-    }
 }
 
 fn parse_result<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, DaemonControlError> {
@@ -379,8 +265,7 @@ fn closed_reason(reason: &str) -> FollowCloseReason {
     }
 }
 
-/// Concrete daemon control client implementing local UDS and SSH-bridge
-/// transports.
+/// Concrete daemon control client over the local Unix-domain socket.
 #[derive(Clone, Default)]
 pub struct DaemonClient {
     agent_token: Option<String>,
@@ -395,7 +280,7 @@ impl std::fmt::Debug for DaemonClient {
 }
 
 impl DaemonClient {
-    /// Builds a client with default local and SSH transports.
+    /// Builds a client for the local daemon socket.
     pub fn new() -> Self {
         Self { agent_token: None }
     }
@@ -423,21 +308,6 @@ impl DaemonClient {
             ResolvedDaemonTarget::Local { socket } => {
                 let mut client = connect_local(socket, self.agent_token.as_deref()).await?;
                 client.request(method, params).await
-            }
-            ResolvedDaemonTarget::Ssh {
-                host,
-                profile,
-                socket,
-            } => {
-                let mut session =
-                    connect_ssh(host, profile, socket, self.agent_token.as_deref()).await?;
-                match session.client.request(method, params).await {
-                    Ok(value) => {
-                        session.finish().await;
-                        Ok(value)
-                    }
-                    Err(error) => Err(session.classify(error).await),
-                }
             }
         }
     }
@@ -723,77 +593,6 @@ impl DaemonClient {
                             }
                         }
                     }
-                });
-                Ok(EventSubscription {
-                    subscription_id,
-                    receiver: rx,
-                })
-            }
-            ResolvedDaemonTarget::Ssh {
-                host,
-                profile,
-                socket,
-            } => {
-                let mut session =
-                    connect_ssh(host, profile, socket, self.agent_token.as_deref()).await?;
-                let value = match session.client.request("events.follow", params).await {
-                    Ok(value) => value,
-                    Err(error) => return Err(session.classify(error).await),
-                };
-                let result: FollowResult = parse_result(value, "events.follow")?;
-                let subscription_id = result.subscription_id;
-                let (tx, rx) = mpsc::channel(FOLLOW_CHANNEL_CAPACITY);
-                let task_id = subscription_id.clone();
-                tokio::spawn(async move {
-                    loop {
-                        match session.client.read_message().await {
-                            Ok(Some(IncomingMessage::Notification(notification))) => {
-                                match notification.method.as_str() {
-                                    "events.event" => {
-                                        if let Ok(params) =
-                                            serde_json::from_value::<EventsEventNotification>(
-                                                notification.params,
-                                            )
-                                        {
-                                            if params.subscription_id == task_id
-                                                && tx
-                                                    .send(FollowItem::Event(params.record))
-                                                    .await
-                                                    .is_err()
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    "events.closed" => {
-                                        if let Ok(params) =
-                                            serde_json::from_value::<EventsClosedNotification>(
-                                                notification.params,
-                                            )
-                                        {
-                                            if params.subscription_id == task_id {
-                                                let _ = tx
-                                                    .send(FollowItem::Closed(closed_reason(
-                                                        &params.reason,
-                                                    )))
-                                                    .await;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) | Err(_) => {
-                                let _ = tx
-                                    .send(FollowItem::Closed(FollowCloseReason::Shutdown))
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                    session.finish().await;
                 });
                 Ok(EventSubscription {
                     subscription_id,

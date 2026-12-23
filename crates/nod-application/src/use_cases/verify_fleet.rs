@@ -76,11 +76,7 @@ impl VerifyFleetUseCase {
     }
 
     async fn observe(&self, host: &HostEntity) -> Result<HealthVerdict, NodError> {
-        let profile = self.ctx.resolved_profile(host).await?;
-        self.ctx
-            .deployer_for(host)
-            .observe_health(host, &profile)
-            .await
+        self.ctx.deployer_for(host).observe_health(host).await
     }
 }
 
@@ -117,7 +113,7 @@ mod tests {
     use std::sync::Mutex;
 
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::{BuilderHost, SshProfile};
+    use nod_domain::host::BuilderHost;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::sync::RetryPolicy;
@@ -168,18 +164,13 @@ mod tests {
             unimplemented!("not used by this use case")
         }
 
-        async fn current_closure(
-            &self,
-            _: &HostEntity,
-            _: &SshProfile,
-        ) -> Result<Option<PathBuf>, NodError> {
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
             unimplemented!("not used by this use case")
         }
 
         async fn deploy_and_activate(
             &self,
             _: &HostEntity,
-            _: &SshProfile,
             _: &Path,
             _: &str,
             _: bool,
@@ -187,15 +178,11 @@ mod tests {
             unimplemented!("not used by this use case")
         }
 
-        async fn rollback(&self, _: &HostEntity, _: &SshProfile) -> Result<(), NodError> {
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
             unimplemented!("not used by this use case")
         }
 
-        async fn observe_health(
-            &self,
-            host: &HostEntity,
-            _: &SshProfile,
-        ) -> Result<HealthVerdict, NodError> {
+        async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError> {
             self.observed.lock().unwrap().push(host.name.clone());
             match self.verdicts.lock().unwrap().pop() {
                 Some(Ok(verdict)) => Ok(verdict),

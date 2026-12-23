@@ -36,7 +36,6 @@ pub mod provider;
 pub mod provision;
 pub mod runtime_config;
 pub mod secret;
-pub mod ssh_args;
 pub mod sync;
 pub mod time;
 pub mod topology;

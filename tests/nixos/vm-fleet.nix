@@ -1,12 +1,10 @@
-# Real fleet verification for P2.
+# Real two-VM fleet verification without SSH.
 #
-# Real: two NixOS VMs with systemd, sshd, the nod NixOS module, the UDS control
-# protocol, the SSH bridge, nix build, nix copy, the SSH deployer, rollback,
-# the target deployment lock, and the health probe.
-# Simulated: each flake host's system.build.toplevel is a tiny fake closure whose
-# bin/switch-to-configuration records an activation marker instead of rebuilding
-# NixOS; the flake host metadata is a plain attrset so the fixture stays fast
-# and needs no network or nixpkgs input inside the VM.
+# Real: two NixOS VMs with systemd, the nod daemon, a real Iroh direct QUIC
+# endpoint, the node protocol capability router, `nix build` on the target,
+# local activation under `/run/nod/deploy.lock`, rollback and the target
+# deployment lock. Offline/deterministic: direct-only Iroh (no public relays),
+# no SSH daemon or SSH client invocation, no substituters.
 { pkgs, nod, nodModule }:
 let
   system = pkgs.stdenv.hostPlatform.system;
@@ -15,7 +13,7 @@ let
   sleepBin = "${pkgs.coreutils}/bin/sleep";
   trueBin = "${pkgs.coreutils}/bin/true";
   bashBin = "${pkgs.bash}/bin/bash";
-  coreutilsPath = "${pkgs.coreutils}";
+  coreutilsPath = "${pkgs.coreutils}/bin";
 
   switchScript = ''
     #!/bin/sh
@@ -39,84 +37,25 @@ let
     name = "nod-test-closure-${version}";
     inherit system;
     builder = bashBin;
-    PATH = "${pkgs.coreutils}/bin";
+    PATH = coreutilsPath;
     args = [ "-e" "-c" fakeClosureScript ];
   };
 
   closureV1 = mkFakeClosure "v1";
   closureV2 = mkFakeClosure "v2";
 
-  hostConfig = hostName: targetHost: sshUser: closureVersion: ''
-    nixosConfigurations.${hostName} = {
-      config = {
-        nod = {
-          enable = true;
-          targetHost = "${targetHost}";
-          user = "${sshUser}";
-          role = "server";
-          tags = [ "vm-test" ];
-          dependsOn = [];
-          description = "";
-          ssh = { user = "${sshUser}"; port = 22; };
-          build = {};
-          rollout = { dependsOn = []; };
-          healthChecks = { systemd = {}; };
-          hooks = {};
-          daemon = {
-            enable = true;
-            socket = "/run/nod/daemon.sock";
-            targets = [ "${hostName}" ];
-          };
-        };
-        system.build.toplevel = builtins.derivation {
-          name = "nod-test-closure-${closureVersion}";
-          system = "${system}";
-          builder = "${bashBin}";
-          PATH = "${coreutilsPath}/bin";
-          args = [ "-e" "-c" ${builtins.toJSON fakeClosureScript} ];
-        };
-      };
-    };
-  '';
-
-  fleetFlake = pkgs.writeTextFile {
-    name = "nod-vm-fleet-flake";
+  minimalFlake = pkgs.writeTextFile {
+    name = "nod-vm-fleet-minimal-flake";
     destination = "/flake.nix";
     text = ''
       {
         inputs = {};
         outputs = { self }: {
-          ${hostConfig "target" "target" "root" "v1"}
-          ${hostConfig "target-reader" "target" "reader" "v1"}
-          ${hostConfig "target-denied" "target" "denied" "v1"}
+          nixosConfigurations = {};
         };
       }
     '';
   };
-
-  policyFile = pkgs.writeText "nod-vm-fleet-policy.toml" ''
-    version = 1
-    default = "deny"
-
-    [[rules]]
-    id = "daemon-service"
-    actors = ["user:nod"]
-    capabilities = ["sync_apply", "provider_apply"]
-    effect = "allow"
-
-    [[rules]]
-    id = "reader-trigger"
-    actors = ["user:reader"]
-    capabilities = ["daemon_trigger"]
-    scope = { hosts = ["web-*"] }
-    effect = "allow"
-
-    [[rules]]
-    id = "denied-trigger"
-    actors = ["user:denied"]
-    capabilities = ["daemon_trigger"]
-    effect = "deny"
-  '';
 in
 {
   name = "nod-vm-fleet";
@@ -125,16 +64,18 @@ in
     system.stateVersion = "24.11";
     networking.firewall.enable = false;
     virtualisation.memorySize = 2048;
+    virtualisation.additionalPaths = [ minimalFlake ];
 
     environment.systemPackages = [
       nod
-      pkgs.openssh
       pkgs.nix
       pkgs.git
       pkgs.util-linux
       pkgs.coreutils
       pkgs.bash
       pkgs.gawk
+      pkgs.iproute2
+      pkgs.openssl
     ];
 
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
@@ -148,62 +89,31 @@ in
     system.stateVersion = "24.11";
     networking.firewall.enable = false;
     virtualisation.memorySize = 2048;
-    virtualisation.additionalPaths = [ closureV1 closureV2 ];
-
-    services.openssh = {
-      enable = true;
-      settings = {
-        PasswordAuthentication = false;
-        KbdInteractiveAuthentication = false;
-        PermitRootLogin = "prohibit-password";
-      };
-    };
-    security.sudo.enable = true;
+    virtualisation.additionalPaths = [ closureV1 closureV2 minimalFlake ];
 
     environment.systemPackages = [
       nod
-      pkgs.openssh
       pkgs.nix
       pkgs.git
       pkgs.util-linux
       pkgs.coreutils
       pkgs.bash
       pkgs.gawk
+      pkgs.iproute2
+      pkgs.openssl
     ];
 
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
     nix.settings.sandbox = false;
     nix.settings.substituters = lib.mkForce [ ];
 
-    users.groups.reader = { };
-    users.groups.denied = { };
-    users.users.reader = {
-      isNormalUser = true;
-      group = "reader";
-      extraGroups = [ "nod" ];
-    };
-    users.users.denied = {
-      isNormalUser = true;
-      group = "denied";
-      extraGroups = [ "nod" ];
-    };
-
     nod = {
       enable = true;
-      targetHost = "target";
-      role = "server";
+      peerEndpoint = "target";
+      roles = [ "vm-target" ];
       tags = [ "vm-test" ];
       daemon = {
-        enable = true;
-        package = nod;
-        flakePath = "${fleetFlake}";
-        policyFile = "${policyFile}";
-        stateDir = "/var/lib/nod";
-        socket = "/run/nod/daemon.sock";
-        interval = 60;
-        gateInterval = 0;
-        targets = [ "target" ];
-        timeoutStopSec = 30;
+        enable = false;
       };
     };
   };
@@ -217,7 +127,9 @@ in
     flock = "${flockBin}"
     sleep_bin = "${sleepBin}"
     true_bin = "${trueBin}"
-    fleet_flake = "${fleetFlake}"
+    bash_bin = "${bashBin}"
+    coreutils_path = "${coreutilsPath}"
+    minimal_flake = "${minimalFlake}"
     closure_v1 = "${closureV1}"
     closure_v2 = "${closureV2}"
 
@@ -233,172 +145,217 @@ in
         assert status == 0, f"{cmd} failed with {status}: {out}"
         return parse_json(out)
 
-    def wait_for_json(machine, cmd, predicate, label, timeout=120):
+    def node_id_for_key(machine, key_path):
+        machine.succeed(
+            "printf '\\x30\\x2e\\x02\\x01\\x00\\x30\\x05\\x06\\x03\\x2b\\x65\\x70\\x04\\x22\\x04\\x20' > /root/key.der"
+        )
+        machine.succeed(f"cat {key_path} >> /root/key.der")
+        raw = machine.succeed(
+            "openssl pkey -inform DER -in /root/key.der -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \\n'"
+        )
+        node_id = raw.strip()
+        assert len(node_id) == 64 and all(c in "0123456789abcdef" for c in node_id), node_id
+        return node_id
+
+    def wait_for_daemon(machine, socket, flake, label, timeout=90):
         deadline = time.time() + timeout
         last = None
-        wait_timeout = dt.timedelta(seconds=timeout)
         while time.time() < deadline:
-            status, out = machine.execute(cmd, timeout=wait_timeout)
+            status, out = machine.execute(
+                f"{nod} --json daemon status --socket {socket} --flake {flake}",
+                timeout=dt.timedelta(seconds=30),
+            )
             if status == 0:
                 try:
                     value = parse_json(out)
-                    if predicate(value):
-                        return value
+                    if value.get("ok") and value["data"]["snapshot"]["lifecycle"] == "running":
+                        return value["data"]["snapshot"]
+                    last = value
                 except Exception as error:
                     last = f"{error}: {out!r}"
             else:
                 last = f"status {status}: {out!r}"
-            time.sleep(0.25)
+            time.sleep(0.5)
         raise AssertionError(f"timed out waiting for {label}; last={last}")
 
-    def wait_for_state_health(machine, host, verdict, reason=None, timeout=60):
-        deadline = time.time() + timeout
-        last = None
-        while time.time() < deadline:
-            status, out = machine.execute("cat /var/lib/nod/shared/state.json")
-            if status == 0:
-                try:
-                    state = json.loads(out)
-                    health = state.get("hosts", {}).get(host, {}).get("health")
-                    if health and health.get("verdict") == verdict:
-                        if reason is None or health.get("reason") == reason:
-                            return state
-                        last = health
-                except Exception as error:
-                    last = f"{error}: {out!r}"
-            else:
-                last = f"status {status}: {out!r}"
-            time.sleep(0.25)
-        raise AssertionError(
-            f"timed out waiting for {host} health {verdict}/{reason}; last={last}"
+    closure_script = r"""
+    set -euo pipefail
+    mkdir -p "$out/bin"
+    cat > "$out/bin/switch-to-configuration" <<'SH'
+    #!/bin/sh
+    set -euo pipefail
+    export PATH="/run/current-system/sw/bin:/run/wrappers/bin:$PATH"
+    mkdir -p /run/nod-test
+    closure="$(basename "$(dirname "$(dirname "$0")")")"
+    printf '%s %s\n' "$closure" "$1" >> /run/nod-test/activations.log
+    printf '%s %s\n' "$closure" "$1" > /run/nod-test/last-activation
+    SH
+    chmod +x "$out/bin/switch-to-configuration"
+    """
+
+    def fleet_flake(ticket):
+        return (
+            "{\n"
+            "  description = \"nod vm fleet\";\n"
+            "  inputs = {};\n"
+            "  outputs = { self }: {\n"
+            "    nixosConfigurations.target = {\n"
+            "      config = {\n"
+            "        nod = {\n"
+            "          enable = true;\n"
+            f"          peerEndpoint = \"{ticket}\";\n"
+            "          roles = [ \"vm-target\" ];\n"
+            "          tags = [ \"vm-test\" ];\n"
+            "          expectedCapabilities = [\n"
+            "            \"exec.probe\"\n"
+            "            \"exec.status\"\n"
+            "            \"exec.build\"\n"
+            "            \"exec.activate\"\n"
+            "            \"exec.rollback\"\n"
+            "            \"exec.health\"\n"
+            "          ];\n"
+            "          build = {};\n"
+            "          rollout = {};\n"
+            "          healthChecks = { systemd = {}; };\n"
+            "          hooks = {};\n"
+            "          daemon = { enable = false; };\n"
+            "        };\n"
+            "        system.build.toplevel = derivation {\n"
+            "          name = \"nod-test-closure-v1\";\n"
+            "          system = \"x86_64-linux\";\n"
+            f"          builder = \"{bash_bin}\";\n"
+            f"          PATH = \"{coreutils_path}\";\n"
+            "          args = [ \"-e\" \"-c\" (builtins.readFile ./closure.sh) ];\n"
+            "        };\n"
+            "      };\n"
+            "    };\n"
+            "  };\n"
+            "}\n"
         )
 
     start_all()
-
     control.wait_for_unit("network.target")
-    target.wait_for_unit("sshd.service")
-    target.wait_for_unit("nod-daemon.service")
-    target.wait_until_succeeds("test -S /run/nod/daemon.sock")
-    socket_owner = target.succeed("stat -c '%U:%G' /run/nod/daemon.sock").strip()
-    assert socket_owner == "nod:nod", f"socket owner is {socket_owner}, expected nod:nod"
-    service_user = target.succeed("systemctl show -p User --value nod-daemon.service").strip()
-    assert service_user == "nod", f"daemon service user is {service_user}, expected nod"
-
-    control.succeed("mkdir -p /root/.ssh && chmod 700 /root/.ssh")
-    control.succeed(
-        'ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519 -q'
-    )
-    pubkey = control.succeed("cat /root/.ssh/id_ed25519.pub").strip()
-    control.succeed(
-        "cat > /root/.ssh/config <<'EOF'\nHost *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  IdentityFile /root/.ssh/id_ed25519\nEOF\nchmod 600 /root/.ssh/config"
-    )
-
-    target.succeed("mkdir -p /root/.ssh && chmod 700 /root/.ssh")
-    target.succeed(
-        "printf '%s\\n' '" + pubkey + "' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
-    )
-    target.succeed("mkdir -p /home/reader/.ssh && chmod 700 /home/reader/.ssh")
-    target.succeed(
-        "printf '%s\\n' '" + pubkey + "' > /home/reader/.ssh/authorized_keys && chmod 600 /home/reader/.ssh/authorized_keys && chown -R reader:reader /home/reader/.ssh"
-    )
-    target.succeed("mkdir -p /home/denied/.ssh && chmod 700 /home/denied/.ssh")
-    target.succeed(
-        "printf '%s\\n' '" + pubkey + "' > /home/denied/.ssh/authorized_keys && chmod 600 /home/denied/.ssh/authorized_keys && chown -R denied:denied /home/denied/.ssh"
-    )
-
+    target.wait_for_unit("network.target")
     control.wait_until_succeeds(
-        "ssh -o BatchMode=yes -o ConnectTimeout=5 root@target true"
+        "ip -4 -o addr show dev eth1 scope global | grep -q inet", timeout=30
     )
-    control.wait_until_succeeds(
-        "ssh -o BatchMode=yes -o ConnectTimeout=5 reader@target true"
-    )
-    control.wait_until_succeeds(
-        "ssh -o BatchMode=yes -o ConnectTimeout=5 denied@target true"
+    target.wait_until_succeeds(
+        "ip -4 -o addr show dev eth1 scope global | grep -q inet", timeout=30
     )
 
-    status = wait_for_json(
-        control,
-        f"{nod} --json daemon status --host target --flake {fleet_flake}",
-        lambda value: value.get("ok")
-        and value["data"]["snapshot"]["lifecycle"] == "running",
-        "remote daemon running over SSH bridge",
-    )
-    assert status["data"]["snapshot"]["state_dir"] == "/var/lib/nod"
+    control_ip = control.succeed(
+        "ip -4 -o addr show dev eth1 scope global | awk '{print $4}' | cut -d/ -f1 | head -n1"
+    ).strip()
+    target_ip = target.succeed(
+        "ip -4 -o addr show dev eth1 scope global | awk '{print $4}' | cut -d/ -f1 | head -n1"
+    ).strip()
+    assert control_ip and target_ip, (control_ip, target_ip)
 
-    paused = run_json(
-        control,
-        f"{nod} --json daemon pause --host target --flake {fleet_flake}",
-    )
-    assert paused["data"]["paused"] is True
-    status = run_json(
-        control,
-        f"{nod} --json daemon status --host target --flake {fleet_flake}",
-    )
-    assert status["data"]["snapshot"]["paused"] is True
-    resumed = run_json(
-        control,
-        f"{nod} --json daemon resume --host target --flake {fleet_flake}",
-    )
-    assert resumed["data"]["paused"] is False
-    triggered = run_json(
-        control,
-        f"{nod} --json daemon trigger --host target --flake {fleet_flake}",
-    )
-    assert triggered["data"]["outcome"] in ("started", "queued"), triggered
+    control.succeed("head -c 32 /dev/urandom > /root/control-node.key && chmod 600 /root/control-node.key")
+    target.succeed("head -c 32 /dev/urandom > /root/target-node.key && chmod 600 /root/target-node.key")
+    control_id = node_id_for_key(control, "/root/control-node.key")
+    target_id = node_id_for_key(target, "/root/target-node.key")
 
-    reader_status = run_json(
-        control,
-        f"{nod} --json daemon status --host target-reader --flake {fleet_flake}",
-    )
-    assert reader_status["ok"] is True
-    reader_trigger = run_json(
-        control,
-        f"{nod} --json daemon trigger --host target-reader --flake {fleet_flake}",
-    )
-    assert reader_trigger["data"]["outcome"] in ("started", "queued"), reader_trigger
+    control_config = f"""
+    [identity]
+    key_path = "/root/control-node.key"
 
-    denied_status = run_json(
-        control,
-        f"{nod} --json daemon status --host target-denied --flake {fleet_flake}",
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+
+    [state]
+    root = "/var/lib/nod-control"
+
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{control_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """
+    target_config = f"""
+    [identity]
+    key_path = "/root/target-node.key"
+
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{control_id}"]
+
+    [state]
+    root = "/var/lib/nod-target"
+
+    [capabilities]
+    enabled = [
+      "exec.probe",
+      "exec.status",
+      "exec.build",
+      "exec.activate",
+      "exec.rollback",
+      "exec.health",
+      "transport.iroh",
+    ]
+
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{target_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """
+    control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_config}\nEOF")
+    target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
+
+    target.succeed("mkdir -p /root/fleet")
+    target.succeed(f"cp {minimal_flake}/flake.nix /root/fleet/flake.nix")
+
+    target.succeed(
+        "systemd-run --unit=nod-target --collect "
+        "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
+        f"--setenv=NOD_NODE_CONFIG=/root/target-node.toml "
+        f"{nod} daemon --flake /root/fleet --node-config /root/target-node.toml "
+        "--socket /run/nod/target.sock --state-dir /var/lib/nod-target "
+        "--all --interval 3600 --gate-interval 0"
     )
-    assert denied_status["ok"] is True
-    status_code, out = control.execute(
-        f"{nod} --json daemon trigger --host target-denied --flake {fleet_flake}"
-    )
-    assert status_code == 1, f"remote unauthorized trigger exit {status_code}: {out}"
-    value = parse_json(out)
-    assert value["ok"] is False
-    assert value["error"]["kind"] == "auth", value["error"]
-    assert value["error"]["code"] == "control.unauthorized", value["error"]
+    target.wait_until_succeeds("test -S /run/nod/target.sock", timeout=60)
+    snapshot = wait_for_daemon(target, "/run/nod/target.sock", "/root/fleet", "target daemon running")
+    assert snapshot["node_descriptor"]["node_id"] == target_id
+    capabilities = [entry["id"] for entry in snapshot["node_descriptor"]["capabilities"]]
+    for expected in ["exec.build", "exec.activate", "exec.rollback", "exec.probe", "exec.status", "exec.health"]:
+        assert expected in capabilities, (expected, capabilities)
+    transports = snapshot["node_descriptor"]["transports"]
+    iroh = [entry for entry in transports if entry["transport"] == "iroh"]
+    assert len(iroh) == 1 and iroh[0]["ready"], transports
+    ticket = iroh[0]["address"]
+    assert ticket.startswith("nod-iroh:v1:"), ticket
+
+    flake_text = fleet_flake(ticket)
+    control.succeed("mkdir -p /root/fleet")
+    control.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{flake_text}\nFLAKE_EOF")
+    target.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{flake_text}\nFLAKE_EOF")
+    control.succeed(f"cat > /root/fleet/closure.sh <<'CLOSURE_EOF'\n{closure_script}\nCLOSURE_EOF")
+    target.succeed(f"cat > /root/fleet/closure.sh <<'CLOSURE_EOF'\n{closure_script}\nCLOSURE_EOF")
 
     target.succeed("mkdir -p /nix/var/nix/profiles /run/nod-test")
     target.succeed(f"ln -sfn {closure_v1} /nix/var/nix/profiles/system-10-link")
     target.succeed(f"ln -sfn {closure_v2} /nix/var/nix/profiles/system-11-link")
     target.succeed("ln -sfn system-11-link /nix/var/nix/profiles/system")
 
-    # Warm the fake closure through the same nix build invocation the evaluator
-    # uses. The deployment below still runs its own real evaluator/build/copy
-    # path; this makes failures in the flake fixture visible before deploy.
-    built = False
-    for attempt in range(1, 4):
-        status, out = control.execute(
-            f"nix build --json --no-link {fleet_flake}#nixosConfigurations.target.config.system.build.toplevel 2>&1"
-        )
-        if status == 0:
-            built = True
-            break
-        time.sleep(0.5)
-    if not built:
-        print(out)
-        print(control.execute("journalctl -u nix-daemon --no-pager -n 200 2>&1")[1])
-        raise AssertionError("direct nix build failed after 3 attempts")
+    control_env = (
+        "NOD_NODE_CONFIG=/root/control-node.toml "
+        "NOD_STATE_DIR=/var/lib/nod-control "
+    )
+
     switched = run_json(
         control,
-        f"{nod} --json switch target --flake {fleet_flake} --strategy all --concurrency 1",
-        timeout=dt.timedelta(seconds=300),
+        f"{control_env}{nod} --json switch target --flake /root/fleet --strategy all --concurrency 1",
+        timeout=300,
     )
-    assert switched["ok"] is True
-    assert switched["data"]["outcomes"][0]["host"] == "target"
+    assert switched["ok"] is True, switched
+    assert switched["data"]["outcomes"][0]["host"] == "target", switched
     assert switched["data"]["outcomes"][0]["ok"] is True, switched["data"]["outcomes"][0]
     activations = target.succeed("cat /run/nod-test/activations.log")
     assert "nod-test-closure-v1" in activations, activations
@@ -408,53 +365,38 @@ in
 
     rolled_back = run_json(
         control,
-        f"{nod} --json rollback target --flake {fleet_flake}",
-        timeout=dt.timedelta(seconds=300),
+        f"{control_env}{nod} --json rollback target --flake /root/fleet",
+        timeout=300,
     )
-    assert rolled_back["ok"] is True
-    assert rolled_back["data"]["rolled_back"] is True
+    assert rolled_back["ok"] is True, rolled_back
+    assert rolled_back["data"]["rolled_back"] is True, rolled_back
     activations = target.succeed("cat /run/nod-test/activations.log")
     assert "nod-test-closure-v2" in activations, activations
     profile = target.succeed("readlink -f /nix/var/nix/profiles/system").strip()
     assert "nod-test-closure-v2" in profile, profile
 
-    target.systemctl("stop nod-daemon.service")
-    target.wait_until_fails("systemctl is-active --quiet nod-daemon.service")
+    # The target-side deployment lock is held: remote activation must report
+    # host.busy without rolling back or touching a second writer.
     target.succeed("mkdir -p /run/nod")
     target.succeed(
-        f"systemd-run --unit=hold-nod-lock --collect --property=Type=simple {flock} /run/nod/deploy.lock {sleep_bin} 300"
+        f"systemd-run --unit=hold-nod-lock --collect --property=Type=simple "
+        f"{flock} /run/nod/deploy.lock {sleep_bin} 300"
     )
     target.wait_until_succeeds(
         f"test -e /run/nod/deploy.lock && ! {flock} -n /run/nod/deploy.lock {true_bin}"
     )
-
     status_code, out = control.execute(
-        f"{nod} --json switch target --flake {fleet_flake} --strategy all --concurrency 1",
+        f"{control_env}{nod} --json switch target --flake /root/fleet --strategy all --concurrency 1",
         timeout=dt.timedelta(seconds=300),
     )
     assert status_code == 4, f"busy deploy exit {status_code}: {out}"
     value = parse_json(out)
-    assert value["ok"] is False
+    assert value["ok"] is False, value
     assert value["error"]["kind"] == "busy", value["error"]
     assert value["error"]["code"] == "host.busy", value["error"]
     assert value["error"]["retryable"] is True, value["error"]
 
-    target.succeed(
-        "mkdir -p /var/lib/nod && cat > /var/lib/nod/state.json <<'EOF'\n"
-        '{"version":2,"repo":"origin/main","branch":"main","last_attempt_rev":"rev1","last_applied_rev":"rev1","last_verified_rev":null,"verified_at":null,"last_verification_at":null,"consecutive_failures":0,"backoff_until":null,"backoff_rev":null,"in_progress":null,"saved_at":null,"hosts":{}}\n'
-        "EOF"
-    )
-    target.systemctl("start nod-daemon.service")
-    target.wait_for_unit("nod-daemon.service")
-    state = wait_for_state_health(
-        target, "target", "unverified", "deployment in progress"
-    )
-    health = state["hosts"]["target"]["health"]
-    assert health["verdict"] == "unverified", health
-    assert health["reason"] == "deployment in progress", health
-
-    target.systemctl("stop hold-nod-lock.service")
+    target.succeed("systemctl stop hold-nod-lock.service")
     target.wait_until_succeeds(f"{flock} -n /run/nod/deploy.lock {true_bin}")
-    target.systemctl("stop nod-daemon.service")
   '';
 }

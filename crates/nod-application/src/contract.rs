@@ -49,6 +49,14 @@ pub enum ErrorKind {
     NotFound,
     /// Protocol or version incompatibility.
     Protocol,
+    /// Capability unavailable, version mismatch or precondition failure.
+    Capability,
+    /// Node transport unavailable, offline or protocol failure.
+    Transport,
+    /// Concurrent or conflicting operation/authority state.
+    Conflict,
+    /// Operation deadline elapsed.
+    Timeout,
     /// Invariant or unexpected internal failure.
     Internal,
 }
@@ -71,6 +79,10 @@ impl ErrorKind {
             ErrorKind::Busy => "busy",
             ErrorKind::NotFound => "not_found",
             ErrorKind::Protocol => "protocol",
+            ErrorKind::Capability => "capability",
+            ErrorKind::Transport => "transport",
+            ErrorKind::Conflict => "conflict",
+            ErrorKind::Timeout => "timeout",
             ErrorKind::Internal => "internal",
         }
     }
@@ -231,6 +243,30 @@ impl ApiError {
     /// Unavailable with the default code.
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Unavailable, "unavailable", message, true)
+    }
+
+    /// Capability routing/execution error.
+    pub fn capability(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(ErrorKind::Capability, code, message, retryable)
+    }
+
+    /// Transport error.
+    pub fn transport(code: impl Into<String>, message: impl Into<String>, retryable: bool) -> Self {
+        Self::new(ErrorKind::Transport, code, message, retryable)
+    }
+
+    /// Conflict error.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Conflict, "conflict", message, true)
+    }
+
+    /// Timeout error.
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Timeout, "timeout", message, true)
     }
 
     /// Busy with the default code.
@@ -443,7 +479,13 @@ impl ApiError {
         match self.body.kind {
             ErrorKind::InvalidInput | ErrorKind::Config | ErrorKind::NotFound => 2,
             ErrorKind::Refused => 3,
-            ErrorKind::Unavailable | ErrorKind::Busy | ErrorKind::Protocol => 4,
+            ErrorKind::Unavailable
+            | ErrorKind::Busy
+            | ErrorKind::Protocol
+            | ErrorKind::Capability
+            | ErrorKind::Transport
+            | ErrorKind::Conflict
+            | ErrorKind::Timeout => 4,
             ErrorKind::Evaluation
             | ErrorKind::Deployment
             | ErrorKind::HealthCheck
@@ -572,6 +614,22 @@ impl From<NodError> for ApiError {
                 };
                 Self::new(kind, code, detail, retryable)
             }
+            NodError::Capability { code, detail } => {
+                let retryable =
+                    code != "capability.unavailable" && code != "capability.version_mismatch";
+                Self::new(ErrorKind::Capability, code, detail, retryable)
+            }
+            NodError::Transport { code, detail } => {
+                let retryable = code != "transport.protocol";
+                Self::new(ErrorKind::Transport, code, detail, retryable)
+            }
+            NodError::Unauthorized { detail } => {
+                Self::new(ErrorKind::Auth, "auth.unauthorized", detail, false)
+            }
+            NodError::Conflict { detail } => {
+                Self::new(ErrorKind::Conflict, "conflict", detail, true)
+            }
+            NodError::Timeout { detail } => Self::new(ErrorKind::Timeout, "timeout", detail, true),
             NodError::CursorExpired {
                 detail,
                 earliest_cursor,

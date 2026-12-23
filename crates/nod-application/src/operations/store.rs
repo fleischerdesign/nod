@@ -352,7 +352,7 @@ mod tests {
     use nod_domain::errors::NodError;
     use nod_domain::event::Event;
     use nod_domain::governance::{PolicyDocument, PolicySet};
-    use nod_domain::host::{BuilderHost, HostEntity, SshProfile};
+    use nod_domain::host::{BuilderHost, HostEntity};
     use nod_domain::ports::approval_store::{
         Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
     };
@@ -388,24 +388,19 @@ mod tests {
         async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
             Err(NodError::internal("not used"))
         }
-        async fn current_closure(
-            &self,
-            _: &HostEntity,
-            _: &SshProfile,
-        ) -> Result<Option<PathBuf>, NodError> {
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
             Err(NodError::internal("not used"))
         }
         async fn deploy_and_activate(
             &self,
             _: &HostEntity,
-            _: &SshProfile,
             _: &Path,
             _: &str,
             _: bool,
         ) -> Result<nod_domain::health::DeploymentReport, NodError> {
             Err(NodError::internal("not used"))
         }
-        async fn rollback(&self, _: &HostEntity, _: &SshProfile) -> Result<(), NodError> {
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
             Err(NodError::internal("not used"))
         }
     }

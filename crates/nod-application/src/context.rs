@@ -7,12 +7,15 @@
 use std::sync::Arc;
 
 use crate::artifacts::ArtifactService;
+use crate::execution::ExecutionRouter;
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
-use nod_domain::host::{HostEntity, SshProfile};
+use nod_domain::host::{BuilderHost, HostEntity};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::capability_executor::CapabilityExecutorPort;
+use nod_domain::ports::capability_executor::CapabilityProgressCallback;
 use nod_domain::ports::closure_diff::ClosureDiffPort;
 use nod_domain::ports::config_store::ConfigStorePort;
 use nod_domain::ports::deployer::DeployerPort;
@@ -22,11 +25,11 @@ use nod_domain::ports::flake::FlakePort;
 use nod_domain::ports::git::GitPort;
 use nod_domain::ports::health_checker::HealthCheckerPort;
 use nod_domain::ports::input_files::InputFilePort;
+use nod_domain::ports::iso_builder::IsoBuilderPort;
 use nod_domain::ports::process::ProcessRunnerPort;
 use nod_domain::ports::provider_runtime::{
     ProviderDeclarationPort, ProviderFactoryPort, ProviderStatePort,
 };
-use nod_domain::ports::provisioner::ProvisionerPort;
 use nod_domain::ports::secret::SecretPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::sync_lock::SyncLockPort;
@@ -38,15 +41,15 @@ use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
 pub struct AppContext {
     evaluator: Arc<dyn EvaluatorPort>,
     local_deployer: Arc<dyn DeployerPort>,
-    ssh_deployer: Arc<dyn DeployerPort>,
+    remote_deployer: Arc<dyn DeployerPort>,
     health_checker: Option<Arc<dyn HealthCheckerPort>>,
     config_store: Option<Arc<dyn ConfigStorePort>>,
     audit_store: Option<Arc<dyn AuditStorePort>>,
     flake_port: Option<Arc<dyn FlakePort>>,
     local_store: Option<Arc<dyn StorePort>>,
-    ssh_store: Option<Arc<dyn StorePort>>,
+    remote_store: Option<Arc<dyn StorePort>>,
     secret_port: Option<Arc<dyn SecretPort>>,
-    provisioner_port: Option<Arc<dyn ProvisionerPort>>,
+    iso_builder: Option<Arc<dyn IsoBuilderPort>>,
     git_port: Option<Arc<dyn GitPort>>,
     sync_state: Option<Arc<dyn SyncStatePort>>,
     event_sink: Option<Arc<dyn EventSink>>,
@@ -62,6 +65,8 @@ pub struct AppContext {
     policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     artifact_service: Option<Arc<ArtifactService>>,
+    capability_executor: Option<Arc<dyn CapabilityExecutorPort>>,
+    execution_router: Option<Arc<ExecutionRouter>>,
     state_dir: Option<std::path::PathBuf>,
 }
 
@@ -71,20 +76,20 @@ impl AppContext {
     pub fn new(
         evaluator: Arc<dyn EvaluatorPort>,
         local_deployer: Arc<dyn DeployerPort>,
-        ssh_deployer: Arc<dyn DeployerPort>,
+        remote_deployer: Arc<dyn DeployerPort>,
     ) -> Self {
         Self {
             evaluator,
             local_deployer,
-            ssh_deployer,
+            remote_deployer,
             health_checker: None,
             config_store: None,
             audit_store: None,
             flake_port: None,
             local_store: None,
-            ssh_store: None,
+            remote_store: None,
             secret_port: None,
-            provisioner_port: None,
+            iso_builder: None,
             git_port: None,
             sync_state: None,
             event_sink: None,
@@ -100,6 +105,8 @@ impl AppContext {
             policy: None,
             approvals: None,
             artifact_service: None,
+            capability_executor: None,
+            execution_router: None,
             state_dir: None,
         }
     }
@@ -109,33 +116,62 @@ impl AppContext {
         self.evaluator.clone()
     }
 
-    /// Resolves the deployer matching the host's *activation locality*: this machine and
-    /// targets whose modality reconciles from here are deployed locally, everyone else over
-    /// SSH.
-    ///
-    /// `host.is_self` alone would answer a different question - a device is not this machine
-    /// and is still deployed here - which is why the question has a name of its own.
+    /// Resolves the deployer matching the host's *activation locality*: this
+    /// machine and targets whose modality reconciles from here are deployed
+    /// locally; every other host is routed through the capability execution
+    /// router / remote node peer.
     pub fn deployer_for(&self, host: &HostEntity) -> Arc<dyn DeployerPort> {
-        if host.activation_executes_locally() {
+        if host.is_self {
             self.local_deployer.clone()
         } else {
-            self.ssh_deployer.clone()
+            self.remote_deployer.clone()
         }
     }
 
-    /// Resolves the *effective* connection profile for `host` (ADR-007, AC1).
-    ///
-    /// With a bound [`ConfigStorePort`] this is the full four-tier resolved
-    /// profile from `config_store.resolve(host)`. Without one it falls back to
-    /// [`SshProfile::for_host(host)`] — a deliberate, documented *primitive*
-    /// (non-resolved) profile for dependency-free contexts (tests, standalone
-    /// `ssh`/`exec` when no config store is wired). The fallback is explicit
-    /// and documented, never a silent widening.
-    pub async fn resolved_profile(&self, host: &HostEntity) -> Result<SshProfile, NodError> {
-        match &self.config_store {
-            Some(store) => store.resolve(host).await,
-            None => Ok(SshProfile::for_host(host)),
+    /// The local deployer adapter bound to this context.
+    pub fn local_deployer(&self) -> Arc<dyn DeployerPort> {
+        self.local_deployer.clone()
+    }
+
+    /// Builds a host's toplevel closure through the execution router when one
+    /// is bound, otherwise through the local evaluator.
+    pub async fn build_toplevel_for(
+        &self,
+        host: &HostEntity,
+        flake_path: &std::path::Path,
+        closure_attr: Option<String>,
+        builder: Option<&BuilderHost>,
+        verbose: bool,
+    ) -> Result<std::path::PathBuf, NodError> {
+        if let Some(router) = &self.execution_router {
+            return router
+                .build_toplevel_for(host, flake_path, closure_attr, builder, verbose)
+                .await;
         }
+        self.evaluator
+            .build_toplevel(flake_path, &host.name, closure_attr, builder, verbose)
+            .await
+    }
+
+    /// Routes a capability call for `host` through the bound execution router.
+    pub async fn execute_capability_for(
+        &self,
+        host: &HostEntity,
+        capability: &str,
+        arguments: serde_json::Value,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<serde_json::Value, NodError> {
+        let router = self.execution_router.as_ref().ok_or_else(|| {
+            NodError::capability(
+                "capability.unavailable",
+                "no capability execution router is bound",
+            )
+        })?;
+        let capability = nod_domain::capability::NodeCapabilityId::parse(capability)
+            .map_err(|error| NodError::config(error.to_string()))?;
+        router
+            .execute_for_host(host, capability, arguments, progress)
+            .await
     }
 
     /// Registers a health checker.
@@ -231,24 +267,30 @@ impl AppContext {
             .ok_or_else(|| NodError::missing_binding("FlakePort"))
     }
 
-    /// Registers the local and SSH store management ports.
-    pub fn with_stores(mut self, local: Arc<dyn StorePort>, ssh: Arc<dyn StorePort>) -> Self {
+    /// Registers the local and remote store management ports.
+    pub fn with_stores(mut self, local: Arc<dyn StorePort>, remote: Arc<dyn StorePort>) -> Self {
         self.local_store = Some(local);
-        self.ssh_store = Some(ssh);
+        self.remote_store = Some(remote);
         self
     }
 
-    /// Resolves the store port matching the host's activation locality: the closure of a
-    /// locally activated target is built and read here, every other target's over SSH.
+    /// Resolves the store port matching the host's activation locality: the
+    /// closure of a locally activated target is read here; remote hosts are
+    /// routed through the capability execution router.
     pub fn store_for(&self, host: &HostEntity) -> Result<Arc<dyn StorePort>, NodError> {
-        let store = if host.activation_executes_locally() {
+        let store = if host.is_self {
             self.local_store.as_ref()
         } else {
-            self.ssh_store.as_ref()
+            self.remote_store.as_ref()
         };
         store
             .cloned()
             .ok_or_else(|| NodError::missing_binding("StorePort"))
+    }
+
+    /// The local store management adapter, when bound.
+    pub fn local_store_opt(&self) -> Option<Arc<dyn StorePort>> {
+        self.local_store.clone()
     }
 
     /// Registers the secret management port.
@@ -264,17 +306,17 @@ impl AppContext {
             .ok_or_else(|| NodError::missing_binding("SecretPort"))
     }
 
-    /// Registers the provisioner port.
-    pub fn with_provisioner_port(mut self, value: Arc<dyn ProvisionerPort>) -> Self {
-        self.provisioner_port = Some(value);
+    /// Registers the ISO/image builder port.
+    pub fn with_iso_builder(mut self, value: Arc<dyn IsoBuilderPort>) -> Self {
+        self.iso_builder = Some(value);
         self
     }
 
-    /// Resolves the provisioner port, or raises a config error when missing.
-    pub fn provisioner_port(&self) -> Result<Arc<dyn ProvisionerPort>, NodError> {
-        self.provisioner_port
+    /// Resolves the ISO/image builder port, or raises a config error when missing.
+    pub fn iso_builder(&self) -> Result<Arc<dyn IsoBuilderPort>, NodError> {
+        self.iso_builder
             .clone()
-            .ok_or_else(|| NodError::missing_binding("ProvisionerPort"))
+            .ok_or_else(|| NodError::missing_binding("IsoBuilderPort"))
     }
 
     /// Registers the optional event sink.
@@ -443,6 +485,28 @@ impl AppContext {
         self
     }
 
+    /// Binds the local capability executor.
+    pub fn with_capability_executor(mut self, executor: Arc<dyn CapabilityExecutorPort>) -> Self {
+        self.capability_executor = Some(executor);
+        self
+    }
+
+    /// The local capability executor, when bound.
+    pub fn capability_executor(&self) -> Option<Arc<dyn CapabilityExecutorPort>> {
+        self.capability_executor.clone()
+    }
+
+    /// Binds the capability execution router.
+    pub fn with_execution_router(mut self, router: Arc<ExecutionRouter>) -> Self {
+        self.execution_router = Some(router);
+        self
+    }
+
+    /// The capability execution router, when bound.
+    pub fn execution_router(&self) -> Option<Arc<ExecutionRouter>> {
+        self.execution_router.clone()
+    }
+
     /// Resolves the local artifact/store service.
     pub fn artifact_service(&self) -> Result<Arc<ArtifactService>, NodError> {
         self.artifact_service
@@ -463,7 +527,7 @@ mod tests {
     use mockall::mock;
     use nod_domain::config::{FleetDefaults, HostOverrides};
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::{BuilderHost, SshProfile};
+    use nod_domain::host::BuilderHost;
     use std::path::{Path, PathBuf};
 
     mock! {
@@ -480,9 +544,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -490,7 +554,6 @@ mod tests {
         FakeConfigStore {}
         #[async_trait]
         impl ConfigStorePort for FakeConfigStore {
-            async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError>;
             async fn host_overrides(&self, name: &str) -> Result<HostOverrides, NodError>;
             async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError>;
             async fn apply_to(&self, host: HostEntity) -> Result<HostEntity, NodError>;
@@ -591,89 +654,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolved_profile_without_a_config_store_falls_back_to_primitive() {
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh));
-        let host = HostEntity::new("atlas", "10.0.0.8", false);
-        let profile = ctx.resolved_profile(&host).await.unwrap();
-        assert_eq!(profile, SshProfile::for_host(&host));
-    }
-
-    #[tokio::test]
-    async fn resolved_profile_with_a_config_store_returns_the_store_resolution() {
-        let mut config = MockFakeConfigStore::new();
-        let host = HostEntity::new("atlas", "10.0.0.8", false);
-        let expected = SshProfile::new("philipp", 2200)
-            .with_identity_file(std::path::PathBuf::from("/tmp/id_rsa"))
-            .with_proxy_jump("bastion");
-        let expected_c = expected.clone();
-        config
-            .expect_resolve()
-            .times(1)
-            .returning(move |_| Ok(expected_c.clone()));
-
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
-            .with_config_store(Arc::new(config));
-
-        let profile = ctx.resolved_profile(&host).await.unwrap();
-        assert_eq!(profile, expected);
-    }
-
-    #[tokio::test]
-    async fn resolved_profile_feeds_the_shared_argument_builder_exactly() {
-        // AC7 regression: the profile that resolved_profile returns (here from
-        // a bound store) is exactly the profile the shared build_ssh_args
-        // consumes, so identity/proxy/port flow to the SSH transport verbatim.
-        let mut config = MockFakeConfigStore::new();
-        let host = HostEntity::new("atlas", "10.0.0.8", false);
-        config.expect_resolve().times(1).returning(|_| {
-            Ok(SshProfile::new("philipp", 2200)
-                .with_identity_file(std::path::PathBuf::from("/tmp/id_rsa"))
-                .with_proxy_jump("bastion")
-                .with_extra_ssh_arg("-o KeepAlive=1".to_string()))
-        });
-
-        let (eval, local, ssh) = dependencies();
-        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(ssh))
-            .with_config_store(Arc::new(config));
-
-        let profile = ctx.resolved_profile(&host).await.unwrap();
-        let args = nod_domain::ssh_args::build_ssh_args(
-            &profile,
-            &host.target_host,
-            false,
-            &["true".to_string()],
-        );
-        assert_eq!(
-            args,
-            [
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                "ControlPath=/tmp/nod-ssh-%r@%h:%p",
-                "-o",
-                "ControlPersist=60s",
-                "-p",
-                "2200",
-                "-i",
-                "/tmp/id_rsa",
-                "-J",
-                "bastion",
-                "-o KeepAlive=1",
-                "philipp@10.0.0.8",
-                "true"
-            ]
-        );
-    }
-
-    #[tokio::test]
     async fn optional_services_register_and_dispatch_to_their_mocks() {
-        let mut config = MockFakeConfigStore::new();
-        config
-            .expect_resolve()
-            .times(1)
-            .returning(move |host| Ok(SshProfile::for_host(host)));
+        let config = MockFakeConfigStore::new();
 
         let mut health = MockFakeHealthChecker::new();
         health
@@ -691,9 +673,7 @@ mod tests {
             .with_audit_store(Arc::new(audit));
 
         let host = HostEntity::new("atlas", "10.0.0.8", false);
-        let profile = ctx.config_store().unwrap().resolve(&host).await.unwrap();
-        assert_eq!(profile.user(), "root");
-        assert!(!profile.sudo());
+        assert!(ctx.config_store().is_ok());
 
         let healthy = ctx
             .health_checker()

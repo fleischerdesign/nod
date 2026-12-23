@@ -42,7 +42,7 @@ impl GeneratePlanUseCase {
         flake_path: &Path,
         progress: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<DeploymentPlan, NodError> {
-        let evaluator = self.ctx.evaluator();
+        let ctx = self.ctx.clone();
         let flake = flake_path.to_path_buf();
         let verbose = options.verbose;
         let action = options.action.clone();
@@ -51,12 +51,12 @@ impl GeneratePlanUseCase {
             progress(&host.name, "build");
         }
         let built: Vec<Result<TargetPlan, NodError>> = map_bounded(hosts, limit, move |host| {
-            let evaluator = evaluator.clone();
+            let ctx = ctx.clone();
             let flake = flake.clone();
             let action = action.clone();
             async move {
-                let closure = evaluator
-                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                let closure = ctx
+                    .build_toplevel_for(&host, &flake, host.closure_attr.clone(), None, verbose)
                     .await?;
                 let current = if host.is_self {
                     Some(PathBuf::from("/run/current-system"))

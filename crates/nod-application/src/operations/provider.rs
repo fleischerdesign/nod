@@ -962,25 +962,19 @@ mod tests {
         async fn current_closure(
             &self,
             _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
         ) -> Result<Option<std::path::PathBuf>, NodError> {
             Err(NodError::internal("not used"))
         }
         async fn deploy_and_activate(
             &self,
             _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
             _: &Path,
             _: &str,
             _: bool,
         ) -> Result<nod_domain::health::DeploymentReport, NodError> {
             Err(NodError::internal("not used"))
         }
-        async fn rollback(
-            &self,
-            _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
-        ) -> Result<(), NodError> {
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
             Err(NodError::internal("not used"))
         }
     }

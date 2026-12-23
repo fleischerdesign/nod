@@ -4,15 +4,11 @@ use async_trait::async_trait;
 
 use crate::config::{FleetDefaults, HostOverrides};
 use crate::errors::NodError;
-use crate::host::{HostEntity, SshProfile};
+use crate::host::HostEntity;
 
-/// Supplies resolved configuration for a host.
+/// Supplies merged configuration for a host.
 #[async_trait]
 pub trait ConfigStorePort: Send + Sync {
-    /// Resolves the effective connection settings for `host`, merging the
-    /// CLI / TOML / flake-metadata / defaults tiers (ADR-004).
-    async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError>;
-
     /// Returns the merged per-host overrides (TOML `[hosts.<name>]` over
     /// `[fleet]` over `[defaults]`) for `name`.
     async fn host_overrides(&self, name: &str) -> Result<HostOverrides, NodError>;
@@ -22,6 +18,7 @@ pub trait ConfigStorePort: Send + Sync {
     async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError>;
 
     /// Returns `host` with the merged override tiers materialized onto the
-    /// entity, so downstream adapters derive the effective profile from it.
+    /// entity, so downstream adapters read the effective node peer and
+    /// configuration values from it.
     async fn apply_to(&self, host: HostEntity) -> Result<HostEntity, NodError>;
 }

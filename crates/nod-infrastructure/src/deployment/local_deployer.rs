@@ -1,7 +1,7 @@
 //! Local deployer adapter: `sudo switch-to-configuration` on this machine.
 //!
-//! The reachability probe never invokes the SSH transport (ADR-001 spec:
-//! "reachability probe routing").
+//! The reachability probe is local-only; remote nodes execute the same local
+//! providers through their node protocol capabilities (ADR-001).
 
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::deployment::{
 };
 use nod_domain::errors::NodError;
 use nod_domain::health::{DeploymentReport, HealthSnapshot, HealthVerdict};
-use nod_domain::host::{HostEntity, SshProfile};
+use nod_domain::host::HostEntity;
 use nod_domain::ports::deployer::DeployerPort;
 
 /// True when this process already holds root privileges.
@@ -277,16 +277,11 @@ fn local_activation_script(switch_bin: &Path, action: &str, closure: &Path) -> S
 #[async_trait]
 impl DeployerPort for LocalDeployer {
     async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
-        // A local host does not need an SSH transport probe; it is always
-        // "reachable" from the machine it runs on.
+        // A local host is always reachable from the machine it runs on.
         Ok(true)
     }
 
-    async fn current_closure(
-        &self,
-        _host: &HostEntity,
-        _profile: &SshProfile,
-    ) -> Result<Option<PathBuf>, NodError> {
+    async fn current_closure(&self, _host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
         // The live local closure is the `/run/current-system` link. Reading
         // the link so the store path is comparable to a fresh `nix build`
         // output (both resolve under `/nix/store/...`).
@@ -301,7 +296,6 @@ impl DeployerPort for LocalDeployer {
     async fn deploy_and_activate(
         &self,
         host: &HostEntity,
-        _profile: &SshProfile,
         closure: &Path,
         action: &str,
         verbose: bool,
@@ -310,8 +304,7 @@ impl DeployerPort for LocalDeployer {
         let start = Instant::now();
         tracing::info!(host = %host.name, "Activating configuration...");
 
-        let is_agentless = host.target_kind == nod_domain::host::TargetKind::Agentless
-            || !closure.join("bin/switch-to-configuration").exists();
+        let generic_activation = !closure.join("bin/switch-to-configuration").exists();
 
         let root = running_as_root();
         let activation_lock = self.acquire_activation_lock(&host.name)?;
@@ -321,7 +314,7 @@ impl DeployerPort for LocalDeployer {
         // a reason to skip verification (ADR-029).
         let baseline = snapshot_local(host).await;
 
-        let watched = if is_agentless {
+        let watched = if generic_activation {
             let activate_bin = resolve_activation_binary(closure, &host.name)?;
             match &activation_lock {
                 ActivationLock::Held(_) => {
@@ -436,11 +429,7 @@ impl DeployerPort for LocalDeployer {
         Ok(DeploymentReport { health })
     }
 
-    async fn observe_health(
-        &self,
-        host: &HostEntity,
-        _profile: &SshProfile,
-    ) -> Result<HealthVerdict, NodError> {
+    async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError> {
         use crate::health::probe;
 
         if !probe::enabled(host) {
@@ -451,7 +440,7 @@ impl DeployerPort for LocalDeployer {
         verify_local_health(host, None, &[], &self.lock_path).await
     }
 
-    async fn rollback(&self, host: &HostEntity, _profile: &SshProfile) -> Result<(), NodError> {
+    async fn rollback(&self, host: &HostEntity) -> Result<(), NodError> {
         tracing::info!(
             host = %host.name,
             "Rolling back local host to previous generation..."
@@ -491,7 +480,7 @@ impl DeployerPort for LocalDeployer {
         Ok(())
     }
 
-    async fn reboot(&self, host: &HostEntity, _profile: &SshProfile) -> Result<(), NodError> {
+    async fn reboot(&self, host: &HostEntity) -> Result<(), NodError> {
         tracing::info!(host = %host.name, "Initiating local system reboot...");
         let status = Command::new("sudo")
             .args(["systemctl", "reboot"])
@@ -565,12 +554,26 @@ use nod_domain::cache::{CachePushReport, StoreOptimizeReport};
 use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
 use nod_domain::ports::store::StorePort;
 
+/// Rejects SSH store/cache transports: remote closure transfer is the node
+/// artifact data plane (`store.pull` / `store.serve` over Iroh), not SSH.
+fn reject_ssh_store_uri(uri: &str) -> Result<(), NodError> {
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("ssh://")
+        || lower.starts_with("git+ssh://")
+        || lower.starts_with("sftp://")
+    {
+        return Err(NodError::config(
+            "SSH store transports are removed; use store.pull/store.serve over Iroh or an HTTP binary cache",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl StorePort for LocalDeployer {
     async fn list_generations(
         &self,
         _host: &HostEntity,
-        _profile: &SshProfile,
     ) -> Result<Vec<SystemGeneration>, NodError> {
         let output = Command::new("sh")
             .arg("-c")
@@ -586,7 +589,6 @@ impl StorePort for LocalDeployer {
     async fn collect_garbage(
         &self,
         host: &HostEntity,
-        _profile: &SshProfile,
         options: &GcOptions,
     ) -> Result<GcReport, NodError> {
         let is_root = running_as_root();
@@ -642,10 +644,15 @@ impl StorePort for LocalDeployer {
     async fn copy_closure(
         &self,
         host: &HostEntity,
-        _profile: &SshProfile,
         closure: &Path,
         options: &CopyOptions,
     ) -> Result<CopyReport, NodError> {
+        if let Some(to) = &options.to {
+            reject_ssh_store_uri(to)?;
+        }
+        if let Some(from) = &options.from {
+            reject_ssh_store_uri(from)?;
+        }
         let mut cmd = Command::new("nix");
         cmd.arg("copy");
         if let Some(ref to) = options.to {
@@ -669,11 +676,7 @@ impl StorePort for LocalDeployer {
         })
     }
 
-    async fn optimize_store(
-        &self,
-        host: &HostEntity,
-        _profile: &SshProfile,
-    ) -> Result<StoreOptimizeReport, NodError> {
+    async fn optimize_store(&self, host: &HostEntity) -> Result<StoreOptimizeReport, NodError> {
         let output = Command::new("nix-store").arg("--optimise").output().await;
 
         match output {
@@ -704,10 +707,10 @@ impl StorePort for LocalDeployer {
     async fn push_cache(
         &self,
         host: &HostEntity,
-        _profile: &SshProfile,
         closure: &Path,
         cache_uri: &str,
     ) -> Result<CachePushReport, NodError> {
+        reject_ssh_store_uri(cache_uri)?;
         let output = Command::new("nix")
             .args(["copy", "--to", cache_uri, &closure.to_string_lossy()])
             .output()
@@ -858,10 +861,8 @@ mod tests {
         let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
         let deployer = LocalDeployer::with_lock_path(&lock_path);
         let host = HostEntity::new("jello", "jello-machine", true);
-        let profile = SshProfile::for_host(&host);
-
         let error = deployer
-            .deploy_and_activate(&host, &profile, Path::new("/nonexistent"), "switch", false)
+            .deploy_and_activate(&host, Path::new("/nonexistent"), "switch", false)
             .await
             .unwrap_err();
         assert!(matches!(error, NodError::Busy { .. }));
@@ -877,9 +878,7 @@ mod tests {
         let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
         let deployer = LocalDeployer::with_lock_path(&lock_path);
         let host = HostEntity::new("jello", "jello-machine", true);
-        let profile = SshProfile::for_host(&host);
-
-        let verdict = deployer.observe_health(&host, &profile).await.unwrap();
+        let verdict = deployer.observe_health(&host).await.unwrap();
         assert_eq!(
             verdict,
             HealthVerdict::Unverified {
@@ -895,9 +894,7 @@ mod tests {
         let _held = host_lock::try_acquire_local(&lock_path).expect("lock held");
         let deployer = LocalDeployer::with_lock_path(&lock_path);
         let host = HostEntity::new("jello", "jello-machine", true);
-        let profile = SshProfile::for_host(&host);
-
-        let error = deployer.rollback(&host, &profile).await.unwrap_err();
+        let error = deployer.rollback(&host).await.unwrap_err();
         assert!(matches!(error, NodError::Busy { .. }));
     }
 
@@ -908,11 +905,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_reachability_does_not_use_ssh() {
+    async fn local_reachability_is_always_available() {
         let deployer = LocalDeployer::new();
         let host = HostEntity::new("jello", "jello-machine", true);
         let is_up = deployer.check_reachability(&host).await.unwrap();
         assert!(is_up);
+    }
+
+    #[test]
+    fn ssh_store_uris_are_rejected() {
+        for uri in [
+            "ssh://host/store",
+            "ssh://user@host",
+            "sftp://host/store",
+            "git+ssh://host/repo",
+        ] {
+            assert!(reject_ssh_store_uri(uri).is_err(), "uri: {uri}");
+        }
+        assert!(reject_ssh_store_uri("https://cache.example.org").is_ok());
+        assert!(reject_ssh_store_uri("s3://bucket/cache").is_ok());
     }
 
     #[test]

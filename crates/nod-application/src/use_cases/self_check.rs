@@ -32,12 +32,7 @@ pub async fn execute(
     // Observation goes through the deployer so it uses the same target-side
     // deployment lock as every other health verification. A probe error or a
     // busy lock is an unverified host, never a healthy one.
-    let profile = ctx.resolved_profile(local).await?;
-    let verdict = match ctx
-        .deployer_for(local)
-        .observe_health(local, &profile)
-        .await
-    {
+    let verdict = match ctx.deployer_for(local).observe_health(local).await {
         Ok(verdict) => verdict,
         Err(error) => HealthVerdict::Unverified {
             reason: error.to_string(),

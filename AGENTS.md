@@ -27,7 +27,7 @@
 - Keep vendor/agent-specific logic out of `domain/` and `application/`; `commands/mcp.rs` is a thin catalog-driven adapter over the same typed operations as the CLI.
 - When contract DTOs change, regenerate schema snapshots with `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` and commit `docs/reference/schemas/`.
 - `docs/agent-guide.md` is embedded in the binary and served as `nod://guide`; keep it self-contained and accurate.
-- MCP exposes no shell/exec/ssh/repl/dashboard tools. SSH is the only remote transport; there is no TCP listener.
+- MCP exposes no shell/exec/ssh/repl/dashboard tools. Iroh (node protocol) is the only remote transport; there is no TCP listener.
 
 ## Commit & PR Conventions
 - Conventional Commits: `feat(...)`, `fix(...)`, `refactor(...)`, `docs(...)`, `test(...)`.

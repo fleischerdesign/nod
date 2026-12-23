@@ -25,7 +25,6 @@ use crate::application::operations::OperationsContext;
 use crate::commands::wiring;
 use crate::commands::wiring::default_state_dir;
 use crate::domain::actor::Actor;
-use crate::domain::config::CliOverrides;
 use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::event::Event;
 use crate::domain::ports::daemon_control::DaemonControlPort;
@@ -101,10 +100,9 @@ impl NodMcpServer {
             .unwrap_or_else(default_state_dir);
         let mut app = match &governance {
             Some(governance) => governance
-                .production(&self.flake_path, CliOverrides::default())
+                .production(&self.flake_path)
                 .map_err(ApiError::from)?,
-            None => wiring::production(&self.flake_path, CliOverrides::default())
-                .map_err(ApiError::from)?,
+            None => wiring::production(&self.flake_path).map_err(ApiError::from)?,
         };
         if let Some(actor) = resolved_actor {
             app = app.with_actor(actor);

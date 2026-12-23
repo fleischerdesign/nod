@@ -108,8 +108,8 @@ fn render_matrix(f: &mut Frame, area: Rect, app: &DashboardApp, online: &[bool])
         rows.push(
             Row::new(vec![
                 Cell::new(host.name.clone()),
-                Cell::new(host.role.to_str()),
-                Cell::new(host.target_host.clone()),
+                Cell::new(host.roles_display()),
+                Cell::new(host.peer_endpoint.clone()),
                 Cell::new(tags_text(host)),
                 Cell::new(status),
                 Cell::new(closure_text(host)),
@@ -146,21 +146,14 @@ fn render_details(f: &mut Frame, area: Rect, app: &DashboardApp) {
     let lines = app
         .selected_host()
         .map(|host| {
-            let profile = host.ssh_profile();
             vec![
                 Line::styled(
                     " Selected Host ",
                     Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ),
                 Line::from(format!("  name      {}", host.name)),
-                Line::from(format!("  role      {}", host.role.to_str())),
-                Line::from(format!("  target    {}", host.target_host)),
-                Line::from(format!(
-                    "  ssh       {}@{}:{}",
-                    profile.user(),
-                    host.target_host,
-                    profile.port()
-                )),
+                Line::from(format!("  roles     {}", host.roles_display())),
+                Line::from(format!("  peer      {}", host.peer_endpoint)),
                 Line::from(format!("  closure   {}", closure_text(host))),
                 Line::from(format!("  tags      {}", tags_text(host))),
                 Line::from(format!("  locality  {}", locality_text(host))),
@@ -384,13 +377,13 @@ fn count_online(online: &[bool]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::draw;
-    use crate::domain::host::{HostEntity, HostRole};
+    use crate::domain::host::HostEntity;
     use crate::ui::app::{DashboardApp, DashboardKey};
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
     fn fleet() -> Vec<HostEntity> {
         let mut jello = HostEntity::new("jello", "jello-machine", true);
-        jello.role = HostRole::parse("desktop");
+        jello.roles = vec!["desktop".to_string()];
         jello.tags = vec!["home".to_string()];
         vec![
             jello,

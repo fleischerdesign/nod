@@ -6,23 +6,18 @@ use std::path::Path;
 use crate::cache::{CachePushReport, StoreOptimizeReport};
 use crate::errors::NodError;
 use crate::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
-use crate::host::{HostEntity, SshProfile};
+use crate::host::HostEntity;
 
 /// SPI port for inspecting generations, collecting garbage, and copying closures.
 #[async_trait]
 pub trait StorePort: Send + Sync {
     /// Lists all available profile generations on the targeted host.
-    async fn list_generations(
-        &self,
-        host: &HostEntity,
-        profile: &SshProfile,
-    ) -> Result<Vec<SystemGeneration>, NodError>;
+    async fn list_generations(&self, host: &HostEntity) -> Result<Vec<SystemGeneration>, NodError>;
 
     /// Executes garbage collection on the targeted host.
     async fn collect_garbage(
         &self,
         host: &HostEntity,
-        profile: &SshProfile,
         options: &GcOptions,
     ) -> Result<GcReport, NodError>;
 
@@ -30,18 +25,13 @@ pub trait StorePort: Send + Sync {
     async fn copy_closure(
         &self,
         host: &HostEntity,
-        profile: &SshProfile,
         closure: &Path,
         options: &CopyOptions,
     ) -> Result<CopyReport, NodError>;
 
     /// Performs hardlink store deduplication (`nix-store --optimise`, ADR-019).
-    async fn optimize_store(
-        &self,
-        host: &HostEntity,
-        profile: &SshProfile,
-    ) -> Result<StoreOptimizeReport, NodError> {
-        let _ = (host, profile);
+    async fn optimize_store(&self, host: &HostEntity) -> Result<StoreOptimizeReport, NodError> {
+        let _ = host;
         Err(NodError::internal(
             "optimize_store not implemented for this adapter",
         ))
@@ -51,11 +41,10 @@ pub trait StorePort: Send + Sync {
     async fn push_cache(
         &self,
         host: &HostEntity,
-        profile: &SshProfile,
         closure: &Path,
         cache_uri: &str,
     ) -> Result<CachePushReport, NodError> {
-        let _ = (host, profile, closure, cache_uri);
+        let _ = (host, closure, cache_uri);
         Err(NodError::internal(
             "push_cache not implemented for this adapter",
         ))

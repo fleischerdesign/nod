@@ -1,5 +1,5 @@
 //! Integration tests for the local UDS JSON-RPC control server/client, peer
-//! policy, startup order and SSH bridge relay (ADR-048).
+//! policy and startup order (ADR-048).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 use nod::application::agent::AgentService;
@@ -23,7 +23,8 @@ use nod::domain::errors::NodError;
 use nod::domain::event::EventCursor;
 use nod::domain::governance::{PolicyDocument, PolicySet};
 use nod::domain::health::DeploymentReport;
-use nod::domain::host::{BuilderHost, HostEntity, SshProfile};
+use nod::domain::host::{BuilderHost, HostEntity};
+use nod::domain::node_config::NodeConfig;
 use nod::domain::ports::approval_store::{
     ApprovalAdminPort, ApprovalRequestStatus, ApprovalStorePort,
 };
@@ -97,24 +98,19 @@ impl DeployerPort for NoDeployer {
     async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
         Ok(true)
     }
-    async fn current_closure(
-        &self,
-        _host: &HostEntity,
-        _profile: &SshProfile,
-    ) -> Result<Option<PathBuf>, NodError> {
+    async fn current_closure(&self, _host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
         Ok(None)
     }
     async fn deploy_and_activate(
         &self,
         _host: &HostEntity,
-        _profile: &SshProfile,
         _closure: &Path,
         _action: &str,
         _verbose: bool,
     ) -> Result<DeploymentReport, NodError> {
         Err(NodError::internal("not used"))
     }
-    async fn rollback(&self, _host: &HostEntity, _profile: &SshProfile) -> Result<(), NodError> {
+    async fn rollback(&self, _host: &HostEntity) -> Result<(), NodError> {
         Ok(())
     }
 }
@@ -257,6 +253,17 @@ fn build_runtime_full(
     broadcast_capacity: usize,
     policy: Option<Arc<PolicySet>>,
 ) -> (DaemonRuntime, RuntimeHandle, LockGuard, Arc<TestLock>) {
+    build_runtime_with_node_config(dir, evaluator, git, broadcast_capacity, policy, None)
+}
+
+fn build_runtime_with_node_config(
+    dir: &Path,
+    evaluator: Arc<TestEvaluator>,
+    git: Arc<dyn GitPort>,
+    broadcast_capacity: usize,
+    policy: Option<Arc<PolicySet>>,
+    node_config: Option<NodeConfig>,
+) -> (DaemonRuntime, RuntimeHandle, LockGuard, Arc<TestLock>) {
     let lock_port = Arc::new(TestLock::new());
     let audit_store = Arc::new(PrivateAuditStore::open(dir).unwrap());
     let audit_service = Arc::new(AuditService::new(audit_store.clone()));
@@ -276,6 +283,9 @@ fn build_runtime_full(
         .with_audit_service(audit_service);
     if let Some(policy) = policy {
         config = config.with_policy(Some(policy));
+    }
+    if let Some(node_config) = node_config {
+        config = config.with_node_config(node_config);
     }
     let runtime = DaemonRuntime::new(
         ctx,
@@ -304,10 +314,45 @@ impl Drop for RunningDaemon {
 
 impl RunningDaemon {
     async fn start() -> Self {
+        Self::start_with_node_config(None).await
+    }
+
+    async fn start_with_node_config(node_config: Option<NodeConfig>) -> Self {
         let dir = tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
-        let (runtime, handle, lock, _) =
-            build_runtime(dir.path(), Arc::new(TestEvaluator::new(Vec::new())), 64);
+        let lock_port = Arc::new(TestLock::new());
+        let audit_store = Arc::new(PrivateAuditStore::open(dir.path()).unwrap());
+        let audit_service = Arc::new(AuditService::new(audit_store.clone()));
+        let ctx = AppContext::new(
+            Arc::new(TestEvaluator::new(Vec::new())),
+            Arc::new(NoDeployer),
+            Arc::new(NoDeployer),
+        )
+        .with_git_port(Arc::new(TestGit::new()))
+        .with_sync_state(Arc::new(TestSyncState))
+        .with_sync_lock(lock_port)
+        .with_audit_store(audit_store);
+        let lock = ctx.sync_lock().unwrap().acquire(dir.path()).unwrap();
+        let options = test_options(dir.path());
+        sync_cycle::validate_options(&options).unwrap();
+        let mut config = DaemonConfig::new("/flake", options)
+            .with_agent_service(Arc::new(AgentService::new(Arc::new(
+                FileAgentCredentialStore::new(dir.path()),
+            ))))
+            .with_approval_service(Arc::new(ApprovalService::new(Arc::new(
+                PrivateApprovalStore::new(dir.path()),
+            ))))
+            .with_audit_service(audit_service);
+        if let Some(node_config) = node_config {
+            config = config.with_node_config(node_config);
+        }
+        let runtime = DaemonRuntime::new(
+            ctx,
+            config,
+            Arc::new(JsonlEventLog::new(dir.path())),
+            Arc::new(TokioEventBroadcast::new(64)),
+        );
+        let handle = runtime.handle();
         let server = DaemonServer::bind(&socket, handle.clone()).await.unwrap();
         let task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
         let daemon = Self {
@@ -433,6 +478,35 @@ impl RawClient {
             .await;
         response
     }
+}
+
+#[tokio::test]
+async fn local_uds_capability_execute_runs_the_bound_local_provider() {
+    let node_config = NodeConfig::parse("[capabilities]\nenabled = [\"exec.status\"]\n").unwrap();
+    let daemon = RunningDaemon::start_with_node_config(Some(node_config)).await;
+    let mut client = RawClient::connect(&daemon.socket).await;
+    let initialized = client.initialize().await;
+    assert_eq!(initialized["result"]["protocol_version"], 1);
+
+    let (response, _) = client
+        .request(
+            "capability.execute",
+            json!({
+                "capability": "exec.status",
+                "arguments": {"kind": "status"}
+            }),
+        )
+        .await;
+    assert!(
+        response.get("error").is_none(),
+        "capability.execute failed: {response}"
+    );
+    assert!(
+        response["result"]["result"]["host"].is_string(),
+        "unexpected capability result: {response}"
+    );
+
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -1247,67 +1321,6 @@ async fn startup_refusal_emits_daemon_stopped_and_removes_socket() {
         !journal.contains("\"daemon_started\""),
         "journal: {journal}"
     );
-}
-
-#[tokio::test]
-async fn bridge_relays_bytes_and_reports_missing_socket() {
-    let dir = tempdir().unwrap();
-    let socket = dir.path().join("echo.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let echo = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0u8; 128];
-        loop {
-            match stream.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    if stream.write_all(&buffer[..read]).await.is_err() {
-                        break;
-                    }
-                    let _ = stream.flush().await;
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
-        .args(["daemon", "bridge", "--socket", socket.to_str().unwrap()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    stdin.write_all(b"hello bridge").await.unwrap();
-    stdin.flush().await.unwrap();
-    let mut received = vec![0u8; 12];
-    tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut received))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&received, b"hello bridge");
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
-    let _ = tokio::time::timeout(Duration::from_secs(2), echo).await;
-
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
-        .args([
-            "daemon",
-            "bridge",
-            "--socket",
-            dir.path().join("missing.sock").to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot connect to daemon socket"));
 }
 
 // Import for PermissionsExt used in the socket mode assertion.

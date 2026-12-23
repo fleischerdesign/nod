@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 
+use serde_json::json;
+
 use nod_application::context::AppContext;
+use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
 use nod_domain::host::HostEntity;
 use nod_domain::info::HostInfo;
-use nod_domain::ssh_args::build_ssh_args;
 
 /// Use case that inspects configuration metadata and live telemetry per host.
 pub struct InspectInfoUseCase {
@@ -26,13 +28,9 @@ impl InspectInfoUseCase {
         _flake_path: &Path,
     ) -> Result<Vec<HostInfo>, NodError> {
         let mut results = Vec::with_capacity(targets.len());
-
         for host in targets {
-            let profile = self.ctx.resolved_profile(host).await?;
             let deployer = self.ctx.deployer_for(host);
-
             let is_reachable = deployer.check_reachability(host).await.unwrap_or(false);
-
             let mut active_generation = None;
             let mut current_closure = None;
             let mut booted_closure = None;
@@ -41,41 +39,32 @@ impl InspectInfoUseCase {
             let mut health_status = None;
 
             if is_reachable {
-                current_closure = deployer
-                    .current_closure(host, &profile)
-                    .await
-                    .ok()
-                    .flatten();
-
+                current_closure = deployer.current_closure(host).await.ok().flatten();
                 if let Ok(store) = self.ctx.store_for(host) {
-                    if let Ok(generations) = store.list_generations(host, &profile).await {
+                    if let Ok(generations) = store.list_generations(host).await {
                         active_generation = generations
                             .iter()
-                            .find(|g| g.is_current)
-                            .map(|g| g.generation);
+                            .find(|generation| generation.is_current)
+                            .map(|generation| generation.generation);
                     }
                 }
-
                 if host.is_self {
                     let booted = Path::new("/run/booted-system");
                     if booted.exists() {
                         booted_closure = std::fs::canonicalize(booted).ok();
                     }
-
                     if let Ok(output) = Command::new("uname").arg("-r").output().await {
                         if output.status.success() {
                             kernel_version =
                                 Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
                         }
                     }
-
                     if let Ok(output) = Command::new("uptime").arg("-p").output().await {
                         if output.status.success() {
                             uptime =
                                 Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
                         }
                     }
-
                     if let Ok(output) = Command::new("systemctl")
                         .arg("is-system-running")
                         .output()
@@ -84,44 +73,47 @@ impl InspectInfoUseCase {
                         health_status =
                             Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
                     }
-                } else {
-                    let probe_cmd = "readlink -f /run/booted-system 2>/dev/null || true; echo '---NOD_DELIM---'; uname -r 2>/dev/null || true; echo '---NOD_DELIM---'; uptime -p 2>/dev/null || true; echo '---NOD_DELIM---'; systemctl is-system-running 2>/dev/null || true".to_string();
-                    let args = build_ssh_args(&profile, &host.target_host, false, &[probe_cmd]);
-                    if let Ok(output) = Command::new("ssh").args(&args).output().await {
-                        if output.status.success() {
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            let parts: Vec<&str> = stdout.split("---NOD_DELIM---").collect();
-                            if parts.len() >= 4 {
-                                let b = parts[0].trim();
-                                if !b.is_empty() {
-                                    booted_closure = Some(PathBuf::from(b));
-                                }
-                                let k = parts[1].trim();
-                                if !k.is_empty() {
-                                    kernel_version = Some(k.to_string());
-                                }
-                                let u = parts[2].trim();
-                                if !u.is_empty() {
-                                    uptime = Some(u.to_string());
-                                }
-                                let h = parts[3].trim();
-                                if !h.is_empty() {
-                                    health_status = Some(h.to_string());
-                                }
-                            }
-                        }
+                } else if let Ok(value) = self
+                    .ctx
+                    .execute_capability_for(
+                        host,
+                        builtin::EXEC_STATUS,
+                        json!({ "kind": "info", "host": host }),
+                        None,
+                    )
+                    .await
+                {
+                    if current_closure.is_none() {
+                        current_closure = value
+                            .get("current_closure")
+                            .and_then(serde_json::Value::as_str)
+                            .map(PathBuf::from);
                     }
+                    booted_closure = value
+                        .get("booted_closure")
+                        .and_then(serde_json::Value::as_str)
+                        .map(PathBuf::from);
+                    kernel_version = value
+                        .get("kernel_version")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
+                    uptime = value
+                        .get("uptime")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
+                    health_status = value
+                        .get("health_status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
                 }
             }
 
             results.push(HostInfo {
                 host_name: host.name.clone(),
-                target_host: host.target_host.clone(),
+                target_host: host.peer_endpoint.clone(),
                 is_self: host.is_self,
-                role: host.role.to_string(),
+                roles: host.roles.clone(),
                 tags: host.tags.clone(),
-                ssh_user: profile.user().to_string(),
-                ssh_port: profile.port(),
                 builder: host.nod_config.build.build_host.clone(),
                 active_generation,
                 current_closure,
@@ -131,64 +123,6 @@ impl InspectInfoUseCase {
                 health_status,
             });
         }
-
         Ok(results)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use mockall::mock;
-    use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
-    use nod_domain::ports::deployer::DeployerPort;
-    use nod_domain::ports::evaluator::EvaluatorPort;
-
-    mock! {
-        FakeEvaluator {}
-        #[async_trait]
-        impl EvaluatorPort for FakeEvaluator {
-            async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
-            async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, _closure_attr: Option<String>, builder: Option<&'a nod_domain::host::BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
-        }
-    }
-
-    mock! {
-        FakeDeployer {}
-        #[async_trait]
-        impl DeployerPort for FakeDeployer {
-            async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
-        }
-    }
-
-    #[tokio::test]
-    async fn inspect_info_assembles_host_info() {
-        let mut deployer = MockFakeDeployer::new();
-        deployer.expect_check_reachability().returning(|_| Ok(true));
-        deployer
-            .expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/test-closure"))));
-
-        let ctx = Arc::new(AppContext::new(
-            Arc::new(MockFakeEvaluator::new()),
-            Arc::new(deployer),
-            Arc::new(MockFakeDeployer::new()),
-        ));
-
-        let use_case = InspectInfoUseCase::new(ctx);
-        let targets = vec![HostEntity::new("yorke", "127.0.0.1", true)];
-
-        let results = use_case.execute(&targets, Path::new(".")).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].host_name, "yorke");
-        assert_eq!(
-            results[0].current_closure,
-            Some(PathBuf::from("/nix/store/test-closure"))
-        );
     }
 }

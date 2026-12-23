@@ -88,11 +88,11 @@ pub async fn execute(
 mod tests {
     use super::*;
     use crate::domain::health::DeploymentReport;
-    use crate::domain::host::{HostEntity, SshProfile};
+    use crate::domain::host::HostEntity;
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
-    use crate::domain::ports::provisioner::ProvisionerPort;
-    use crate::domain::provision::{BootstrapOptions, BootstrapReport, IsoReport};
+    use crate::domain::ports::iso_builder::IsoBuilderPort;
+    use crate::domain::provision::IsoReport;
     use async_trait::async_trait;
     use mockall::mock;
     use std::path::PathBuf;
@@ -111,17 +111,16 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
     mock! {
-        FakeProvisionerPort {}
+        FakeIsoBuilderPort {}
         #[async_trait]
-        impl ProvisionerPort for FakeProvisionerPort {
-            async fn bootstrap(&self, host: &HostEntity, flake_path: &Path, options: &BootstrapOptions) -> Result<BootstrapReport, NodError>;
+        impl IsoBuilderPort for FakeIsoBuilderPort {
             async fn build_iso(&self, host: &HostEntity, flake_path: &Path, options: &IsoOptions) -> Result<IsoReport, NodError>;
         }
     }
@@ -132,7 +131,7 @@ mod tests {
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("installer", "127.0.0.1", true)]));
 
-        let mut prov = MockFakeProvisionerPort::new();
+        let mut prov = MockFakeIsoBuilderPort::new();
         prov.expect_build_iso().returning(|host, _, _| {
             Ok(IsoReport {
                 host_name: host.name.clone(),
@@ -147,7 +146,7 @@ mod tests {
             Arc::new(MockFakeDeployer::new()),
             Arc::new(MockFakeDeployer::new()),
         )
-        .with_provisioner_port(Arc::new(prov));
+        .with_iso_builder(Arc::new(prov));
 
         let res = execute(
             ctx,

@@ -5,7 +5,7 @@
   "properties": {
     "host": {
       "default": null,
-      "description": "Remote fleet host name; `None`/`local` means this machine.",
+      "description": "Fleet host name; `None`/`local` means this machine. Remote daemon control is not tunnelled through a shell transport.",
       "type": [
         "string",
         "null"

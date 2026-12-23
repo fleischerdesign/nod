@@ -22,8 +22,7 @@ impl ListGenerationsUseCase {
 
         for host in targets {
             let store = self.ctx.store_for(host)?;
-            let profile = self.ctx.resolved_profile(host).await?;
-            let generations = store.list_generations(host, &profile).await?;
+            let generations = store.list_generations(host).await?;
 
             results.push(HostGenerations {
                 host_name: host.name.clone(),
@@ -42,7 +41,6 @@ mod tests {
     use mockall::mock;
     use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::store::StorePort;
@@ -52,9 +50,9 @@ mod tests {
         FakeStorePort {}
         #[async_trait]
         impl StorePort for FakeStorePort {
-            async fn list_generations(&self, host: &HostEntity, profile: &SshProfile) -> Result<Vec<SystemGeneration>, NodError>;
-            async fn collect_garbage(&self, host: &HostEntity, profile: &SshProfile, options: &GcOptions) -> Result<GcReport, NodError>;
-            async fn copy_closure(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
+            async fn list_generations(&self, host: &HostEntity) -> Result<Vec<SystemGeneration>, NodError>;
+            async fn collect_garbage(&self, host: &HostEntity, options: &GcOptions) -> Result<GcReport, NodError>;
+            async fn copy_closure(&self, host: &HostEntity, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
         }
     }
 
@@ -63,9 +61,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -81,7 +79,7 @@ mod tests {
     #[tokio::test]
     async fn list_generations_aggregates_across_targets() {
         let mut store = MockFakeStorePort::new();
-        store.expect_list_generations().returning(|host, _| {
+        store.expect_list_generations().returning(|host| {
             Ok(vec![SystemGeneration {
                 generation: 120,
                 is_current: true,

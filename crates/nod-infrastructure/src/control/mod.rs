@@ -1,4 +1,4 @@
-//! Local UDS and SSH-bridge JSON-RPC 2.0 control transport (ADR-048).
+//! Local UDS JSON-RPC 2.0 control transport (ADR-048).
 //!
 //! The local UDS server lives in `nod-node` (the node runtime's local API
 //! server); this crate owns the protocol, client and peer authorization

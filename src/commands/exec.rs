@@ -46,9 +46,9 @@ pub async fn execute(
     tag: Option<&str>,
     role: Option<&str>,
     all: bool,
-    sudo: bool,
     concurrency: Option<usize>,
     fail_fast: bool,
+    approval_id: Option<String>,
     output: &OutputOptions,
     command: &[String],
 ) -> Result<(), ApiError> {
@@ -72,7 +72,7 @@ pub async fn execute(
             all,
             scope: DefaultScope::Local,
         },
-        TargetRequirement::Reachability,
+        TargetRequirement::Command,
         "exec",
     );
 
@@ -81,7 +81,14 @@ pub async fn execute(
     }
 
     let results: Vec<ExecResult> = ExecFleetUseCase::new(ctx)
-        .execute(targets, command.to_vec(), concurrency, sudo, fail_fast)
+        .execute(
+            targets,
+            command.to_vec(),
+            concurrency,
+            false,
+            fail_fast,
+            approval_id,
+        )
         .await?;
 
     let failed: Vec<&ExecResult> = results

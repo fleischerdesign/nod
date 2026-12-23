@@ -84,9 +84,9 @@ mod tests {
         #[async_trait]
         impl nod_domain::ports::deployer::DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &nod_domain::host::SshProfile) -> Result<Option<std::path::PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &nod_domain::host::SshProfile, closure: &std::path::Path, action: &str, verbose: bool) -> Result<nod_domain::health::DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &nod_domain::host::SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<std::path::PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &std::path::Path, action: &str, verbose: bool) -> Result<nod_domain::health::DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 

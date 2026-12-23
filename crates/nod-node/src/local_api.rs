@@ -11,9 +11,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::daemon::{EventSubscription, FollowCloseReason, FollowItem, RuntimeHandle};
+use nod_application::contract::ApiError;
 use nod_domain::actor::Actor;
+use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
+use nod_domain::ports::capability_executor::CapabilityRequest;
 use nod_domain::ports::daemon_control::DaemonControlError;
+use nod_domain::trust::Principal;
 use nod_infrastructure::control::auth::{authorize_method, current_uid, peer_uid};
 use nod_infrastructure::control::protocol::{
     closed_notification, control_error_rpc_error, encode_message, event_notification, read_frame,
@@ -874,6 +878,64 @@ async fn dispatch_request(
                 .await
                 .map_err(RequestError::Application)?;
             Ok(DispatchOutcome::value(serialize_result(info)?))
+        }
+        "capability.execute" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CapabilityExecuteParams {
+                capability: String,
+                #[serde(default)]
+                arguments: Value,
+                #[serde(default)]
+                operation_id: Option<String>,
+                #[serde(default)]
+                idempotency_key: Option<String>,
+                #[serde(default)]
+                target: Option<String>,
+                #[serde(default)]
+                capability_version: Option<String>,
+            }
+            let params: CapabilityExecuteParams = parse_params(request.params.clone())?;
+            let capability = NodeCapabilityId::parse(&params.capability)
+                .map_err(|error| RequestError::Application(ApiError::from(error).into()))?;
+            let operation_id = params
+                .operation_id
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let idempotency_key = params
+                .idempotency_key
+                .unwrap_or_else(|| operation_id.clone());
+            let principal = match &actor.agent {
+                Some(agent) => Principal::local_agent(agent, Some(actor.user.clone())),
+                None => {
+                    Principal::local_user(actor.user.clone(), Some(actor.uid), actor.groups.clone())
+                }
+            };
+            let capability_request = CapabilityRequest {
+                operation_id,
+                idempotency_key,
+                capability,
+                capability_version: params.capability_version,
+                target: params.target.unwrap_or_else(|| "local".to_string()),
+                arguments: if params.arguments.is_null() {
+                    serde_json::json!({})
+                } else {
+                    params.arguments
+                },
+                actor_chain: vec![principal],
+                plan_hash: None,
+                deadline: None,
+                peer: None,
+            };
+            let result = handle
+                .execute_capability(capability_request, None)
+                .await
+                .map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(serialize_result(
+                serde_json::json!({
+                    "result": result.result,
+                    "duration_ms": result.duration_ms,
+                }),
+            )?))
         }
         "status" => {
             ensure_no_params(request.params.clone())?;

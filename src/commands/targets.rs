@@ -52,7 +52,7 @@ pub fn report_skipped(discovered: &[HostEntity], requirement: TargetRequirement,
 
 /// Selects the one target of `action`, naming every discovered target it cannot act on.
 ///
-/// An exact-one command states its requirement like every other command: `ssh` needs a
+/// An exact-one command states its requirement like every other command: a command needs a
 /// shell, `rollback` a closure, a build host a shell. A target that exists but cannot
 /// satisfy it is refused with its reason instead of being silently replaced by a local run.
 pub fn select_one(
@@ -67,16 +67,15 @@ pub fn select_one(
 }
 
 /// Refuses a target that cannot satisfy a requirement, for the commands that select one
-/// host directly (`ssh`).
+/// host directly (`exec.command`).
 ///
 /// Returning `None` for an eligible target and a ready error otherwise keeps the message
 /// in one place; the caller only decides what to do with it.
 pub fn refuse_ineligible(host: &HostEntity, requirement: TargetRequirement) -> Option<String> {
     (!requirement.admits(host)).then(|| {
         let reason = match requirement {
-            TargetRequirement::Shell => {
-                "is activated through a device API and has no shell to open"
-            }
+            TargetRequirement::Command => "does not advertise the exec.command capability",
+            TargetRequirement::Build => "does not advertise the exec.build capability",
             TargetRequirement::Closure => "declares no closure (an inventory target)",
             TargetRequirement::RunningSystem => {
                 "is activated through a device API and has no running system to compare"

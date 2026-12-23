@@ -25,11 +25,9 @@ impl PushCacheUseCase {
         options: &CachePushOptions,
         verbose: bool,
     ) -> Result<Vec<CachePushReport>, NodError> {
-        let evaluator = self.ctx.evaluator();
         let mut reports = Vec::with_capacity(targets.len());
 
         for host in targets {
-            let profile = self.ctx.resolved_profile(host).await?;
             let store = self.ctx.store_for(host)?;
 
             let cache_uri = if let Some(ref uri) = options.cache_uri {
@@ -50,14 +48,9 @@ impl PushCacheUseCase {
                 )));
             };
 
-            let closure = evaluator
-                .build_toplevel(
-                    flake_path,
-                    &host.name,
-                    host.closure_attr.clone(),
-                    None,
-                    verbose,
-                )
+            let closure = self
+                .ctx
+                .build_toplevel_for(host, flake_path, host.closure_attr.clone(), None, verbose)
                 .await?;
 
             if options.dry_run {
@@ -71,9 +64,7 @@ impl PushCacheUseCase {
                 continue;
             }
 
-            let report = store
-                .push_cache(host, &profile, &closure, &cache_uri)
-                .await?;
+            let report = store.push_cache(host, &closure, &cache_uri).await?;
             reports.push(report);
         }
 
@@ -89,7 +80,6 @@ mod tests {
     use nod_domain::cache::StoreOptimizeReport;
     use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::store::StorePort;
@@ -109,9 +99,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -119,11 +109,11 @@ mod tests {
         FakeStorePort {}
         #[async_trait]
         impl StorePort for FakeStorePort {
-            async fn list_generations(&self, host: &HostEntity, profile: &SshProfile) -> Result<Vec<SystemGeneration>, NodError>;
-            async fn collect_garbage(&self, host: &HostEntity, profile: &SshProfile, options: &GcOptions) -> Result<GcReport, NodError>;
-            async fn copy_closure(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
-            async fn optimize_store(&self, host: &HostEntity, profile: &SshProfile) -> Result<StoreOptimizeReport, NodError>;
-            async fn push_cache(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, cache_uri: &str) -> Result<CachePushReport, NodError>;
+            async fn list_generations(&self, host: &HostEntity) -> Result<Vec<SystemGeneration>, NodError>;
+            async fn collect_garbage(&self, host: &HostEntity, options: &GcOptions) -> Result<GcReport, NodError>;
+            async fn copy_closure(&self, host: &HostEntity, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
+            async fn optimize_store(&self, host: &HostEntity) -> Result<StoreOptimizeReport, NodError>;
+            async fn push_cache(&self, host: &HostEntity, closure: &Path, cache_uri: &str) -> Result<CachePushReport, NodError>;
         }
     }
 
@@ -137,7 +127,7 @@ mod tests {
         let mut store_mock = MockFakeStorePort::new();
         store_mock
             .expect_push_cache()
-            .returning(|host, _, closure, uri| {
+            .returning(|host, closure, uri| {
                 Ok(CachePushReport {
                     host_name: host.name.clone(),
                     closure_path: closure.to_path_buf(),

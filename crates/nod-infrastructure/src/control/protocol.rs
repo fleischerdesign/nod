@@ -60,6 +60,7 @@ pub const METHODS: &[&str] = &[
     "audit.list",
     "audit.verify",
     "audit.info",
+    "capability.execute",
 ];
 
 /// Methods that change daemon state and require matching peer credentials.
@@ -74,6 +75,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "agent.revoke",
     "agent.rotate",
     "approval.request",
+    "capability.execute",
 ];
 
 /// Optional request authentication extension (never logged).

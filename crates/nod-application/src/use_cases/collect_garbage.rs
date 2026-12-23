@@ -36,8 +36,7 @@ impl CollectGarbageUseCase {
             set.spawn(async move {
                 let _permit = sem_c.acquire().await.ok();
                 let store = ctx.store_for(&host)?;
-                let profile = ctx.resolved_profile(&host).await?;
-                store.collect_garbage(&host, &profile, &options).await
+                store.collect_garbage(&host, &options).await
             });
         }
 
@@ -61,7 +60,6 @@ mod tests {
     use mockall::mock;
     use nod_domain::generation::{CopyOptions, CopyReport, SystemGeneration};
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::store::StorePort;
@@ -71,9 +69,9 @@ mod tests {
         FakeStorePort {}
         #[async_trait]
         impl StorePort for FakeStorePort {
-            async fn list_generations(&self, host: &HostEntity, profile: &SshProfile) -> Result<Vec<SystemGeneration>, NodError>;
-            async fn collect_garbage(&self, host: &HostEntity, profile: &SshProfile, options: &GcOptions) -> Result<GcReport, NodError>;
-            async fn copy_closure(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
+            async fn list_generations(&self, host: &HostEntity) -> Result<Vec<SystemGeneration>, NodError>;
+            async fn collect_garbage(&self, host: &HostEntity, options: &GcOptions) -> Result<GcReport, NodError>;
+            async fn copy_closure(&self, host: &HostEntity, closure: &Path, options: &CopyOptions) -> Result<CopyReport, NodError>;
         }
     }
 
@@ -82,9 +80,9 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
@@ -100,7 +98,7 @@ mod tests {
     #[tokio::test]
     async fn collect_garbage_runs_across_targets() {
         let mut store = MockFakeStorePort::new();
-        store.expect_collect_garbage().returning(|host, _, _| {
+        store.expect_collect_garbage().returning(|host, _| {
             Ok(GcReport {
                 host_name: host.name.clone(),
                 success: true,

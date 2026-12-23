@@ -84,7 +84,7 @@ fn build_operations_context(
     runtime: &RuntimeArtifacts,
     output: &OutputOptions,
 ) -> Result<OperationsContext, ApiError> {
-    let app = governance.production(flake_path, Default::default())?;
+    let app = governance.production(flake_path)?;
     let app = app.with_artifact_service(runtime.service());
     let app = wiring::with_stream_sink(app, output);
     Ok(OperationsContext::new(Arc::new(app), flake_path).with_verbose(output.verbose))

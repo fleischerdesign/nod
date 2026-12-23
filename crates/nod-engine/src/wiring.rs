@@ -11,32 +11,39 @@ use std::sync::Arc;
 
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
+use nod_application::execution::ExecutionRouter;
 use nod_application::operations::OperationsContext;
 use nod_domain::actor::Actor;
-use nod_domain::config::CliOverrides;
+use nod_domain::capability::NodeCapabilitySet;
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
+use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
+use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
+use nod_domain::ports::store::StorePort;
+use nod_infrastructure::capabilities::detect_runtime_environment;
 use nod_infrastructure::config::policy::FilePolicyLoader;
 use nod_infrastructure::config::provider_declarations::FleetProviderDeclarations;
 pub use nod_infrastructure::config::runtime::default_state_dir;
 use nod_infrastructure::config::toml_config::TomlConfigStore;
 use nod_infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
+use nod_infrastructure::crypto::generate_node_keypair;
 use nod_infrastructure::deployment::local_deployer::LocalDeployer;
-use nod_infrastructure::deployment::ssh_cli_deployer::SshCliDeployer;
+use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::git::CliGit;
 use nod_infrastructure::identity;
 use nod_infrastructure::input_files::LocalInputFiles;
 use nod_infrastructure::nix::cli_evaluator::NixCliEvaluator;
 use nod_infrastructure::nix::cli_flake::NixCliFlakeStore;
 use nod_infrastructure::nix::closure_diff::CliClosureDiff;
+use nod_infrastructure::node_protocol::IrohRemoteNodePort;
 use nod_infrastructure::process_runner::OsProcessRunner;
 use nod_infrastructure::provider::process::ProcessProviderFactory;
-use nod_infrastructure::provision::NixosAnywhereProvisioner;
+use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{DaemonApprovalStore, DaemonAuditStore, FileApprovalStore};
 use nod_infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
@@ -44,36 +51,132 @@ use nod_infrastructure::storage::json_audit_store::JsonAuditStore;
 use nod_infrastructure::storage::provider_state::FileProviderState;
 use nod_infrastructure::system::OsSystemPort;
 
-/// composition root: `main` calls it for every command arm and passes the
-/// resulting context into `execute`.
-///
-/// Whereas [`AppContext::new`] takes arbitrary ports (for tests and
-/// dependency-free contexts), `production` binds the real evaluator, both
-/// deployers, [`TomlConfigStore`] as the `ConfigStorePort`,
-/// [`JsonAuditStore`] as the `AuditStorePort`, [`NixCliFlakeStore`] as
-/// the `FlakePort`, [`PluggableSecretStore`] as the `SecretPort`, and
-/// [`NixosAnywhereProvisioner`] as the `ProvisionerPort`.
-pub fn production(flake_path: &Path, cli_overrides: CliOverrides) -> Result<AppContext, NodError> {
+/// Loads the node configuration for embedded/CLI execution: explicit
+/// `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when present, else defaults.
+fn load_embedded_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError> {
+    if let Some(path) = explicit {
+        return nod_infrastructure::config::node_config::load(path);
+    }
+    if let Some(path) = std::env::var_os("NOD_NODE_CONFIG").filter(|value| !value.is_empty()) {
+        return nod_infrastructure::config::node_config::load(Path::new(&path));
+    }
+    let default_path = Path::new("/etc/nod/node.toml");
+    if default_path.is_file() {
+        return nod_infrastructure::config::node_config::load(default_path);
+    }
+    Ok(NodeConfig::default())
+}
+
+/// Composition root: binds the real local providers, the Iroh node-peer
+/// router and the node's local capability handler into [`AppContext`].
+pub fn production(flake_path: &Path) -> Result<AppContext, NodError> {
+    production_with_governance(flake_path, None, None)
+}
+
+fn production_with_governance(
+    flake_path: &Path,
+    governance: Option<&Governance>,
+    node_config_path: Option<&Path>,
+) -> Result<AppContext, NodError> {
+    let evaluator = Arc::new(NixCliEvaluator::new());
     let local = Arc::new(LocalDeployer::new());
-    let ssh = Arc::new(SshCliDeployer::new());
-    Ok(
-        AppContext::new(Arc::new(NixCliEvaluator::new()), local.clone(), ssh.clone())
-            .with_actor(identity::current_actor())
-            .with_config_store(Arc::new(TomlConfigStore::new(flake_path, cli_overrides)?))
-            .with_audit_store(Arc::new(JsonAuditStore::from_env()))
-            .with_flake_port(Arc::new(NixCliFlakeStore::new()))
-            .with_secret_port(Arc::new(PluggableSecretStore::new()))
-            .with_provisioner_port(Arc::new(NixosAnywhereProvisioner::new()))
-            .with_stores(local, ssh)
-            .with_closure_diff(Arc::new(CliClosureDiff::new()))
-            .with_sync_lock(Arc::new(FileSyncLock::new()))
-            .with_provider_declarations(Arc::new(FleetProviderDeclarations::new()))
-            .with_provider_state(Arc::new(FileProviderState::new()))
-            .with_provider_factory(Arc::new(ProcessProviderFactory::new()))
-            .with_process_runner(Arc::new(OsProcessRunner))
-            .with_input_files(Arc::new(LocalInputFiles))
-            .with_system(Arc::new(OsSystemPort)),
+    let local_deployer: Arc<dyn DeployerPort> = local.clone();
+    let local_store: Arc<dyn StorePort> = local.clone();
+    let config_store = Arc::new(TomlConfigStore::new(flake_path)?);
+    let audit_store = Arc::new(JsonAuditStore::from_env());
+    let flake_port = Arc::new(NixCliFlakeStore::new());
+    let secret_port = Arc::new(PluggableSecretStore::new());
+    let iso_builder = Arc::new(LocalIsoBuilder::new());
+    let closure_diff = Arc::new(CliClosureDiff::new());
+    let sync_lock = Arc::new(FileSyncLock::new());
+    let provider_declarations = Arc::new(FleetProviderDeclarations::new());
+    let provider_state = Arc::new(FileProviderState::new());
+    let provider_factory = Arc::new(ProcessProviderFactory::new());
+    let process_runner = Arc::new(OsProcessRunner);
+    let input_files = Arc::new(LocalInputFiles);
+    let system = Arc::new(OsSystemPort);
+    let state_dir = governance
+        .map(|governance| governance.state_dir.clone())
+        .unwrap_or_else(default_state_dir);
+
+    let mut inner = AppContext::new(
+        evaluator.clone(),
+        local_deployer.clone(),
+        local_deployer.clone(),
     )
+    .with_actor(identity::current_actor())
+    .with_config_store(config_store.clone())
+    .with_audit_store(audit_store.clone())
+    .with_flake_port(flake_port.clone())
+    .with_secret_port(secret_port.clone())
+    .with_iso_builder(iso_builder.clone())
+    .with_stores(local_store.clone(), local_store.clone())
+    .with_closure_diff(closure_diff.clone())
+    .with_sync_lock(sync_lock.clone())
+    .with_provider_declarations(provider_declarations.clone())
+    .with_provider_state(provider_state.clone())
+    .with_provider_factory(provider_factory.clone())
+    .with_process_runner(process_runner.clone())
+    .with_input_files(input_files.clone())
+    .with_system(system.clone())
+    .with_state_dir(state_dir.clone());
+    if let Some(governance) = governance {
+        inner = governance.apply(inner);
+    }
+
+    let node_config = load_embedded_node_config(node_config_path)?;
+    let keypair = Arc::new(
+        nod_infrastructure::identity_store::load_or_generate_node_identity(&node_config)?
+            .unwrap_or(generate_node_keypair()?),
+    );
+    let environment = detect_runtime_environment(&node_config);
+    let mut descriptor = node_config.descriptor(
+        env!("CARGO_PKG_VERSION"),
+        vec!["nod-node/1".to_string()],
+        &NodeCapabilitySet::builtin(),
+        &environment,
+    );
+    descriptor.node_id = keypair.node_id().to_hex();
+    let local_handler = Arc::new(
+        LocalCapabilityHandler::new(
+            Arc::new(inner),
+            flake_path,
+            state_dir.clone(),
+            node_config.clone(),
+            descriptor,
+        )
+        .with_enforce_capabilities(false)
+        .with_enforce_policy(false)
+        .with_journal(false),
+    );
+    let remote_client = Arc::new(IrohRemoteNodePort::new(node_config, keypair));
+    let router = Arc::new(ExecutionRouter::new(local_handler.clone(), remote_client));
+    let remote_deployer: Arc<dyn DeployerPort> = router.clone();
+    let remote_store: Arc<dyn StorePort> = router.clone();
+
+    let mut ctx = AppContext::new(evaluator, local_deployer, remote_deployer)
+        .with_actor(identity::current_actor())
+        .with_config_store(config_store)
+        .with_audit_store(audit_store)
+        .with_flake_port(flake_port)
+        .with_secret_port(secret_port)
+        .with_iso_builder(iso_builder)
+        .with_stores(local_store, remote_store)
+        .with_closure_diff(closure_diff)
+        .with_sync_lock(sync_lock)
+        .with_provider_declarations(provider_declarations)
+        .with_provider_state(provider_state)
+        .with_provider_factory(provider_factory)
+        .with_process_runner(process_runner)
+        .with_input_files(input_files)
+        .with_system(system)
+        .with_state_dir(state_dir)
+        .with_capability_executor(local_handler)
+        .with_execution_router(router);
+    if let Some(governance) = governance {
+        ctx = governance.apply(ctx);
+    }
+    Ok(ctx)
 }
 
 /// Governance state loaded once per process (actor, policy, approvals, state dir).
@@ -175,12 +278,18 @@ impl Governance {
     }
 
     /// Builds the production graph with governance bound.
-    pub fn production(
+    pub fn production(&self, flake_path: &Path) -> Result<AppContext, NodError> {
+        production_with_governance(flake_path, Some(self), None)
+    }
+
+    /// Builds the production graph with governance bound and an explicit node
+    /// configuration path (the daemon's `--node-config`).
+    pub fn production_with_node_config(
         &self,
         flake_path: &Path,
-        cli_overrides: CliOverrides,
+        node_config: Option<&Path>,
     ) -> Result<AppContext, NodError> {
-        Ok(self.apply(production(flake_path, cli_overrides)?))
+        production_with_governance(flake_path, Some(self), node_config)
     }
 
     /// Replaces the bound actor (for example after resolving an agent token).
@@ -292,30 +401,32 @@ pub fn sync_lock_held(state_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nod_domain::config::CliOverrides;
-    use nod_domain::host::{HostEntity, SshProfile};
+    use nod_domain::host::HostEntity;
 
     #[tokio::test]
-    async fn production_is_a_single_composition_root_binding_the_config_store() {
-        // AC1/AC3: `production` wires the real graph and binds the config
-        // store, so `resolved_profile` honours merged overrides instead of
-        // falling back to the primitive `SshProfile::for_host`.
+    async fn production_binds_the_execution_router_and_config_store() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".nod.toml"),
-            "[hosts.atlas]\nuser = \"philipp\"\n",
+            "[hosts.atlas]\npeer_endpoint = \"nod-iroh:v1:ticket\"\nroles = [\"gpu-builder\"]\n",
         )
         .unwrap();
-        let ctx = production(dir.path(), CliOverrides::default()).unwrap();
+        let ctx = production(dir.path()).unwrap();
+        assert!(ctx.execution_router().is_some());
+        assert!(ctx.capability_executor().is_some());
         let host = HostEntity::new("atlas", "10.0.0.8", false);
-        let profile = ctx.resolved_profile(&host).await.unwrap();
+        let overrides = ctx
+            .config_store()
+            .unwrap()
+            .host_overrides("atlas")
+            .await
+            .unwrap();
         assert_eq!(
-            profile.user(),
-            "philipp",
-            "production must bind the store so merged overrides apply, \
-             not the primitive fallback"
+            overrides.peer_endpoint.as_deref(),
+            Some("nod-iroh:v1:ticket")
         );
-        assert_ne!(profile, SshProfile::for_host(&host));
+        assert_eq!(overrides.roles, Some(vec!["gpu-builder".to_string()]));
+        let _ = host;
     }
 
     #[test]

@@ -35,6 +35,10 @@ pub mod builtin {
     pub const EXEC_PROBE: &str = "exec.probe";
     /// Report local status.
     pub const EXEC_STATUS: &str = "exec.status";
+    /// List local NixOS profile generations.
+    pub const EXEC_GENERATIONS: &str = "exec.generations";
+    /// Perform local store maintenance (garbage collection, copy, optimize, cache push).
+    pub const EXEC_STORE: &str = "exec.store";
     /// Read local event streams.
     pub const EXEC_EVENTS: &str = "exec.events";
     /// Read local logs.
@@ -593,7 +597,7 @@ pub struct NodeDescriptor {
     /// Operator tags.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Configured role presets.
+    /// Open role labels advertised by the node.
     #[serde(default)]
     pub roles: Vec<String>,
     /// Node runtime version.
@@ -888,6 +892,34 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &[],
             "exec-status.schema.json",
             "exec-status-result.schema.json",
+        ),
+        descriptor(
+            builtin::EXEC_GENERATIONS,
+            "1",
+            "List local NixOS profile generations.",
+            CapabilityRequirements {
+                nix: true,
+                ..Default::default()
+            },
+            limits(Some(8), None, Some(30), None),
+            &[],
+            &[],
+            "exec-generations.schema.json",
+            "exec-generations-result.schema.json",
+        ),
+        descriptor(
+            builtin::EXEC_STORE,
+            "1",
+            "Perform local Nix store maintenance and closure copies.",
+            CapabilityRequirements {
+                nix: true,
+                ..Default::default()
+            },
+            limits(Some(2), None, Some(3600), None),
+            &["progress"],
+            &["operation_progress"],
+            "exec-store.schema.json",
+            "exec-store-result.schema.json",
         ),
         descriptor(
             builtin::EXEC_EVENTS,

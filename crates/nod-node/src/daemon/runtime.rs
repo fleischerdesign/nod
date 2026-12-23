@@ -46,6 +46,10 @@ use nod_domain::ports::approval_store::{
     Approval, ApprovalError, ApprovalRequest, ApprovalSnapshot,
 };
 use nod_domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
+use nod_domain::ports::capability_executor::{
+    CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
+    NodeEventQueryPort,
+};
 use nod_domain::ports::daemon_control::DaemonControlError;
 use nod_domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
@@ -56,6 +60,8 @@ use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
 use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::execution::LocalCapabilityHandler;
+use nod_infrastructure::node_protocol::NodeProtocolServer;
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
 /// Configuration for one daemon runtime.
@@ -304,6 +310,22 @@ pub enum ControlCommand {
     },
 }
 
+/// Adapts the daemon event bus to the `exec.events` capability query port.
+struct EventBusQuery(Arc<EventBus>);
+
+impl NodeEventQueryPort for EventBusQuery {
+    fn read_events(
+        &self,
+        after: Option<EventCursor>,
+        tail: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<EventsPage, NodError> {
+        self.0
+            .read_page(after.as_ref(), tail, limit)
+            .map_err(|error| NodError::unavailable(error.to_string()))
+    }
+}
+
 /// Cloneable client handle used by the CLI/transport and tests.
 #[derive(Clone)]
 pub struct RuntimeHandle {
@@ -314,6 +336,7 @@ pub struct RuntimeHandle {
     agent_service: Option<Arc<AgentService>>,
     approval_service: Option<Arc<ApprovalService>>,
     audit_service: Option<Arc<AuditService>>,
+    capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>>,
 }
 
 fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
@@ -368,6 +391,35 @@ impl RuntimeHandle {
             .resolve_actor(base, Some(token))
             .await
             .map_err(agent_control_error)
+    }
+
+    /// Binds the local capability executor once startup has assembled it.
+    pub fn set_capability_executor(&self, executor: Arc<dyn CapabilityExecutorPort>) {
+        if let Ok(mut slot) = self.capability_executor.write() {
+            *slot = Some(executor);
+        }
+    }
+
+    /// Executes one local capability request through the bound provider.
+    pub async fn execute_capability(
+        &self,
+        request: CapabilityRequest,
+        progress: Option<CapabilityProgressCallback>,
+    ) -> Result<CapabilityResult, DaemonControlError> {
+        let executor = self
+            .capability_executor
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| {
+                DaemonControlError::Unavailable(
+                    "node capability providers are not started yet".to_string(),
+                )
+            })?;
+        executor
+            .execute_capability(request, progress)
+            .await
+            .map_err(|error| ApiError::from(error).into())
     }
 
     /// Adds an agent credential.
@@ -663,6 +715,7 @@ pub struct DaemonRuntime {
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     handle: RuntimeHandle,
     policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+    capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>>,
 }
 
 impl DaemonRuntime {
@@ -697,6 +750,7 @@ impl DaemonRuntime {
         } else if let Some(node_id) = config.node_identity {
             node_descriptor.node_id = node_id.to_hex();
         }
+        let node_descriptor_for_runtime = node_descriptor.clone();
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -741,6 +795,8 @@ impl DaemonRuntime {
         let event_bus = Arc::new(event_bus);
         let ctx = Arc::new(ctx.with_event_sink(event_bus.clone()));
         let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>> =
+            Arc::new(RwLock::new(None));
         let handle = RuntimeHandle {
             snapshot: snapshot.clone(),
             control: control_tx,
@@ -749,7 +805,9 @@ impl DaemonRuntime {
             agent_service,
             approval_service,
             audit_service,
+            capability_executor: capability_executor.clone(),
         };
+        let _ = node_descriptor_for_runtime;
         Self {
             ctx,
             config,
@@ -758,6 +816,7 @@ impl DaemonRuntime {
             control_rx,
             handle,
             policy_slot,
+            capability_executor,
         }
     }
 
@@ -786,8 +845,9 @@ impl DaemonRuntime {
             snapshot,
             event_bus,
             mut control_rx,
-            handle: _,
+            handle,
             policy_slot,
+            capability_executor: _capability_slot,
         } = self;
 
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
@@ -939,6 +999,58 @@ impl DaemonRuntime {
             current.providers = provider_snapshots(&providers);
             current.node_descriptor.transports = transport_descriptors;
         });
+        let runtime_descriptor = snapshot
+            .read()
+            .map(|current| current.node_descriptor.clone())
+            .unwrap_or_default();
+        let handler_ctx = match &artifacts {
+            Some(artifacts) => Arc::new(
+                ctx.as_ref()
+                    .clone()
+                    .with_artifact_service(artifacts.service()),
+            ),
+            None => ctx.clone(),
+        };
+        let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(
+            LocalCapabilityHandler::new(
+                handler_ctx,
+                config.flake_path.clone(),
+                config.options.state_dir.clone(),
+                config.node_config.clone(),
+                runtime_descriptor.clone(),
+            )
+            .with_enforce_capabilities(true)
+            .with_enforce_policy(true)
+            .with_event_source(Arc::new(EventBusQuery(event_bus.clone()))),
+        );
+        handle.set_capability_executor(handler.clone());
+        let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
+            (Some(iroh), Some(keypair)) => match NodeProtocolServer::start(
+                iroh.clone(),
+                config.node_config.clone(),
+                keypair.clone(),
+                runtime_descriptor,
+                handler,
+            )
+            .await
+            {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    if let Err(flush_error) = event_bus.flush() {
+                        tracing::warn!(%flush_error, "cannot flush daemon journal after protocol startup refusal");
+                    }
+                    if let Some(artifacts) = &artifacts {
+                        artifacts.shutdown().await;
+                    }
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(error);
+                }
+            },
+            _ => None,
+        };
         event_bus.emit(Event::DaemonStarted {
             pid: std::process::id(),
             version: config.version.clone(),
@@ -951,6 +1063,9 @@ impl DaemonRuntime {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
+                if let Some(server) = protocol_server {
+                    server.shutdown().await;
+                }
                 if let Some(artifacts) = &artifacts {
                     artifacts.shutdown().await;
                 }
@@ -2321,7 +2436,7 @@ mod tests {
     use nod_domain::event::EventRecord;
     use nod_domain::governance::{PolicyDocument, PolicySet};
     use nod_domain::health::{DeploymentReport, HealthVerdict};
-    use nod_domain::host::{BuilderHost, HostEntity, SshProfile};
+    use nod_domain::host::{BuilderHost, HostEntity};
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::events::{
@@ -2656,18 +2771,13 @@ mod tests {
             Ok(true)
         }
 
-        async fn current_closure(
-            &self,
-            _host: &HostEntity,
-            _profile: &SshProfile,
-        ) -> Result<Option<PathBuf>, NodError> {
+        async fn current_closure(&self, _host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
             Ok(Some(PathBuf::from("/nix/store/runtime-test")))
         }
 
         async fn deploy_and_activate(
             &self,
             _host: &HostEntity,
-            _profile: &SshProfile,
             _closure: &Path,
             _action: &str,
             _verbose: bool,
@@ -2675,19 +2785,11 @@ mod tests {
             Ok(DeploymentReport::healthy())
         }
 
-        async fn rollback(
-            &self,
-            _host: &HostEntity,
-            _profile: &SshProfile,
-        ) -> Result<(), NodError> {
+        async fn rollback(&self, _host: &HostEntity) -> Result<(), NodError> {
             Ok(())
         }
 
-        async fn observe_health(
-            &self,
-            _host: &HostEntity,
-            _profile: &SshProfile,
-        ) -> Result<HealthVerdict, NodError> {
+        async fn observe_health(&self, _host: &HostEntity) -> Result<HealthVerdict, NodError> {
             Ok(HealthVerdict::Healthy)
         }
     }

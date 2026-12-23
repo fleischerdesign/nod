@@ -11,7 +11,6 @@ use tokio::sync::mpsc;
 use crate::capability::NodeDescriptor;
 use crate::deployment::DeploymentState;
 use crate::event::{CycleId, EventRecord};
-use crate::host::SshProfile;
 use crate::provider::ProviderOrder;
 use crate::sync::SyncReport;
 use crate::time::Timestamp;
@@ -29,7 +28,7 @@ pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonTarget {
-    /// Remote fleet host name; `None`/`local` means this machine.
+    /// Fleet host name; `None`/`local` means this machine. Remote daemon control is not tunnelled through a shell transport.
     #[serde(default)]
     pub host: Option<String>,
     /// Socket path override.
@@ -51,23 +50,16 @@ impl DaemonTarget {
     }
 }
 
-/// A daemon target resolved to a concrete local socket or SSH transport.
+/// A daemon target resolved to a concrete local Unix socket.
 ///
 /// Internal transport value; the public machine contract uses [`DaemonTarget`].
+/// Remote node operations use the node protocol capability router instead of
+/// tunnelling the local control socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedDaemonTarget {
     /// Local Unix domain socket.
     Local {
         /// Socket path on this machine.
-        socket: String,
-    },
-    /// Remote daemon reached through the SSH bridge.
-    Ssh {
-        /// Fleet host name / SSH destination.
-        host: String,
-        /// Resolved SSH connection profile.
-        profile: SshProfile,
-        /// Socket path on the remote host.
         socket: String,
     },
 }
@@ -77,7 +69,6 @@ impl ResolvedDaemonTarget {
     pub fn socket(&self) -> &str {
         match self {
             ResolvedDaemonTarget::Local { socket } => socket,
-            ResolvedDaemonTarget::Ssh { socket, .. } => socket,
         }
     }
 

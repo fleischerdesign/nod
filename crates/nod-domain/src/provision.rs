@@ -3,49 +3,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Options controlling bare-metal bootstrapping via `nixos-anywhere`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootstrapOptions {
-    /// Target machine IP address or hostname running a live installer environment.
-    pub target_ip: String,
-    /// SSH username to authenticate against the live installer (default: `root`).
-    pub ssh_user: String,
-    /// SSH port on the live target (default: 22).
-    pub ssh_port: u16,
-    /// Whether to run disko partition formatting prior to installation.
-    pub disko: bool,
-    /// Skip kexec and assume the system is already booted in an installer kernel.
-    pub no_kexec: bool,
-    /// Enable detailed debug logging during bootstrap execution.
-    pub debug: bool,
-}
-
-impl Default for BootstrapOptions {
-    fn default() -> Self {
-        Self {
-            target_ip: String::new(),
-            ssh_user: "root".to_string(),
-            ssh_port: 22,
-            disko: true,
-            no_kexec: false,
-            debug: false,
-        }
-    }
-}
-
-/// Outcome of bare-metal host bootstrapping.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootstrapReport {
-    /// Host name configured.
-    pub host_name: String,
-    /// Target IP address bootstrapped.
-    pub target_ip: String,
-    /// Whether bootstrapping completed successfully.
-    pub ok: bool,
-    /// Error message if bootstrapping failed.
-    pub error: Option<String>,
-}
-
 /// Template type for repository scaffolding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitTemplate {
@@ -53,7 +10,7 @@ pub enum InitTemplate {
     Minimal,
     /// Multi-host fleet configuration with role and tag grouping.
     Fleet,
-    /// Production server template with hardened SSH and basic services.
+    /// Production server template with hardened services.
     Server,
 }
 
@@ -116,17 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_and_iso_reports_serialize_and_deserialize() {
-        let b_report = BootstrapReport {
-            host_name: "selway".to_string(),
-            target_ip: "192.168.1.50".to_string(),
-            ok: true,
-            error: None,
-        };
-        let json = serde_json::to_string(&b_report).unwrap();
-        let parsed: BootstrapReport = serde_json::from_str(&json).unwrap();
-        assert_eq!(b_report, parsed);
-
+    fn iso_report_serializes_and_deserializes() {
         let iso_report = IsoReport {
             host_name: "installer".to_string(),
             out_path: PathBuf::from("/nix/store/test-iso.iso"),

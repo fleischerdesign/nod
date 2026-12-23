@@ -126,10 +126,9 @@ impl RebootFleetUseCase {
         host: &HostEntity,
         options: &RebootOptions,
     ) -> Result<(), NodError> {
-        let profile = self.ctx.resolved_profile(host).await?;
         let deployer = self.ctx.deployer_for(host);
 
-        deployer.reboot(host, &profile).await?;
+        deployer.reboot(host).await?;
 
         if !options.wait {
             return Ok(());
@@ -187,7 +186,6 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::health::DeploymentReport;
-    use nod_domain::host::SshProfile;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use std::path::{Path, PathBuf};
@@ -206,17 +204,17 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
-            async fn reboot(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
+            async fn reboot(&self, host: &HostEntity) -> Result<(), NodError>;
         }
     }
 
     #[tokio::test]
     async fn reboot_fleet_executes_successfully() {
         let mut deployer = MockFakeDeployer::new();
-        deployer.expect_reboot().returning(|_, _| Ok(()));
+        deployer.expect_reboot().returning(|_| Ok(()));
         deployer.expect_check_reachability().returning(|_| Ok(true));
 
         let ctx = Arc::new(AppContext::new(

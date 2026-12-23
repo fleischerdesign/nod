@@ -19,7 +19,7 @@ pub struct StoreOptimizeReport {
 /// Options controlling closure pushing to a binary cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePushOptions {
-    /// Destination binary cache URI (e.g. `s3://cache`, `ssh://cache`, `https://cache.example.com`).
+    /// Destination binary cache URI (for example `s3://cache` or `https://cache.example.com`).
     pub cache_uri: Option<String>,
     /// Preview push operations without actually transferring data.
     pub dry_run: bool,

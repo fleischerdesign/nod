@@ -49,8 +49,9 @@ pub struct FleetHostStatus {
     pub host: String,
     /// Connect address.
     pub target: String,
-    /// Functional role.
-    pub role: String,
+    /// Open role labels.
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Operator tags.
     pub tags: Vec<String>,
     /// Whether the reachability probe succeeded.
@@ -94,8 +95,8 @@ pub async fn fleet_status(
             let online = deployer.check_reachability(&host).await.unwrap_or(false);
             FleetHostStatus {
                 host: host.name.clone(),
-                target: host.target_host.clone(),
-                role: host.role.to_str(),
+                target: host.peer_endpoint.clone(),
+                roles: host.roles.clone(),
                 tags: host.tags.clone(),
                 online,
             }
@@ -360,13 +361,11 @@ pub async fn fleet_diff(
             async move {
                 events.progress(Some(&host.name), "build", None);
                 let new_closure = app
-                    .evaluator()
-                    .build_toplevel(&flake, &host.name, host.closure_attr.clone(), None, verbose)
+                    .build_toplevel_for(&host, &flake, host.closure_attr.clone(), None, verbose)
                     .await?;
                 events.progress(Some(&host.name), "compare", None);
                 let deployer = app.deployer_for(&host);
-                let profile = app.resolved_profile(&host).await?;
-                let current_closure = deployer.current_closure(&host, &profile).await?;
+                let current_closure = deployer.current_closure(&host).await?;
 
                 let dto = match current_closure {
                     Some(current) if current == new_closure => HostDiffDto {
@@ -865,7 +864,7 @@ mod tests {
     use nod_domain::errors::NodError;
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, PolicySet};
     use nod_domain::health::{DeploymentReport, HealthVerdict};
-    use nod_domain::host::{BuilderHost, HostEntity, SshProfile};
+    use nod_domain::host::{BuilderHost, HostEntity};
     use nod_domain::ports::approval_store::{
         validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
     };
@@ -882,10 +881,10 @@ mod tests {
         #[async_trait]
         impl DeployerPort for FakeDeployer {
             async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError>;
-            async fn current_closure(&self, host: &HostEntity, profile: &SshProfile) -> Result<Option<PathBuf>, NodError>;
-            async fn deploy_and_activate(&self, host: &HostEntity, profile: &SshProfile, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
-            async fn rollback(&self, host: &HostEntity, profile: &SshProfile) -> Result<(), NodError>;
-            async fn observe_health(&self, host: &HostEntity, profile: &SshProfile) -> Result<HealthVerdict, NodError>;
+            async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError>;
+            async fn deploy_and_activate(&self, host: &HostEntity, closure: &Path, action: &str, verbose: bool) -> Result<DeploymentReport, NodError>;
+            async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
+            async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError>;
         }
     }
 
@@ -902,7 +901,6 @@ mod tests {
         FakeConfigStore {}
         #[async_trait]
         impl ConfigStorePort for FakeConfigStore {
-            async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError>;
             async fn host_overrides(&self, name: &str) -> Result<HostOverrides, NodError>;
             async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError>;
             async fn apply_to(&self, host: HostEntity) -> Result<HostEntity, NodError>;
@@ -1103,12 +1101,9 @@ mod tests {
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
         let mut ssh = MockFakeDeployer::new();
         ssh.expect_current_closure()
-            .returning(|_, _| Ok(Some(PathBuf::from("/nix/store/old"))));
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut diff = MockFakeClosureDiff::new();
         diff.expect_diff().returning(|_, _| {
             Ok(ClosureDiff {
@@ -1145,12 +1140,9 @@ mod tests {
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut audit = MockFakeAuditStore::new();
         audit
             .expect_record()
@@ -1219,12 +1211,9 @@ mod tests {
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut audit = MockFakeAuditStore::new();
         audit.expect_record().times(1).returning(|_| {
             Err(NodError::policy(
@@ -1269,9 +1258,6 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         struct PreflightFailingAudit;
         #[async_trait]
         impl AuditStorePort for PreflightFailingAudit {
@@ -1332,12 +1318,9 @@ mod tests {
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Err(NodError::deployment("boom")));
+            .returning(|_, _, _, _| Err(NodError::deployment("boom")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1379,13 +1362,10 @@ mod tests {
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
-            .returning(|_, _, _, _, _| Err(NodError::busy("host jello is busy")));
+            .returning(|_, _, _, _| Err(NodError::busy("host jello is busy")));
         local.expect_rollback().times(0);
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1439,7 +1419,7 @@ mod tests {
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
         let mut local = MockFakeDeployer::new();
-        local.expect_rollback().returning(|_, _| Ok(()));
+        local.expect_rollback().returning(|_| Ok(()));
         let mut audit = MockFakeAuditStore::new();
         audit
             .expect_record()
@@ -1486,7 +1466,7 @@ mod tests {
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
         let mut local = MockFakeDeployer::new();
-        local.expect_rollback().returning(|_, _| Ok(()));
+        local.expect_rollback().returning(|_| Ok(()));
         let sink = Arc::new(RollbackRecordingSink {
             events: std::sync::Mutex::new(Vec::new()),
         });
@@ -1729,14 +1709,11 @@ require_plan = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1858,7 +1835,7 @@ require_plan = true
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("rollins", "100.126.5.72", true)]));
         let mut local = MockFakeDeployer::new();
-        local.expect_rollback().times(1).returning(|_, _| Ok(()));
+        local.expect_rollback().times(1).returning(|_| Ok(()));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1934,18 +1911,15 @@ require_canary_healthy = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
             .times(2)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::healthy()));
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         local
             .expect_observe_health()
             .times(1)
-            .returning(|_, _| Ok(HealthVerdict::Healthy));
+            .returning(|_| Ok(HealthVerdict::Healthy));
 
         let app = AppContext::new(
             Arc::new(eval),
@@ -2003,14 +1977,11 @@ require_canary_healthy = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
-        store
-            .expect_resolve()
-            .returning(|host| Ok(SshProfile::for_host(host)));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(DeploymentReport::unverified("no probes")));
+            .returning(|_, _, _, _| Ok(DeploymentReport::unverified("no probes")));
         local.expect_observe_health().times(0);
 
         let app = AppContext::new(
@@ -2170,11 +2141,7 @@ require_canary_healthy = true
             Ok(self.reachable)
         }
 
-        async fn current_closure(
-            &self,
-            host: &HostEntity,
-            _profile: &SshProfile,
-        ) -> Result<Option<PathBuf>, NodError> {
+        async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
             if self.error_host.as_deref() == Some(host.name.as_str()) {
                 Err(NodError::deployment(format!(
                     "current closure failed for {}",
@@ -2191,7 +2158,6 @@ require_canary_healthy = true
         async fn deploy_and_activate(
             &self,
             _host: &HostEntity,
-            _profile: &SshProfile,
             _closure: &Path,
             _action: &str,
             _verbose: bool,
@@ -2199,11 +2165,7 @@ require_canary_healthy = true
             Ok(DeploymentReport::healthy())
         }
 
-        async fn rollback(
-            &self,
-            _host: &HostEntity,
-            _profile: &SshProfile,
-        ) -> Result<(), NodError> {
+        async fn rollback(&self, _host: &HostEntity) -> Result<(), NodError> {
             Ok(())
         }
     }
@@ -2212,10 +2174,6 @@ require_canary_healthy = true
 
     #[async_trait]
     impl ConfigStorePort for NoopConfigStore {
-        async fn resolve(&self, host: &HostEntity) -> Result<SshProfile, NodError> {
-            Ok(SshProfile::for_host(host))
-        }
-
         async fn host_overrides(&self, _name: &str) -> Result<HostOverrides, NodError> {
             Ok(HostOverrides::default())
         }

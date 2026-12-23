@@ -862,7 +862,7 @@ async fn cli_events_follow_lagged_emits_error_envelope() {
 }
 
 #[tokio::test]
-async fn cli_remote_host_uses_ssh_bridge_and_classifies_failures() {
+async fn cli_remote_host_control_is_rejected_without_a_shell_transport() {
     let dir = tempdir().unwrap();
     let flake = dir.path().join("flake");
     std::fs::create_dir_all(&flake).unwrap();
@@ -875,28 +875,16 @@ async fn cli_remote_host_uses_ssh_bridge_and_classifies_failures() {
 case "$*" in
   *builtins.attrNames*) echo '[]' ;;
   *'#nodTargets'*) echo '{}' ;;
-  *) echo '{"web-01":{"targetHost":"10.0.0.5","role":"server","tags":[],"user":null,"port":null,"closureAttr":"#nixosConfigurations.web-01.config.system.build.toplevel","nod":null}}' ;;
+  *) echo '{"web-01":{"peerEndpoint":"10.0.0.5","roles":["server"],"tags":[],"closureAttr":"#nixosConfigurations.web-01.config.system.build.toplevel","nod":null}}' ;;
 esac
 exit 0
 "##,
     )
     .unwrap();
-    let fake_ssh = bin.join("ssh");
-    let args_file = dir.path().join("ssh-args.txt");
-    std::fs::write(
-        &fake_ssh,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\necho 'Permission denied (publickey).' >&2\nexit 255\n",
-            args_file.display()
-        ),
-    )
-    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for script in [&fake_nix, &fake_ssh] {
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = format!(
         "{}:{}",
@@ -919,67 +907,34 @@ exit 0
         .output()
         .await
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let lines = parse_stdout(&output);
-    assert_eq!(lines[0]["ok"], false);
-    assert_eq!(lines[0]["error"]["kind"], "auth");
-    assert_eq!(lines[0]["error"]["code"], "control.unauthorized");
-    let args = std::fs::read_to_string(&args_file).unwrap();
-    assert!(args.contains("-T"), "argv: {args}");
-    assert!(args.contains("BatchMode=yes"), "argv: {args}");
-    assert!(args.contains("root@10.0.0.5"), "argv: {args}");
-    assert!(
-        args.contains("nod daemon bridge --socket '/run/nod/daemon.sock'"),
-        "argv: {args}"
-    );
-
-    std::fs::write(
-        &fake_ssh,
-        "#!/bin/sh\necho 'ssh: connect to host web-01 port 22: Connection refused' >&2\nexit 255\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
-        .args([
-            "--json",
-            "daemon",
-            "status",
-            "--host",
-            "web-01",
-            "--socket",
-            "/run/nod/daemon.sock",
-            "--flake",
-            flake.to_str().unwrap(),
-        ])
-        .env("PATH", path)
-        .output()
-        .await
-        .unwrap();
     assert_eq!(output.status.code(), Some(4));
     let lines = parse_stdout(&output);
+    assert_eq!(lines[0]["ok"], false);
     assert_eq!(lines[0]["error"]["kind"], "unavailable");
-    assert_eq!(lines[0]["error"]["code"], "daemon.unavailable");
+    assert_eq!(lines[0]["error"]["code"], "unavailable");
+    assert!(
+        lines[0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("node capabilities"),
+        "error: {}",
+        lines[0]["error"]
+    );
 }
 
 #[tokio::test]
-async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
+async fn cli_fleet_status_filters_disabled_hosts_and_reports_remote_unavailable() {
     let dir = tempdir().unwrap();
     let flake = dir.path().join("flake");
     std::fs::create_dir_all(&flake).unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let args_file = dir.path().join("ssh-args.txt");
     let fake_nix = bin.join("nix");
     let nod = serde_json::json!({
         "enable": true,
-        "targetHost": "10.0.0.5",
-        "role": "server",
+        "peerEndpoint": "10.0.0.5",
+        "roles": ["server"],
         "tags": [],
-        "ssh": {},
         "build": {},
         "rollout": {},
         "healthChecks": {"systemd": {}},
@@ -988,10 +943,9 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
     });
     let nod_disabled = serde_json::json!({
         "enable": true,
-        "targetHost": "10.0.0.6",
-        "role": "server",
+        "peerEndpoint": "10.0.0.6",
+        "roles": ["server"],
         "tags": [],
-        "ssh": {},
         "build": {},
         "rollout": {},
         "healthChecks": {"systemd": {}},
@@ -1000,15 +954,15 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
     });
     let fleet = serde_json::json!({
         "web-01": {
-            "targetHost": "10.0.0.5",
-            "role": "server",
+            "peerEndpoint": "10.0.0.5",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.web-01.config.system.build.toplevel",
             "nod": nod
         },
         "web-02": {
-            "targetHost": "10.0.0.6",
-            "role": "server",
+            "peerEndpoint": "10.0.0.6",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.web-02.config.system.build.toplevel",
             "nod": nod_disabled
@@ -1023,21 +977,10 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
         ),
     )
     .unwrap();
-    let fake_ssh = bin.join("ssh");
-    std::fs::write(
-        &fake_ssh,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'ssh: connect to host web-01 port 22: Connection refused' >&2\nexit 255\n",
-            args_file.display()
-        ),
-    )
-    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for script in [&fake_nix, &fake_ssh] {
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = format!(
         "{}:{}",
@@ -1070,15 +1013,9 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
     assert_eq!(daemons.len(), 1, "disabled host must not be queried");
     assert_eq!(daemons[0]["host"], "web-01");
     assert_eq!(daemons[0]["socket"], "/run/nod/web.sock");
-    assert_eq!(daemons[0]["result"]["error"]["code"], "daemon.unavailable");
-    let args = std::fs::read_to_string(&args_file).unwrap();
-    assert!(
-        args.contains("nod daemon bridge --socket '/run/nod/web.sock'"),
-        "argv: {args}"
-    );
-    assert!(!args.contains("web-02"), "argv: {args}");
+    assert_eq!(daemons[0]["result"]["error"]["kind"], "unavailable");
+    assert_eq!(daemons[0]["result"]["error"]["code"], "unavailable");
 
-    std::fs::write(&args_file, "").unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nod"))
         .args([
             "--json",
@@ -1095,12 +1032,8 @@ async fn cli_fleet_status_filters_disabled_hosts_and_uses_configured_sockets() {
         .unwrap();
     assert_eq!(output.status.code(), Some(4));
     let lines = parse_stdout(&output);
-    assert_eq!(lines[0]["error"]["code"], "daemon.unavailable");
-    let args = std::fs::read_to_string(&args_file).unwrap();
-    assert!(
-        args.contains("nod daemon bridge --socket '/run/nod/web.sock'"),
-        "argv: {args}"
-    );
+    assert_eq!(lines[0]["error"]["kind"], "unavailable");
+    assert_eq!(lines[0]["error"]["code"], "unavailable");
 }
 
 #[tokio::test]
@@ -1114,10 +1047,9 @@ async fn cli_daemon_ownership_reports_declarations_and_conflicts() {
     let nod_config = |enable: bool, targets: &[&str]| {
         serde_json::json!({
             "enable": true,
-            "targetHost": "10.0.0.5",
-            "role": "server",
+            "peerEndpoint": "10.0.0.5",
+            "roles": ["server"],
             "tags": [],
-            "ssh": {},
             "build": {},
             "rollout": {},
             "healthChecks": {"systemd": {}},
@@ -1131,22 +1063,22 @@ async fn cli_daemon_ownership_reports_declarations_and_conflicts() {
     };
     let fleet = serde_json::json!({
         "alpha": {
-            "targetHost": "10.0.0.5",
-            "role": "server",
+            "peerEndpoint": "10.0.0.5",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.alpha.config.system.build.toplevel",
             "nod": nod_config(true, &["web-01"])
         },
         "beta": {
-            "targetHost": "10.0.0.6",
-            "role": "server",
+            "peerEndpoint": "10.0.0.6",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.beta.config.system.build.toplevel",
             "nod": nod_config(true, &["web-*"])
         },
         "gamma": {
-            "targetHost": "10.0.0.7",
-            "role": "server",
+            "peerEndpoint": "10.0.0.7",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.gamma.config.system.build.toplevel",
             "nod": nod_config(false, &["web-01"])
@@ -1240,10 +1172,9 @@ async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
     let local = hostname::get().unwrap().to_string_lossy().to_string();
     let nod = serde_json::json!({
         "enable": true,
-        "targetHost": "127.0.0.1",
-        "role": "server",
+        "peerEndpoint": "127.0.0.1",
+        "roles": ["server"],
         "tags": [],
-        "ssh": {},
         "build": {},
         "rollout": {},
         "healthChecks": {"systemd": {}},
@@ -1258,8 +1189,8 @@ async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
     hosts.insert(
         local,
         serde_json::json!({
-            "targetHost": "127.0.0.1",
-            "role": "server",
+            "peerEndpoint": "127.0.0.1",
+            "roles": ["server"],
             "tags": [],
             "closureAttr": "#nixosConfigurations.local.config.system.build.toplevel",
             "nod": nod

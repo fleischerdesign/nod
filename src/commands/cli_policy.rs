@@ -87,7 +87,6 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         Commands::Drift { .. } => already("fleet_drift", "catalog_operation"),
         Commands::Audit { verify: true, .. } => already("audit.verify", "daemon_control"),
         Commands::Audit { verify: false, .. } => already("audit_list", "catalog_operation"),
-        Commands::Ssh { .. } => cli("cli_ssh", Effect::Destructive),
         Commands::Exec { .. } => cli("cli_exec", Effect::Destructive),
         Commands::Dashboard { .. } => cli("cli_dashboard", Effect::ReadOnly),
         Commands::Inputs { .. } => cli("cli_inputs", Effect::ReadOnly),
@@ -104,7 +103,6 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         ),
         Commands::Copy { .. } => cli("cli_copy", Effect::StateChanging),
         Commands::Eval { .. } => cli("cli_eval", Effect::ReadOnly),
-        Commands::Repl { .. } => cli("cli_repl", Effect::ReadOnly),
         Commands::Info { .. } => cli("cli_info", Effect::ReadOnly),
         Commands::Reboot { .. } => cli("cli_reboot", Effect::Destructive),
         Commands::Secrets { command } => match command {
@@ -176,7 +174,6 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         } => already("cache_serve", "catalog_operation"),
         Commands::Graph { .. } => cli("cli_graph", Effect::ReadOnly),
         Commands::Export { .. } => cli("cli_export", Effect::ReadOnly),
-        Commands::Bootstrap { .. } => cli("cli_bootstrap", Effect::Destructive),
         Commands::Init { .. } => cli("cli_init", Effect::StateChanging),
         Commands::Iso { .. } => cli("cli_iso", Effect::StateChanging),
         Commands::Watch { .. } => cli("cli_watch", Effect::ReadOnly),
@@ -192,7 +189,6 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         },
         Commands::Daemon { command, .. } => match command {
             None => already("daemon", "daemon_runtime"),
-            Some(DaemonCommands::Bridge { .. }) => already("daemon.bridge", "daemon_control"),
             Some(DaemonCommands::Status { all: true, .. }) => {
                 already("daemon_fleet_status", "catalog_operation")
             }
@@ -447,7 +443,6 @@ mod tests {
                     mechanism: "daemon_control",
                 },
             ),
-            (&["ssh"], cli("cli_ssh", Effect::Destructive)),
             (
                 &["exec", "--", "true"],
                 cli("cli_exec", Effect::Destructive),
@@ -461,7 +456,6 @@ mod tests {
             (&["gc", "--dry-run"], cli("cli_gc", Effect::ReadOnly)),
             (&["copy"], cli("cli_copy", Effect::StateChanging)),
             (&["eval", "."], cli("cli_eval", Effect::ReadOnly)),
-            (&["repl"], cli("cli_repl", Effect::ReadOnly)),
             (&["info"], cli("cli_info", Effect::ReadOnly)),
             (&["reboot"], cli("cli_reboot", Effect::Destructive)),
             (&["secrets", "check"], cli("cli_secret", Effect::ReadOnly)),
@@ -532,10 +526,6 @@ mod tests {
             ),
             (&["graph"], cli("cli_graph", Effect::ReadOnly)),
             (&["export", "json"], cli("cli_export", Effect::ReadOnly)),
-            (
-                &["bootstrap", "target", "--ip", "10.0.0.1"],
-                cli("cli_bootstrap", Effect::Destructive),
-            ),
             (&["init"], cli("cli_init", Effect::StateChanging)),
             (&["iso"], cli("cli_iso", Effect::StateChanging)),
             (&["watch"], cli("cli_watch", Effect::ReadOnly)),
@@ -559,13 +549,6 @@ mod tests {
                 CliPolicyClass::AlreadyEnforced {
                     capability: "daemon",
                     mechanism: "daemon_runtime",
-                },
-            ),
-            (
-                &["daemon", "bridge"],
-                CliPolicyClass::AlreadyEnforced {
-                    capability: "daemon.bridge",
-                    mechanism: "daemon_control",
                 },
             ),
             (&["daemon", "status"], enforced("daemon_status")),

@@ -47,7 +47,10 @@ fn protocol_kind(api: &ApiError) -> ProtocolErrorKind {
                 ProtocolErrorKind::Unavailable
             }
             ErrorKind::Busy => ProtocolErrorKind::Conflict,
-            ErrorKind::Protocol => ProtocolErrorKind::Transport,
+            ErrorKind::Protocol | ErrorKind::Transport => ProtocolErrorKind::Transport,
+            ErrorKind::Capability => ProtocolErrorKind::Capability,
+            ErrorKind::Conflict => ProtocolErrorKind::Conflict,
+            ErrorKind::Timeout => ProtocolErrorKind::Timeout,
             ErrorKind::Refused => ProtocolErrorKind::Policy,
             ErrorKind::InvalidInput
             | ErrorKind::Config
@@ -65,13 +68,15 @@ fn protocol_kind(api: &ApiError) -> ProtocolErrorKind {
 pub fn api_error_from_protocol(body: &ProtocolErrorBody) -> ApiError {
     let kind = match body.kind {
         ProtocolErrorKind::Auth => ErrorKind::Auth,
-        ProtocolErrorKind::Policy
-        | ProtocolErrorKind::Plan
-        | ProtocolErrorKind::Approval
-        | ProtocolErrorKind::Capability => ErrorKind::Refused,
-        ProtocolErrorKind::Transport => ErrorKind::Protocol,
-        ProtocolErrorKind::Conflict => ErrorKind::Busy,
-        ProtocolErrorKind::Unavailable | ProtocolErrorKind::Timeout => ErrorKind::Unavailable,
+        ProtocolErrorKind::Policy | ProtocolErrorKind::Plan | ProtocolErrorKind::Approval => {
+            ErrorKind::Refused
+        }
+        ProtocolErrorKind::Capability => ErrorKind::Capability,
+        ProtocolErrorKind::Transport => ErrorKind::Transport,
+        ProtocolErrorKind::Conflict if body.code == "host.busy" => ErrorKind::Busy,
+        ProtocolErrorKind::Conflict => ErrorKind::Conflict,
+        ProtocolErrorKind::Unavailable => ErrorKind::Unavailable,
+        ProtocolErrorKind::Timeout => ErrorKind::Timeout,
         ProtocolErrorKind::Internal => ErrorKind::Internal,
     };
     let sanitized = body.sanitized();
@@ -148,8 +153,14 @@ mod tests {
         let timeout =
             ProtocolErrorBody::new(ProtocolErrorKind::Timeout, "op.timeout", "late", true);
         let api = api_error_from_protocol(&timeout);
-        assert_eq!(api.body.kind, ErrorKind::Unavailable);
+        assert_eq!(api.body.kind, ErrorKind::Timeout);
         assert_eq!(api.body.code, "op.timeout");
+        assert!(api.body.retryable);
+
+        let busy = protocol_error_from_api(&ApiError::host_busy("lock held"));
+        let api = api_error_from_protocol(&busy);
+        assert_eq!(api.body.kind, ErrorKind::Busy);
+        assert_eq!(api.body.code, "host.busy");
         assert!(api.body.retryable);
     }
 }

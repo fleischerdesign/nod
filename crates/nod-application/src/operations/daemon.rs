@@ -132,7 +132,7 @@ pub struct DaemonDrainOutput {
     pub draining: bool,
 }
 
-/// Resolves a public daemon target to a local socket or an SSH transport.
+/// Resolves a public daemon target to a local socket; remote daemon control is rejected.
 ///
 /// An explicit target socket always wins. Otherwise a remote host uses the
 /// `daemon.socket` from its inventory `nod_config`, and the local default
@@ -153,7 +153,6 @@ pub(crate) async fn resolve_daemon_target(
         });
     }
     let requested = target.host.as_deref().unwrap_or("local");
-    let app = ctx.app()?;
     let hosts = discover_hosts(ctx).await?;
     let Some(host) = hosts.into_iter().find(|host| host.name == requested) else {
         if requested == ctx.local_hostname() {
@@ -169,28 +168,19 @@ pub(crate) async fn resolve_daemon_target(
     if host.is_self || host.name == ctx.local_hostname() {
         return Ok(ResolvedDaemonTarget::Local { socket });
     }
-    let profile = app.resolved_profile(&host).await?;
-    let destination = if host.target_host.is_empty() {
-        host.name
-    } else {
-        host.target_host
-    };
-    Ok(ResolvedDaemonTarget::Ssh {
-        host: destination,
-        profile,
-        socket,
-    })
+    Err(ApiError::unavailable(format!(
+        "remote daemon control for `{requested}` is not tunnelled over the local socket; use node capabilities"
+    )))
 }
 
 fn target_policy_host(ctx: &OperationsContext, target: &ResolvedDaemonTarget) -> PolicyHost {
     let name = match target {
         ResolvedDaemonTarget::Local { .. } => ctx.local_hostname(),
-        ResolvedDaemonTarget::Ssh { host, .. } => host.clone(),
     };
     PolicyHost {
         name,
         tags: Vec::new(),
-        role: String::new(),
+        roles: Vec::new(),
     }
 }
 
@@ -224,7 +214,6 @@ pub async fn daemon_fleet_status(
     _input: DaemonFleetStatusInput,
 ) -> Result<DaemonFleetStatusOutput, ApiError> {
     let port = ctx.daemon()?;
-    let app = ctx.app()?;
     let hosts = discover_hosts(ctx).await?;
     let hostname = ctx.local_hostname();
     let daemon_hosts: Vec<PolicyHost> = hosts
@@ -240,7 +229,6 @@ pub async fn daemon_fleet_status(
             continue;
         }
         let port = port.clone();
-        let app = app.clone();
         let hostname = hostname.clone();
         tasks.spawn(async move {
             let host_name = host.name.clone();
@@ -250,18 +238,10 @@ pub async fn daemon_fleet_status(
                     socket: socket.clone(),
                 })
             } else {
-                app.resolved_profile(&host).await.map(|profile| {
-                    let destination = if host.target_host.is_empty() {
-                        host.name
-                    } else {
-                        host.target_host
-                    };
-                    ResolvedDaemonTarget::Ssh {
-                        host: destination,
-                        profile,
-                        socket: socket.clone(),
-                    }
-                })
+                Err(nod_domain::errors::NodError::unavailable(format!(
+                    "remote daemon control for `{}` is not tunnelled over the local socket",
+                    host.name
+                )))
             };
             match resolved {
                 Ok(target) => {
@@ -522,7 +502,6 @@ mod operation_tests {
     fn target_host_name(target: &ResolvedDaemonTarget) -> Option<&str> {
         match target {
             ResolvedDaemonTarget::Local { .. } => None,
-            ResolvedDaemonTarget::Ssh { host, .. } => Some(host.as_str()),
         }
     }
 
@@ -750,28 +729,19 @@ mod operation_tests {
         async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
             Err(NodError::internal("not used"))
         }
-        async fn current_closure(
-            &self,
-            _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
-        ) -> Result<Option<PathBuf>, NodError> {
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
             Err(NodError::internal("not used"))
         }
         async fn deploy_and_activate(
             &self,
             _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
             _: &Path,
             _: &str,
             _: bool,
         ) -> Result<nod_domain::health::DeploymentReport, NodError> {
             Err(NodError::internal("not used"))
         }
-        async fn rollback(
-            &self,
-            _: &HostEntity,
-            _: &nod_domain::host::SshProfile,
-        ) -> Result<(), NodError> {
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
             Err(NodError::internal("not used"))
         }
     }
@@ -918,12 +888,13 @@ mod operation_tests {
 
     #[tokio::test]
     async fn daemon_fleet_status_collects_per_host_results_and_overlap_warnings() {
+        let mut atlas = daemon_host("atlas", "10.0.0.8", "/run/nod/daemon.sock");
+        atlas.is_self = true;
+        let mut boreas = daemon_host("boreas", "10.0.0.9", "/run/nod/other.sock");
+        boreas.is_self = true;
         let app = AppContext::new(
             Arc::new(FakeEvaluator {
-                hosts: vec![
-                    daemon_host("atlas", "10.0.0.8", "/run/nod/daemon.sock"),
-                    daemon_host("boreas", "10.0.0.9", "/run/nod/other.sock"),
-                ],
+                hosts: vec![atlas, boreas],
             }),
             Arc::new(NoDeployer),
             Arc::new(NoDeployer),
@@ -942,8 +913,6 @@ mod operation_tests {
         assert_eq!(output.warnings.len(), 1);
         assert!(output.warnings[0].contains("overlapping scopes"));
 
-        let mut failing = FakeDaemon::new(snapshot());
-        failing.fail_host = Some("10.0.0.9".to_string());
         let ctx = OperationsContext::new(
             Arc::new(AppContext::new(
                 Arc::new(FakeEvaluator {
@@ -954,7 +923,7 @@ mod operation_tests {
             )),
             "/flake",
         )
-        .with_daemon(Arc::new(failing));
+        .with_daemon(Arc::new(FakeDaemon::new(snapshot())));
         let output = daemon_fleet_status(&ctx, DaemonFleetStatusInput {})
             .await
             .unwrap();
@@ -962,13 +931,20 @@ mod operation_tests {
         assert!(output.daemons[0].result.error.is_some());
         assert_eq!(
             output.daemons[0].result.error.as_ref().unwrap().code,
-            "daemon.unavailable"
+            "unavailable"
         );
+        assert!(output.daemons[0]
+            .result
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("not tunnelled"));
     }
 
     #[tokio::test]
     async fn daemon_fleet_status_only_queries_enabled_hosts_and_allows_empty_results() {
-        let disabled = HostEntity::new("atlas", "10.0.0.8", false);
+        let disabled = HostEntity::new("atlas", "10.0.0.8", true);
         let app = AppContext::new(
             Arc::new(FakeEvaluator {
                 hosts: vec![disabled.clone()],
@@ -1047,11 +1023,10 @@ mod operation_tests {
     }
 
     #[tokio::test]
-    async fn configured_daemon_socket_is_used_for_remote_and_local_targets() {
+    async fn configured_daemon_socket_is_used_for_local_targets_and_remote_is_rejected() {
         let mut self_host = HostEntity::new("self-host", "127.0.0.1", true);
         self_host.nod_config.daemon.socket = "/run/nod/self.sock".to_string();
         let remote = daemon_host("atlas", "10.0.0.8", "/run/nod/atlas.sock");
-        let expected_profile = nod_domain::host::SshProfile::for_host(&remote);
         let app = AppContext::new(
             Arc::new(FakeEvaluator {
                 hosts: vec![self_host, remote],
@@ -1062,7 +1037,7 @@ mod operation_tests {
         let daemon = Arc::new(FakeDaemon::new(snapshot()));
         let ctx = OperationsContext::new(Arc::new(app), "/flake").with_daemon(daemon.clone());
 
-        let _ = daemon_status(
+        let error = daemon_status(
             &ctx,
             DaemonTarget {
                 host: Some("atlas".to_string()),
@@ -1070,15 +1045,9 @@ mod operation_tests {
             },
         )
         .await
-        .unwrap();
-        assert_eq!(
-            daemon.last_target.lock().unwrap().clone().unwrap(),
-            ResolvedDaemonTarget::Ssh {
-                host: "10.0.0.8".to_string(),
-                profile: expected_profile,
-                socket: "/run/nod/atlas.sock".to_string(),
-            }
-        );
+        .unwrap_err();
+        assert_eq!(error.body.code, "unavailable");
+        assert!(error.body.message.contains("node capabilities"));
 
         let _ = daemon_status(
             &ctx,
@@ -1096,11 +1065,11 @@ mod operation_tests {
             }
         );
 
-        // Explicit socket overrides the configured one.
+        // Explicit socket overrides the configured one on local targets.
         let _ = daemon_status(
             &ctx,
             DaemonTarget {
-                host: Some("atlas".to_string()),
+                host: Some("self-host".to_string()),
                 socket: Some("/tmp/override.sock".to_string()),
             },
         )
@@ -1147,9 +1116,8 @@ mod operation_tests {
     }
 
     #[tokio::test]
-    async fn remote_targets_resolve_through_the_fleet_profile() {
+    async fn remote_targets_are_rejected_without_tunnelling_the_local_socket() {
         let host = HostEntity::new("atlas", "10.0.0.8", false);
-        let expected_profile = nod_domain::host::SshProfile::for_host(&host);
         let app = AppContext::new(
             Arc::new(FakeEvaluator { hosts: vec![host] }),
             Arc::new(NoDeployer),
@@ -1157,7 +1125,7 @@ mod operation_tests {
         );
         let daemon = Arc::new(FakeDaemon::new(snapshot()));
         let ctx = OperationsContext::new(Arc::new(app), "/flake").with_daemon(daemon.clone());
-        let _ = daemon_status(
+        let error = daemon_status(
             &ctx,
             DaemonTarget {
                 host: Some("atlas".to_string()),
@@ -1165,17 +1133,10 @@ mod operation_tests {
             },
         )
         .await
-        .unwrap();
-        assert_eq!(
-            daemon.last_target.lock().unwrap().clone().unwrap(),
-            ResolvedDaemonTarget::Ssh {
-                host: "10.0.0.8".to_string(),
-                profile: expected_profile,
-                socket: "/run/nod/daemon.sock".to_string(),
-            }
-        );
+        .unwrap_err();
+        assert_eq!(error.body.code, "unavailable");
+        assert_eq!(*daemon.status_calls.lock().unwrap(), 0);
     }
-
     #[tokio::test]
     async fn local_fleet_hosts_resolve_locally_and_unknown_hosts_are_not_found() {
         let app = AppContext::new(

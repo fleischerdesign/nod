@@ -1,15 +1,15 @@
-//! Shared child-process spawn helpers for `nod ssh` and the exec-fleet
+//! Shared child-process spawn helpers for argv-only command execution
 //! transport (DRY). Both commands spawn an external program with an argv and
 //! must classify a launch failure / non-zero exit, but under different
 //! contracts:
 //!
-//! * Interactive runs (`nod ssh`, interactive local shell) inherit stdio from
+//! * Inherited-stdio runs inherit stdio from
 //!   the terminal and surface failures as typed [`NodError`]s — see
 //!   [`run_inherited`].
 //! * Fleet exec captures stdout/stderr/exit-status into a per-host result and
 //!   never aborts the run because of a single bad host — see [`run_captured`].
 //!
-//! The two local-execution contracts intentionally diverge: `nod ssh` runs the
+//! The two execution contracts intentionally diverge: one runs the
 //! command's argv[0] *directly* as the program (no shell), whereas exec builds
 //! an `sh -c` line so shell pipelines/globs work on the remote side. That
 //! divergence is preserved — this module only shares the spawn/argv machinery,
@@ -19,7 +19,7 @@ use nod_domain::errors::NodError;
 use tokio::process::Command;
 
 /// Splits `["prog", "a", "b"]` into `Some(("prog", ["a", "b"]))`: argv[0] is
-/// the program and everything after it is an argument. Shared by the `nod ssh`
+/// the program and everything after it is an argument. Shared by the
 /// and exec local runners so the split rule lives in one place.
 ///
 /// Returns `None` when `argv` is empty — the caller is expected to produce a
@@ -33,7 +33,7 @@ pub fn split_program_args(argv: &[String]) -> Option<(String, Vec<String>)> {
 /// Runs `program` with `args`, inheriting stdio from the invoking terminal so
 /// interactive sessions behave like a natively spawned binary. A launch
 /// failure maps to `map_launch`; a non-zero exit maps to `map_exit`. This is
-/// the `nod ssh` contract — failures are typed errors, not captured output.
+/// the inherited-stdio contract — failures are typed errors, not captured output.
 pub async fn run_inherited(
     program: &str,
     args: &[String],

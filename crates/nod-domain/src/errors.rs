@@ -99,6 +99,40 @@ pub enum NodError {
         /// Human-readable detail.
         detail: String,
     },
+    /// Capability unavailable, version mismatch or precondition failure.
+    #[error("capability error: {detail}")]
+    Capability {
+        /// Stable machine code (`capability.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// Node transport unavailable/offline or protocol failure.
+    #[error("transport error: {detail}")]
+    Transport {
+        /// Stable machine code (`transport.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// Peer or requester is not authorized for the operation.
+    #[error("unauthorized: {detail}")]
+    Unauthorized {
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// Concurrent or conflicting operation/authority state.
+    #[error("conflict: {detail}")]
+    Conflict {
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// Operation deadline elapsed.
+    #[error("timeout: {detail}")]
+    Timeout {
+        /// Human-readable detail.
+        detail: String,
+    },
 }
 
 impl NodError {
@@ -135,6 +169,43 @@ impl NodError {
     pub fn artifact(code: impl Into<String>, detail: impl Into<String>) -> Self {
         NodError::Artifact {
             code: code.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a capability routing/execution error with a stable machine code.
+    pub fn capability(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::Capability {
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a transport error with a stable machine code.
+    pub fn transport(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::Transport {
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises an authorization failure for a peer/requester.
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        NodError::Unauthorized {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a conflict error.
+    pub fn conflict(detail: impl Into<String>) -> Self {
+        NodError::Conflict {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a timeout error.
+    pub fn timeout(detail: impl Into<String>) -> Self {
+        NodError::Timeout {
             detail: detail.into(),
         }
     }
@@ -236,15 +307,15 @@ impl NodError {
         ))
     }
 
-    /// Raised when the store-copy step over SSH fails.
+    /// Raised when a Nix store transfer fails.
     pub fn store_transfer(detail: impl Into<String>) -> Self {
-        NodError::deployment(format!("Nix store copy over SSH failed: {}", detail.into()))
+        NodError::deployment(format!("Nix store transfer failed: {}", detail.into()))
     }
 
-    /// Raised when the remote switch activation over SSH fails.
+    /// Raised when a remote activation fails.
     pub fn remote_activate(detail: impl Into<String>) -> Self {
         NodError::deployment(format!(
-            "failed to execute remote activation over SSH: {}",
+            "failed to execute remote activation: {}",
             detail.into()
         ))
     }

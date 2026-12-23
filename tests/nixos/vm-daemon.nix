@@ -101,7 +101,6 @@ in
       nod
       pkgs.nix
       pkgs.git
-      pkgs.openssh
       pkgs.util-linux
       pkgs.coreutils
       pkgs.bash
@@ -125,8 +124,8 @@ in
 
     nod = {
       enable = true;
-      targetHost = "machine";
-      role = "server";
+      peerEndpoint = "machine";
+      roles = [ "server" ];
       tags = [ "vm-test" ];
       daemon = {
         enable = true;

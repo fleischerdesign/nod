@@ -1,7 +1,7 @@
 //! Shared post-activation probe (ADR-003): failed systemd units.
 //!
 //! The check is deliberately one question - is any unit failed? - because that
-//! is the signal every NixOS host can answer, locally and over SSH. Richer
+//! is the signal every NixOS host can answer locally. Richer
 //! probes stay in the fleet's `options.nod.healthChecks` configuration; this
 //! module only turns the answer into a verdict.
 

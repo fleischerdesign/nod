@@ -13,7 +13,7 @@
 //! host healthy (ADR-029).
 //!
 //! Systemd is a *local* surface: this adapter verifies local hosts only and
-//! raises a typed health error for remote hosts (the SSH deployer owns those
+//! raises a typed health error for hosts that are not local (the node protocol capability handler owns those
 //! remote probes).
 
 use async_trait::async_trait;

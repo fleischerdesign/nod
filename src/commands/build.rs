@@ -98,20 +98,13 @@ pub async fn execute(
                 all: false,
                 scope: DefaultScope::All,
             },
-            TargetRequirement::Shell,
+            TargetRequirement::Build,
             "build builder",
         )?;
         if builder_host.is_self {
-            // Identity-to-local: the builder selector resolves to this machine,
-            // so there is nothing SSH-specific to forward.
             builder_profile = None;
         } else {
-            // Resolve the connection profile for the chosen builder host.
-            let profile = store.resolve(&builder_host).await?;
-            builder_profile = Some(BuilderHost {
-                target_host: builder_host.target_host.clone(),
-                profile,
-            });
+            builder_profile = Some(BuilderHost::from_host(&builder_host));
         }
     }
 

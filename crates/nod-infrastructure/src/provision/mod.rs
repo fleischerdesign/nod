@@ -1,5 +1,5 @@
-//! Infrastructure adapter for Day-0 provisioning and image generation (ADR-021).
+//! Infrastructure adapter for bootable image generation (ADR-021).
 
-pub mod nixos_anywhere_provisioner;
+pub mod iso_builder;
 
-pub use nixos_anywhere_provisioner::NixosAnywhereProvisioner;
+pub use iso_builder::LocalIsoBuilder;
