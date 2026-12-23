@@ -58,7 +58,7 @@ impl ScaffoldFlakeUseCase {
         ./hosts/my-host.nix
         {{
           config.nod = {{
-            role = "server";
+            roles = [ "minimal" ];
             tags = [ "core" ];
           }};
         }}
@@ -87,7 +87,7 @@ impl ScaffoldFlakeUseCase {
           ./hosts/web-1.nix
           {{
             config.nod = {{
-              role = "server";
+              roles = [ "web" ];
               tags = [ "web", "production" ];
             }};
           }}
@@ -100,7 +100,7 @@ impl ScaffoldFlakeUseCase {
           ./hosts/db-1.nix
           {{
             config.nod = {{
-              role = "server";
+              roles = [ "db" ];
               tags = [ "db", "production" ];
             }};
           }}
@@ -118,16 +118,15 @@ impl ScaffoldFlakeUseCase {
             .map_err(|e| NodError::config(format!("failed to write flake.nix: {e}")))?;
 
         // 2. Write .nod.toml
-        let nod_toml = r#"[nod]
+        let nod_toml = r#"[defaults]
 flake = "."
 
-[nod.rollout]
-strategy = "batch"
-batch_size = 2
-concurrency = 4
+[fleet.rollout]
+priority = 100
+action = "switch"
 auto_rollback = true
 
-[nod.health]
+[fleet.health_checks]
 timeout_secs = 60
 "#;
         fs::write(dir.join(".nod.toml"), nod_toml)
@@ -138,7 +137,6 @@ timeout_secs = 60
             InitTemplate::Minimal => {
                 let sample_host = r#"{ config, pkgs, ... }: {
   networking.hostName = "my-host";
-  services.openssh.enable = true;
   system.stateVersion = "24.11";
 }
 "#;
@@ -148,13 +146,11 @@ timeout_secs = 60
             InitTemplate::Fleet | InitTemplate::Server => {
                 let sample_web = r#"{ config, pkgs, ... }: {
   networking.hostName = "web-1";
-  services.openssh.enable = true;
   system.stateVersion = "24.11";
 }
 "#;
                 let sample_db = r#"{ config, pkgs, ... }: {
   networking.hostName = "db-1";
-  services.openssh.enable = true;
   system.stateVersion = "24.11";
 }
 "#;

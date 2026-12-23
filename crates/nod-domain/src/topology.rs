@@ -55,7 +55,7 @@ pub struct FleetNode {
     pub name: String,
     pub target_host: String,
     pub tags: Vec<String>,
-    pub role: Option<String>,
+    pub roles: Vec<String>,
     pub system: Option<String>,
     pub is_self: bool,
 }
@@ -74,20 +74,24 @@ impl FleetTopology {
         out.push_str("  subgraph Fleet[\"NixOS Fleet\"]\n");
 
         for n in &self.nodes {
-            let role_label = n.role.as_deref().unwrap_or("node");
+            let role_label = if n.roles.is_empty() {
+                "node".to_string()
+            } else {
+                n.roles.join(", ")
+            };
             let arch_label = n.system.as_deref().unwrap_or("unknown");
             out.push_str(&format!(
-                "    {}[\"{}\\n<i>role: {} | arch: {}</i>\"]\n",
+                "    {}[\"{}\\n<i>roles: {} | arch: {}</i>\"]\n",
                 n.name, n.name, role_label, arch_label
             ));
         }
 
         out.push_str("  end\n");
 
-        // Group by role subgraphs if present
+        // Group by role subgraphs if present; a multi-role host appears in each.
         let mut roles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for n in &self.nodes {
-            if let Some(ref r) = n.role {
+            for r in &n.roles {
                 roles.entry(r.as_str()).or_default().push(&n.name);
             }
         }
@@ -110,12 +114,12 @@ impl FleetTopology {
         out.push_str("  node [shape=box, style=\"rounded,filled\", fillcolor=\"#f0f4f8\", fontname=\"Helvetica\"];\n");
 
         for n in &self.nodes {
-            let label = format!(
-                "{}\\n({})\\nrole: {}",
-                n.name,
-                n.target_host,
-                n.role.as_deref().unwrap_or("-")
-            );
+            let roles = if n.roles.is_empty() {
+                "-".to_string()
+            } else {
+                n.roles.join(", ")
+            };
+            let label = format!("{}\\n({})\\nroles: {}", n.name, n.target_host, roles);
             out.push_str(&format!("  \"{}\" [label=\"{}\"];\n", n.name, label));
         }
 
@@ -137,7 +141,7 @@ impl FleetTopology {
             }
             all_hosts.insert(n.name.clone(), host_vars);
 
-            if let Some(ref r) = n.role {
+            for r in &n.roles {
                 by_role.entry(r.clone()).or_default().insert(n.name.clone());
             }
             for t in &n.tags {
@@ -186,8 +190,8 @@ impl FleetTopology {
             .map(|n| {
                 let mut labels = BTreeMap::new();
                 labels.insert("instance".to_string(), n.name.clone());
-                if let Some(ref r) = n.role {
-                    labels.insert("role".to_string(), r.clone());
+                if !n.roles.is_empty() {
+                    labels.insert("roles".to_string(), n.roles.join(","));
                 }
                 if let Some(ref s) = n.system {
                     labels.insert("arch".to_string(), s.clone());
@@ -226,7 +230,7 @@ mod tests {
                     name: "yorke".to_string(),
                     target_host: "10.0.0.1".to_string(),
                     tags: vec!["core".to_string()],
-                    role: Some("server".to_string()),
+                    roles: vec!["server".to_string()],
                     system: Some("x86_64-linux".to_string()),
                     is_self: false,
                 },
@@ -234,7 +238,7 @@ mod tests {
                     name: "selway".to_string(),
                     target_host: "10.0.0.2".to_string(),
                     tags: vec!["edge".to_string()],
-                    role: Some("gateway".to_string()),
+                    roles: vec!["gateway".to_string()],
                     system: Some("aarch64-linux".to_string()),
                     is_self: false,
                 },

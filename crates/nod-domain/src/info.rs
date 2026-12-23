@@ -12,15 +12,12 @@ pub struct HostInfo {
     pub target_host: String,
     /// True if targeted host is the current local machine.
     pub is_self: bool,
-    /// Declared role (e.g. `desktop`, `server`).
-    pub role: String,
+    /// Declared open role labels (e.g. `server`, `gpu-builder`).
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Declared tags (e.g. `["builder", "workstation"]`).
     pub tags: Vec<String>,
-    /// Configured SSH user.
-    pub ssh_user: String,
-    /// Configured SSH port.
-    pub ssh_port: u16,
-    /// Configured remote builder assignment, if any.
+    /// Configured builder node assignment, if any.
     pub builder: Option<String>,
     /// Active profile generation number on the host.
     pub active_generation: Option<u32>,
@@ -46,10 +43,8 @@ mod tests {
             host_name: "yorke".to_string(),
             target_host: "127.0.0.1".to_string(),
             is_self: true,
-            role: "desktop".to_string(),
+            roles: vec!["desktop".to_string(), "gpu-builder".to_string()],
             tags: vec!["workstation".to_string()],
-            ssh_user: "philipp".to_string(),
-            ssh_port: 22,
             builder: None,
             active_generation: Some(120),
             current_closure: Some(PathBuf::from("/nix/store/test-closure")),

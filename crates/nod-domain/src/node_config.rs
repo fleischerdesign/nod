@@ -22,6 +22,7 @@ use crate::capability::{
     builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
 use crate::errors::NodError;
+use crate::host::validate_role_labels;
 use crate::identity::{NodeId, TrustAnchors};
 
 /// Complete node configuration document (`node.toml`).
@@ -49,6 +50,9 @@ pub struct NodeConfig {
     /// Enabled capabilities.
     #[serde(default)]
     pub capabilities: CapabilitiesConfig,
+    /// Explicit node peers (node id, endpoint/ticket and expected capabilities).
+    #[serde(default)]
+    pub peers: BTreeMap<String, NodePeerConfig>,
     /// Transport configuration.
     #[serde(default)]
     pub transport: TransportConfig,
@@ -98,12 +102,16 @@ impl NodeConfig {
             }
         }
         validate_non_empty_list("node config tags", &self.tags)?;
-        validate_non_empty_list("node config roles", &self.roles)?;
+        validate_role_labels(&self.roles)?;
 
         self.identity.validate()?;
         self.enrollment.validate()?;
         self.trust.validate()?;
         self.capabilities.validate()?;
+        for (name, peer) in &self.peers {
+            validate_token("peers.name", name)?;
+            peer.validate(name)?;
+        }
         self.transport.validate()?;
         self.state.validate()?;
         self.policy.validate()?;
@@ -248,6 +256,22 @@ impl NodeConfig {
             .map_err(|error| NodError::config(format!("trust.trust_anchors: {error}")))
     }
 
+    /// Trust anchors plus explicitly configured peer node ids.
+    pub fn peer_trust_anchors(&self) -> Result<TrustAnchors, NodError> {
+        let mut anchors: Vec<NodeId> = self.trust_anchors()?.iter().copied().collect();
+        for peer in self.peers.values() {
+            anchors.push(peer.node_id()?);
+        }
+        Ok(TrustAnchors::new(anchors))
+    }
+
+    /// Looks up an explicit peer by node id.
+    pub fn peer_by_node_id(&self, node_id: &NodeId) -> Option<&NodePeerConfig> {
+        self.peers
+            .values()
+            .find(|peer| peer.node_id().ok().as_ref() == Some(node_id))
+    }
+
     /// The pinned coordinator node id, when configured.
     pub fn coordinator_node_id(&self) -> Result<Option<NodeId>, NodError> {
         self.enrollment
@@ -354,6 +378,44 @@ impl TrustConfig {
             validate_path("trust.revocation_file", path)?;
         }
         Ok(())
+    }
+}
+
+/// Explicit peer configuration for node-to-node routing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodePeerConfig {
+    /// Peer node identity (64 lowercase hex Ed25519 public key).
+    pub node_id: String,
+    /// Explicit Iroh endpoint ticket or node address.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Capabilities expected from this peer.
+    #[serde(default)]
+    pub expected_capabilities: Vec<NodeCapabilityId>,
+}
+
+impl NodePeerConfig {
+    fn validate(&self, name: &str) -> Result<(), NodError> {
+        validate_node_id(&format!("peers.{name}.node_id"), &self.node_id)?;
+        if let Some(endpoint) = &self.endpoint {
+            validate_token(&format!("peers.{name}.endpoint"), endpoint)?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for capability in &self.expected_capabilities {
+            if !seen.insert(capability.clone()) {
+                return Err(NodError::config(format!(
+                    "peers.{name}.expected_capabilities contains duplicate `{capability}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The configured peer node id, parsed.
+    pub fn node_id(&self) -> Result<NodeId, NodError> {
+        NodeId::parse_hex(&self.node_id)
+            .map_err(|error| NodError::config(format!("peer node_id: {error}")))
     }
 }
 
@@ -1500,6 +1562,31 @@ timeout_secs = 30
         ] {
             assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
         }
+    }
+
+    #[test]
+    fn explicit_peers_parse_and_validate_node_ids_and_capabilities() {
+        let config = NodeConfig::parse(
+            r#"
+[peers.control]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+endpoint = "nod-iroh:v1:ticket"
+expected_capabilities = ["exec.build", "exec.activate"]
+"#,
+        )
+        .unwrap();
+        let peer = config.peers.get("control").unwrap();
+        assert_eq!(
+            peer.node_id,
+            "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+        );
+        assert_eq!(peer.expected_capabilities.len(), 2);
+        assert_eq!(config.peer_trust_anchors().unwrap().len(), 1);
+        assert!(NodeConfig::parse("[peers.control]\nnode_id = \"not-a-node-id\"\n").is_err());
+        assert!(NodeConfig::parse(
+            "[peers.control]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nexpected_capabilities = [\"exec.build\", \"exec.build\"]\n"
+        )
+        .is_err());
     }
 
     #[test]

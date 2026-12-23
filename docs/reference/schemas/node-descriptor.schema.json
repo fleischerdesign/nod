@@ -259,7 +259,7 @@
     },
     "roles": {
       "default": [],
-      "description": "Configured role presets.",
+      "description": "Open role labels advertised by the node.",
       "items": {
         "type": "string"
       },

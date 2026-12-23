@@ -550,6 +550,39 @@
       },
       "type": "object"
     },
+    "NodePeerConfig": {
+      "additionalProperties": false,
+      "description": "Explicit peer configuration for node-to-node routing.",
+      "properties": {
+        "endpoint": {
+          "default": null,
+          "description": "Explicit Iroh endpoint ticket or node address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_capabilities": {
+          "default": [],
+          "description": "Capabilities expected from this peer.",
+          "items": {
+            "description": "Namespaced node capability identifier (for example `exec.build`).",
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "description": "Peer node identity (64 lowercase hex Ed25519 public key).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id"
+      ],
+      "type": "object"
+    },
     "PolicyConfig": {
       "additionalProperties": false,
       "description": "Policy paths and trust anchors.",
@@ -915,6 +948,14 @@
       ],
       "default": null,
       "description": "Optional desired-state lease configuration."
+    },
+    "peers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/NodePeerConfig"
+      },
+      "default": {},
+      "description": "Explicit node peers (node id, endpoint/ticket and expected capabilities).",
+      "type": "object"
     },
     "policy": {
       "$ref": "#/$defs/PolicyConfig",

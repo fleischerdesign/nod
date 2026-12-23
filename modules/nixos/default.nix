@@ -7,9 +7,10 @@
 # `.nod.toml` (snake_case) unchanged.
 #
 # The whole `options.nod` tree is what the `NixCliEvaluator` emits as the
-# `nod = x.nod` field during host discovery, so the granular ssh / build /
+# `nod = x.nod` field during host discovery, so the granular build /
 # rollout / healthChecks / hooks values deserialize directly onto the
-# `HostEntity.nod_config`.
+# `HostEntity.nod_config`. Transport is Iroh/node protocol; no SSH profile
+# options exist here.
 
 { lib, config, pkgs, ... }:
 let
@@ -92,6 +93,11 @@ let
 
   nodeConfigAttrs = {
     inherit (node) labels tags roles;
+    peers = lib.mapAttrs (_: peer: {
+      node_id = peer.nodeId;
+      endpoint = peer.endpoint;
+      expected_capabilities = peer.expectedCapabilities;
+    }) node.peers;
     identity = {
       key_path = node.identity.keyPath;
       node_id = node.identity.nodeId;
@@ -236,27 +242,40 @@ in
       '';
     };
 
-    targetHost = lib.mkOption {
+    peerEndpoint = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = config.networking.hostName;
       description = ''
-        The hostname or address nod uses to reach this machine. Falls back to
-        `networking.hostName` when unset.
+        Node endpoint/ticket or address nod uses to reach this machine. Falls
+        back to `networking.hostName` when unset.
       '';
     };
 
-    role = lib.mkOption {
-      type = lib.types.enum [
-        "server"
-        "desktop"
-        "notebook"
-        "router"
-        "embedded"
-        "custom"
-      ];
-      default = "server";
+    nodeId = lib.mkOption {
+      type = lib.types.nullOr nodeIdType;
+      default = null;
       description = ''
-        The functional role of the host within a fleet.
+        Pinned node identity (64 lowercase hex Ed25519 key) advertised in host
+        discovery. Identity material itself is managed by `nod.node.identity`.
+      '';
+    };
+
+    expectedCapabilities = lib.mkOption {
+      type = lib.types.listOf capabilityIdType;
+      default = [ ];
+      description = ''
+        Capabilities the fleet expects this host to advertise.
+      '';
+    };
+
+    roles = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Open role labels for this host (trimmed, non-empty, bounded, no control
+        characters). Roles are selection/display metadata only and never grant
+        capabilities or authorization; capabilities are the single ability
+        model.
       '';
     };
 
@@ -281,99 +300,6 @@ in
       default = null;
       description = ''
         Optional human-readable description of the host.
-      '';
-    };
-
-    ssh = lib.mkOption {
-      type = lib.types.submodule {
-        options = {
-          user = lib.mkOption {
-            type = lib.types.str;
-            default = "root";
-            description = ''
-              SSH user used to reach this host.
-            '';
-          };
-          port = lib.mkOption {
-            type = lib.types.port;
-            default = 22;
-            description = ''
-              SSH port used to reach this host.
-            '';
-          };
-          identityFile = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              Path to the SSH private key used for authentication. Accepts a
-              string (e.g. "~/.ssh/id_ed25519") or an absolute path; the value
-              is forwarded verbatim to `ssh -i` / `NIX_SSHOPTS`.
-            '';
-          };
-          proxyJump = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              Intermediate host (or `user@host:port`) to proxy through.
-            '';
-          };
-          proxyCommand = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              Explicit SSH command used to reach the target (e.g.
-              `ssh -W %d:%p bastion`).
-            '';
-          };
-          sudo = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Whether the switch command should be escalated with sudo.
-            '';
-          };
-          timeoutSecs = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = 30;
-            description = ''
-              Overall SSH session timeout in seconds.
-            '';
-          };
-          connectTimeoutSecs = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = 10;
-            description = ''
-              SSH connection-establishment timeout in seconds.
-            '';
-          };
-          extraSshArgs = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [];
-            description = ''
-              Additional raw arguments appended to the SSH command line.
-            '';
-          };
-          allowInsecure = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Allow insecure-but-needed SSH session options.
-            '';
-          };
-        };
-      };
-      default = {
-        user = "root";
-        port = 22;
-        sudo = false;
-        timeoutSecs = 30;
-        connectTimeoutSecs = 10;
-        extraSshArgs = [];
-        allowInsecure = false;
-      };
-      description = ''
-        SSH connection profile for this host (1:1 with `SshProfileConfig` /
-        the `[hosts.<name>]` TOML SSH keys).
       '';
     };
 
@@ -975,8 +901,41 @@ in
             type = lib.types.listOf lib.types.str;
             default = [ ];
             description = ''
-              Role presets advertised in the node descriptor. Roles are
-              configuration presets over capabilities, never fixed modes.
+              Open role labels advertised in the node descriptor. Roles are
+              selection/display metadata only and never grant capabilities.
+            '';
+          };
+          peers = lib.mkOption {
+            type = lib.types.attrsOf (
+              lib.types.submodule {
+                options = {
+                  nodeId = lib.mkOption {
+                    type = nodeIdType;
+                    description = ''
+                      Peer node identity (64 lowercase hex Ed25519 public key).
+                    '';
+                  };
+                  endpoint = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Explicit Iroh endpoint ticket or node address.
+                    '';
+                  };
+                  expectedCapabilities = lib.mkOption {
+                    type = lib.types.listOf capabilityIdType;
+                    default = [ ];
+                    description = ''
+                      Capabilities expected from this peer.
+                    '';
+                  };
+                };
+              }
+            );
+            default = { };
+            description = ''
+              Explicit node peers (node id, endpoint/ticket and expected
+              capabilities).
             '';
           };
           identity = lib.mkOption {
@@ -1862,7 +1821,6 @@ in
         pkgs.gawk
         pkgs.git
         pkgs.nix
-        pkgs.openssh
       ];
     };
   };

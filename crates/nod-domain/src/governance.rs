@@ -174,7 +174,7 @@ pub struct PolicyScopeRule {
     /// Tags; each host must carry at least one listed tag.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Roles; each host's role must equal one listed role.
+    /// Roles; a host matches when it carries any listed role (case-insensitive).
     #[serde(default)]
     pub roles: Vec<String>,
 }
@@ -203,8 +203,12 @@ impl PolicyScopeRule {
                     .tags
                     .iter()
                     .any(|wanted| host.tags.iter().any(|tag| tag == wanted));
-            let role_ok =
-                self.roles.is_empty() || self.roles.iter().any(|wanted| wanted == &host.role);
+            let role_ok = self.roles.is_empty()
+                || self.roles.iter().any(|wanted| {
+                    host.roles
+                        .iter()
+                        .any(|role| role.eq_ignore_ascii_case(wanted))
+                });
             host_ok && tag_ok && role_ok
         })
     }
@@ -270,8 +274,9 @@ pub struct PolicyHost {
     /// Host tags.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Host role label.
-    pub role: String,
+    /// Host role labels (open metadata labels).
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 impl PolicyHost {
@@ -280,7 +285,7 @@ impl PolicyHost {
         Self {
             name: host.name.clone(),
             tags: host.tags.clone(),
-            role: host.role.to_str(),
+            roles: host.roles.clone(),
         }
     }
 }
@@ -945,7 +950,7 @@ mod tests {
         PolicyHost {
             name: name.to_string(),
             tags: tags.iter().map(|tag| tag.to_string()).collect(),
-            role: role.to_string(),
+            roles: vec![role.to_string()],
         }
     }
 

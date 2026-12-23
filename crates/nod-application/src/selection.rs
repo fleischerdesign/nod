@@ -3,7 +3,7 @@
 //! Selection is a pure function over the discovered host list (ADR-006):
 //! every supplied criterion — target/glob, `--all`, `--tag`, `--role` — is
 //! combined by boolean AND, so the selector is order free and never touches
-//! Nix or SSH.
+//! Nix or any transport.
 
 use nod_domain::errors::NodError;
 use nod_domain::host::HostEntity;
@@ -23,9 +23,10 @@ pub enum TargetRequirement {
     Closure,
     /// The action only talks to the host: reachability, inventory, garbage.
     Reachability,
-    /// The action opens a command channel on the target (`ssh`, `exec`). A target
-    /// activated through a device API has no shell to open, however reachable it is.
-    Shell,
+    /// The action executes a command capability on the target (`exec.command`).
+    Command,
+    /// The action uses the target as a build node (`exec.build`).
+    Build,
     /// The action compares what runs *on a machine* against the flake. A target activated
     /// through a device API has a closure to build and nothing to compare it with, so it
     /// is not a drift subject even though it has something to build.
@@ -38,8 +39,23 @@ impl TargetRequirement {
         match self {
             TargetRequirement::Closure => host.has_closure(),
             TargetRequirement::Reachability => true,
-            TargetRequirement::Shell => host.target_kind.has_command_channel(),
-            TargetRequirement::RunningSystem => host.target_kind.has_running_system(),
+            TargetRequirement::Command => {
+                host.is_self
+                    || host.expected_capabilities.is_empty()
+                    || host
+                        .expected_capabilities
+                        .iter()
+                        .any(|capability| capability.as_str() == "exec.command")
+            }
+            TargetRequirement::Build => {
+                host.is_self
+                    || host.expected_capabilities.is_empty()
+                    || host
+                        .expected_capabilities
+                        .iter()
+                        .any(|capability| capability.as_str() == "exec.build")
+            }
+            TargetRequirement::RunningSystem => true,
         }
     }
 
@@ -50,10 +66,9 @@ impl TargetRequirement {
         match self {
             TargetRequirement::Closure => "declare no closure (inventory targets)",
             TargetRequirement::Reachability => "are unreachable",
-            TargetRequirement::Shell => "are activated through a device API (no shell to open)",
-            TargetRequirement::RunningSystem => {
-                "are activated through a device API (no running system to compare)"
-            }
+            TargetRequirement::Command => "do not advertise the exec.command capability",
+            TargetRequirement::Build => "do not advertise the exec.build capability",
+            TargetRequirement::RunningSystem => "do not expose a comparable running system",
         }
     }
 }
@@ -118,7 +133,7 @@ pub enum DefaultScope {
 /// default-when-empty block each command previously hand-rolled.
 ///
 /// Delegates to [`TargetSelection::select`]; it is a pure selection function
-/// and never touches Nix or SSH - naming what a requirement excluded is a presentation
+/// and never touches Nix or the network - naming what a requirement excluded is a presentation
 /// decision and lives in the command layer (`commands::targets`).
 pub fn resolve_targets(
     hosts: Vec<HostEntity>,
@@ -150,7 +165,7 @@ pub fn resolve_targets(
 
 /// Pure host selection/filtering logic (target `all`, `local`, a named host
 /// or a glob, narrowed by optional tag/role filters). Extracted so it can be
-/// unit tested without Nix or SSH.
+/// unit tested without Nix or a transport.
 pub struct TargetSelection;
 
 impl TargetSelection {
@@ -274,8 +289,7 @@ impl TargetSelection {
             .collect()
     }
 
-    /// Selects exactly one host for single-terminal commands (`ssh`, `repl`,
-    /// ADR-006). Fails with a `no hosts matched` error naming the criteria
+    /// Selects exactly one host for single-target commands (ADR-006). Fails with a `no hosts matched` error naming the criteria
     /// when nothing matches, and with a `multiple hosts matched` error
     /// listing the candidates when more than one host matches; otherwise it
     /// returns the single winning host.
@@ -309,11 +323,11 @@ impl TargetSelection {
                 "target '{}' {}",
                 names.join("', '"),
                 match requirement {
-                    TargetRequirement::Shell =>
-                        "is activated through a device API and has no shell to open",
+                    TargetRequirement::Command => "does not advertise the exec.command capability",
+                    TargetRequirement::Build => "does not advertise the exec.build capability",
                     TargetRequirement::Closure => "declares no closure (an inventory target)",
                     TargetRequirement::RunningSystem =>
-                        "is activated through a device API and has no running system to compare",
+                        "does not expose a comparable running system",
                     TargetRequirement::Reachability => "is unreachable",
                 }
             )));
@@ -370,7 +384,6 @@ impl TargetSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nod_domain::host::HostRole;
 
     // AC6: the exact divergence this refactor removes — the same empty input
     // resolved differently by each command's hand-rolled default.
@@ -456,7 +469,7 @@ mod tests {
     fn fleet() -> Vec<HostEntity> {
         let mut jello = HostEntity::new("jello", "jello-machine", true);
         jello.tags = vec!["laptop".to_string(), "home".to_string()];
-        jello.role = HostRole::Desktop;
+        jello.roles = vec!["desktop".to_string(), "workstation".to_string()];
 
         let mut atlas = HostEntity::new("atlas", "10.0.0.8", false);
         atlas.tags = vec!["server".to_string(), "prod".to_string()];
@@ -484,7 +497,7 @@ mod tests {
     fn closure_and_reachability_requirements_differ_over_inventory_targets() {
         let mut hosts = fleet();
         let mut relay = HostEntity::new("relay", "10.10.30.11", false);
-        relay.role = HostRole::Embedded;
+        relay.roles = vec!["embedded".to_string()];
         relay.closure_attr = None; // declares nothing to build
         hosts.push(relay);
 
@@ -527,10 +540,9 @@ mod tests {
     // questions. A device activated through an API is a build subject (its reconciler
     // package) and not a drift subject (there is no generation to compare).
     #[test]
-    fn running_system_requirement_excludes_device_activated_targets() {
+    fn running_system_requirement_admits_every_node_runtime() {
         let mut hosts = fleet();
-        let mut bridge = HostEntity::new("home-ap-01", "10.10.10.20", false);
-        bridge.target_kind = nod_domain::host::TargetKind::Agentless;
+        let bridge = HostEntity::new("home-ap-01", "10.10.10.20", false);
         hosts.push(bridge);
 
         let comparable = resolve_targets(
@@ -545,35 +557,16 @@ mod tests {
             },
             TargetRequirement::RunningSystem,
         );
-        assert_eq!(comparable.len(), 3, "only a machine runs a generation");
-        assert!(!comparable.iter().any(|host| host.name == "home-ap-01"));
-
-        let buildable = resolve_targets(
-            hosts.clone(),
-            "jello",
-            TargetAxes {
-                target: Some("all"),
-                tag: None,
-                role: None,
-                all: true,
-                scope: DefaultScope::All,
-            },
-            TargetRequirement::Closure,
-        );
-        assert_eq!(buildable.len(), 4, "its reconciler package is still built");
-
-        let skipped = skipped_by(&hosts, TargetRequirement::RunningSystem);
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].name, "home-ap-01");
+        assert_eq!(comparable.len(), 4, "every managed node is a node runtime");
+        assert!(skipped_by(&hosts, TargetRequirement::RunningSystem).is_empty());
     }
 
-    // ADR-026 amendment: identity and modality are independent questions, and a target
-    // activated through a device API has no shell even though it is reachable.
     #[test]
-    fn shell_requirement_excludes_device_activated_targets() {
+    fn command_requirement_requires_the_exec_command_capability() {
         let mut hosts = fleet();
         let mut bridge = HostEntity::new("home-ap-01", "10.10.10.20", false);
-        bridge.target_kind = nod_domain::host::TargetKind::Agentless;
+        bridge.expected_capabilities =
+            vec![nod_domain::capability::NodeCapabilityId::parse("exec.eval").unwrap()];
         hosts.push(bridge);
 
         let shells = resolve_targets(
@@ -586,28 +579,60 @@ mod tests {
                 all: true,
                 scope: DefaultScope::All,
             },
-            TargetRequirement::Shell,
+            TargetRequirement::Command,
         );
-        assert_eq!(shells.len(), 3, "a device has no shell to open");
-        let skipped = skipped_by(&hosts, TargetRequirement::Shell);
+        assert_eq!(
+            shells.len(),
+            3,
+            "a node without exec.command cannot run commands"
+        );
+        let skipped = skipped_by(&hosts, TargetRequirement::Command);
         assert_eq!(skipped[0].name, "home-ap-01");
     }
 
     /// The ADR-006 spec fixture fleet (`unified-target-selection.spec.md`).
+    #[test]
+    fn build_requirement_requires_exec_build_or_no_expectation() {
+        let mut hosts = fleet();
+        let mut node = HostEntity::new("builder", "nod-iroh:v1:ticket", false);
+        node.expected_capabilities =
+            vec![nod_domain::capability::NodeCapabilityId::parse("exec.build").unwrap()];
+        let mut other = HostEntity::new("worker", "nod-iroh:v1:ticket", false);
+        other.expected_capabilities =
+            vec![nod_domain::capability::NodeCapabilityId::parse("exec.status").unwrap()];
+        hosts.push(node);
+        hosts.push(other);
+        let selected = resolve_targets(
+            hosts,
+            "jello",
+            TargetAxes {
+                target: Some("all"),
+                tag: None,
+                role: None,
+                all: true,
+                scope: DefaultScope::All,
+            },
+            TargetRequirement::Build,
+        );
+        assert!(selected.iter().any(|host| host.name == "builder"));
+        assert!(selected.iter().any(|host| host.name == "jello"));
+        assert!(!selected.iter().any(|host| host.name == "worker"));
+    }
+
     fn spec_fleet() -> Vec<HostEntity> {
-        let host = |name: &str, tags: &[&str], role: HostRole| {
+        let host = |name: &str, tags: &[&str], role: &str| {
             let mut h = HostEntity::new(name, name, false);
             h.tags = tags.iter().map(|t| t.to_string()).collect();
-            h.role = role;
+            h.roles = vec![role.to_string()];
             h
         };
         vec![
-            host("web-01", &["prod", "web"], HostRole::Server),
-            host("web-02", &["prod", "web"], HostRole::Server),
-            host("web-staging", &["staging", "web"], HostRole::Server),
-            host("db-01", &["prod", "db"], HostRole::Server),
-            host("db-prod-01", &["prod", "db"], HostRole::Server),
-            host("edge-prod", &["prod", "edge"], HostRole::Notebook),
+            host("web-01", &["prod", "web"], "server"),
+            host("web-02", &["prod", "web"], "server"),
+            host("web-staging", &["staging", "web"], "server"),
+            host("db-01", &["prod", "db"], "server"),
+            host("db-prod-01", &["prod", "db"], "server"),
+            host("edge-prod", &["prod", "edge"], "notebook"),
         ]
     }
 
@@ -776,6 +801,15 @@ mod tests {
     }
 
     #[test]
+    fn select_role_filter_matches_any_open_role_case_insensitively() {
+        let mut hosts = spec_fleet();
+        hosts[0].roles = vec!["web-frontend".to_string(), "GPU-Builder".to_string()];
+        let matched = TargetSelection::select(hosts, None, None, Some("gpu-builder"), true, "n");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].name, "web-01");
+    }
+
+    #[test]
     fn select_all_sentinel_equals_the_all_flag() {
         let via_flag = TargetSelection::select(spec_fleet(), None, None, None, true, "n");
         let via_target = TargetSelection::select(spec_fleet(), Some("all"), None, None, false, "n");
@@ -792,7 +826,8 @@ mod tests {
     fn select_exact_one_refuses_a_target_without_a_shell() {
         let mut fleet = spec_fleet();
         let mut device = HostEntity::new("home-ap-01", "10.10.10.20", false);
-        device.target_kind = nod_domain::host::TargetKind::Agentless;
+        device.expected_capabilities =
+            vec![nod_domain::capability::NodeCapabilityId::parse("exec.eval").unwrap()];
         fleet.push(device);
 
         let err = TargetSelection::select_exact_one(
@@ -805,13 +840,13 @@ mod tests {
                 scope: DefaultScope::All,
             },
             "n",
-            TargetRequirement::Shell,
+            TargetRequirement::Command,
         )
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("home-ap-01"));
         assert!(
-            msg.contains("no shell"),
+            msg.contains("exec.command"),
             "the reason has to be in the message: {msg}"
         );
     }
