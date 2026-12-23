@@ -124,6 +124,7 @@
             enabled = true;
             relayMode = "configured";
             relayUrls = [ "https://relay.example.org" ];
+            relayTlsRoots = [ "/etc/nod/relay-ca.pem" ];
             maxConnections = 16;
             maxStreams = 32;
           };
@@ -249,6 +250,7 @@
         assert moduleNode.config.nod.expectedCapabilities == [ "exec.build" "exec.activate" ];
         assert moduleNode.config.nod.node.peers.builder.nodeId == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
         assert moduleNode.config.nod.node.transport.iroh.relayMode == "configured";
+        assert moduleNode.config.nod.node.transport.iroh.relayTlsRoots == [ "/etc/nod/relay-ca.pem" ];
         assert moduleNode.config.nod.node.audit.forward.peer == "builder";
         assert moduleNode.config.nod.node.audit.forward.maxRecords == 32;
         assert moduleNode.config.environment.etc."nod/node.toml".mode == "0644";
@@ -289,7 +291,7 @@
           grep -qF -- '--verbose' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${moduleExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["relay_tls_roots"] == ["/etc/nod/relay-ca.pem"]; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60' ${moduleNode.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "http_cache" not in a; f=d["audit"]["forward"]; assert "peer" not in f; assert f["interval_secs"] == 5; assert f["max_records"] == 64; assert f["retry_backoff_secs"] == 5; assert f["max_backoff_secs"] == 300' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
@@ -318,6 +320,17 @@
           buildInputs = [
             pkgs.openssl
           ];
+          postInstall = ''
+            helper="$(find target -maxdepth 4 -type f -name nod-test-harness -perm -u+x | head -n1)"
+            if [ -z "$helper" ]; then
+              cargo build --release --offline --bin nod-test-harness
+              helper="$(find target -maxdepth 4 -type f -name nod-test-harness -perm -u+x | head -n1)"
+            fi
+            if [ -n "$helper" ]; then
+              install -Dm755 "$helper" "$out/libexec/nod/nod-test-harness"
+            fi
+            rm -f "$out/bin/nod-test-harness"
+          '';
         };
 
         # Providers are separate packages on purpose: they carry their own

@@ -134,6 +134,8 @@ pub struct TestNodeSpec {
     pub authority: Option<AuthorityConfig>,
     /// Policy set enforced for peer/platform requests.
     pub policy: Option<PolicySet>,
+    /// Optional transport override (defaults to direct loopback Iroh).
+    pub transport: Option<TransportConfig>,
 }
 
 impl TestNodeSpec {
@@ -155,6 +157,7 @@ impl TestNodeSpec {
             ],
             authority: None,
             policy: None,
+            transport: None,
         }
     }
 
@@ -179,6 +182,12 @@ impl TestNodeSpec {
     /// Sets peer policy.
     pub fn with_policy(mut self, policy: PolicySet) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Sets an explicit transport configuration.
+    pub fn with_transport(mut self, transport: TransportConfig) -> Self {
+        self.transport = Some(transport);
         self
     }
 }
@@ -392,6 +401,8 @@ pub struct TestCoordinatorSpec {
     pub capabilities: Vec<String>,
     /// Optional artifact/secret ports bound to the worker.
     pub ports: crate::worker::CoordinatorPorts,
+    /// Optional transport override (defaults to direct loopback Iroh).
+    pub transport: Option<TransportConfig>,
 }
 
 impl TestCoordinatorSpec {
@@ -405,6 +416,7 @@ impl TestCoordinatorSpec {
             policy: None,
             capabilities: vec!["coordinate.apply".into()],
             ports: Default::default(),
+            transport: None,
         }
     }
 }
@@ -427,7 +439,7 @@ impl TestCoordinator {
             .iter()
             .filter_map(|cap| NodeCapabilityId::parse(cap).ok())
             .collect();
-        config.transport = direct_iroh_config();
+        config.transport = spec.transport.clone().unwrap_or_else(direct_iroh_config);
         config.state.root = state_dir.clone();
         let transport = IrohTransport::bind(&config.transport.iroh, &keypair)
             .await
@@ -656,7 +668,7 @@ pub fn node_config_for(spec: &TestNodeSpec, state_dir: &Path) -> NodeConfig {
                 .collect(),
             ..Default::default()
         },
-        transport: direct_iroh_config(),
+        transport: spec.transport.clone().unwrap_or_else(direct_iroh_config),
         state: nod_domain::node_config::StateConfig {
             root: state_dir.to_path_buf(),
             ..Default::default()
