@@ -13,7 +13,7 @@ thin adapters over the same typed application services. Node-to-node
 communication uses the transport-neutral **nod node protocol over Iroh**
 (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN
 connections) with an optional outbound **TLS gateway fallback**. SSH is not a
-nod transport or dependency, and nod opens no inbound TCP listener. Bootstrap,
+nod transport or dependency. The only opt-in inbound TCP listener is the stock-Nix-compatible HTTP binary-cache frontend (`[cache.http]`, disabled by default); everything else opens no inbound TCP listener. Bootstrap,
 enrollment-token delivery and operator rescue remain out-of-band.
 
 ## Node runtime, capabilities and configuration
@@ -30,7 +30,9 @@ A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `store.pull`, `store.push`, `store.serve`, `git.sync`, `source.import`,
 `provider.run`, `coordinate.plan`, `coordinate.apply`, `coordinate.sync`,
 `coordinate.provider`, `peer.connect`, `transport.tls`, `transport.iroh`,
-`sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, plus
+`sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
+`cache.push`, `cache.verify`, `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`,
+`cache.delete`, `cache.rebuild`, plus
 plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
 declares version, protocol features, requirements (nix, systemd, root,
 network, architecture, provider binary/plugin version, open transport and
@@ -66,7 +68,7 @@ Open taxonomies are data or validated ids, not closed lists:
   advertise `adopt`.
 - **Audit operation ids** are open validated strings with typed core
   constructors (`deploy`, `rollback`, `sync`, `provider`, `reconcile`, `agent`,
-  `approval`, `store`, `cli`, `command`, `policy`, `identity`, `authority`,
+  `approval`, `store`, `cache`, `cli`, `command`, `policy`, `identity`, `authority`,
   `audit`); plugins may record any validated id.
 
 Configuration is strict; unknown fields, aliases and legacy names are
@@ -98,8 +100,12 @@ rejected:
   `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
   `capability_descriptors`); optional `[gitops]`, `[coordinator]`,
   `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
-  `timeout_secs`); `[artifacts]`; `[audit.forward]`. The source of truth for
-  every field and bound is `docs/reference/schemas/node-config.schema.json`.
+  `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
+  FastCDC/compression/quota/limits, `[cache.trust]` keys/builders/precise
+  conflict/PoP policy, `[cache.http]` opt-in HTTP listener/auth/limits,
+  optional server signing key paths and upstream HTTP cache URLs); `[audit.forward]`.
+  The source of truth for every field and bound is
+  `docs/reference/schemas/node-config.schema.json`.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
@@ -132,6 +138,19 @@ rejected:
   optional `server_name`, `trust_anchor` CA file path and `timeout_secs`.
   Strict Iroh-only deployments leave it disabled and cannot traverse networks
   that block UDP/QUIC. It opens no listener and is never SSH.
+- **Opt-in HTTP binary cache** (`[cache.http]`, off by default): the only
+  inbound TCP listener nod can open. Enabling `cache.enabled` plus
+  `cache.http.enabled` requires an explicit `listen = "IP:port"`; it serves
+  `/nix-cache-info`, `/<hash>.narinfo`, GET/HEAD/Range on `nar/<file>` and the
+  Nix PUT staging + narinfo atomic commit write flow. Authentication supports
+  netrc/basic, bearer tokens from a mode-0600 hashed auth file
+  (`{"version":1,"credentials":[...]}`) and daemon agent tokens, scoped by
+  namespace and read/write permission; `read_policy` is `public` or
+  `authenticated` (default authenticated, writes always authenticated). Body
+  size, rate and concurrency limits bound requests; admin/unknown paths return
+  404 and secrets are never logged or included in responses. Listener state is
+  the local sharded chunk store + redb metadata index under
+  `<state.shared>/cache` (rebuildable from manifest/chunk objects).
 - **No SSH**: there is no SSH deployer/health/store adapter, no SSH bridge,
   no `ssh_args`, no remote script path, no `nod ssh`/`nod repl`, no
   `nix copy --to ssh://`, no Git-over-SSH inside nod, and no
@@ -165,6 +184,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, staging/tmp and `metadata.redb` |
 
 ## Discovery
 
@@ -181,7 +201,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **33 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **42 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -189,7 +209,9 @@ The v1 catalog contains **33 operations**: `capabilities_list`, `fleet_status`,
 `coordinator_status`, `coordinator_nodes`, `coordinator_queue`,
 `coordinator_leases`, `provider_status`, `provider_plan`, `provider_apply`,
 `provider_rollback`, `audit_list`, `approval_request`, `store_pull`,
-`store_serve` and `cache_serve`. They are also the MCP tool names.
+`store_serve`, `cache_serve`, `cache_status`, `cache_push`, `cache_verify`,
+`cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete` and
+`cache_rebuild_index`. They are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -285,10 +307,11 @@ not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the eleven streaming operations
+- `--json-stream` prints NDJSON for the fourteen streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
-  `provider_apply`, `store_pull`, `store_serve`) and for the CLI-only
+  `provider_apply`, `store_pull`, `store_serve`, `cache_push`, `cache_verify`,
+  `cache_gc`) and for the CLI-only
   `nod daemon events --follow` mode; `daemon_events` itself has
   `streaming_events: false` and MCP never follows. Event lines are
   `{"type":"event","record":<EventRecord>}` and normally the final line is
@@ -530,7 +553,8 @@ Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
 `git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
-`cache.serve`, optional `exec.command`) execute on the node over the signed
+`cache.serve`, `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
+`cache.pin`, `cache.unpin`, optional `exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
 capability/transport errors and never fall back to a weaker executor.
 
@@ -739,7 +763,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (32 tools; 18
+- **Tools**: all catalog operations except `capabilities_list` (41 tools; 20
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -747,8 +771,9 @@ daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
   `openWorldHint` from `open_world` (true for host, build, provider, store and
-  daemon tools; false for `audit_list`, `approval_request` and the
-  `coordinator_*` tools among the exposed tools). Descriptions state scope
+  daemon tools and `cache_push`; false for `audit_list`, `approval_request`,
+  the `coordinator_*` tools and the local cache admin/verify tools among the
+  exposed tools). Descriptions state scope
   requirements and side effects. Read-only tools include `daemon_metrics`,
   `daemon_ownership` and the `coordinator_*` tools.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
@@ -844,6 +869,20 @@ nod switch web-01 --json-stream
 nod reconcile example --json-stream
 ```
 
+Operate the namespace cache (node config enables `[cache]`; CLI operations use
+the same catalog schemas as MCP and are audited):
+
+```text
+nod cache status --node-config /etc/nod/node.toml --json
+nod cache push --path /nix/store/...-toplevel --closure --node-config /etc/nod/node.toml --json
+nod cache verify --node-config /etc/nod/node.toml --json
+nod cache gc --dry-run --node-config /etc/nod/node.toml --json
+nod cache pin --path /nix/store/...-toplevel --ttl-secs 86400 --node-config /etc/nod/node.toml --json
+nod cache unpin --id <uuid> --node-config /etc/nod/node.toml --json
+nod cache export --destination /var/backups/nod-cache --node-config /etc/nod/node.toml --json
+nod cache rebuild-index --reset --node-config /etc/nod/node.toml --json
+```
+
 ## Intentionally not exposed
 
 The following CLI leaves stay CLI-only and are never MCP tools or catalog
@@ -851,15 +890,16 @@ operations: `approve`, `approvals`, `agent add|list|revoke|rotate`, `audit
 --verify`, `build`, `check`, `copy`, `dashboard`, `eval`, `exec`, `export`,
 `gc`, `generations`, `graph`, `info`, `init`, `inputs`, `iso`, `metadata`,
 `provider list|inspect|schema|test|adopt`, `reboot`, `secrets check|rekey`,
-`store optimize`, `cache push`, `update`, `watch`, `config` and `daemon` run.
+`store optimize`, `store push`, `update`, `watch`, `config` and `daemon` run.
 (`nod mcp` itself and the daemon control subcommands are CLI-only; the
 read-only catalog operations behind status/metrics/ownership/events/control
 are exposed through MCP subject to policy and read-only filtering.) There is
 no generic shell, interactive PTY or MCP-exposed command tool; the optional
 node `exec.command` capability is argv-only, disabled by default and
-policy/approval gated. There is no inbound TCP listener; node-to-node
-communication uses the nod node protocol over Iroh (with an optional TLS
-gateway fallback). MCP exposes no tasks, prompts, resource subscriptions or
+policy/approval gated. There is no default inbound TCP listener; the only
+opt-in inbound listener is the explicit HTTP binary-cache compatibility
+frontend (`[cache.http]`, disabled by default). Node-to-node communication
+uses the nod node protocol over Iroh (with an optional TLS gateway fallback). MCP exposes no tasks, prompts, resource subscriptions or
 HTTP/SSE transport; progress notifications are supported only when a client
 supplies a progress token. Secrets are never included in outputs, logs or
 error envelopes.

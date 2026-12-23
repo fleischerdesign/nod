@@ -92,6 +92,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
 | `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
 | `[artifacts]` | `enabled` (default false), `cache_dir`, `nix_store_root`, `max_blob_bytes` (8 GiB), `max_chunk_bytes` (<=1 MiB), `max_chunks` (100000), `max_closure_paths` (100000), `max_parallel_pulls` (1..=64, default 4), `max_manifest_bytes` (64 MiB), `require_manifest_signature` (true), `require_nix_signatures` (true), `trusted_nodes` (64-hex), `trusted_nix_public_keys` (`name:base64`), `serve_store_paths` (validated Nix store paths), optional `http_cache {base_url, timeout_secs}` |
+| `[cache]` | `enabled` (false), `namespace` (`default`), `cache_dir`, `chunk_pool` (`isolated`\|`shared`), `compression` (`zstd`\|`none`), `compression_level` (1..=22), `default_compression` (`zstd`\|`none`), `upload_txn_ttl_secs`, `gc_grace_secs`, `signing_key_paths` (0600 key files), `upstream_http_caches`, `chunking {min,avg,max}` (`fastcdc-v1`), `quota {max_bytes,max_manifests,max_chunks,max_pins}`, `limits {max_nar_bytes,max_chunk_bytes,max_chunks,max_manifest_bytes,max_narinfo_bytes,max_closure_paths}`, `trust {trusted_nix_keys,trusted_builders,require_manifest_signature,require_nix_signatures,allow_unsigned,conflict_policy,proof_of_possession,require_closure_complete}`, `http {enabled=false,listen=IP:port,read_policy (`public`\|`authenticated`),auth_file,allow_agent_tokens,max_body_bytes,rate_limit_per_sec,max_concurrent_requests,staging_ttl_secs,priority}` |
 | `[audit.forward]` | optional `peer` (configured `[peers.<name>]` with an endpoint; unset disables), `interval_secs` (default 5), `max_records` (default 64, 1..=1024), `retry_backoff_secs` (default 5), `max_backoff_secs` (default 300, >= initial) |
 
 Node config caveats verified against the current runtime:
@@ -126,6 +127,11 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 
 ## Transport and network
 
+- HTTP binary cache (`[cache.http]`, off by default): opt-in inbound TCP
+  listener serving the standard Nix binary-cache read/write protocol with
+  basic/netrc, bearer and agent-token auth, body/rate/concurrency limits and
+  explicit `listen = "IP:port"`. It is a compatibility surface, not a nod
+  transport; TLS termination is expected at a reverse proxy in I10a.
 - Iroh (`[transport.iroh]`): UDP-only QUIC endpoint; one per runtime; NodeId
   equals Iroh `EndpointId`; tickets `nod-iroh:v1:<base64url>`; relay modes as
   above; public relays only with `relay_mode = "default"`. Firewall: outbound
@@ -181,15 +187,15 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 33 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 32 tools (all except
-  `capabilities_list`), 18 read-only tools under `--read-only`; no shell/exec/
+- 42 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 41 tools (all except
+  `capabilities_list`), 20 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport.
 - CLI-only leaves are classified exhaustively under `cli_*` capabilities
   (`cli_build`, `cli_check`, `cli_exec`, `cli_dashboard`, `cli_inputs`,
   `cli_metadata`, `cli_update`, `cli_generations`, `cli_gc`, `cli_copy`,
   `cli_eval`, `cli_info`, `cli_reboot`, `cli_secret`, `cli_provider`,
-  `cli_config`, `cli_store`, `cli_cache`, `cli_graph`, `cli_export`,
+  `cli_config`, `cli_store` (including `store push`), `cli_graph`, `cli_export`,
   `cli_init`, `cli_iso`, `cli_watch`) and never appear as MCP tools or catalog
   operations; already-enforced CLI commands are delegated to their catalog/
   control layer without double evaluation.

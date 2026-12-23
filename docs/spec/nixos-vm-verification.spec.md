@@ -1,7 +1,7 @@
 # nod — Real NixOS VM Verification Specification
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
-> `vm-daemon`, `vm-fleet` and `vm-artifacts`. VM checks use
+> `vm-daemon`, `vm-fleet`, `vm-artifacts` and `vm-cache`. VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
 
@@ -26,6 +26,15 @@
   repeats a fleet switch. It finally runs the coordinator/customer-gateway
   harness against the real target daemon and verifies the target's persisted
   desired-state authority revision.
+- `vm-cache`: boots cache, builder and target VMs with separate Nix store roots.
+  The cache VM runs `nod daemon` with the opt-in HTTP binary-cache listener,
+  mapped `[cache]` config, server Nix signing key, hashed basic/bearer auth and
+  the sharded chunk store + redb index. The builder pushes signed closures via
+  stock `nix copy --to` (zstd/none); the target substitutes via `nix copy
+  --from` and `nix build --substituters` with `trusted-public-keys`, proving
+  local realization is blocked (builder marker absent). It also checks
+  HEAD/Range/404/401/403/409 errors, staging/tmp cleanup, permissions, and CLI
+  status/verify/pin/unpin/gc dry-run/push against the same store.
 - `vm-artifacts`: boots source and target VMs with separate Nix store roots and
   verifies real Nix store path export, `iroh-blobs` transfer, BLAKE3/Nix
   signature verification, import, GC root creation and idempotent replay over

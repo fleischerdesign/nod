@@ -148,10 +148,16 @@ read-only catalog operations and the CLI.
 - **Transport**: Iroh QUIC (UDP only) with explicit relay modes (public relays
   only by explicit `default`), self-hosted relay TLS roots, direct/LAN and
   holepunching; optional outbound TLS/HTTP2 fallback; no SSH and no inbound TCP
-  listener. Bootstrap/enrollment-token delivery/rescue stay out of band.
+  listener except the explicit opt-in HTTP Nix binary-cache compatibility
+  frontend (`[cache.http]`, off by default). Bootstrap/enrollment-token
+  delivery/rescue stay out of band.
+- **Cache**: I10a self-hosted namespace cache engine (FastCDC/BLAKE3 chunk
+  store, redb index, Nix HTTP read/write compatibility, signing, trust,
+  conflicts, pins/GC, quotas, export/delete/rebuild) is implemented; I10b peer
+  tiers/S3/prefetch and I10c build-through/key rotation remain planned.
 - **Product boundary**: generic ports/worker library and self-hosted parity
-  only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway or
-  cache tiers (I10 planned) are implemented in this repository.
+  only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
+  implemented in this repository.
 
 ## Dependency rule
 
