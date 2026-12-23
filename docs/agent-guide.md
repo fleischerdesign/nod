@@ -1,39 +1,200 @@
 # nod Agent Guide
 
 `nod` is a Universal Nix Orchestration & Deployment Engine. It discovers hosts
-from a Nix flake, plans and applies deployments, reconciles providers, and runs
-a GitOps daemon. This guide is the operating contract for AI agents using the
-CLI or the MCP server (`nod mcp`). It is self-contained; the machine contract
-is schema version 1.
+from a Nix flake, plans and applies deployments, reconciles providers, runs a
+GitOps daemon, verifies store artifacts and provides a coordinator worker
+library. This guide is the operating contract for AI agents using the CLI or
+the MCP server (`nod mcp`). It is self-contained; the machine contract is
+schema version 1.
 
-The core knows nothing about any agent vendor. The CLI, the MCP server, the
-Unix-socket control server and the node protocol adapters are thin adapters
-over the same typed operations. Node-to-node communication uses the nod node
-protocol over Iroh (with an optional TLS gateway fallback); SSH is not a nod
-transport and there is no inbound TCP listener by default.
+The core knows nothing about any agent vendor or SaaS product. The CLI, the
+MCP server, the Unix-socket control server and the node protocol adapters are
+thin adapters over the same typed application services. Node-to-node
+communication uses the transport-neutral **nod node protocol over Iroh**
+(QUIC, NodeId identity, self-hosted or configured relays, direct/LAN
+connections) with an optional outbound **TLS gateway fallback**. SSH is not a
+nod transport or dependency, and nod opens no inbound TCP listener. Bootstrap,
+enrollment-token delivery and operator rescue remain out-of-band.
+
+## Node runtime, capabilities and configuration
+
+One user-facing binary `nod` provides the CLI, `nod mcp`, `nod daemon`, node
+runtime capabilities, coordinator observation and optional presets. There are
+no separate agent/coordinator binaries and no exclusive node "modes": every
+managed node runs the same runtime and differs by explicitly enabled
+capabilities plus local preconditions and policy.
+
+A node's capabilities are validated namespaced ids (for example `exec.eval`,
+`exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`,
+`exec.status`, `exec.generations`, `exec.store`, `exec.events`, `exec.command`,
+`store.pull`, `store.push`, `store.serve`, `git.sync`, `source.import`,
+`provider.run`, `coordinate.plan`, `coordinate.apply`, `coordinate.sync`,
+`coordinate.provider`, `peer.connect`, `transport.tls`, `transport.iroh`,
+`sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, plus
+plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
+declares version, protocol features, requirements (nix, systemd, root,
+network, architecture, provider binary/plugin version, open transport and
+feature labels), limits, streams/events, stability and metadata. The effective
+capability set is **configured enabled capabilities ∩ locally verified
+runtime preconditions ∩ local policy allowance**; there is no implicit
+all-capable default. Plugin descriptors can be declared in node config
+(`capabilities.descriptors`, provider `capability_descriptors`) and provider
+manifests (`provider.json`).
+
+Open taxonomies are data or validated ids, not closed lists:
+
+- **Roles, labels, tags** are open metadata and selectors. Roles/tags are
+  trimmed, non-empty, bounded, control-character-free; roles are matched
+  case-insensitively. Capabilities, not roles, grant or authorize anything.
+- **Secret backends** are open `SecretBackendDescriptor` records (detection
+  paths/globs, secret globs, check/rekey argv templates with `{file}`, env
+  names, settings). Built-in `sops` and `agenix` descriptors are ordinary
+  data; add or override backends in `.nod.toml` `[secrets.backends.<id>]` or
+  provider manifest `secret_backends`.
+- **Formats/inventory exporters** use open format ids; built-in renderers
+  include `mermaid`, `dot`, `json`, `ansible` and `prometheus`.
+- **Init templates** accept built-ins `minimal`, `fleet`, `server`, a template
+  directory path, or a named template under `$NOD_TEMPLATE_DIR`,
+  `$XDG_CONFIG_HOME/nod/templates` or `~/.config/nod/templates`. Scaffold
+  output uses the current schema (open `config.nod.roles` lists, `[defaults]`
+  /`[fleet]` `.nod.toml`, no legacy `[nod]`/`role = "server"`/SSH).
+- **Artifact kinds and transports** are open validated ids. Core artifact
+  kinds are `generic` and `nix_store_closure`; source transports `iroh` and
+  `http` resolve through registered source adapters.
+- **Provider optional operations** are a generic advertised list invoked as
+  `{op: <operation>, config, ...arguments}`; `adopt` requires the provider to
+  advertise `adopt`.
+- **Audit operation ids** are open validated strings with typed core
+  constructors (`deploy`, `rollback`, `sync`, `provider`, `reconcile`, `agent`,
+  `approval`, `store`, `cli`, `command`, `policy`, `identity`, `authority`,
+  `audit`); plugins may record any validated id.
+
+Configuration is strict; unknown fields, aliases and legacy names are
+rejected:
+
+- **Project config `.nod.toml`**: only `.nod.toml` is discovered bottom-up
+  from the flake root/working directory. `[defaults]` accepts `flake` and
+  `policy` (relative to the config file); `[fleet]` accepts build/rollout/
+  health_checks/hooks defaults; `[hosts.<name>]` accepts `peer_endpoint`,
+  `node_id`, `expected_capabilities`, `roles`, `tags`, build/rollout/
+  health_checks/hooks; `[providers.<name>]` declares provider command,
+  settings, desired state, apply, interval, timeout, order, env and deletion
+  policy; `[secrets.backends.<id>]` declares secret backend descriptors;
+  `[runtime]` accepts operational defaults. Legacy `nod.toml` and `[nod]` or
+  SSH sections are not recognized.
+- **Node config TOML (`--node-config PATH`, rendered by the NixOS module as
+  `/etc/nod/node.toml`)** sections: `labels`, `tags`, `roles`; `[identity]`
+  (`key_path` absolute, pinned `node_id`); `[enrollment]` (`token_file`
+  path-only secret, `coordinator_node_id`, `coordinator_addresses`,
+  `trust_anchor`); `[trust]` (`tenant`, `trust_domain`, `trust_anchors`,
+  optional `revocation_file`); `[[peers]]` entries under `[peers.<name>]`
+  (`node_id`, optional `endpoint` ticket, `expected_capabilities`);
+  `[capabilities]` (`enabled`, optional `descriptors`); `[transport.iroh]`;
+  optional `[transport.tls_fallback]`; `[state]` (`root`, optional
+  `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
+  platform-policy signers; `system_path`/`local_path` are accepted
+  strict-schema fields but are not read by the current policy loader, which
+  uses `/etc/nod/policy.toml` plus the CLI/config local path); `[providers]`
+  (`config_dir`,
+  `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
+  `capability_descriptors`); optional `[gitops]`, `[coordinator]`,
+  `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
+  `timeout_secs`); `[artifacts]`; `[audit.forward]`. The source of truth for
+  every field and bound is `docs/reference/schemas/node-config.schema.json`.
+- **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
+  (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
+  `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
+  `healthChecks`, `hooks`, `daemon`, and `node` mirroring the strict node
+  config). It renders one `nod-daemon` systemd unit with `--node-config
+  /etc/nod/node.toml`, private/shared state permissions, `UMask 0007`, a PATH
+  containing bash/coreutils/gawk/git/nix (no SSH packages), installs the node
+  config and system policy, and creates the `nod` service account by default.
+
+### Transport, network and out-of-band boundaries
+
+- **Iroh** (`[transport.iroh]`): one endpoint per runtime using the node
+  Ed25519 key (NodeId == Iroh endpoint id). `enabled` is off by default.
+  `relay_mode` is `disabled` | `direct_only` (default) | `configured` |
+  `default`; `configured` requires non-empty HTTPS `relay_urls` and supports
+  failover and optional absolute `relay_tls_roots` CA files for self-hosted
+  relays. `default` explicitly opts into public n0 relays; public relays are
+  never used otherwise. Discovery is disabled by default (`discovery.enabled`
+  + URLs opt-in). `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (`0` =
+  ephemeral), optional `max_connections`, `max_streams`, `idle_timeout_secs`,
+  `keepalive_interval_secs` and `alpn` (default `nod-node/1`) bound the
+  endpoint. Iroh opens **UDP sockets only** (no inbound TCP listener):
+  outbound UDP/QUIC to configured relays and peers is required, inbound UDP is
+  optional and only improves direct/holepunching, and an outbound-only network
+  can work through a configured relay. Relay outage degrades to direct paths
+  where reachable or fails/backs off with typed errors/events.
+- **Optional TLS fallback** (`[transport.tls_fallback]`, off by default):
+  outbound mTLS/HTTP2 gateway on 443 carrying the identical node protocol for
+  networks that block UDP/QUIC. Enabling requires an `https://...` `endpoint`;
+  optional `server_name`, `trust_anchor` CA file path and `timeout_secs`.
+  Strict Iroh-only deployments leave it disabled and cannot traverse networks
+  that block UDP/QUIC. It opens no listener and is never SSH.
+- **No SSH**: there is no SSH deployer/health/store adapter, no SSH bridge,
+  no `ssh_args`, no remote script path, no `nod ssh`/`nod repl`, no
+  `nix copy --to ssh://`, no Git-over-SSH inside nod, and no
+  `nod bootstrap`/`nixos-anywhere`/`disko` provisioning. Out-of-band install of
+  the runtime/NixOS module/image, one-time enrollment-token delivery and
+  rescue of an unreachable node are external operator actions; external SSH
+  for rescue is allowed but is not a nod adapter.
+
+### State directory layout
+
+One current on-disk layout is supported; legacy pre-layout files at the state
+root are rejected.
+
+| Path | Mode | Contents |
+|---|---|---|
+| `<state-dir>` | `0750` | root (not group-writable) |
+| `<state-dir>/private` | `0700` | daemon-private state (`0600` files, atomic rename) |
+| `private/node.key` | `0600` | node Ed25519 key (or `identity.key_path`) |
+| `private/identity-state.json` | `0600` | enrollment/trust/rotation/revocation state |
+| `private/operation-journal.json` | `0600` | bounded operation idempotency journal |
+| `private/approvals.json` | `0600` | approvals, pending requests, consumed assertions (v3) |
+| `private/agents.json` | `0600` | hashed agent credentials (v1) |
+| `private/audit.jsonl`, `audit.key`, `audit.head`, `audit.lock` | `0600` | signed audit chain, key, head anchor, lock |
+| `private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
+| `private/platform-policy.json` | `0600` | signed platform policy layer |
+| `<state-dir>/audit.pub` | `0644` | public audit verification key |
+| `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
+| `shared/state.json` | `0660` | reconciler state document (internal memory) |
+| `shared/sync.lock` | `0660` | single-reconciler PID lock |
+| `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
+| `shared/providers/` | `2770` | provider state/ownership/lock files |
+| `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
+| `shared/artifacts/` | shared | default content-addressed artifact cache |
 
 ## Discovery
 
 - `nod capabilities` lists every machine-facing operation.
 - `nod capabilities --json` returns the catalog in the standard envelope,
   including each operation's `id`, `title`, `description`, `group`, `effect`,
-  `scope`, `idempotency`, `open_world`, `long_running`, `streaming_events` and
-  `mcp_exposed` fields.
+  `scope`, `idempotency`, `open_world`, `long_running`, `streaming_events`,
+  `mcp_exposed`, `required_node_capabilities`, `approval`, derived
+  `annotations`, and input/output JSON Schemas (root output schema is
+  `Envelope<Output>` with `"type": "object"` alongside the success/error
+  branches for MCP `outputSchema` compatibility).
 - `nod --help` and `nod <command> --help` show human CLI usage.
-- JSON Schemas for operation inputs, outputs and envelopes are generated from
-  the Rust DTOs (JSON Schema 2020-12) and committed under
-  `docs/reference/schemas/`. Envelope output schemas keep a root
-  `"type": "object"` alongside the success/error branches for legacy MCP
-  `outputSchema` compatibility.
+- JSON Schemas are generated from the Rust DTOs (JSON Schema 2020-12) and
+  committed under `docs/reference/schemas/`; regenerate with
+  `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains 33 operations. Operation ids are stable names such as
-`fleet_status`, `fleet_plan`, `deploy_apply`, `sync_status`, `daemon_status`,
-`daemon_metrics`, `daemon_ownership`, `daemon_events`, `coordinator_status`,
-`coordinator_nodes`, `coordinator_queue`, `coordinator_leases`, `store_pull`,
+The v1 catalog contains **33 operations**: `capabilities_list`, `fleet_status`,
+`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
+`sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
+`daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
+`daemon_pause`, `daemon_resume`, `daemon_reload`, `daemon_drain`,
+`coordinator_status`, `coordinator_nodes`, `coordinator_queue`,
+`coordinator_leases`, `provider_status`, `provider_plan`, `provider_apply`,
+`provider_rollback`, `audit_list`, `approval_request`, `store_pull`,
 `store_serve` and `cache_serve`. They are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
-and false only for purely local metadata, audit or catalog operations.
+and false for purely local metadata, audit, approval-request or coordinator
+snapshot operations.
 
 ## Output contract
 
@@ -69,24 +230,40 @@ optional `details`. `code` defaults to the kind string; specific codes include
 `daemon.unavailable`, `daemon.starting`, `daemon.busy`, `daemon.paused`,
 `daemon.draining`, `daemon.version_mismatch`, `daemon.protocol_error`,
 `daemon.cursor_expired`, `daemon.subscription_lagged`, `control.unauthorized`,
-`mcp.read_only`, `host.busy`, `scope.required`, `scope.unknown_host`,
-`ownership.scope_mismatch`, `ownership.overlap`, `policy.denied`,
-`policy.window_closed`, `policy.max_hosts`, `policy.approval_required`,
-`policy.approval_invalid`, `plan.required`, `plan.mismatch` and
-`plan.unsupported`. `daemon.subscription_lagged` is the error form of a lagged
-follow-stream close, not a unary operation error. Invalid input failures use
-kind `invalid_input` and its default code `invalid_input` (exit 2).
+`auth.invalid_token`, `auth.owner_mismatch`, `auth.unavailable`,
+`auth.unauthorized`, `audit.unavailable`, `audit.forward_invalid`,
+`audit.forward_rejected`, `mcp.read_only`, `host.busy`, `scope.required`,
+`scope.unknown_host`, `ownership.scope_mismatch`, `ownership.overlap`,
+`policy.denied`, `policy.window_closed`, `policy.max_hosts`,
+`policy.approval_required`, `policy.approval_invalid`, `policy.replay`,
+`policy.platform_invalid`, `policy.platform_expired`, `policy.stale_version`,
+`authority.stale_epoch`, `authority.stale_version`, `authority.lease_conflict`,
+`authority.lease_not_found`, `plan.required`, `plan.mismatch`,
+`plan.unsupported`, `capability.unavailable`, `capability.version_mismatch`,
+`capability.precondition`, `transport.unavailable` and
+`transport.protocol`. `daemon.subscription_lagged` is the error form of a
+lagged follow-stream close, not a unary operation error. Invalid input
+failures use kind `invalid_input` and its default code `invalid_input`
+(exit 2).
 
 Error kinds are `invalid_input`, `config`, `evaluation`, `deployment`,
 `health_check`, `auth`, `secret`, `refused`, `provider`, `rate_limited`,
-`unavailable`, `busy`, `not_found`, `protocol` and `internal`.
+`unavailable`, `busy`, `not_found`, `protocol`, `capability`, `transport`,
+`conflict`, `timeout` and `internal`.
 
-Policy and plan refusals (`policy.*`, `plan.*`, `ownership.*`) have kind
-`refused` and exit code 3. `policy.window_closed` is retryable and carries
-`details.next_open` as an RFC 3339 timestamp; `policy.approval_invalid` carries
-`details.reason` (`not_found`, `used`, `expired`, `capability_mismatch`,
-`plan_mismatch`, `not_approver`, `self_approval` or `io`). Human output for a
-closed window also includes `next_open`.
+Policy and plan refusals (`policy.*`, `plan.*`, `ownership.*`, `authority.*`)
+have kind `refused` and exit code 3. `policy.window_closed` is retryable and
+carries `details.next_open` as an RFC 3339 timestamp. `policy.approval_invalid`
+carries `details.reason` (`not_found`, `used`, `expired`, `capability_mismatch`,
+`plan_mismatch`, `not_approver`, `self_approval`, `unsupported_capability`,
+`plan_required`, `plan_unsupported`, `invalid_ttl`, `pending_limit`,
+`policy_required`, `invalid_input`, `unavailable`, `io`, or platform assertion
+reasons such as `expired`, `not_yet_valid`, `unknown_anchor`,
+`invalid_signature`, `requester_mismatch`, `wrong_tenant`,
+`wrong_trust_domain`, `self_approval`). Human output for a closed window also
+includes `next_open`. Approval publications may return
+`policy.approval_required`, `plan.required`, `plan.unsupported` or
+`plan.mismatch` as applicable.
 
 ### Exit codes
 
@@ -96,11 +273,12 @@ closed window also includes `next_open`.
 | 1 | Operation failure | `evaluation`, `deployment`, `health_check`, `auth`, `secret`, `provider`, `rate_limited`, `internal` |
 | 2 | Invalid input or configuration | `invalid_input`, `config`, `not_found` |
 | 3 | Refused before acting | `refused` |
-| 4 | Unavailable, busy or incompatible | `unavailable`, `busy`, `protocol` |
+| 4 | Unavailable, busy or incompatible | `unavailable`, `busy`, `protocol`, `capability`, `transport`, `conflict`, `timeout` |
 
 Retryability is carried in `error.retryable` (`rate_limited`, `unavailable`,
-`busy`, `health_check` and `policy.window_closed` are retryable; `auth` is
-not). Branch on `kind`, `code` and `retryable`, not on message text.
+`busy`, `health_check`, `conflict`, `timeout`, `policy.window_closed` and
+transport failures; `auth` is not). Branch on `kind`, `code` and `retryable`,
+not on message text.
 
 ### Streams and flags
 
@@ -112,30 +290,32 @@ not). Branch on `kind`, `code` and `retryable`, not on message text.
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
   `provider_apply`, `store_pull`, `store_serve`) and for the CLI-only
-  `nod daemon events --follow` mode;
-  `daemon_events` itself has `streaming_events: false` and MCP never follows.
-  Event lines are `{"type":"event","record":<EventRecord>}` and normally the
-  final line is `{"type":"result", ...envelope fields...}`. With `nod daemon
-  events --follow`, `--json` and `--tail`/`--limit` are rejected as
-  `invalid_input`; a `shutdown` close exits 0 without a final result line,
-  while a `lagged` close emits a final result error line
-  (`daemon.subscription_lagged`, exit 4).
+  `nod daemon events --follow` mode; `daemon_events` itself has
+  `streaming_events: false` and MCP never follows. Event lines are
+  `{"type":"event","record":<EventRecord>}` and normally the final line is
+  `{"type":"result", ...envelope fields...}`. With `nod daemon events
+  --follow`, `--json` and `--tail`/`--limit` are rejected as `invalid_input`;
+  a `shutdown` close exits 0 without a final result line, while a `lagged`
+  close emits a final result error line (`daemon.subscription_lagged`, exit 4).
 - `--log-format text|json` selects the stderr log format; `--color
   auto|always|never` selects the color policy; `-v`/`-q` control verbosity.
-- `--policy PATH` (global, env `NOD_POLICY`) selects a governance policy file;
-  it overrides `.nod.toml` `[defaults].policy`. `NOD_STATE_DIR` overrides the
-  default governance state directory (`/var/lib/nod`).
+- Global `--policy PATH` (env `NOD_POLICY`) selects the local governance
+  policy file; it overrides `.nod.toml` `[defaults].policy`. The mandatory
+  system policy is `/etc/nod/policy.toml` when present. `NOD_STATE_DIR`
+  overrides the default state root (`/var/lib/nod`).
 - Broken pipes end the process cleanly.
 
 All public timestamps are RFC 3339 UTC strings (JSON Schema `format:
-date-time`). Audit entries (v4) have `at`, `host`, `operation` (open validated
-operation ids such as `deploy`, `rollback`, `sync`, `provider`, `reconcile`,
-`approval`, `store`, `cli` or a plugin id), `outcome`, and optional
-`revision`, `duration_ms`, `detail`, `actor` (`uid`, `user`, `groups`) and
-`run_id`. Daemon-signed entries also carry `version`, `seq`, `prev_hash`,
-`hash`, `signature` and `key_id`. The audit log is the daemon-private signed
-chain at `<state-dir>/private/audit.jsonl`; legacy per-user JSON history files
-are not used.
+date-time`). Audit entries (signed v5) carry `at`, `host`, `operation` (open
+validated id such as `deploy`, `rollback`, `sync`, `provider`, `reconcile`,
+`agent`, `approval`, `store`, `cli`, `command`, `policy`, `identity`,
+`authority` or a plugin id), `outcome`, and optional `revision`, `duration_ms`,
+`detail`, `actor` (`uid`, `user`, `groups`, optional `agent`), `actor_chain`,
+`correlation_id`, `executor`, `capability`, `plan_hash`, `approval_id` and
+`run_id`. Daemon-signed entries also carry `version` (5), `seq`, `prev_hash`,
+`hash`, `signature` and `key_id`. Entries are Ed25519-signed and hash-chained
+in `<state-dir>/private/audit.jsonl`; `nod audit --verify` requires the local
+daemon.
 
 ## Scope rules
 
@@ -164,34 +344,61 @@ Validation is central and shared by CLI and MCP. Missing scope returns
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `sync_plan` and
 `sync_apply` never default to all hosts.
 
-## Governance policy and approvals
+## Governance policy, actors and reload
 
-Every catalog operation is authorized against the loaded policy after resolving
-hosts and before any build or mutation. With no policy file loaded, everything
-is allowed. A policy is a TOML document with version 1, a `default` effect
-(`allow`, `deny` or `require_approval`), `approvers` actor patterns and
+Every catalog operation, CLI-only leaf and remote peer request is authorized
+against the effective policy set after resolving hosts and before any build or
+mutation.
+
+**Policy documents.** A policy is strict TOML with version 1, a `default`
+effect (`allow`, `deny` or `require_approval`), `approvers` patterns and
 ordered `rules`. Rules are first-match in file order; no match uses the
-default. A rule matches actor patterns (`*`, `user:<name>`, `uid:<n>`,
-`group:<name>`), capability globs and an optional scope (`hosts` globs,
-`tags`, `roles`); every resolved host must match every specified scope
-dimension, and a restricted scope never matches an empty host set.
+document default. A rule matches actor/principal patterns, capability globs
+and an optional scope (`hosts` globs, `tags`, `roles`); every resolved host
+must match every specified scope dimension, and a restricted scope never
+matches an empty host set. Rule fields are `id`, `actors`, `capabilities`,
+optional `scope`, `effect`, `require_plan`, `max_hosts`, `windows`,
+`canary_hold_secs` and `require_canary_healthy`. Windows use `days`
+(`Mon`..`Sun`), `start`/`end` (`HH:MM`, same-day, end after start) and an IANA
+`timezone`. A closed window returns `policy.window_closed` with `next_open`;
+exceeding `max_hosts` returns `policy.max_hosts`. Unknown fields and malformed
+rules/windows fail at load time.
 
-Rule fields are `id`, `actors`, `capabilities`, optional `scope`, `effect`,
-`require_plan`, `max_hosts`, `windows`, `canary_hold_secs` and
-`require_canary_healthy`. Windows use `days` (`Mon`..`Sun`), `start`/`end`
-(`HH:MM`, same-day, end after start) and an IANA `timezone`. A closed window
-returns `policy.window_closed` with `next_open`; exceeding `max_hosts` returns
-`policy.max_hosts`. Unknown fields and malformed rules/windows fail at load
-time.
+**Actor and principal patterns.** Supported patterns are `*`, `user:<name>`,
+`uid:<n>`, `group:<name>`, `agent:<name>`, `agent:*`, `platform:<tenant>/<subject>`,
+`platform:<tenant>/*`, `platform:*`, `node:<64-hex>`, `node:*` and
+`role:<role>`. Local actors carry OS uid/user/groups and, when authenticated
+with an agent token, `agent`. Agents on the same OS user are distinct
+identities for self-approval/distinctness.
 
-Policy path precedence: global `--policy`/`NOD_POLICY` > `.nod.toml`
-`[defaults].policy` (relative to the config file) > none. The daemon accepts
-`--policy` and the NixOS module exposes `policyFile`.
+**Policy layers.** The effective `PolicySet` composes:
 
-Destructive operations accept plan binding and approvals:
+1. **System baseline** — `/etc/nod/policy.toml` when present (the NixOS module
+   installs `daemon.policyFile` there; mode 0644).
+2. **Local policy** — `--policy`/`NOD_POLICY` > `.nod.toml [defaults].policy`
+   (relative to the config file). A local path identical to the system file
+   (canonical or byte-identical copy) is deduplicated. `nod mcp --flake PATH`
+   discovers `.nod.toml` from the resolved flake root.
+3. **Signed platform layer** — `SignedPolicyLayer` verified against
+   `node.policy.trust_anchors` (or trust anchors), tenant/trust-domain,
+   expiry/clock skew and monotonically increasing version/fresh nonce; stored
+   privately (`<state-dir>/private/platform-policy.json`, version 1, 0600).
+   Stale/expired/invalid layers fail closed.
+
+Evaluation is a strict conjunction: every matching document must allow; a hard
+deny wins in document order (system first); if windows are the only refusal,
+the latest `next_open` across closed windows is returned; constraints combine
+as tightenings (`max_hosts` minimum, canary hold maximum, `require_plan` and
+`require_canary_healthy` OR). With no policy loaded, local operations are
+allowed with no plan/approval requirement, but node/platform/peer principals
+are denied by default. Peer/platform access requires an explicit matching
+policy grant in every matching document; policy defaults alone never grant it.
+
+**Approvals.** Destructive operations accept plan binding and approvals:
 
 - `deploy_apply`, `sync_apply` and `provider_apply` take optional `plan_hash`
-  and `approval_id`; `rollback_apply` takes only `approval_id`.
+  and `approval_id`; `rollback_apply` and `provider_rollback` take only
+  `approval_id`.
 - `fleet_plan` returns `plan_hash`; `sync_plan` returns `plan_hash` on the
   report; `provider_plan` returns `plan_hash`. Digests are deterministic
   `sha256:<hex>` over canonical JSON. Plan verification runs before approval
@@ -201,43 +408,104 @@ Destructive operations accept plan binding and approvals:
 - A policy `require_approval` without an approval id is
   `policy.approval_required`.
 
-Approvals are created by the CLI-only operator commands:
+Approvals are daemon-mediated and CLI-only operator actions:
 
 ```text
-nod approve --capability <id> --plan-hash <hash> [--ttl 15m] [--state-dir PATH]
-nod approvals [--state-dir PATH]
+nod approve --capability <id> --plan-hash <hash> [--ttl 15m] [--request ID] [--socket PATH] [--state-dir PATH]
+nod approvals [--socket PATH] [--state-dir PATH]
 ```
 
-`--ttl` accepts `<n>s|m|h|d`. `approve` requires a policy and requires the
-current process actor to match the policy's `approvers`. Plan binding comes
-from the catalog descriptor: `deploy_apply`, `sync_apply` and `provider_apply`
-require a plan hash; `rollback_apply` and `provider_rollback` forbid one;
-open/plugin operation ids accept an optional plan hash. An approval is
-single-use, bound to its capability and plan hash, expires, and is rejected if
-the approver is the requester (self-approval). Approvals are daemon-mediated;
-the daemon stores them in `<state-dir>/private/approvals.json` (mode 0600,
-atomic replace). Without a mandatory system policy the embedded CLI may use the
-same private-store layout locally; legacy shared-file approval files are
-rejected. The default state directory is `NOD_STATE_DIR` or `/var/lib/nod`.
+`--ttl` accepts `<n>s|m|h|d`, default 900 s, valid 1..=604800 s. `approve`
+requires a loaded policy whose `approvers` match the current actor; plan
+binding comes from the catalog descriptor (`deploy_apply`, `sync_apply`,
+`provider_apply` require a plan hash; `rollback_apply`, `provider_rollback`
+forbid one; open/plugin ids accept optional plan hash). `--request ID` approves
+a pending request created through the `approval_request` catalog operation
+(MCP tool; no dedicated CLI leaf), checking approver policy, pending/unexpired
+state, scope match and distinct identity. An approval is single-use, bound to its capability and
+plan hash, expires, and rejects self-approval. Pending requests are bounded
+(20 per actor, 200 per store). The daemon stores approvals, requests and
+consumed platform-signed approval assertions in
+`<state-dir>/private/approvals.json` (format version 3, mode 0600, atomic
+replace). Without a mandatory system policy the embedded CLI may fall back to
+the same private layout with `--state-dir`; with a system policy an unavailable
+daemon fails closed (`daemon.unavailable`). Legacy shared-file approval files
+(`approvals.json` at the state root) are rejected. Platform-signed approval
+assertions are verified against trust anchors, scope/plan, expiry, allowed
+approver policy and distinct requester and consumed once in the same private
+store.
 
-The daemon evaluates policy for unattended sweeps and provider runs with its
-service actor and an empty host list (host-scoped rules do not match). A deny,
-closed window, approval requirement or plan requirement does not start the
-activity; the runtime emits `cycle_deferred { reason, until }` and reschedules
-to `next_open` or the normal interval. Approval/plan requirements in daemon
-rules are deferrals because an unattended run cannot satisfy them.
+**Policy reload.** Policy reload is atomic and fail-closed. `nod mcp` reloads
+the effective policy per tool call (an invalid policy fails the call before
+the operation). The daemon reloads on control `reload` or SIGHUP: the complete
+set (system + local + platform layer) is re-read and verified and swapped into
+the live policy slot only on success; a failure emits `daemon_reload_failed`
+and keeps the last known-good policy. The daemon evaluates policy for
+unattended sweeps/provider runs with its service actor and an empty host list
+(host-scoped rules do not match); a deny, closed window, approval or plan
+requirement is a deferral (`cycle_deferred { reason, until }`) rescheduled to
+`next_open` or the normal interval.
+
+**Agent credentials.** CLI-only `nod agent` commands administer per-agent
+tokens over the local daemon socket:
+
+```text
+nod agent add <name> [--owner USER] [--socket PATH]
+nod agent list [--socket PATH]
+nod agent revoke <name|id> [--socket PATH]
+nod agent rotate <name> [--socket PATH]
+```
+
+Names match `[a-z0-9][a-z0-9._-]{0,63}`; tokens have the form
+`nod_<uuid>_<base64url>` and only a `sha256:` hash is persisted at
+`<state-dir>/private/agents.json` (version 1, mode 0600); plaintext is shown
+once. Rotation invalidates the old token immediately, revocation invalidates
+until re-add. Present the token in `NOD_AGENT_TOKEN` for CLI/MCP commands; the
+client resolves it through the daemon `auth.resolve` method and policy sees an
+actor with `agent == <name>`. Owner binding rejects another OS user
+(`auth.owner_mismatch`); invalid/revoked tokens fail `auth.invalid_token`; an
+unavailable daemon fails `auth.unavailable` closed. Agent control methods
+(`agent.add/list/revoke/rotate`) map to the `agents_manage` policy capability
+for non-root/non-daemon peers; mutating ones (`add`/`revoke`/`rotate`) are
+audited as `agent`.
+
+**Signed audit and forwarding.** The daemon audit log is an Ed25519-signed
+SHA-256 hash chain in `<state-dir>/private/audit.jsonl` with a 0600 signing key
+`<state-dir>/private/audit.key`, a signed head anchor
+`<state-dir>/private/audit.head`, and a published public key
+`<state-dir>/audit.pub` (0644). `nod audit --verify` verifies sequence,
+`prev_hash` chain, hashes, Ed25519 signatures and the head anchor (detects
+tampering/truncation). CLI-only mutating commands are audited as `cli`.
+Node config `[audit.forward]` enables signed audit forwarding to a configured
+`[peers.<name>]` target over Iroh: `peer` (unset disables forwarding; requires
+`transport.iroh.enabled`, a node keypair and a peer endpoint ticket),
+`interval_secs` (default 5), `max_records` (default 64, range 1..=1024),
+`retry_backoff_secs` (default 5) and `max_backoff_secs` (default 300, at least
+the initial backoff). Forwarding retries the same unacknowledged batch with
+bounded backoff, buffers signed records while the peer is offline (bounded
+outbox), verifies contiguous sequences/signatures on receipt and attempts one
+final flush on daemon shutdown. The NixOS module exposes the same settings
+under `options.nod.node.audit.forward`.
+
+**State layout.** See the state table above. Legacy root-level `state.json`,
+`sync.lock`, `events.jsonl`, `approvals.json`, `approvals.lock`, `providers/`
+or `shared/approvals.json`/`shared/approvals.lock` are rejected at layout
+preparation. `state.json` is internal reconciler memory, not the public
+observation contract; deleting it costs one drift check.
 
 ## Safe workflow
 
 1. **Observe**: `fleet_status`, `sync_status`, `provider_status`,
-   `daemon_status`, `daemon_metrics`, `daemon_ownership`.
+   `daemon_status`, `daemon_metrics`, `daemon_ownership`, `audit_list`,
+   `coordinator_status`.
 2. **Plan, diff or drift** (read-only, no activation):
    `fleet_plan`, `fleet_diff`, `fleet_drift`, `sync_plan` (`nod sync --once
    --dry-run` / `--plan`), `provider_plan` (`nod reconcile <provider>`).
 3. **Apply** only after the preview matches intent:
    `deploy_apply` (`nod switch|test|boot`), `rollback_apply` (`nod rollback`),
    `sync_apply` (`nod sync --once`), `provider_apply` (`nod reconcile
-   <provider> --apply`).
+   <provider> --apply`), `provider_rollback` (`nod reconcile --rollback`),
+   `approval_request` (request an approval).
 
 Effects are explicit: `read_only`, `state_changing` or `destructive`;
 idempotency is `pure`, `idempotent` or `non_idempotent`. `rollback_apply`
@@ -248,6 +516,14 @@ concurrent deployment on the same host fails fast with `host.busy` (retryable,
 exit 4) because activations are serialized by the target-side lock
 `/run/nod/deploy.lock`. Health verification during a deployment reports
 `Unverified` rather than a false verdict.
+
+Remote execution is capability-routed, not SSH: local node capabilities
+(`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
+`exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
+`git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
+`cache.serve`, optional `exec.command`) execute on the node over the signed
+node protocol; missing capabilities/versions/transports fail with typed
+capability/transport errors and never fall back to a weaker executor.
 
 Canary rollouts (`--strategy canary`) support `--canary-hold-secs SECS` and
 `--require-canary-healthy` on `switch`, `test`, `boot`, `sync` and `daemon`
@@ -266,6 +542,11 @@ when absent.
 `sync_status` accepts `{ "offline": true }` to skip the remote head check;
 `remote_revision` and `behind` are then `null`.
 
+`nod exec [TARGET/GLOB] [--tag] [--role] [--all] [--concurrency] [--fail-fast]
+[--approval-id] -- <argv...>` invokes the optional `exec.command` capability:
+argv-only (no shell/PTY), disabled unless `[exec.command] enabled = true`,
+policy/approval gated and audited; it is CLI-only and never an MCP tool.
+
 ## Providers and settings
 
 Provider settings are validated by the core against the handshake
@@ -277,6 +558,8 @@ protocol conformance. Manifest agreement checks name, protocol, operations,
 required permissions and ownership; capability equality between manifest and
 handshake is not enforced (the authentik manifest mismatch is observed but not
 enforced by that check; runtime capability checks use the handshake).
+`provider.json` may also carry `secret_backends` descriptors and
+`capability_descriptors` for node capabilities.
 
 The generic HTTP provider is packaged as `nod-provider-http`
 (`providers/http/`, manifest name `http`, capabilities `[]`, ownership
@@ -292,28 +575,48 @@ mark ownership. HTTP 401/403 maps to `auth`, 429 to `rate-limited` (numeric
 deduplicated `auth`/`rate-limited` conditions; `Condition` has only `kind` and
 `message`, while `ProviderError` carries `retry_after_secs`.
 
+## Agent credentials and actor identity
+
+`nod agent` is a CLI-only administration surface over the local daemon (see
+Governance above). `NOD_AGENT_TOKEN` authenticates CLI commands and MCP tool
+calls through the daemon `auth.resolve` method; the resolved agent actor is
+used in policy (`agent:<name>`), approvals (distinct identity) and audit
+(`actor.agent`). Daemons resolve their own actor from the service account;
+the same token is never logged or stored in plaintext.
+
 ## Daemon observation and control
 
 The daemon runs via `nod daemon [SYNC FLAGS] [--socket PATH] [--policy PATH]
+[--node-config PATH] [--config PATH] [--reconcile-providers]
 [--event-notify COMMAND]` and exposes its state over a Unix socket (default
-`/run/nod/daemon.sock`).
+`/run/nod/daemon.sock`). `--node-config` loads the strict node config
+(capabilities, identity/enrollment/trust, transports, artifacts, audit
+forwarding, state); without it the daemon uses defaults and `/etc/nod/node.toml`
+is not auto-loaded. Node identity key material is generated/loaded at the
+configured path (default `<state>/private/node.key`, 0600).
 
-Startup order is fixed: validate options, acquire the sync lock, bind and
+Startup order is fixed: validate options, acquire the sync lock, run
+enrollment/identity/revocation setup and security service wiring, bind and
 serve the control socket with lifecycle `starting`, run the ownership
-preflight, run the local self-check, load providers, then set lifecycle
-`running` and emit `daemon_started`. The ownership preflight discovers the
-fleet and refuses startup with `ownership.scope_mismatch` when the self host's
-declared daemon scope differs from the runtime scope, or `ownership.overlap`
-(with sorted conflicting hosts in details) when the runtime scope may overlap
-another enabled declared daemon. Discovery failure fails closed with a config
-error. A refusal emits `daemon_stopped` (not `daemon_started`), flushes the
-journal, removes the socket and releases the lock.
+preflight, run the local self-check, load providers, start configured
+transports (`RuntimeTransports`), artifact service and node protocol server,
+then set lifecycle `running` and emit `daemon_started`. The ownership
+preflight discovers the fleet and refuses startup with
+`ownership.scope_mismatch` when the self host's declared daemon scope differs
+from the runtime scope, or `ownership.overlap` (with sorted conflicting hosts
+in details) when the runtime scope may overlap another enabled declared daemon.
+Discovery failure fails closed with a config error. A refusal emits
+`daemon_stopped` (not `daemon_started`), flushes the journal, removes the
+socket and releases the lock. Transports/artifacts/protocol startup failures
+also stop before `daemon_started`.
 
 - **Status**: `nod daemon status [--host HOST | --all] [--socket PATH]` returns
   `{ "snapshot": RuntimeSnapshot }` with instance id, pid, version, lifecycle
   (`starting|running|draining`), `paused`, current `activity`, `schedule`,
   `providers`, `last_cycle`, `pending_trigger`, `last_gate`, `metrics`,
-  `scope`, `repo`, `branch`, `flake_path` and `state_dir`.
+  `scope`, `repo`, `branch`, `flake_path`, `state_dir` and `node_descriptor`
+  (node id, labels/tags/roles, effective capabilities, limits, transport
+  readiness/tickets/relay state).
 - **Metrics**: `nod daemon metrics [--host HOST] [--socket PATH] [--format
   prometheus|json]` returns `{ "metrics": RuntimeMetrics }`. Metrics include
   cycle, host, provider, gate and event counters plus
@@ -345,10 +648,11 @@ journal, removes the socket and releases the lock.
   `daemon.paused`, `daemon.draining` or `daemon.starting` otherwise. Pause is
   runtime-only and not persisted; the active activity finishes and the gate
   keeps running. Resume reevaluates due work while respecting backoff. `reload`
-  returns `{ "providers": N }` and fails with `daemon.busy` while an activity
-  runs (SIGHUP defers a reload until idle). `drain` and SIGTERM/SIGINT finish
-  the active activity, flush the journal, remove the socket, release the lock
-  and exit 0; status and events remain served while draining.
+  returns `{ "providers": N }`, reloads providers/policy fail-closed and fails
+  with `daemon.busy` while an activity runs (SIGHUP defers a reload until
+  idle). `drain` and SIGTERM/SIGINT finish the active activity, flush the
+  journal, remove the socket, release the lock and exit 0; status and events
+  remain served while draining.
 - **Event notify**: `--event-notify COMMAND` (module option `eventNotify`)
   invokes `sh -c COMMAND` asynchronously for each `EventRecord` with one JSON
   line on stdin. Delivery uses a bounded 256-record queue, drops records with a
@@ -372,23 +676,26 @@ ran); overlapping repo, branch and scope combinations produce warnings.
 Unknown hosts are `scope.unknown_host` (`not_found`, exit 2); unreachable hosts
 or a missing daemon are `unavailable` (exit 4).
 
-`state.json` and the event journal (`events.jsonl`, rotated at 8 MiB with three
-archives) live under `<state-dir>/shared`; daemon-private state lives under
-`<state-dir>/private`. Both are internal, not a public contract. Legacy
-pre-layout files at the state root are rejected. Deleting `state.json` costs
-one drift check.
-
-The NixOS module (`modules/nixos/default.nix`) exposes `options.nod.daemon`,
-including `policyFile`, `eventNotify`, `canaryHoldSecs`,
-`requireCanaryHealthy`, `targets`, `all`, `tag`, `role` and the existing
-endpoint/sync/service options. The rendered `nod-daemon` service has a PATH
-with bash, coreutils, gawk, git and nix.
+The control socket is 0660 and peer-credential authorized: read-only/socket
+methods (`status`, `events.read/follow`, `auth.resolve`, approval/audit
+methods) are allowed to socket-permitted peers with service validation;
+mutating methods (`trigger`, `pause`, `resume`, `reload`, `drain`, `agent.*`,
+`approval.request`, `capability.execute`) are allowed for root/daemon UID, or
+for other peers only with a loaded policy allowing the mapped capability
+unscoped (otherwise `control.unauthorized`). The NixOS module exposes
+`options.nod.daemon` (`enable`, `socket`, `package`, `flakePath`,
+`configFile`, `policyFile`, `eventNotify`, `stateDir`, `remote`, `branch`,
+`interval`, `gateInterval`, `targets`, `all`, `tag`, `role`, `strategy`,
+`batchSize`, `concurrency`, `failFast`, `autoRollback`, `canaryHoldSecs`,
+`requireCanaryHealthy`, `allowDowngrade`, `requireSignature`, `lastHosts`,
+`reconcileProviders`, `environmentFiles`, `user`, `group`, `timeoutStopSec`,
+`extraArgs`) and `options.nod.node` (node config).
 
 ## Coordinator observation
 
 A coordinator worker persists its snapshot at
-`<state-dir>/shared/coordinator-state.json` (shared, atomic replace). The
-read-only catalog operations `coordinator_status`, `coordinator_nodes`,
+`<state-dir>/shared/coordinator-state.json` (shared, atomic replace, 0660).
+The read-only catalog operations `coordinator_status`, `coordinator_nodes`,
 `coordinator_queue` and `coordinator_leases` read that snapshot and are also
 available as CLI commands:
 
@@ -401,18 +708,10 @@ nod coordinator leases [--node-id HEX] [--state active|expired|revoked|conflict|
 
 Without `--state-dir`, the commands use `NOD_STATE_DIR` or the configured
 state root. The coordinator worker library (node registry/presence, versioned
-desired-state offline queue, authority leases, fleet capability routing and
-audit collection) and the minimal Iroh/TLS test harness live in the
-`nod-coordinator` crate; they are not a SaaS control-plane product.
-
-Node config `[audit.forward]` enables signed audit forwarding to a configured
-`[peers.<name>]` target over Iroh: `peer` (unset disables forwarding),
-`interval_secs` (default 5), `max_records` (default 64, range 1..=1024),
-`retry_backoff_secs` (default 5) and `max_backoff_secs` (default 300, at least
-the initial backoff). The NixOS module exposes the same settings under
-`options.nod.audit.forward`. Forwarding retries the same unacknowledged batch
-with bounded backoff, buffers while the coordinator is offline and attempts
-one final flush on daemon shutdown.
+desired-state offline queue, authority lease tracking, fleet capability
+routing and audit collection) and the minimal Iroh/TLS test harness live in
+the `nod-coordinator` crate; they are not a SaaS control-plane product. The
+in-repo test harness (`nod-test-harness`) is test infrastructure only.
 
 ## MCP server
 
@@ -426,7 +725,10 @@ It builds the application context from the effective flake, binds the local
 daemon client (default socket) and speaks MCP over stdio.
 Each client spawns a stateless per-agent process bound to one flake; stdout is
 protocol only and logs go to stderr. Global governance flags such as
-`--policy` apply before the `mcp` subcommand.
+`--policy` apply before the `mcp` subcommand. Governance is resolved per tool
+call: the policy is reloaded atomically (invalid policy fails closed before
+the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
+daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
 - **Tools**: all catalog operations except `capabilities_list` (32 tools; 18
   remain with `--read-only`), in deterministic order, with the operation id as
@@ -435,11 +737,11 @@ protocol only and logs go to stderr. Global governance flags such as
   the catalog; `outputSchema` is the envelope schema (root `type: object`).
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
-  `openWorldHint` from `open_world` (true for host, build, provider and daemon
-  tools; false for `audit_list`, `approval_request` and the `coordinator_*`
-  tools among the exposed tools). Descriptions state scope requirements and
-  side effects. Read-only tools include `daemon_metrics`, `daemon_ownership`
-  and the `coordinator_*` tools.
+  `openWorldHint` from `open_world` (true for host, build, provider, store and
+  daemon tools; false for `audit_list`, `approval_request` and the
+  `coordinator_*` tools among the exposed tools). Descriptions state scope
+  requirements and side effects. Read-only tools include `daemon_metrics`,
+  `daemon_ownership` and the `coordinator_*` tools.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
   envelope object, and a text block with the pretty JSON envelope. Invalid
   input or an operation error returns `isError: true` with the error envelope
@@ -502,6 +804,16 @@ nod --policy policy.toml approve --capability deploy_apply --plan-hash sha256:..
 nod --policy policy.toml switch web-01 --plan-hash sha256:... --approval-id <id> --json
 ```
 
+Administer agent credentials and verify audit:
+
+```text
+nod agent add ci --owner alice
+NOD_AGENT_TOKEN=nod_... nod --json plan web-01
+nod agent rotate ci
+nod agent revoke ci
+nod audit --verify
+```
+
 Observe and control a daemon:
 
 ```text
@@ -525,13 +837,20 @@ nod reconcile example --json-stream
 
 ## Intentionally not exposed
 
-The following stay CLI-only and are never MCP tools or catalog operations:
-`exec`, `dashboard`, `iso`, `init`, `gc`, `update`, `secrets rekey`,
-`approve` and `approvals`. There is no generic shell, interactive PTY or
-MCP-exposed command tool; the optional node `exec.command` capability is
-argv-only, disabled by default and policy/approval gated. There is no inbound
-TCP listener; node-to-node communication uses the nod node protocol over Iroh
-(with an optional TLS gateway fallback). MCP exposes no tasks, prompts,
-resource subscriptions or HTTP/SSE transport; progress notifications are
-supported only when a client supplies a progress token. Secrets are never
-included in outputs, logs or error envelopes.
+The following CLI leaves stay CLI-only and are never MCP tools or catalog
+operations: `approve`, `approvals`, `agent add|list|revoke|rotate`, `audit
+--verify`, `build`, `check`, `copy`, `dashboard`, `eval`, `exec`, `export`,
+`gc`, `generations`, `graph`, `info`, `init`, `inputs`, `iso`, `metadata`,
+`provider list|inspect|schema|test|adopt`, `reboot`, `secrets check|rekey`,
+`store optimize`, `cache push`, `update`, `watch`, `config` and `daemon` run.
+(`nod mcp` itself and the daemon control subcommands are CLI-only; the
+read-only catalog operations behind status/metrics/ownership/events/control
+are exposed through MCP subject to policy and read-only filtering.) There is
+no generic shell, interactive PTY or MCP-exposed command tool; the optional
+node `exec.command` capability is argv-only, disabled by default and
+policy/approval gated. There is no inbound TCP listener; node-to-node
+communication uses the nod node protocol over Iroh (with an optional TLS
+gateway fallback). MCP exposes no tasks, prompts, resource subscriptions or
+HTTP/SSE transport; progress notifications are supported only when a client
+supplies a progress token. Secrets are never included in outputs, logs or
+error envelopes.

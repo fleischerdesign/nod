@@ -2,20 +2,22 @@
 
 `nod` is a single-binary NixOS orchestration, deployment and fleet-control engine written in Rust. It discovers `nixosConfigurations` from a flake, evaluates and builds closures through node capabilities, transfers content-addressed artifacts, activates and rolls back configurations under a target-side lock, and exposes one typed operation catalog to the CLI, MCP server and daemon control socket.
 
-Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band.
+Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band. The core is vendor- and SaaS-agnostic: self-hosted use has full policy, approvals, audit, authority and coordinator parity without license gates or phone-home; hosted multi-tenant products are outside this repository.
 
 ## Key features
 
-- **Unified node runtime**: one `nod` binary provides the CLI, `nod mcp`, `nod daemon`, capability presets and coordinator observation; nodes are equal in software and differ by enabled capabilities and policy.
-- **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
-- **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
-- **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts.
-- **Remote security**: Ed25519 node identity, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and policy composition.
-- **Audit**: node-signed hash-chained audit log, offline forwarding buffer, acknowledged forwarding over Iroh with bounded retry/backoff and `nod audit --verify`.
-- **Coordinator worker library**: node registry/presence, offline desired-state queue, lease/conflict tracking, fleet capability routing, audit collection and artifact/secret test ports; `nod coordinator status|nodes|queue|leases` observes a persisted snapshot.
-- **Providers**: manifest-driven provider protocol with JSON Schema 2020-12 settings validation and a generic HTTP provider (`nod-provider-http`).
-- **Machine interface**: one capability catalog for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
-- **Offline/self-hosted**: no license gate, phone-home or mandatory SaaS connection; local UDS control, local/Iroh direct or self-hosted relay operation, and deterministic loopback/local-relay tests.
+- **Unified node runtime**: one `nod` binary provides the CLI, `nod mcp`, `nod daemon`, capability presets, coordinator observation and a coordinator worker library; nodes are equal in software and differ by enabled capabilities, runtime preconditions and local policy.
+- **Open capability model**: validated capability descriptors and explicit enablement; plugin/provider capability descriptors; open roles/labels/tags, secret-backend descriptors (built-in `sops`/`agenix` as data), topology/inventory format registry, init templates and artifact kinds/transports; strict current config schemas with no legacy aliases.
+- **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
+- **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, signed manifests, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
+- **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`.
+- **Remote security**: Ed25519 node identity, enrollment/rotation/revocation, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and strict policy conjunction across mandatory system, local and signed platform layers with atomic fail-closed reload.
+- **Agent credentials**: per-agent `nod agent add|list|revoke|rotate` tokens (hashed in daemon-private state, optional owner binding), `agent:` actors and `NOD_AGENT_TOKEN` authentication for CLI/MCP through the daemon.
+- **Governance and audit**: single-use daemon-mediated approvals and pending requests, private/shared state layout, node-signed Ed25519 SHA-256 hash-chained audit log with head anchor, offline forwarding buffer with acknowledged batches, and `nod audit --verify`.
+- **Coordinator worker library**: node registry/presence, offline desired-state queue, lease/conflict tracking, fleet capability routing, audit collection and artifact/secret test ports; `nod coordinator status|nodes|queue|leases` observes a persisted snapshot. This is a generic library/harness, not a SaaS product.
+- **Providers**: manifest-driven provider protocol with JSON Schema 2020-12 settings validation, generic optional operations and a generic HTTP provider (`nod-provider-http`).
+- **Machine interface**: one capability catalog (33 operations) for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
+- **Offline/self-hosted**: no license gate, phone-home or mandatory SaaS connection; local UDS control, local/Iroh direct or self-hosted relay operation, and deterministic loopback/local-relay tests. Peer-caching tiers from the cache design (I10) are planned, not implemented.
 
 ## CLI overview
 
@@ -36,17 +38,20 @@ nod rollback [TARGET]
 nod status [TARGET/GLOB] [--all]
 nod exec   [TARGET/GLOB] [--all] -- <argv...>   # optional exec.command capability
 
-# Governance and approvals
+# Governance, approvals and credentials
 nod --policy policy.toml approve --capability deploy_apply --plan-hash sha256:... --ttl 15m
+nod --policy policy.toml approve --request <ID> --ttl 15m
 nod approvals [--state-dir PATH]
+nod agent add|list|revoke|rotate <name> [--socket PATH]
 nod --policy policy.toml switch web-01 --plan-hash sha256:... --approval-id <ID>
 
 # Flake, store, providers and diagnostics
 nod inputs | nod metadata | nod update | nod check
-nod generations | nod gc | nod copy | nod store optimize | nod cache push
+nod generations | nod gc | nod copy | nod store pull|serve | nod store optimize
+nod cache push | nod cache serve
 nod secrets check | nod secrets rekey
 nod provider list|inspect|schema|test|status|adopt
-nod reconcile <provider> [--apply] [--plan-hash HASH] [--approval-id ID]
+nod reconcile <provider> [--apply] [--rollback] [--plan-hash HASH] [--approval-id ID]
 nod config | nod eval | nod info | nod reboot | nod audit [--verify]
 nod graph | nod export | nod init | nod iso | nod watch | nod sync
 
@@ -54,7 +59,7 @@ nod graph | nod export | nod init | nod iso | nod watch | nod sync
 nod coordinator status|nodes|queue|leases [--state-dir PATH] [filters]
 
 # Daemon control (local UDS)
-nod daemon [SYNC FLAGS] [--socket PATH] [--policy PATH] [--event-notify COMMAND]
+nod daemon [SYNC FLAGS] [--node-config PATH] [--socket PATH] [--policy PATH] [--event-notify COMMAND]
 nod daemon status|metrics|ownership|events|trigger|pause|resume|reload|drain
 ```
 
@@ -62,7 +67,9 @@ Global output flags: `--json` emits exactly one envelope on stdout; `--json-stre
 
 ## Node configuration and transport
 
-Node config TOML (`--node-config`) and the generated NixOS module options cover identity/enrollment, tenant/trust-domain and anchors, enabled capabilities, peers, `[transport.iroh]`, optional `[transport.tls_fallback]`, policy, state dirs, providers, GitOps/coordinator/authority/lease settings, artifacts and `[audit.forward]`.
+Node config TOML (`--node-config`) and the generated NixOS module options cover identity/enrollment, tenant/trust-domain and anchors, enabled capabilities and plugin descriptors, open labels/tags/roles, peers, `[transport.iroh]`, optional `[transport.tls_fallback]`, policy, state dirs, providers, GitOps/coordinator/authority/lease settings, artifacts and `[audit.forward]`. `.nod.toml` is the only project config filename; legacy `nod.toml`, SSH fields, fixed host roles and snake_case aliases are rejected. See `docs/reference/configuration.md` for the schema summary.
+
+The state directory uses one current layout: root `0750`, daemon-private `private/` `0700` (`0600` files: node key, identity state, operation journal, `approvals.json` v3, `agents.json` v1, signed `audit.jsonl`/key/head, authority state, platform policy), public `audit.pub` `0644`, and shared `shared/` `2770` (`0660` files: `state.json`, `sync.lock`, `events.jsonl` with rotation, `providers/`, `coordinator-state.json`, artifact cache). Legacy root-level state/approval files are rejected.
 
 `[transport.iroh]` selects `relay_mode = "direct_only" | "disabled" | "configured" | "default"`, explicit `relay_urls`, optional `relay_tls_roots` for self-hosted relay CAs, discovery settings, bind address/IPv4/IPv6/port, connection/stream limits and timeouts. Public n0 relays are never used unless `relay_mode = "default"` is explicitly set. Network requirements are outbound UDP/QUIC to relays/peers and optional inbound UDP for direct connectivity; no inbound TCP listener is opened.
 
@@ -108,10 +115,11 @@ Hexagonal architecture in workspace crates:
 
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
+- [Configuration and contract reference](docs/reference/configuration.md)
 - [Verification matrix](docs/verification-matrix.md)
 - [Iroh performance baseline](docs/performance/iroh-baseline.md)
-- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded)
-- [Specifications](docs/spec/)
+- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded) and [specifications](docs/spec/)
+- [Provider authoring](docs/provider-authoring.md)
 
 ## License
 

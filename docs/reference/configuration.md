@@ -1,0 +1,188 @@
+# nod — Configuration and Contract Reference
+
+This reference summarizes the current configuration schemas, on-disk state,
+operation surfaces and schema snapshots. The Rust types and generated JSON
+Schema snapshots are authoritative; the operational contract for agents is
+[`docs/agent-guide.md`](../agent-guide.md).
+
+## Schema snapshots
+
+| File | Source type |
+|---|---|
+| `docs/reference/schemas/node-config.schema.json` | `nod_domain::node_config::NodeConfig` (strict node TOML) |
+| `docs/reference/schemas/node-descriptor.schema.json` | `nod_domain::capability::NodeDescriptor` |
+| `docs/reference/schemas/node-capability-descriptor.schema.json` | `nod_domain::capability::CapabilityDescriptor` |
+| `docs/reference/schemas/<operation>_{input,output}.json` | catalog operation DTOs and `Envelope<Output>` |
+| `docs/reference/schemas/protocol/` | `nod-protocol` message/envelope schemas |
+
+Regenerate after DTO changes with:
+
+```bash
+UPDATE_SCHEMAS=1 cargo test --test schema_snapshots
+```
+
+The schema snapshot test fails if a committed file differs from the generated
+schema.
+
+## Project configuration (`.nod.toml`)
+
+Only `.nod.toml` is discovered, bottom-up from the invocation/flake root. The
+TOML schema is strict (`deny_unknown_fields`); legacy `nod.toml`, `[nod]`
+sections, SSH fields and snake_case aliases for the camelCase Nix `NodConfig`
+are not accepted.
+
+| Section | Fields |
+|---|---|
+| `[defaults]` | optional `flake` and `policy` paths (relative to the config file directory) |
+| `[fleet]` | optional `description`, `build`, `rollout`, `health_checks`, `hooks` defaults |
+| `[hosts.<name>]` | optional `peer_endpoint`, `node_id`, `expected_capabilities`, `description`, `roles`, `tags`, `build`, `rollout`, `health_checks`, `hooks` |
+| `[providers.<name>]` | required `command`; optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `policy` |
+| `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
+| `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
+
+Granular `build`/`rollout`/`health_checks`/`hooks` keys mirror the NixOS
+`options.nod.*` surface (camelCase in flake `config.nod` metadata and
+snake_case in `.nod.toml`), including `buildHost`/`substituters`/
+`trustedPublicKeys`/`evalFlags`/`showTrace`/`impure`, `rollout.priority`/
+`action`/`autoRollback`/`reboot`/`magicRollback`/
+`magicRollbackTimeoutSecs`/`dependsOn`, health systemd/TCP/HTTP/custom probes,
+and pre/post switch hooks. `roles` is an open list of validated strings;
+`dependsOn` is camelCase in `NodConfig` and `depends_on` in the `.nod.toml`
+adapter, without aliases.
+
+## Node configuration (`node.toml` / `options.nod.node`)
+
+`nod_domain::node_config::NodeConfig` is strict at every level and shares its
+shape with the generated NixOS module configuration (`/etc/nod/node.toml`,
+mode `0644`; secrets are never inline). The daemon uses the path passed via
+`--node-config` (the module renders `--node-config /etc/nod/node.toml`);
+without the flag the daemon uses `NodeConfig::default()`. Embedded CLI wiring
+also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
+
+| Section | Key fields and validation |
+|---|---|
+| root | `labels` (non-empty keys), `tags` (tokens), `roles` (open validated labels) |
+| `[identity]` | optional absolute `key_path` (otherwise `<state.root>/private/node.key`, `0600`), optional pinned 64-hex `node_id` |
+| `[enrollment]` | optional absolute `token_file` (token read out of band, never inline), `coordinator_node_id` (64-hex), `coordinator_addresses` (non-empty strings), `trust_anchor` (64-hex coordinator pin) |
+| `[trust]` | optional `tenant`, `trust_domain`, unique 64-hex `trust_anchors`, optional absolute `revocation_file` |
+| `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids) |
+| `[capabilities]` | `enabled` (unique capability ids; empty = none), optional `descriptors` (validated `CapabilityDescriptor`s, no duplicates) |
+| `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs`/`keepalive_interval_secs` (>0), `alpn` (default `nod-node/1`) |
+| `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
+| `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
+| `[policy]` | optional absolute `system_path`, `local_path` (strict-schema fields not consumed by the current file policy loader, which uses `/etc/nod/policy.toml` plus CLI/config local policy), `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers) |
+| `[providers]` | optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
+| `[gitops]` | optional `remote`, `branch`, `interval_secs` (>0), `flake_path` |
+| `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
+| `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
+| `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
+| `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
+| `[artifacts]` | `enabled` (default false), `cache_dir`, `nix_store_root`, `max_blob_bytes` (8 GiB), `max_chunk_bytes` (<=1 MiB), `max_chunks` (100000), `max_closure_paths` (100000), `max_parallel_pulls` (1..=64, default 4), `max_manifest_bytes` (64 MiB), `require_manifest_signature` (true), `require_nix_signatures` (true), `trusted_nodes` (64-hex), `trusted_nix_public_keys` (`name:base64`), `serve_store_paths` (validated Nix store paths), optional `http_cache {base_url, timeout_secs}` |
+| `[audit.forward]` | optional `peer` (configured `[peers.<name>]` with an endpoint; unset disables), `interval_secs` (default 5), `max_records` (default 64, 1..=1024), `retry_backoff_secs` (default 5), `max_backoff_secs` (default 300, >= initial) |
+
+Node config caveats verified against the current runtime:
+
+- The daemon's policy loader uses `FilePolicyLoader` with fixed system path
+  `/etc/nod/policy.toml` and the CLI/config local path; `node.policy.system_path`
+  and `node.policy.local_path` are validated but not read at runtime.
+  `node.policy.trust_anchors` is used to verify signed platform policy layers.
+
+## NixOS module (`modules/nixos/default.nix`)
+
+Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
+`expectedCapabilities`, `roles`, `tags`, `dependsOn`, `description`, `build`,
+`rollout`, `healthChecks`, `hooks`, `daemon`, `node`) and
+`options.nod.daemon` (endpoint/sync/service options including `policyFile`,
+`eventNotify`, `canaryHoldSecs`, `requireCanaryHealthy`, `targets`, `all`,
+`tag`, `role`, `stateDir`, `socket`, `environmentFiles`, `user`/`group`,
+`timeoutStopSec`, `extraArgs`). It installs:
+
+- `/etc/nod/node.toml` from `options.nod.node` (strict schema), passed with
+  `--node-config /etc/nod/node.toml`;
+- `/etc/nod/policy.toml` from `daemon.policyFile` (0644) when it is not
+  already `/etc/nod/policy.toml`, alongside `--policy` on the daemon;
+- one `nod-daemon` systemd unit (`User`/`Group` default `nod`, state dirs
+  `0750`/`0700`/`2770`, `UMask 0007`, `RuntimeDirectory=nod`,
+  `StateDirectory=nod` when under `/var/lib/`, PATH bash/coreutils/gawk/git/
+  nix — no SSH packages);
+- `StateDirectoryMode 0750`, tmpfiles for root/private/shared, and the
+  `nod` system user/group by default.
+
+## Transport and network
+
+- Iroh (`[transport.iroh]`): UDP-only QUIC endpoint; one per runtime; NodeId
+  equals Iroh `EndpointId`; tickets `nod-iroh:v1:<base64url>`; relay modes as
+  above; public relays only with `relay_mode = "default"`. Firewall: outbound
+  UDP/QUIC to relays/peers, optional inbound UDP for direct paths. No inbound
+  TCP listener.
+- TLS fallback (`[transport.tls_fallback]`): outbound mTLS/HTTP2 gateway on
+  HTTPS, same node protocol, off by default, client certificate derived from
+  node key, trust root CA file or compiled Mozilla roots; never SSH and opens
+  no listener.
+- Out-of-band: runtime installation, enrollment-token delivery, initial
+  identity/trust material distribution and rescue of unreachable nodes are
+  external; `nod bootstrap`/`nixos-anywhere`/`disko` do not exist.
+
+## State layout
+
+Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
+`0750`, `private/` `0700` with `0600` files (node key, `identity-state.json`,
+`operation-journal.json`, `approvals.json` v3, `agents.json` v1,
+`audit.jsonl`/`audit.key`/`audit.head`/`audit.lock`, `authority-state.json`,
+`platform-policy.json`), public `audit.pub` (`0644`), and `shared/` `2770`
+setgid with `0660` files (`state.json`, `sync.lock`, `events.jsonl` plus
+`.1..3` rotated at 8 MiB, `providers/`, `coordinator-state.json`, default
+`artifacts/` cache). Legacy root-level `state.json`, `sync.lock`,
+`events.jsonl`, `approvals.json`, `approvals.lock`, `providers/`,
+`shared/approvals.json` and `shared/approvals.lock` are rejected; no legacy
+migration is performed.
+
+## Governance policy
+
+Policy documents are strict TOML version 1 (`default`, `approvers`, ordered
+`rules` with `id`, `actors`, `capabilities`, optional `scope {hosts, tags,
+roles}`, `effect`, `require_plan`, `max_hosts`, `windows`, `canary_hold_secs`,
+`require_canary_healthy`); unknown fields fail. Layers compose as strict
+conjunction: mandatory system `/etc/nod/policy.toml`, local
+`--policy`/`NOD_POLICY`/`.nod.toml [defaults].policy`, and signed platform
+layer (`<state>/private/platform-policy.json`, verified by
+`node.policy.trust_anchors`). Actor/principal patterns: `*`, `user:`, `uid:`,
+`group:`, `agent:`/`agent:*`, `platform:<tenant>/<subject>`,
+`platform:<tenant>/*`, `platform:*`, `node:<hex>`, `node:*`, `role:`. Reload
+is atomic and fail-closed for MCP per call and daemon control/SIGHUP; daemon
+unattended activities defer with `cycle_deferred` on denial/window/approval/
+plan requirements.
+
+Approvals (CLI-only `nod approve`/`nod approvals`, catalog operation
+`approval_request` available to MCP) use
+`<state>/private/approvals.json` (version 3, `0600`, private store), are
+single-use, expiry-bounded (default 900 s, max 604800 s), bound to capability
+and plan hash per catalog descriptor, reject self-approval (including same
+agent identity) and support platform-signed assertions consumed once. The
+daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
+(`nod audit --verify`) and forwards signed batches to a configured
+`[audit.forward].peer`.
+
+## Operation surface
+
+- 33 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 32 tools (all except
+  `capabilities_list`), 18 read-only tools under `--read-only`; no shell/exec/
+  SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport.
+- CLI-only leaves are classified exhaustively under `cli_*` capabilities
+  (`cli_build`, `cli_check`, `cli_exec`, `cli_dashboard`, `cli_inputs`,
+  `cli_metadata`, `cli_update`, `cli_generations`, `cli_gc`, `cli_copy`,
+  `cli_eval`, `cli_info`, `cli_reboot`, `cli_secret`, `cli_provider`,
+  `cli_config`, `cli_store`, `cli_cache`, `cli_graph`, `cli_export`,
+  `cli_init`, `cli_iso`, `cli_watch`) and never appear as MCP tools or catalog
+  operations; already-enforced CLI commands are delegated to their catalog/
+  control layer without double evaluation.
+- `nod exec` runs the optional argv-only `exec.command` capability; it has no
+  interactive shell/PTY and no `--sudo` flag.
+
+## Verification links
+
+- [Verification matrix](../verification-matrix.md)
+- [Iroh performance baseline](../performance/iroh-baseline.md)
+- [NixOS VM verification spec](../spec/nixos-vm-verification.spec.md)
+- [Agent guide](../agent-guide.md)

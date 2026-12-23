@@ -34,6 +34,12 @@ Rules:
   repeats. It never parses a provider's stderr.
 - Unknown operations are a bug; the core only sends what the handshake
   declares.
+- Optional operations beyond observe/plan/apply are advertised by name in
+  `operations` and invoked generically: the core sends an object containing
+  `op` (the operation name), `config`, and the operation's arguments merged
+  as object fields (non-object arguments under `arguments`). The built-in
+  `adopt` use case requires `adopt` to be advertised; the protocol port itself
+  has no hardcoded operation registry.
 
 ## The handshake
 
@@ -63,8 +69,11 @@ The first exchange, before anything is observed:
 - `capabilities` lists the resource kinds the provider manages. When the list
   is non-empty, any observed resource or proposed change of another kind is a
   protocol violation.
-- `operations` lists optional operations. Today only `adopt` exists. An old
-  core ignores the field, an old provider omits it; this is additive.
+- `operations` lists optional operations beyond observe/plan/apply, for
+  example `adopt`. It is additive; the core only invokes advertised operations
+  through the generic operation exchange.
+- `required_permissions` declares credential permissions in the provider's own
+  vocabulary; `nod provider test` checks the manifest agrees.
 - `ownership` is `marker`, `namespace` or `none`.
 - `settings_schema` describes `config` as a JSON Schema 2020-12 object
   schema. The core validates the provided settings against it before
@@ -110,6 +119,16 @@ is **not** enforced: `providers/authentik/provider.json` lists only
 and that observed discrepancy is left unenforced. Runtime capability
 enforcement still uses the handshake. `nod provider list` must work without a
 token or a network.
+
+A manifest may also ship node-extension data that the core loads:
+
+- `secret_backends`: a list of `SecretBackendDescriptor` objects (detection
+  paths/globs, secret globs, check/rekey argv templates with `{file}`, env
+  names, settings), merged into the open secrets backend registry.
+- `capability_descriptors`: a list of `CapabilityDescriptor` objects declaring
+  node capabilities the provider plugin supplies (id must not shadow a
+  built-in or duplicate another descriptor). Configured provider runners may
+  also carry `capability_descriptors` in node config.
 
 ## Resources
 

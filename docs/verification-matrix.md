@@ -1,4 +1,4 @@
-# I8 Verification Matrix and Coverage Gaps
+# nod Verification Matrix and Coverage Gaps
 
 This matrix maps the Iroh design verification matrix and edge-case checklist to
 the tests and checks in the repository. Commands are run from the repository
@@ -23,6 +23,8 @@ root in the Nix dev shell unless noted.
 | Module/package checks | `providers`, `module-eval` (daemon flags, node config including relay TLS roots/artifacts/audit forwarding), VM checks | `flake.nix`, `modules/nixos/default.nix` |
 | Performance | Ignored release baselines for transport latency/throughput, streams, coordinator operations, audit/policy overhead, large blob transfer and RSS; documented methodology/results | `crates/nod-coordinator/tests/performance.rs`, `crates/nod-infrastructure/tests/performance.rs`, `docs/performance/iroh-baseline.md` |
 | No SSH / no TCP listener | Core/config/module/test audit; `ssh://`/`git+ssh://` store URIs rejected; legacy config fields rejected; package closure checked for `openssh` in VM; no SSH adapter or inbound TCP listener | `crates/nod-infrastructure/src/deployment/local_deployer.rs` tests, `crates/nod-domain/src/config.rs`/`toml_config.rs` rejection tests, `tests/nixos/vm-daemon.nix` |
+| Security governance (H1–H6/I6) | Agent credential hashing/owner/revocation, actor `agent:` patterns, policy composition/conjunction/platform layer/reload, daemon-mediated approvals/requests/assertions, signed audit chain/tamper/head anchor/forwarding, CLI policy classification and MCP counts/annotations | `crates/nod-domain/src/agent.rs`/`governance.rs`, `crates/nod-application/src/{agent,approval,audit,remote_security,governance}.rs`, `crates/nod-infrastructure/src/{state/audit_store.rs,state/approval_store.rs,state/agent_store.rs,config/policy.rs}`, `src/commands/cli_policy.rs`, `tests/mcp_server.rs`, `tests/daemon_control.rs`, `tests/cli_contract.rs`, `tests/nixos/vm-daemon.nix` |
+| Documentation handoff (I9) | ADRs 058–070, new/updated subsystem specs, README/architecture/roadmap, configuration reference, embedded agent guide, provider authoring and this matrix | `docs/adr/058`–`070`, `docs/spec/`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/architecture/` |
 
 ## Explicit gaps and deferrals
 
@@ -51,6 +53,8 @@ root in the Nix dev shell unless noted.
   binary installed under `$out/libexec/nod/` rather than a production service.
 - **Long-running soak/leak testing**: not part of the normal gate; the ignored
   performance harnesses are suitable for repeated soak runs.
-- **I9 documentation handoff**: ADRs/specs/README/agent-guide full Writer pass
-  remains the next phase; this phase removed obsolete SSH/agentless specs and
-  annotated historical ADRs.
+- **I9 documentation handoff**: completed with ADRs 058–070, the new/updated
+  specs under `docs/spec/`, `docs/reference/configuration.md`, README,
+  architecture/roadmap, provider authoring and the embedded
+  `docs/agent-guide.md`; obsolete SSH/agentless specs were removed and
+  historical ADRs annotated.
