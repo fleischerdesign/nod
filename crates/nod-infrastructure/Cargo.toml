@@ -10,6 +10,7 @@ nod-domain = { path = "../nod-domain" }
 nod-application = { path = "../nod-application" }
 nod-protocol = { path = "../nod-protocol" }
 async-trait = "0.1"
+axum = "0.8"
 base64 = "0.23"
 blake3 = "1"
 bytes = "1"
@@ -28,6 +29,7 @@ iroh-blobs = "0.105"
 libc = "0.2"
 pem = "4"
 rcgen = "0.14"
+redb = "4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = { version = "1", features = ["derive", "chrono04", "uuid1"] }
@@ -42,6 +44,7 @@ tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "1"
+zstd = "0.13"
 
 [dev-dependencies]
 mockall = "0.13"

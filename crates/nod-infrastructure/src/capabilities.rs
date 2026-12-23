@@ -52,6 +52,9 @@ pub fn detect_runtime_environment(config: &NodeConfig) -> CapabilityEnvironment 
     if config.artifacts.enabled {
         features.insert("artifacts".to_string());
     }
+    if config.cache.enabled || config.artifacts.enabled {
+        features.insert("cache".to_string());
+    }
 
     CapabilityEnvironment {
         nix,
