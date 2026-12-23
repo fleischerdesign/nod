@@ -1,0 +1,1914 @@
+//! Remote/platform security service: signed request authorization, platform
+//! policy updates, approval assertion consumption, identity changes and
+//! desired-state authority/lease enforcement.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::authority::{
+    DesiredStateIntent, DesiredStateRecord, LeaseRenewIntent, LeaseRevokeIntent,
+};
+use nod_domain::canonical::canonicalize_value;
+use nod_domain::errors::NodError;
+use nod_domain::governance::{PolicyDecision, PolicyHost, PolicySet, SignedPolicyLayer};
+use nod_domain::identity::{
+    IdentityState, NodeId, Nonce, RevocationList, RotationStatement, TrustAnchors,
+};
+use nod_domain::node_config::{AuthorityConfig, AuthorityKind, NodeConfig};
+use nod_domain::ports::approval_store::{
+    ApprovalAssertionPort, ApprovalError, AssertionConsumption,
+};
+use nod_domain::ports::authority::AuthorityStateStorePort;
+use nod_domain::ports::identity::IdentityStateStorePort;
+use nod_domain::ports::policy_loader::PlatformPolicyStorePort;
+use nod_domain::time::Timestamp;
+use nod_domain::trust::{
+    ApprovalAssertion, ConsumedGrantSet, Principal, ReplayGuard, RequestScope, SignedRequest,
+    TrustError, VerifiedRequest, DEFAULT_REPLAY_CAPACITY,
+};
+use nod_protocol::messages::{DesiredStateUpdate, LeaseRenew, LeaseRevoke, TrustUpdate};
+use sha2::{Digest, Sha256};
+
+use crate::audit::AuditService;
+use crate::governance::policy_capability_for_node;
+
+/// Security context shared with the node protocol server.
+pub struct NodeProtocolSecurity {
+    /// Remote security service.
+    pub service: Arc<RemoteSecurityService>,
+    /// Current composed policy set.
+    pub policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+    /// Daemon audit service for security events.
+    pub audit: Option<Arc<AuditService>>,
+    /// Offline audit forwarding service.
+    pub audit_forwarder: Option<Arc<AuditForwardService>>,
+}
+
+impl std::fmt::Debug for NodeProtocolSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeProtocolSecurity")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Application service enforcing I6 remote identity, policy, approvals,
+/// audit and authority/lease rules.
+pub struct RemoteSecurityService {
+    identity_store: Arc<dyn IdentityStateStorePort>,
+    authority_store: Arc<dyn AuthorityStateStorePort>,
+    assertion_store: Arc<dyn ApprovalAssertionPort>,
+    platform_policy_store: Arc<dyn PlatformPolicyStorePort>,
+    audit: Option<Arc<AuditService>>,
+    node_tenant: Option<String>,
+    node_trust_domain: Option<String>,
+    policy_anchors: TrustAnchors,
+    node_tags: Vec<String>,
+    node_roles: Vec<String>,
+    authority: Option<AuthorityConfig>,
+    replay: Mutex<ReplayGuard>,
+    grants: Mutex<ConsumedGrantSet>,
+}
+
+impl std::fmt::Debug for RemoteSecurityService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSecurityService")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteSecurityService {
+    /// Builds the service over persistence ports and node configuration.
+    pub fn new(
+        identity_store: Arc<dyn IdentityStateStorePort>,
+        authority_store: Arc<dyn AuthorityStateStorePort>,
+        assertion_store: Arc<dyn ApprovalAssertionPort>,
+        platform_policy_store: Arc<dyn PlatformPolicyStorePort>,
+        audit: Option<Arc<AuditService>>,
+        node_config: &NodeConfig,
+    ) -> Result<Self, NodError> {
+        let policy_anchors = if node_config.policy.trust_anchors.is_empty() {
+            TrustAnchors::default()
+        } else {
+            TrustAnchors::parse(&node_config.policy.trust_anchors)
+                .map_err(|error| NodError::config(format!("policy.trust_anchors: {error}")))?
+        };
+        Ok(Self {
+            identity_store,
+            authority_store,
+            assertion_store,
+            platform_policy_store,
+            audit,
+            node_tenant: node_config.trust.tenant.clone(),
+            node_trust_domain: node_config.trust.trust_domain.clone(),
+            policy_anchors,
+            node_tags: node_config.tags.clone(),
+            node_roles: node_config.roles.clone(),
+            authority: node_config.authority.clone(),
+            replay: Mutex::new(ReplayGuard::new(DEFAULT_REPLAY_CAPACITY)),
+            grants: Mutex::new(ConsumedGrantSet::new(DEFAULT_REPLAY_CAPACITY)),
+        })
+    }
+
+    /// Builds the protocol security context with a shared policy slot.
+    pub fn protocol_context(
+        service: Arc<Self>,
+        policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+        audit: Option<Arc<AuditService>>,
+        audit_forwarder: Option<Arc<AuditForwardService>>,
+    ) -> Arc<NodeProtocolSecurity> {
+        Arc::new(NodeProtocolSecurity {
+            service,
+            policy_slot,
+            audit,
+            audit_forwarder,
+        })
+    }
+
+    fn expected_bindings(&self, state: &IdentityState) -> (Option<String>, Option<String>) {
+        (
+            state
+                .trust
+                .tenant
+                .clone()
+                .or_else(|| self.node_tenant.clone()),
+            state
+                .trust
+                .trust_domain
+                .clone()
+                .or_else(|| self.node_trust_domain.clone()),
+        )
+    }
+
+    fn check_control_nonce(
+        &self,
+        nonce: Nonce,
+        deadline: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        self.replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .check_and_record(nonce, deadline, now)
+            .map_err(|error| match error {
+                TrustError::Replay => NodError::policy(
+                    "policy.replay",
+                    "control message nonce replay detected",
+                    false,
+                ),
+                other => NodError::from(other),
+            })
+    }
+
+    fn check_binding(
+        &self,
+        state: &IdentityState,
+        tenant: Option<&str>,
+        trust_domain: Option<&str>,
+    ) -> Result<(), NodError> {
+        let (expected_tenant, expected_domain) = self.expected_bindings(state);
+        if let Some(expected) = expected_tenant {
+            if tenant != Some(expected.as_str()) {
+                return Err(NodError::from(TrustError::WrongTenant));
+            }
+        } else if tenant.is_some() {
+            return Err(NodError::from(TrustError::WrongTenant));
+        }
+        if let Some(expected) = expected_domain {
+            if trust_domain != Some(expected.as_str()) {
+                return Err(NodError::from(TrustError::WrongTrustDomain));
+            }
+        } else if trust_domain.is_some() {
+            return Err(NodError::from(TrustError::WrongTrustDomain));
+        }
+        Ok(())
+    }
+
+    fn check_signer_lifecycle(
+        &self,
+        state: &IdentityState,
+        node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        if state.trust.is_revoked(&node_id, now) {
+            return Err(NodError::auth("signer key is revoked"));
+        }
+        if let Some(record) = state.enrollment.node(&node_id) {
+            if record.status != nod_domain::identity::EnrollmentStatus::Active {
+                return Err(NodError::auth("signer enrollment is not active"));
+            }
+        }
+        if !state.trust.accepts_node(&node_id, now) {
+            return Err(NodError::auth(
+                "signer is not a configured trust anchor or accepted node",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies the handshake peer against the node trust/enrollment state.
+    pub fn verify_peer_handshake(
+        &self,
+        node_id: NodeId,
+        tenant: Option<&str>,
+        trust_domain: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        let state = self.identity_store.load()?;
+        self.check_binding(&state, tenant, trust_domain)?;
+        self.check_signer_lifecycle(&state, node_id, now)
+    }
+
+    fn policy_host(&self, target: &str) -> Vec<PolicyHost> {
+        vec![PolicyHost {
+            name: target.to_string(),
+            tags: self.node_tags.clone(),
+            roles: self.node_roles.clone(),
+        }]
+    }
+
+    fn evaluate_remote_policy(
+        &self,
+        policy: Option<&PolicySet>,
+        principal: &Principal,
+        request: &SignedRequest,
+        now: Timestamp,
+    ) -> Result<(bool, nod_domain::governance::PolicyConstraints), NodError> {
+        let Some(policy) = policy else {
+            return Err(NodError::policy(
+                "policy.denied",
+                "remote access requires an explicit policy grant",
+                false,
+            ));
+        };
+        let hosts = self.policy_host(&request.target);
+        let raw = request.capability.as_str();
+        let mapped = policy_capability_for_node(raw);
+        let candidates: Vec<&str> = if mapped == raw {
+            vec![raw]
+        } else {
+            vec![raw, mapped]
+        };
+        match policy.evaluate_peer_candidates(principal, &candidates, &hosts, now) {
+            PolicyDecision::Allow { constraints } => Ok((false, constraints)),
+            PolicyDecision::RequireApproval { constraints } => Ok((true, constraints)),
+            PolicyDecision::Deny {
+                code,
+                reason,
+                retry_at,
+            } => {
+                let retryable = code == "policy.window_closed";
+                Err(NodError::Policy {
+                    code,
+                    detail: reason,
+                    retryable,
+                    reason: None,
+                    next_open: retry_at,
+                })
+            }
+        }
+    }
+
+    fn validate_assertion(
+        &self,
+        policy: Option<&PolicySet>,
+        principal: &Principal,
+        assertion: &ApprovalAssertion,
+    ) -> Result<(), NodError> {
+        if let Some(policy) = policy {
+            if !policy.principal_is_approver(&assertion.approver) {
+                return Err(approval_error(ApprovalError::NotApprover(
+                    assertion.approver.display_id(),
+                )));
+            }
+        } else {
+            return Err(approval_error(ApprovalError::PolicyRequired));
+        }
+        if assertion.approver.display_id() == principal.display_id() {
+            return Err(approval_error(ApprovalError::SelfApproval(
+                assertion.approver.display_id(),
+            )));
+        }
+        if let Some(requester) = &assertion.requester {
+            if requester.display_id() != principal.display_id() {
+                return Err(NodError::policy_with_reason(
+                    "policy.approval_invalid",
+                    format!(
+                        "approval requester '{}' does not match the acting principal '{}'",
+                        requester.display_id(),
+                        principal.display_id()
+                    ),
+                    "requester_mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn consume_assertion(
+        &self,
+        principal: &Principal,
+        assertion: &ApprovalAssertion,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        self.assertion_store
+            .consume_assertion(AssertionConsumption {
+                approval_id: assertion.approval_id.clone(),
+                capability: assertion.capability.to_string(),
+                plan_hash: Some(assertion.plan_hash.clone()),
+                expires_at: assertion.expires_at,
+                consumed_at: now,
+            })
+            .await
+            .map_err(approval_error)?;
+        self.audit_event(
+            AuditOperation::approval(),
+            Some(principal),
+            format!(
+                "platform approval consumed id={} capability={} approver={}",
+                assertion.approval_id,
+                assertion.capability,
+                assertion.approver.display_id()
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Verifies and authorizes one signed remote request.
+    pub async fn authorize_signed_request(
+        &self,
+        request: &SignedRequest,
+        policy: Option<&PolicySet>,
+        peer: Option<NodeId>,
+        now: Timestamp,
+    ) -> Result<VerifiedRequest, NodError> {
+        self.authorize_signed_request_inner(request, policy, peer, now, true)
+            .await
+    }
+
+    /// Verifies and authorizes a request whose outer message signature was
+    /// already checked (for example an OperationRequest signed over wire
+    /// fields rather than the domain SignedRequest shape).
+    pub async fn authorize_signed_request_claims(
+        &self,
+        request: &SignedRequest,
+        policy: Option<&PolicySet>,
+        peer: Option<NodeId>,
+        now: Timestamp,
+    ) -> Result<VerifiedRequest, NodError> {
+        self.authorize_signed_request_inner(request, policy, peer, now, false)
+            .await
+    }
+
+    async fn authorize_signed_request_inner(
+        &self,
+        request: &SignedRequest,
+        policy: Option<&PolicySet>,
+        peer: Option<NodeId>,
+        now: Timestamp,
+        verify_outer_signature: bool,
+    ) -> Result<VerifiedRequest, NodError> {
+        let state = self.identity_store.load()?;
+        let anchors = state.trust.trust_anchors()?;
+        let (expected_tenant, expected_domain) = self.expected_bindings(&state);
+        self.check_binding(
+            &state,
+            request.tenant.as_deref(),
+            request.trust_domain.as_deref(),
+        )?;
+        if let Some(peer) = peer {
+            if request.signer != peer {
+                return Err(NodError::unauthorized(
+                    "signed request signer does not match the authenticated peer",
+                ));
+            }
+        }
+        self.check_signer_lifecycle(&state, request.signer, now)?;
+        if let Some(grant) = &request.delegation_grant {
+            self.check_signer_lifecycle(&state, grant.issuer_node_id, now)?;
+        }
+        if let Some(assertion) = &request.approval_assertion {
+            self.check_signer_lifecycle(&state, assertion.signer, now)?;
+        }
+        for principal in &request.actor_chain {
+            if let Some(node_id) = principal.node_id {
+                self.check_signer_lifecycle(&state, node_id, now)?;
+            }
+        }
+        let scope = RequestScope {
+            capability: Some(request.capability.clone()),
+            target: Some(request.target.clone()),
+            operation: None,
+            plan_hash: request.plan_hash.clone(),
+            tenant: expected_tenant.clone(),
+            trust_domain: expected_domain.clone(),
+            authority_epoch: request.authority_epoch,
+        };
+        if let Some(assertion) = &request.approval_assertion {
+            assertion
+                .verify(&anchors, &scope, now)
+                .map_err(approval_assertion_error)?;
+        }
+        let verified = if verify_outer_signature {
+            request.verify(&anchors, &scope, now)?
+        } else {
+            request.verify_claims(&anchors, &scope, now)?
+        };
+        let acting = request
+            .actor_chain
+            .last()
+            .ok_or_else(|| NodError::config("signed request actor chain must not be empty"))?;
+        let (requires_approval, constraints) =
+            self.evaluate_remote_policy(policy, acting, request, now)?;
+        if constraints.plan_required && request.plan_hash.is_none() {
+            return Err(NodError::policy(
+                "plan.required",
+                format!("policy requires a plan hash for '{}'", request.capability),
+                false,
+            ));
+        }
+        if let Some(assertion) = &request.approval_assertion {
+            if request.plan_hash.is_none() && constraints.plan_required {
+                return Err(NodError::policy(
+                    "plan.required",
+                    "approval assertion requires a plan hash",
+                    false,
+                ));
+            }
+            self.validate_assertion(policy, acting, assertion)?;
+        } else if requires_approval {
+            return Err(NodError::policy(
+                "policy.approval_required",
+                "remote operation requires an approval assertion",
+                false,
+            ));
+        }
+        if let Some(epoch) = request.authority_epoch {
+            let authority = self.authority_store.load()?;
+            authority.validate_epoch(epoch)?;
+        }
+        self.replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .check_and_record(request.nonce, request.deadline, now)
+            .map_err(|error| match error {
+                TrustError::Replay => {
+                    NodError::policy("policy.replay", "request nonce replay detected", false)
+                }
+                other => NodError::from(other),
+            })?;
+        if verified.single_use_grant {
+            if let Some(grant) = &request.delegation_grant {
+                self.grants
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .consume(&grant.grant_id, grant.expires_at, now)
+                    .map_err(|error| match error {
+                        TrustError::DuplicateGrant => NodError::policy(
+                            "policy.replay",
+                            "delegation grant was already used",
+                            false,
+                        ),
+                        other => NodError::from(other),
+                    })?;
+            }
+        }
+        if let Some(assertion) = &request.approval_assertion {
+            self.consume_assertion(acting, assertion, now).await?;
+        }
+        Ok(verified)
+    }
+
+    /// Applies a signed platform policy update after verifying anchor,
+    /// tenant/domain, expiry and monotonic version.
+    pub async fn apply_policy_update(
+        &self,
+        layer: &SignedPolicyLayer,
+        now: Timestamp,
+    ) -> Result<SignedPolicyLayer, NodError> {
+        let state = self.identity_store.load()?;
+        let anchors = if self.policy_anchors.is_empty() {
+            state.trust.trust_anchors()?
+        } else {
+            self.policy_anchors.clone()
+        };
+        let (tenant, trust_domain) = self.expected_bindings(&state);
+        layer.verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)?;
+        if let Some(existing) = self.platform_policy_store.load()? {
+            if layer.version <= existing.version {
+                return Err(NodError::policy(
+                    "policy.stale_version",
+                    format!(
+                        "platform policy version {} is not newer than accepted version {}",
+                        layer.version, existing.version
+                    ),
+                    false,
+                ));
+            }
+        }
+        self.check_control_nonce(layer.nonce, layer.expires_at, now)?;
+        self.platform_policy_store.save(layer)?;
+        let signer = Principal::node(layer.signer, tenant.clone());
+        self.audit_event(
+            AuditOperation::policy(),
+            Some(&signer),
+            format!(
+                "platform policy updated version={} digest={}",
+                layer.version,
+                layer.policy_digest()
+            ),
+        )
+        .await?;
+        Ok(layer.clone())
+    }
+
+    /// Loads and verifies the stored platform policy layer; stale/expired/
+    /// invalid stored state fails closed.
+    pub fn load_platform_layer(
+        &self,
+        now: Timestamp,
+    ) -> Result<Option<SignedPolicyLayer>, NodError> {
+        let Some(layer) = self.platform_policy_store.load()? else {
+            return Ok(None);
+        };
+        let state = self.identity_store.load()?;
+        let anchors = if self.policy_anchors.is_empty() {
+            state.trust.trust_anchors()?
+        } else {
+            self.policy_anchors.clone()
+        };
+        let (tenant, trust_domain) = self.expected_bindings(&state);
+        layer.verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)?;
+        Ok(Some(layer))
+    }
+
+    /// Applies a signed trust-anchor update after verifying the current
+    /// anchor signature, tenant/domain binding, version and nonce.
+    pub async fn apply_trust_update(
+        &self,
+        update: &TrustUpdate,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        update
+            .verify(now)
+            .map_err(|error| NodError::auth(error.to_string()))?;
+        let mut state = self.identity_store.load()?;
+        let anchors = state.trust.trust_anchors()?;
+        if !anchors.contains(&update.signer) {
+            return Err(NodError::unauthorized(
+                "trust update signer is not a current trust anchor",
+            ));
+        }
+        self.check_binding(
+            &state,
+            update.tenant.as_deref(),
+            update.trust_domain.as_deref(),
+        )?;
+        self.check_control_nonce(update.nonce, update.expires_at, now)?;
+        let next_anchors = TrustAnchors::new(update.trust_anchors.iter().copied());
+        state.trust.apply_trust_update(
+            update.version,
+            &next_anchors,
+            update.revocation_list_version,
+            now,
+        )?;
+        self.identity_store.save(&state)?;
+        let signer = Principal::node(update.signer, state.trust.tenant.clone());
+        self.audit_event(
+            AuditOperation::identity(),
+            Some(&signer),
+            format!(
+                "trust anchors updated version={} anchors={}",
+                update.version,
+                update.trust_anchors.len()
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a dual-signed key rotation to local identity state.
+    pub async fn apply_rotation(
+        &self,
+        statement: &RotationStatement,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        statement.verify(now).map_err(NodError::from)?;
+        self.check_control_nonce(statement.nonce, statement.expires_at, now)?;
+        let mut state = self.identity_store.load()?;
+        state.trust.apply_rotation(statement, now)?;
+        self.identity_store.save(&state)?;
+        let signer = Principal::node(statement.new_node_id, state.trust.tenant.clone());
+        self.audit_event(
+            AuditOperation::identity(),
+            Some(&signer),
+            format!(
+                "key rotation applied hostname={} old={} new={} sequence={}",
+                statement.hostname,
+                statement.old_node_id,
+                statement.new_node_id,
+                statement.sequence
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a signed revocation list to local identity state.
+    pub async fn apply_revocation_list(
+        &self,
+        list: &RevocationList,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        let mut state = self.identity_store.load()?;
+        state.trust.apply_revocation_list(list, now)?;
+        self.identity_store.save(&state)?;
+        let signer = Principal::node(list.issuer, state.trust.tenant.clone());
+        self.audit_event(
+            AuditOperation::identity(),
+            Some(&signer),
+            format!(
+                "revocation list applied version={} entries={}",
+                list.version,
+                list.entries.len()
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn check_authority_signer(
+        &self,
+        state: &IdentityState,
+        signer: NodeId,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
+        self.check_signer_lifecycle(state, signer, now)?;
+        let anchors = state.trust.trust_anchors()?;
+        if let Some(authority) = &self.authority {
+            match authority.kind {
+                AuthorityKind::Coordinator => {
+                    let expected = authority
+                        .coordinator_node_id
+                        .as_deref()
+                        .ok_or_else(|| NodError::config("authority coordinator node id missing"))?;
+                    let expected = NodeId::parse_hex(expected)
+                        .map_err(|error| NodError::config(error.to_string()))?;
+                    if signer != expected {
+                        return Err(NodError::unauthorized(
+                            "desired-state update signer is not the configured coordinator",
+                        ));
+                    }
+                }
+                AuthorityKind::Platform => {
+                    if !anchors.contains(&signer) {
+                        return Err(NodError::unauthorized(
+                            "platform authority signer is not a trust anchor",
+                        ));
+                    }
+                    if let Some(tenant) = &authority.tenant {
+                        let (expected_tenant, _) = self.expected_bindings(state);
+                        if expected_tenant.as_deref() != Some(tenant.as_str()) {
+                            return Err(NodError::from(TrustError::WrongTenant));
+                        }
+                    }
+                }
+                AuthorityKind::LocalGitops => {
+                    if !anchors.contains(&signer) {
+                        return Err(NodError::unauthorized(
+                            "local gitops signer is not a trust anchor",
+                        ));
+                    }
+                }
+            }
+        } else if !anchors.contains(&signer) {
+            return Err(NodError::unauthorized(
+                "desired-state update signer is not a trust anchor",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies a signed desired-state update.
+    pub async fn apply_desired_state(
+        &self,
+        update: &DesiredStateUpdate,
+        now: Timestamp,
+    ) -> Result<DesiredStateRecord, NodError> {
+        update
+            .verify(now)
+            .map_err(|error| NodError::auth(error.to_string()))?;
+        self.check_control_nonce(update.nonce, update.expires_at, now)?;
+        let state = self.identity_store.load()?;
+        self.check_binding(
+            &state,
+            update.tenant.as_deref(),
+            update.trust_domain.as_deref(),
+        )?;
+        self.check_authority_signer(&state, update.signer, now)?;
+        let bytes = canonicalize_value(&update.desired_state)
+            .map_err(|error| NodError::config(error.to_string()))?;
+        let digest = sha256_hex(&bytes);
+        let mut authority = self.authority_store.load()?;
+        if authority.tenant.is_none() && authority.trust_domain.is_none() {
+            let (tenant, domain) = self.expected_bindings(&state);
+            authority.tenant = tenant;
+            authority.trust_domain = domain;
+        }
+        let record = authority.apply_desired_state(
+            DesiredStateIntent {
+                version: update.version,
+                authority_epoch: update.authority_epoch,
+                tenant: update.tenant.clone(),
+                trust_domain: update.trust_domain.clone(),
+                revision: update.revision.clone(),
+                digest: digest.clone(),
+                signer: update.signer,
+            },
+            now,
+        )?;
+        self.authority_store.save(&authority)?;
+        let signer = Principal::node(update.signer, update.tenant.clone());
+        self.audit_event(
+            AuditOperation::authority(),
+            Some(&signer),
+            format!(
+                "desired state applied version={} epoch={} revision={} digest={}",
+                update.version, update.authority_epoch, update.revision, digest
+            ),
+        )
+        .await?;
+        Ok(record)
+    }
+
+    /// Applies a signed lease renewal/acquire.
+    pub async fn renew_lease(&self, renew: &LeaseRenew, now: Timestamp) -> Result<(), NodError> {
+        renew
+            .verify(now)
+            .map_err(|error| NodError::auth(error.to_string()))?;
+        self.check_control_nonce(renew.nonce, renew.expires_at, now)?;
+        let state = self.identity_store.load()?;
+        self.check_authority_signer(&state, renew.signer, now)?;
+        let mut authority = self.authority_store.load()?;
+        if authority.tenant.is_none() && authority.trust_domain.is_none() {
+            let (tenant, domain) = self.expected_bindings(&state);
+            authority.tenant = tenant;
+            authority.trust_domain = domain;
+        }
+        authority.apply_lease_renew(
+            LeaseRenewIntent {
+                lease_id: renew.lease_id.clone(),
+                authority_epoch: renew.authority_epoch,
+                holder: renew.holder,
+                issued_at: renew.issued_at,
+                expires_at: renew.expires_at,
+                signer: renew.signer,
+            },
+            now,
+        )?;
+        self.authority_store.save(&authority)?;
+        let signer = Principal::node(renew.signer, authority.tenant.clone());
+        self.audit_event(
+            AuditOperation::authority(),
+            Some(&signer),
+            format!(
+                "lease renewed id={} holder={} epoch={} expires_at={}",
+                renew.lease_id, renew.holder, renew.authority_epoch, renew.expires_at
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a signed lease revocation.
+    pub async fn revoke_lease(&self, revoke: &LeaseRevoke, now: Timestamp) -> Result<(), NodError> {
+        revoke
+            .verify(now)
+            .map_err(|error| NodError::auth(error.to_string()))?;
+        self.check_control_nonce(revoke.nonce, revoke.expires_at, now)?;
+        let state = self.identity_store.load()?;
+        self.check_authority_signer(&state, revoke.signer, now)?;
+        let mut authority = self.authority_store.load()?;
+        authority.apply_lease_revoke(
+            LeaseRevokeIntent {
+                lease_id: revoke.lease_id.clone(),
+                authority_epoch: revoke.authority_epoch,
+                reason: revoke.reason.clone(),
+                signer: revoke.signer,
+            },
+            now,
+        )?;
+        self.authority_store.save(&authority)?;
+        let signer = Principal::node(revoke.signer, authority.tenant.clone());
+        self.audit_event(
+            AuditOperation::authority(),
+            Some(&signer),
+            format!(
+                "lease revoked id={} epoch={} reason={}",
+                revoke.lease_id, revoke.authority_epoch, revoke.reason
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn audit_event(
+        &self,
+        operation: AuditOperation,
+        principal: Option<&Principal>,
+        detail: String,
+    ) -> Result<(), NodError> {
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let entry = AuditEntry::new("local", operation, "completed").with_detail(detail);
+        audit.record_principal(principal, entry).await?;
+        Ok(())
+    }
+}
+
+fn approval_error(error: ApprovalError) -> NodError {
+    NodError::policy_with_reason("policy.approval_invalid", error.to_string(), error.reason())
+}
+
+fn approval_assertion_error(error: TrustError) -> NodError {
+    let reason = match &error {
+        TrustError::Expired => "expired",
+        TrustError::NotYetValid => "not_yet_valid",
+        TrustError::UnknownAnchor => "unknown_anchor",
+        TrustError::InvalidSignature => "invalid_signature",
+        TrustError::ScopeMismatch => "capability_mismatch",
+        TrustError::PlanMismatch => "plan_mismatch",
+        TrustError::WrongTenant => "wrong_tenant",
+        TrustError::WrongTrustDomain => "wrong_trust_domain",
+        TrustError::ApprovalInvalid(message) if message.contains("distinct") => "self_approval",
+        _ => "invalid",
+    };
+    NodError::policy_with_reason("policy.approval_invalid", error.to_string(), reason)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Bounded offline audit forwarding service.
+pub struct AuditForwardService {
+    keypair: Arc<nod_domain::identity::NodeKeypair>,
+    outbox: Mutex<nod_domain::audit_forward::AuditOutbox>,
+    received: Mutex<BTreeMap<NodeId, u64>>,
+}
+
+impl std::fmt::Debug for AuditForwardService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditForwardService")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuditForwardService {
+    /// Builds a forwarding service for this node key with a bounded outbox.
+    pub fn new(keypair: Arc<nod_domain::identity::NodeKeypair>, capacity: usize) -> Self {
+        Self {
+            keypair,
+            outbox: Mutex::new(nod_domain::audit_forward::AuditOutbox::new(capacity)),
+            received: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Signs and enqueues one local audit entry for forwarding.
+    pub fn enqueue_entry(&self, entry: AuditEntry) -> Result<(), NodError> {
+        let record =
+            nod_domain::audit_forward::SignedAuditRecord::from_entry(&self.keypair, entry)?;
+        self.outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enqueue(record)?;
+        Ok(())
+    }
+
+    /// Builds the next protocol forwarding batch, if any.
+    pub fn next_batch(
+        &self,
+        max_records: usize,
+    ) -> Result<Option<nod_protocol::messages::AuditForward>, NodError> {
+        let batch = self
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_batch(max_records);
+        let Some(batch) = batch else {
+            return Ok(None);
+        };
+        let mut records = Vec::with_capacity(batch.records.len());
+        for record in batch.records {
+            let entry = serde_json::to_value(&record.entry)
+                .map_err(|error| NodError::internal(error.to_string()))?;
+            records.push(nod_protocol::messages::AuditRecord {
+                node_id: record.node_id,
+                sequence: record.sequence,
+                entry,
+                signature: record.signature,
+            });
+        }
+        Ok(Some(nod_protocol::messages::AuditForward {
+            batch_id: batch.batch_id,
+            node_id: batch.node_id,
+            from_sequence: batch.from_sequence,
+            to_sequence: batch.to_sequence,
+            records,
+        }))
+    }
+
+    /// Applies a peer acknowledgement to the offline outbox.
+    pub fn acknowledge(&self, ack: &nod_protocol::messages::AuditAck) -> Result<usize, NodError> {
+        if !ack.accepted {
+            return Err(NodError::policy(
+                "audit.forward_rejected",
+                "audit forward batch was rejected by peer",
+                true,
+            ));
+        }
+        self.outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .acknowledge(&ack.batch_id, ack.through_sequence)
+            .map_err(NodError::from)
+    }
+
+    /// Validates and accepts an incoming forwarded batch from `expected_peer`.
+    pub fn accept_forward(
+        &self,
+        forward: &nod_protocol::messages::AuditForward,
+        expected_peer: NodeId,
+        _now: Timestamp,
+    ) -> Result<nod_protocol::messages::AuditAck, NodError> {
+        forward
+            .verify_signatures(Some(expected_peer))
+            .map_err(|error| NodError::policy("audit.forward_invalid", error.to_string(), false))?;
+        let mut received = self
+            .received
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let last = received.get(&expected_peer).copied().unwrap_or(0);
+        if forward.from_sequence <= last {
+            return Ok(nod_protocol::messages::AuditAck {
+                batch_id: forward.batch_id.clone(),
+                through_sequence: last,
+                accepted: true,
+                error: None,
+            });
+        }
+        if forward.from_sequence != last.saturating_add(1) {
+            return Err(NodError::policy(
+                "audit.forward_invalid",
+                format!(
+                    "audit forward gap: expected sequence {}, got {}",
+                    last.saturating_add(1),
+                    forward.from_sequence
+                ),
+                false,
+            ));
+        }
+        let mut expected = forward.from_sequence;
+        for record in &forward.records {
+            if record.sequence != expected {
+                return Err(NodError::policy(
+                    "audit.forward_invalid",
+                    "audit forward records are not contiguous",
+                    false,
+                ));
+            }
+            let entry: AuditEntry =
+                serde_json::from_value(record.entry.clone()).map_err(|error| {
+                    NodError::policy(
+                        "audit.forward_invalid",
+                        format!("invalid audit entry payload: {error}"),
+                        false,
+                    )
+                })?;
+            let domain_record = nod_domain::audit_forward::SignedAuditRecord {
+                node_id: record.node_id,
+                sequence: record.sequence,
+                entry,
+                signature: record.signature,
+            };
+            domain_record.verify().map_err(|error| {
+                NodError::policy("audit.forward_invalid", error.to_string(), false)
+            })?;
+            expected = expected.saturating_add(1);
+        }
+        received.insert(expected_peer, forward.to_sequence);
+        Ok(nod_protocol::messages::AuditAck {
+            batch_id: forward.batch_id.clone(),
+            through_sequence: forward.to_sequence,
+            accepted: true,
+            error: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use nod_domain::authority::AuthorityState;
+    use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, SignedPolicyLayer};
+    use nod_domain::identity::{EnrollmentRegistry, NodeKeypair, Nonce, Signature, TrustState};
+    use nod_domain::node_config::NodeConfig;
+    use nod_domain::ports::approval_store::ApprovalError;
+    use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
+    use nod_domain::time::from_unix_secs;
+    use nod_domain::trust::{DelegationGrant, Principal, RequestScope, SignedRequest};
+
+    struct MemoryIdentity {
+        state: Mutex<IdentityState>,
+    }
+
+    impl MemoryIdentity {
+        fn new(state: IdentityState) -> Self {
+            Self {
+                state: Mutex::new(state),
+            }
+        }
+    }
+
+    impl IdentityStateStorePort for MemoryIdentity {
+        fn load(&self) -> Result<IdentityState, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        fn save(&self, state: &IdentityState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+
+    struct MemoryAuthority {
+        state: Mutex<AuthorityState>,
+    }
+
+    impl MemoryAuthority {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(AuthorityState::default()),
+            }
+        }
+    }
+
+    impl AuthorityStateStorePort for MemoryAuthority {
+        fn load(&self) -> Result<AuthorityState, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        fn save(&self, state: &AuthorityState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+
+    struct MemoryAssertions {
+        consumed: Mutex<Vec<AssertionConsumption>>,
+    }
+
+    impl MemoryAssertions {
+        fn new() -> Self {
+            Self {
+                consumed: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ApprovalAssertionPort for MemoryAssertions {
+        async fn consume_assertion(
+            &self,
+            consumption: AssertionConsumption,
+        ) -> Result<(), ApprovalError> {
+            let mut consumed = self.consumed.lock().unwrap();
+            if consumed
+                .iter()
+                .any(|entry| entry.approval_id == consumption.approval_id)
+            {
+                return Err(ApprovalError::Used);
+            }
+            consumed.push(consumption);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MemoryPolicies {
+        layer: Mutex<Option<SignedPolicyLayer>>,
+    }
+
+    impl PlatformPolicyStorePort for MemoryPolicies {
+        fn load(&self) -> Result<Option<SignedPolicyLayer>, NodError> {
+            Ok(self.layer.lock().unwrap().clone())
+        }
+        fn save(&self, layer: &SignedPolicyLayer) -> Result<(), NodError> {
+            *self.layer.lock().unwrap() = Some(layer.clone());
+            Ok(())
+        }
+    }
+
+    struct RecordingAudit {
+        entries: Mutex<Vec<AuditEntry>>,
+        seq: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for RecordingAudit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RecordingAudit").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl AuditAdminPort for RecordingAudit {
+        async fn record_signed(&self, mut entry: AuditEntry) -> Result<AuditEntry, NodError> {
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            entry.seq = Some(seq);
+            entry.hash = Some("a".repeat(64));
+            entry.signature = Some("b".repeat(128));
+            entry.key_id = Some("c".repeat(64));
+            entry.version = Some(nod_domain::audit::AUDIT_ENTRY_VERSION);
+            self.entries.lock().unwrap().push(entry.clone());
+            Ok(entry)
+        }
+        async fn list(
+            &self,
+            _host: Option<String>,
+            _limit: Option<usize>,
+        ) -> Result<Vec<AuditEntry>, NodError> {
+            Ok(self.entries.lock().unwrap().clone())
+        }
+        async fn verify(&self) -> Result<AuditVerifyResult, NodError> {
+            Ok(AuditVerifyResult {
+                valid: true,
+                entries: self.entries.lock().unwrap().len() as u64,
+                first_invalid: None,
+            })
+        }
+        async fn info(&self) -> Result<AuditInfo, NodError> {
+            Ok(AuditInfo {
+                algorithm: "ed25519".into(),
+                key_id: "c".into(),
+                public_key: "d".into(),
+                public_key_path: "audit.pub".into(),
+            })
+        }
+    }
+
+    fn identity_state(anchors: &[NodeId]) -> IdentityState {
+        let trust = TrustState::new(
+            Some("acme".into()),
+            Some("default".into()),
+            &TrustAnchors::new(anchors.iter().copied()),
+        );
+        IdentityState {
+            enrollment: EnrollmentRegistry::default(),
+            trust,
+        }
+    }
+
+    fn policy_for(actors: &[&str], capability: &str, effect: PolicyEffect) -> PolicySet {
+        PolicySet::from_document(PolicyDocument {
+            version: 1,
+            default: PolicyEffect::Deny,
+            approvers: vec!["platform:acme/alice".into()],
+            rules: vec![PolicyRule {
+                id: "peer".into(),
+                actors: actors.iter().map(|a| (*a).to_string()).collect(),
+                capabilities: vec![capability.into()],
+                scope: None,
+                effect,
+                require_plan: false,
+                max_hosts: None,
+                windows: Vec::new(),
+                canary_hold_secs: None,
+                require_canary_healthy: false,
+            }],
+        })
+    }
+
+    fn signed_request(
+        signer: &NodeKeypair,
+        chain: Vec<Principal>,
+        capability: &str,
+        plan_hash: Option<&str>,
+    ) -> SignedRequest {
+        let mut request = SignedRequest {
+            request_id: "req-1".into(),
+            operation: capability.into(),
+            capability: nod_domain::capability::NodeCapabilityId::parse(capability).unwrap(),
+            target: "web-1".into(),
+            plan_hash: plan_hash.map(str::to_string),
+            authority_epoch: Some(1),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            actor_chain: chain,
+            delegation_grant: None,
+            approval_assertion: None,
+            issued_at: from_unix_secs(1_700_000_000),
+            deadline: from_unix_secs(1_700_000_300),
+            nonce: Nonce::from_bytes([1; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        request.sign(signer).unwrap();
+        request
+    }
+
+    fn service(
+        anchors: Vec<NodeId>,
+        authority: Option<AuthorityConfig>,
+    ) -> (
+        RemoteSecurityService,
+        Arc<MemoryAssertions>,
+        Arc<RecordingAudit>,
+    ) {
+        let mut config = NodeConfig::default();
+        config.trust.tenant = Some("acme".into());
+        config.trust.trust_domain = Some("default".into());
+        config.authority = authority;
+        let audit_store = Arc::new(RecordingAudit {
+            entries: Mutex::new(Vec::new()),
+            seq: AtomicUsize::new(0),
+        });
+        let audit = Arc::new(AuditService::new(audit_store.clone()));
+        let assertions = Arc::new(MemoryAssertions::new());
+        let service = RemoteSecurityService::new(
+            Arc::new(MemoryIdentity::new(identity_state(&anchors))),
+            Arc::new(MemoryAuthority::new()),
+            assertions.clone(),
+            Arc::new(MemoryPolicies::default()),
+            Some(audit),
+            &config,
+        )
+        .unwrap();
+        (service, assertions, audit_store)
+    }
+
+    #[tokio::test]
+    async fn peer_access_requires_explicit_policy_grant_and_default_denies() {
+        let anchor = NodeKeypair::from_secret_bytes([10; 32]);
+        let peer = NodeKeypair::from_secret_bytes([20; 32]);
+        let (service, _, _) = service(vec![anchor.node_id(), peer.node_id()], None);
+        let chain = vec![Principal::node(peer.node_id(), Some("acme".into()))];
+        let request = signed_request(&peer, chain.clone(), "exec.probe", None);
+        let scope = RequestScope::default();
+        let _ = scope;
+
+        let no_policy = service
+            .authorize_signed_request(
+                &request,
+                None,
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(no_policy, NodError::Policy { ref code, .. } if code == "policy.denied"));
+
+        let allow = policy_for(
+            &[&format!("node:{}", peer.node_id())],
+            "exec.probe",
+            PolicyEffect::Allow,
+        );
+        service
+            .authorize_signed_request(
+                &request,
+                Some(&allow),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap();
+        // Same nonce replay is rejected.
+        let replay = service
+            .authorize_signed_request(
+                &request,
+                Some(&allow),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_011),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(replay, NodError::Policy { ref code, .. } if code == "policy.replay"));
+
+        // Wrong tenant is rejected.
+        let mut wrong = signed_request(&peer, chain.clone(), "exec.probe", None);
+        wrong.actor_chain = vec![Principal::node(peer.node_id(), Some("other".into()))];
+        wrong.tenant = Some("other".into());
+        wrong.sign(&peer).unwrap();
+        assert!(service
+            .authorize_signed_request(
+                &wrong,
+                Some(&allow),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_012),
+            )
+            .await
+            .is_err());
+
+        // Revoked peer key is rejected even with a policy grant.
+        let mut revoked = service.identity_store.load().unwrap();
+        revoked
+            .trust
+            .local_revoke(peer.node_id(), from_unix_secs(1_700_000_000), "test")
+            .unwrap();
+        service.identity_store.save(&revoked).unwrap();
+        let request2 = signed_request(
+            &peer,
+            vec![Principal::node(peer.node_id(), Some("acme".into()))],
+            "exec.probe",
+            None,
+        );
+        assert!(service
+            .authorize_signed_request(
+                &request2,
+                Some(&allow),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_020),
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn approval_assertion_is_policy_checked_and_single_use() {
+        let anchor = NodeKeypair::from_secret_bytes([30; 32]);
+        let peer = NodeKeypair::from_secret_bytes([31; 32]);
+        let approver = NodeKeypair::from_secret_bytes([32; 32]);
+        let (service, assertions, audit) = service(
+            vec![anchor.node_id(), peer.node_id(), approver.node_id()],
+            None,
+        );
+        let chain = vec![
+            Principal::platform("acme", "requester", vec!["operator".into()]),
+            Principal::node(peer.node_id(), Some("acme".into())),
+        ];
+        let policy = policy_for(
+            &[&format!("node:{}", peer.node_id())],
+            "exec.activate",
+            PolicyEffect::RequireApproval,
+        );
+        let mut assertion = ApprovalAssertion {
+            approval_id: "assert-1".into(),
+            requester: Some(Principal::node(peer.node_id(), Some("acme".into()))),
+            approver: Principal::platform("acme", "alice", vec!["approver".into()]),
+            capability: nod_domain::capability::NodeCapabilityId::parse("exec.activate").unwrap(),
+            plan_hash: "sha256:plan".into(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([2; 32]),
+            signer: approver.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        assertion.sign(&approver).unwrap();
+        let mut request =
+            signed_request(&peer, chain.clone(), "exec.activate", Some("sha256:plan"));
+        request.approval_assertion = Some(assertion.clone());
+        request.sign(&peer).unwrap();
+        service
+            .authorize_signed_request(
+                &request,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap();
+        assert_eq!(assertions.consumed.lock().unwrap().len(), 1);
+        assert!(audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::approval()));
+
+        // Reusing the same assertion id is rejected as used.
+        let mut second = signed_request(&peer, chain, "exec.activate", Some("sha256:plan"));
+        second.nonce = Nonce::from_bytes([3; 32]);
+        second.approval_assertion = Some(assertion);
+        second.sign(&peer).unwrap();
+        let error = service
+            .authorize_signed_request(
+                &second,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_020),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref reason, .. } if reason.as_deref() == Some("used"))
+        );
+    }
+
+    #[tokio::test]
+    async fn platform_policy_updates_are_signed_versioned_expiring_and_audited() {
+        let platform = NodeKeypair::from_secret_bytes([40; 32]);
+        let (service, _, audit) = service(vec![platform.node_id()], None);
+        let document = PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap();
+        let mut layer = SignedPolicyLayer {
+            version: 1,
+            policy: document.clone(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([4; 32]),
+            signer: platform.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        layer.sign(&platform).unwrap();
+        service
+            .apply_policy_update(&layer, from_unix_secs(1_700_000_010))
+            .await
+            .unwrap();
+        assert!(service
+            .load_platform_layer(from_unix_secs(1_700_000_010))
+            .unwrap()
+            .is_some());
+        assert!(service
+            .load_platform_layer(from_unix_secs(1_700_000_600))
+            .is_err());
+        assert!(audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::policy()));
+
+        // Stale version rejected.
+        let stale = service
+            .apply_policy_update(&layer, from_unix_secs(1_700_000_020))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stale, NodError::Policy { ref code, .. } if code == "policy.stale_version")
+        );
+
+        // Expired layer rejected.
+        let mut expired = layer.clone();
+        expired.version = 2;
+        expired.issued_at = from_unix_secs(1_700_000_000);
+        expired.expires_at = from_unix_secs(1_700_000_100);
+        expired.nonce = Nonce::from_bytes([5; 32]);
+        expired.sign(&platform).unwrap();
+        assert!(service
+            .apply_policy_update(&expired, from_unix_secs(1_700_000_101))
+            .await
+            .is_err());
+
+        // Invalid signature rejected.
+        let mut forged = layer.clone();
+        forged.version = 2;
+        forged.signature = Signature::from_bytes([9; 64]);
+        assert!(service
+            .apply_policy_update(&forged, from_unix_secs(1_700_000_030))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn desired_state_and_lease_updates_reject_stale_and_conflict() {
+        let authority_key = NodeKeypair::from_secret_bytes([50; 32]);
+        let first = NodeKeypair::from_secret_bytes([51; 32]);
+        let second = NodeKeypair::from_secret_bytes([52; 32]);
+        let authority_config = AuthorityConfig {
+            kind: AuthorityKind::Coordinator,
+            coordinator_node_id: Some(authority_key.node_id().to_hex()),
+            tenant: Some("acme".into()),
+        };
+        let (service, _, _) = service(vec![authority_key.node_id()], Some(authority_config));
+        let mut update = DesiredStateUpdate {
+            version: 1,
+            authority_epoch: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            revision: "rev-1".into(),
+            desired_state: serde_json::json!({"resources": []}),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([6; 32]),
+            signer: authority_key.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        update.sign(&authority_key).unwrap();
+        service
+            .apply_desired_state(&update, from_unix_secs(1_700_000_010))
+            .await
+            .unwrap();
+
+        let mut epoch_two = update.clone();
+        epoch_two.version = 2;
+        epoch_two.authority_epoch = 2;
+        epoch_two.nonce = Nonce::from_bytes([17; 32]);
+        epoch_two.sign(&authority_key).unwrap();
+        service
+            .apply_desired_state(&epoch_two, from_unix_secs(1_700_000_015))
+            .await
+            .unwrap();
+        let mut stale = update.clone();
+        stale.version = 3;
+        stale.authority_epoch = 1;
+        stale.nonce = Nonce::from_bytes([7; 32]);
+        stale.sign(&authority_key).unwrap();
+        assert!(service
+            .apply_desired_state(&stale, from_unix_secs(1_700_000_020))
+            .await
+            .is_err());
+
+        let mut lease = LeaseRenew {
+            lease_id: "lease-1".into(),
+            authority_epoch: 2,
+            holder: first.node_id(),
+            ttl_secs: 60,
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_060),
+            nonce: Nonce::from_bytes([8; 32]),
+            signer: authority_key.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        lease.sign(&authority_key).unwrap();
+        service
+            .renew_lease(&lease, from_unix_secs(1_700_000_010))
+            .await
+            .unwrap();
+
+        let mut conflict = lease.clone();
+        conflict.lease_id = "lease-2".into();
+        conflict.holder = second.node_id();
+        conflict.nonce = Nonce::from_bytes([9; 32]);
+        conflict.sign(&authority_key).unwrap();
+        let error = service
+            .renew_lease(&conflict, from_unix_secs(1_700_000_020))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref code, .. } if code == "authority.lease_conflict")
+        );
+
+        let mut revoke = LeaseRevoke {
+            lease_id: "lease-1".into(),
+            authority_epoch: 2,
+            reason: "operator".into(),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([10; 32]),
+            signer: authority_key.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        revoke.sign(&authority_key).unwrap();
+        service
+            .revoke_lease(&revoke, from_unix_secs(1_700_000_030))
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn audit_forwarding_buffers_acknowledges_and_rejects_tampering() {
+        let node = NodeKeypair::from_secret_bytes([80; 32]);
+        let node_id = node.node_id();
+        let peer = NodeKeypair::from_secret_bytes([81; 32]);
+        let sender = AuditForwardService::new(Arc::new(node), 2);
+        let receiver = AuditForwardService::new(Arc::new(peer), 2);
+        let entry = |seq: u64| {
+            let mut entry = AuditEntry::at(
+                from_unix_secs(1_700_000_000 + seq),
+                "atlas",
+                AuditOperation::deploy(),
+                "completed",
+            )
+            .with_actor_chain(vec![Principal::platform(
+                "acme",
+                "alice",
+                vec!["operator".into()],
+            )]);
+            entry.version = Some(nod_domain::audit::AUDIT_ENTRY_VERSION);
+            entry.seq = Some(seq);
+            entry.prev_hash = Some(nod_domain::audit::AUDIT_GENESIS_PREV_HASH.to_string());
+            entry.hash = Some("a".repeat(64));
+            entry.signature = Some("b".repeat(128));
+            entry.key_id = Some("c".repeat(64));
+            entry
+        };
+        sender.enqueue_entry(entry(1)).unwrap();
+        sender.enqueue_entry(entry(2)).unwrap();
+        let third = entry(3);
+        assert!(matches!(
+            sender.enqueue_entry(third).unwrap_err(),
+            NodError::RateLimited { .. }
+        ));
+
+        let mut batch = sender.next_batch(10).unwrap().unwrap();
+        assert_eq!(batch.records.len(), 2);
+        let ack = receiver
+            .accept_forward(&batch, node_id, from_unix_secs(1_700_000_010))
+            .unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.through_sequence, 2);
+        assert_eq!(sender.acknowledge(&ack).unwrap(), 2);
+        assert!(sender.next_batch(10).unwrap().is_none());
+
+        // Replaying an already accepted batch is idempotently acknowledged.
+        let replay = receiver
+            .accept_forward(&batch, node_id, from_unix_secs(1_700_000_011))
+            .unwrap();
+        assert_eq!(replay.through_sequence, 2);
+
+        // Tampering with an entry invalidates the node signature.
+        batch.records[0].entry["host"] = serde_json::json!("tampered");
+        let error = receiver
+            .accept_forward(&batch, node_id, from_unix_secs(1_700_000_012))
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref code, .. } if code == "audit.forward_invalid")
+        );
+    }
+
+    #[tokio::test]
+    async fn trust_updates_rotations_and_revocations_are_applied_and_rejected_when_stale() {
+        let anchor = NodeKeypair::from_secret_bytes([90; 32]);
+        let replacement = NodeKeypair::from_secret_bytes([91; 32]);
+        let old = NodeKeypair::from_secret_bytes([92; 32]);
+        let new = NodeKeypair::from_secret_bytes([93; 32]);
+        let (service, _, audit) = service(
+            vec![anchor.node_id(), replacement.node_id(), old.node_id()],
+            None,
+        );
+        {
+            let mut state = service.identity_store.load().unwrap();
+            state
+                .trust
+                .register_enrolled("atlas", old.node_id(), from_unix_secs(1_699_999_900))
+                .unwrap();
+            service.identity_store.save(&state).unwrap();
+        }
+        let mut update = TrustUpdate {
+            version: 1,
+            trust_anchors: vec![anchor.node_id(), replacement.node_id()],
+            revocation_list_version: None,
+            revocation_digest: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([11; 32]),
+            signer: anchor.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        update.sign(&anchor).unwrap();
+        service
+            .apply_trust_update(&update, from_unix_secs(1_700_000_010))
+            .await
+            .unwrap();
+        assert!(audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::identity()));
+        assert!(matches!(
+            service
+                .apply_trust_update(&update, from_unix_secs(1_700_000_011))
+                .await
+                .unwrap_err(),
+            NodError::Policy { ref code, .. } if code == "policy.replay"
+        ));
+        let mut stale = update.clone();
+        stale.nonce = Nonce::from_bytes([13; 32]);
+        stale.sign(&anchor).unwrap();
+        assert!(matches!(
+            service
+                .apply_trust_update(&stale, from_unix_secs(1_700_000_012))
+                .await
+                .unwrap_err(),
+            NodError::Auth { .. }
+        ));
+
+        let mut rotation = nod_domain::identity::RotationStatement {
+            hostname: "atlas".into(),
+            old_node_id: old.node_id(),
+            new_node_id: new.node_id(),
+            sequence: 2,
+            tenant: "acme".into(),
+            trust_domain: "default".into(),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            overlap_until: from_unix_secs(1_700_000_300),
+            nonce: Nonce::from_bytes([12; 32]),
+            old_signature: Signature::from_bytes([0; 64]),
+            new_signature: Signature::from_bytes([0; 64]),
+        };
+        rotation.sign(&old, &new).unwrap();
+        service
+            .apply_rotation(&rotation, from_unix_secs(1_700_000_020))
+            .await
+            .unwrap();
+        let state = service.identity_store.load().unwrap();
+        assert_eq!(state.trust.nodes["atlas"].active, new.node_id());
+
+        let mut revocation = nod_domain::identity::RevocationList {
+            version: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issuer: anchor.node_id(),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            entries: vec![nod_domain::identity::RevocationEntry {
+                node_id: old.node_id(),
+                revoked_at: from_unix_secs(1_700_000_000),
+                grace_until: None,
+                reason: "rotated".into(),
+            }],
+            signature: Signature::from_bytes([0; 64]),
+        };
+        revocation.sign(&anchor).unwrap();
+        service
+            .apply_revocation_list(&revocation, from_unix_secs(1_700_000_030))
+            .await
+            .unwrap();
+        assert!(service
+            .identity_store
+            .load()
+            .unwrap()
+            .trust
+            .is_revoked(&old.node_id(), from_unix_secs(1_700_000_030)));
+    }
+
+    #[tokio::test]
+    async fn approval_assertion_rejects_self_approval_and_non_approver() {
+        let anchor = NodeKeypair::from_secret_bytes([100; 32]);
+        let peer = NodeKeypair::from_secret_bytes([101; 32]);
+        let approver = NodeKeypair::from_secret_bytes([102; 32]);
+        let (service, _, _) = service(
+            vec![anchor.node_id(), peer.node_id(), approver.node_id()],
+            None,
+        );
+        let acting = Principal::platform("acme", "alice", vec!["operator".into()]);
+        let policy = policy_for(
+            &["platform:acme/*"],
+            "exec.activate",
+            PolicyEffect::RequireApproval,
+        );
+        let assertion_for = |signer: &NodeKeypair, approver_principal: Principal, nonce: u8| {
+            let mut assertion = ApprovalAssertion {
+                approval_id: format!("assert-{nonce}"),
+                requester: Some(acting.clone()),
+                approver: approver_principal,
+                capability: nod_domain::capability::NodeCapabilityId::parse("exec.activate")
+                    .unwrap(),
+                plan_hash: "sha256:plan".into(),
+                tenant: Some("acme".into()),
+                trust_domain: Some("default".into()),
+                issued_at: from_unix_secs(1_700_000_000),
+                expires_at: from_unix_secs(1_700_000_600),
+                nonce: Nonce::from_bytes([nonce; 32]),
+                signer: signer.node_id(),
+                signature: Signature::from_bytes([0; 64]),
+            };
+            assertion.sign(signer).unwrap();
+            assertion
+        };
+
+        let mut self_approved = signed_request(
+            &peer,
+            vec![acting.clone()],
+            "exec.activate",
+            Some("sha256:plan"),
+        );
+        self_approved.approval_assertion = Some(assertion_for(
+            &peer,
+            Principal::platform("acme", "alice", vec!["operator".into()]),
+            20,
+        ));
+        self_approved.nonce = Nonce::from_bytes([21; 32]);
+        self_approved.sign(&peer).unwrap();
+        let error = service
+            .authorize_signed_request(
+                &self_approved,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref reason, .. } if reason.as_deref() == Some("self_approval"))
+        );
+
+        let mut wrong_approver = signed_request(
+            &peer,
+            vec![acting.clone()],
+            "exec.activate",
+            Some("sha256:plan"),
+        );
+        wrong_approver.approval_assertion = Some(assertion_for(
+            &approver,
+            Principal::platform("acme", "bob", vec!["operator".into()]),
+            22,
+        ));
+        wrong_approver.nonce = Nonce::from_bytes([23; 32]);
+        wrong_approver.sign(&peer).unwrap();
+        let error = service
+            .authorize_signed_request(
+                &wrong_approver,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref code, .. } if code == "policy.approval_invalid")
+        );
+    }
+    #[tokio::test]
+    async fn non_anchor_peer_requires_a_single_use_delegation_grant() {
+        let anchor = NodeKeypair::from_secret_bytes([110; 32]);
+        let peer = NodeKeypair::from_secret_bytes([111; 32]);
+        let (service, _, _) = service(vec![anchor.node_id()], None);
+        {
+            let mut state = service.identity_store.load().unwrap();
+            state
+                .trust
+                .register_enrolled("peer-node", peer.node_id(), from_unix_secs(1_699_999_900))
+                .unwrap();
+            service.identity_store.save(&state).unwrap();
+        }
+        let subject = Principal::node(peer.node_id(), Some("acme".into()));
+        let policy = policy_for(
+            &[&format!("node:{}", peer.node_id())],
+            "exec.probe",
+            PolicyEffect::Allow,
+        );
+        let no_grant = signed_request(&peer, vec![subject.clone()], "exec.probe", None);
+        let error = service
+            .authorize_signed_request(
+                &no_grant,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodError::Auth { .. }));
+
+        let mut grant = DelegationGrant {
+            grant_id: "grant-1".into(),
+            issuer: Principal::platform("acme", "coordinator", vec!["coordinator".into()]),
+            issuer_node_id: anchor.node_id(),
+            subject: subject.clone(),
+            capability: nod_domain::capability::NodeCapabilityId::parse("exec.probe").unwrap(),
+            target: "web-1".into(),
+            operation: Some("exec.probe".into()),
+            plan_hash: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            authority_epoch: Some(1),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([112; 32]),
+            single_use: true,
+            signature: Signature::from_bytes([0; 64]),
+        };
+        grant.sign(&anchor).unwrap();
+        let mut request = signed_request(&peer, vec![subject.clone()], "exec.probe", None);
+        request.delegation_grant = Some(grant.clone());
+        request.sign(&peer).unwrap();
+        service
+            .authorize_signed_request(
+                &request,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_010),
+            )
+            .await
+            .unwrap();
+
+        let mut replay = signed_request(&peer, vec![subject], "exec.probe", None);
+        replay.nonce = Nonce::from_bytes([113; 32]);
+        replay.delegation_grant = Some(grant);
+        replay.sign(&peer).unwrap();
+        let error = service
+            .authorize_signed_request(
+                &replay,
+                Some(&policy),
+                Some(peer.node_id()),
+                from_unix_secs(1_700_000_011),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodError::Policy { ref code, .. } if code == "policy.replay"));
+    }
+}

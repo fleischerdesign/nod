@@ -24,6 +24,7 @@ use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store::StorePort;
+use nod_domain::trust::Principal;
 use nod_infrastructure::capabilities::detect_runtime_environment;
 use nod_infrastructure::config::policy::FilePolicyLoader;
 use nod_infrastructure::config::provider_declarations::FleetProviderDeclarations;
@@ -103,12 +104,13 @@ fn production_with_governance(
     let process_runner = Arc::new(OsProcessRunner);
     let input_files = Arc::new(LocalInputFiles);
     let system = Arc::new(OsSystemPort);
+    let actor = identity::current_actor();
     let mut inner = AppContext::new(
         evaluator.clone(),
         local_deployer.clone(),
         local_deployer.clone(),
     )
-    .with_actor(identity::current_actor())
+    .with_actor(actor.clone())
     .with_config_store(config_store.clone())
     .with_audit_store(audit_store.clone())
     .with_flake_port(flake_port.clone())
@@ -157,12 +159,15 @@ fn production_with_governance(
         .with_journal(false),
     );
     let remote_client = Arc::new(IrohRemoteNodePort::new(node_config, keypair));
-    let router = Arc::new(ExecutionRouter::new(local_handler.clone(), remote_client));
+    let router = Arc::new(
+        ExecutionRouter::new(local_handler.clone(), remote_client)
+            .with_actor_chain(vec![Principal::from_actor(&actor)]),
+    );
     let remote_deployer: Arc<dyn DeployerPort> = router.clone();
     let remote_store: Arc<dyn StorePort> = router.clone();
 
     let mut ctx = AppContext::new(evaluator, local_deployer, remote_deployer)
-        .with_actor(identity::current_actor())
+        .with_actor(actor)
         .with_config_store(config_store)
         .with_audit_store(audit_store)
         .with_flake_port(flake_port)

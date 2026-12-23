@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::context::AppContext;
 use crate::contract::ApiError;
-use crate::governance::{evaluate_policy, PolicyPermit};
+use crate::governance::{evaluate_policy, evaluate_principal_policy, PolicyPermit};
 use crate::selection::{
     resolve_targets, DefaultScope, TargetAxes, TargetRequirement, TargetSelection,
 };
@@ -22,6 +22,7 @@ use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::daemon_control::DaemonControlPort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
 use nod_domain::time::Timestamp;
+use nod_domain::trust::{ApprovalAssertion, Principal};
 use nod_domain::watch::SyncOptions;
 
 pub mod approval;
@@ -49,6 +50,8 @@ pub struct OperationsContext {
     provider_config: Option<PathBuf>,
     provider_state_dir: PathBuf,
     actor: Option<Actor>,
+    principal: Option<Principal>,
+    approval_assertion: Option<ApprovalAssertion>,
     policy: Option<Arc<PolicySet>>,
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     state_dir: PathBuf,
@@ -88,6 +91,8 @@ impl OperationsContext {
         let state_dir = app.state_dir().unwrap_or_else(|| system.state_dir());
         Self {
             actor: app.actor(),
+            principal: None,
+            approval_assertion: None,
             policy: app.policy(),
             approvals: app.approvals(),
             state_dir: state_dir.clone(),
@@ -114,6 +119,8 @@ impl OperationsContext {
             provider_config: None,
             provider_state_dir: state_dir.clone(),
             actor: None,
+            principal: None,
+            approval_assertion: None,
             policy: None,
             approvals: None,
             state_dir,
@@ -201,8 +208,33 @@ impl OperationsContext {
         self
     }
 
+    /// Binds a principal (local, platform or peer) for policy evaluation.
+    pub fn with_principal(mut self, principal: Option<Principal>) -> Self {
+        self.principal = principal;
+        self
+    }
+
+    /// The bound principal, when the operation carries an actor chain.
+    pub fn principal(&self) -> Option<&Principal> {
+        self.principal.as_ref()
+    }
+
+    /// Binds a verified platform-signed approval assertion for the operation.
+    pub fn with_approval_assertion(mut self, assertion: Option<ApprovalAssertion>) -> Self {
+        self.approval_assertion = assertion;
+        self
+    }
+
+    /// The bound approval assertion, when present.
+    pub fn approval_assertion(&self) -> Option<ApprovalAssertion> {
+        self.approval_assertion.clone()
+    }
+
     /// The effective actor for this operation.
     pub fn actor(&self) -> Actor {
+        if let Some(principal) = &self.principal {
+            return principal.as_actor().unwrap_or_default();
+        }
         self.actor
             .clone()
             .or_else(|| self.app.as_ref().and_then(|app| app.actor()))
@@ -289,14 +321,31 @@ impl OperationsContext {
         hosts: &[PolicyHost],
         now: Timestamp,
     ) -> Result<PolicyPermit, ApiError> {
-        evaluate_policy(
-            &self.actor(),
-            self.policy.as_deref(),
-            capability,
-            hosts,
-            now,
-        )
-        .map_err(ApiError::from)
+        self.authorize_candidates(&[capability], hosts, now)
+    }
+
+    /// Authorizes one operation against the bound policy using any of the
+    /// supplied capability aliases (for example node capability and catalog
+    /// capability). Remote node/platform principals require an explicit grant.
+    pub fn authorize_candidates(
+        &self,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        now: Timestamp,
+    ) -> Result<PolicyPermit, ApiError> {
+        if let Some(principal) = &self.principal {
+            evaluate_principal_policy(principal, self.policy.as_deref(), capabilities, hosts, now)
+                .map_err(ApiError::from)
+        } else {
+            evaluate_policy(
+                &self.actor(),
+                self.policy.as_deref(),
+                capabilities.first().copied().unwrap_or_default(),
+                hosts,
+                now,
+            )
+            .map_err(ApiError::from)
+        }
     }
 
     /// Checks daemon-backed audit availability before a destructive mutation.

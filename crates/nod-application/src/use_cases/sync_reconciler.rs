@@ -741,6 +741,7 @@ impl SyncReconcilerUseCase {
             computed_plan_hash: Some(computed_plan_hash.clone()),
             provided_plan_hash: authorization.plan_hash.clone(),
             approval_id: authorization.approval_id.clone(),
+            approval_assertion: None,
             plan_supported: true,
             now: policy_now,
             approvals: authorization.approvals.clone(),

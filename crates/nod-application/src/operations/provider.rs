@@ -643,6 +643,7 @@ async fn reconcile_provider_inner(
             computed_plan_hash: None,
             provided_plan_hash: None,
             approval_id: request.approval_id.clone(),
+            approval_assertion: ctx.approval_assertion(),
             plan_supported: false,
             now,
             approvals: ctx.approvals(),

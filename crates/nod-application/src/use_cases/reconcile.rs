@@ -425,6 +425,7 @@ pub async fn execute_guarded_with_observer(
                 computed_plan_hash: Some(plan_hash.clone()),
                 provided_plan_hash: guard.provided_plan_hash.clone(),
                 approval_id: guard.approval_id.clone(),
+                approval_assertion: None,
                 plan_supported: true,
                 now: guard.now,
                 approvals: guard.approvals.clone(),

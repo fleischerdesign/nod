@@ -12,6 +12,9 @@ use nod_domain::audit::AuditEntry;
 use nod_domain::errors::NodError;
 use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
 use nod_domain::time::now;
+use nod_domain::trust::Principal;
+
+use crate::remote_security::AuditForwardService;
 
 /// Maximum audit records accepted through the control rate limiter per second.
 pub const MAX_AUDIT_RECORDS_PER_SECOND: usize = 100;
@@ -21,6 +24,7 @@ pub const MAX_AUDIT_RECORDS_PER_SECOND: usize = 100;
 pub struct AuditService {
     store: Arc<dyn AuditAdminPort>,
     rate_window: Arc<Mutex<VecDeque<Instant>>>,
+    forwarder: Option<Arc<AuditForwardService>>,
 }
 
 impl std::fmt::Debug for AuditService {
@@ -35,6 +39,22 @@ impl AuditService {
         Self {
             store,
             rate_window: Arc::new(Mutex::new(VecDeque::new())),
+            forwarder: None,
+        }
+    }
+
+    /// Binds the offline audit forwarding service that buffers signed entries.
+    pub fn with_forwarder(mut self, forwarder: Option<Arc<AuditForwardService>>) -> Self {
+        self.forwarder = forwarder;
+        self
+    }
+
+    fn enqueue_forward(&self, entry: &AuditEntry) {
+        let Some(forwarder) = &self.forwarder else {
+            return;
+        };
+        if let Err(error) = forwarder.enqueue_entry(entry.clone()) {
+            tracing::warn!(%error, "cannot enqueue signed audit entry for forwarding");
         }
     }
 
@@ -75,7 +95,33 @@ impl AuditService {
         entry.hash = None;
         entry.signature = None;
         entry.key_id = None;
-        self.store.record_signed(entry).await
+        let recorded = self.store.record_signed(entry).await?;
+        self.enqueue_forward(&recorded);
+        Ok(recorded)
+    }
+
+    /// Records one security/authority/approval event attributed to a
+    /// platform or peer principal, preserving the full actor chain.
+    pub async fn record_principal(
+        &self,
+        principal: Option<&Principal>,
+        mut entry: AuditEntry,
+    ) -> Result<AuditEntry, NodError> {
+        self.check_rate_limit()?;
+        entry.at = now();
+        if let Some(principal) = principal {
+            entry.actor_chain = vec![principal.clone()];
+            entry.actor = None;
+        }
+        entry.version = None;
+        entry.seq = None;
+        entry.prev_hash = None;
+        entry.hash = None;
+        entry.signature = None;
+        entry.key_id = None;
+        let recorded = self.store.record_signed(entry).await?;
+        self.enqueue_forward(&recorded);
+        Ok(recorded)
     }
 
     /// Lists entries newest-first.

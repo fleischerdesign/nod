@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::contract::ApiError;
 use nod_domain::actor::Actor;
+use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
 use nod_domain::governance::{
     PolicyConstraints, PolicyDecision, PolicyHost, PolicyRequest, PolicySet,
@@ -14,6 +15,7 @@ use nod_domain::governance::{
 use nod_domain::host::HostEntity;
 use nod_domain::ports::approval_store::{ApprovalCheck, ApprovalError, ApprovalStorePort};
 use nod_domain::time::Timestamp;
+use nod_domain::trust::{ApprovalAssertion, Principal, PrincipalKind, MAX_CLOCK_SKEW_SECS};
 
 /// Result of an allowed policy evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +182,85 @@ pub fn policy_hosts(hosts: &[HostEntity]) -> Vec<PolicyHost> {
 }
 
 /// Evaluates a policy for one operation.
+/// Maps a node capability (`exec.activate`) to the catalog capability used in
+/// policy documents (`deploy_apply`).
+pub fn policy_capability_for_node(capability: &str) -> &'static str {
+    match capability {
+        builtin::EXEC_EVAL | builtin::EXEC_BUILD => {
+            crate::catalog::CapabilityId::FleetPlan.as_str()
+        }
+        builtin::EXEC_ACTIVATE => crate::catalog::CapabilityId::DeployApply.as_str(),
+        builtin::EXEC_ROLLBACK => crate::catalog::CapabilityId::RollbackApply.as_str(),
+        builtin::EXEC_HEALTH
+        | builtin::EXEC_PROBE
+        | builtin::EXEC_STATUS
+        | builtin::EXEC_GENERATIONS
+        | builtin::EXEC_EVENTS => crate::catalog::CapabilityId::FleetStatus.as_str(),
+        builtin::EXEC_STORE => crate::catalog::CapabilityId::StoreServe.as_str(),
+        builtin::GIT_SYNC | builtin::SOURCE_IMPORT => {
+            crate::catalog::CapabilityId::SyncApply.as_str()
+        }
+        builtin::EXEC_COMMAND => builtin::EXEC_COMMAND,
+        _ => crate::catalog::CapabilityId::FleetStatus.as_str(),
+    }
+}
+
+/// Evaluates policy for a platform/peer/local principal, using explicit
+/// matching grants for remote node and platform principals.
+pub fn evaluate_principal_policy(
+    principal: &Principal,
+    policy: Option<&PolicySet>,
+    capabilities: &[&str],
+    hosts: &[PolicyHost],
+    now: Timestamp,
+) -> Result<PolicyPermit, PolicyFailure> {
+    let explicit_peer = matches!(
+        principal.kind,
+        PrincipalKind::Node | PrincipalKind::Platform
+    );
+    let Some(policy) = policy else {
+        if explicit_peer {
+            return Err(PolicyFailure::denied(
+                "policy.denied",
+                "remote access requires an explicit policy grant",
+            ));
+        }
+        return Ok(PolicyPermit {
+            actor: principal.as_actor().unwrap_or_default(),
+            constraints: PolicyConstraints::default(),
+            requires_approval: false,
+        });
+    };
+    let decision = if explicit_peer {
+        policy.evaluate_peer_candidates(principal, capabilities, hosts, now)
+    } else {
+        policy.evaluate_principal_candidates(principal, capabilities, hosts, now)
+    };
+    match decision {
+        PolicyDecision::Allow { constraints } => Ok(PolicyPermit {
+            actor: principal.as_actor().unwrap_or_default(),
+            constraints,
+            requires_approval: false,
+        }),
+        PolicyDecision::RequireApproval { constraints } => Ok(PolicyPermit {
+            actor: principal.as_actor().unwrap_or_default(),
+            constraints,
+            requires_approval: true,
+        }),
+        PolicyDecision::Deny {
+            code,
+            reason,
+            retry_at,
+        } => {
+            if code == "policy.window_closed" {
+                Err(PolicyFailure::window_closed(reason, retry_at))
+            } else {
+                Err(PolicyFailure::denied(code, reason))
+            }
+        }
+    }
+}
+
 pub fn evaluate_policy(
     actor: &Actor,
     policy: Option<&PolicySet>,
@@ -239,6 +320,8 @@ pub struct DestructiveCheck {
     pub provided_plan_hash: Option<String>,
     /// Caller-supplied approval id.
     pub approval_id: Option<String>,
+    /// Verified platform-signed approval assertion attached to the request.
+    pub approval_assertion: Option<ApprovalAssertion>,
     /// Whether this capability supports plan binding (rollback does not).
     pub plan_supported: bool,
     /// Evaluation time for expiry checks.
@@ -283,11 +366,28 @@ pub async fn enforce_destructive(check: DestructiveCheck) -> Result<(), PolicyFa
         }
     }
 
-    if check.permit.requires_approval && check.approval_id.is_none() {
+    let approval_plan_hash = if check.plan_supported {
+        check
+            .computed_plan_hash
+            .clone()
+            .or_else(|| check.provided_plan_hash.clone())
+    } else {
+        None
+    };
+
+    if check.permit.requires_approval
+        && check.approval_id.is_none()
+        && check.approval_assertion.is_none()
+    {
         return Err(PolicyFailure::approval_required(format!(
             "capability '{}' requires an approval",
             check.capability
         )));
+    }
+
+    if let Some(assertion) = &check.approval_assertion {
+        validate_approval_assertion(assertion, &check, approval_plan_hash.as_deref())?;
+        return Ok(());
     }
 
     let Some(id_text) = check.approval_id.as_deref() else {
@@ -305,14 +405,6 @@ pub async fn enforce_destructive(check: DestructiveCheck) -> Result<(), PolicyFa
             "store_unavailable",
         ));
     };
-    let approval_plan_hash = if check.plan_supported {
-        check
-            .computed_plan_hash
-            .clone()
-            .or_else(|| check.provided_plan_hash.clone())
-    } else {
-        None
-    };
     let approval_check = ApprovalCheck {
         approval_id,
         capability: check.capability.clone(),
@@ -328,6 +420,67 @@ pub async fn enforce_destructive(check: DestructiveCheck) -> Result<(), PolicyFa
             ApprovalError::Unavailable(detail) => PolicyFailure::daemon_unavailable(detail),
             other => PolicyFailure::approval_invalid(other.to_string(), other.reason()),
         })?;
+    Ok(())
+}
+
+fn validate_approval_assertion(
+    assertion: &ApprovalAssertion,
+    check: &DestructiveCheck,
+    plan_hash: Option<&str>,
+) -> Result<(), PolicyFailure> {
+    assertion
+        .validate_fields()
+        .map_err(|error| PolicyFailure::approval_invalid(error.to_string(), "invalid_assertion"))?;
+    if check.now >= assertion.expires_at {
+        return Err(PolicyFailure::approval_invalid(
+            "approval assertion has expired",
+            "expired",
+        ));
+    }
+    if check.now < assertion.issued_at
+        && (assertion.issued_at - check.now).num_seconds() > MAX_CLOCK_SKEW_SECS
+    {
+        return Err(PolicyFailure::approval_invalid(
+            "approval assertion is not valid yet",
+            "not_yet_valid",
+        ));
+    }
+    if let Some(requester) = &assertion.requester {
+        if requester.display_id() == assertion.approver.display_id() {
+            return Err(PolicyFailure::approval_invalid(
+                "approver must be distinct from requester",
+                "self_approval",
+            ));
+        }
+    }
+    let capability = assertion.capability.as_str();
+    if capability != check.capability && policy_capability_for_node(capability) != check.capability
+    {
+        return Err(PolicyFailure::approval_invalid(
+            format!(
+                "approval capability '{}' does not match '{}'",
+                capability, check.capability
+            ),
+            "capability_mismatch",
+        ));
+    }
+    if check.plan_supported {
+        match plan_hash {
+            Some(plan_hash) if plan_hash == assertion.plan_hash => {}
+            Some(_) => {
+                return Err(PolicyFailure::approval_invalid(
+                    "approval plan hash does not match the operation plan",
+                    "plan_mismatch",
+                ));
+            }
+            None => {
+                return Err(PolicyFailure::approval_invalid(
+                    "approval assertion requires a plan hash",
+                    "plan_mismatch",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -441,6 +594,7 @@ mod tests {
             computed_plan_hash: Some("sha256:abc".into()),
             provided_plan_hash: None,
             approval_id: None,
+            approval_assertion: None,
             plan_supported: true,
             now: from_unix_secs(10),
             approvals: Some(store.clone()),
@@ -456,6 +610,7 @@ mod tests {
             computed_plan_hash: Some("sha256:abc".into()),
             provided_plan_hash: Some("sha256:wrong".into()),
             approval_id: None,
+            approval_assertion: None,
             plan_supported: true,
             now: from_unix_secs(10),
             approvals: Some(store),
@@ -477,6 +632,7 @@ mod tests {
             computed_plan_hash: Some("sha256:abc".into()),
             provided_plan_hash: None,
             approval_id: None,
+            approval_assertion: None,
             plan_supported: true,
             now: from_unix_secs(10),
             approvals: Some(store.clone()),
@@ -502,6 +658,7 @@ mod tests {
             computed_plan_hash: Some("sha256:abc".into()),
             provided_plan_hash: None,
             approval_id: Some(approval.id.to_string()),
+            approval_assertion: None,
             plan_supported: true,
             now: from_unix_secs(10),
             approvals: Some(store.clone()),
@@ -515,6 +672,7 @@ mod tests {
             computed_plan_hash: Some("sha256:abc".into()),
             provided_plan_hash: None,
             approval_id: Some(approval.id.to_string()),
+            approval_assertion: None,
             plan_supported: true,
             now: from_unix_secs(11),
             approvals: Some(store),
