@@ -436,9 +436,10 @@ mod tests {
         assert_eq!(tools.len(), 28);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        let expected: Vec<String> = CapabilityId::ALL
+        let expected: Vec<String> = crate::application::catalog::catalog()
             .iter()
-            .filter(|id| spec(**id).mcp_exposed)
+            .map(|entry| entry.id)
+            .filter(|id| spec(*id).mcp_exposed)
             .map(|id| id.as_str().to_string())
             .collect();
         assert_eq!(names, expected);

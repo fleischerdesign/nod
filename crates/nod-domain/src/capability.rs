@@ -244,6 +244,10 @@ pub struct CapabilityRequirements {
     /// Required transport names (for example `iroh` or `tls`).
     #[serde(default)]
     pub transports: Vec<String>,
+    /// Required runtime feature labels (open extension point for adapters and
+    /// plugins, for example `artifacts` or `exec.command`).
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 /// Resource limits advertised for a capability.
@@ -401,6 +405,17 @@ impl CapabilityDescriptor {
                 self.id
             )));
         }
+        if self
+            .requirements
+            .features
+            .iter()
+            .any(|feature| feature.trim().is_empty() || feature.trim() != feature)
+        {
+            return Err(NodError::config(format!(
+                "capability '{}' has an invalid feature requirement",
+                self.id
+            )));
+        }
         Ok(())
     }
 
@@ -451,6 +466,11 @@ impl CapabilityDescriptor {
                 unmet.push(format!("transport:{transport}"));
             }
         }
+        for feature in &req.features {
+            if !environment.features.contains(feature) {
+                unmet.push(format!("feature:{feature}"));
+            }
+        }
         if let Some(allowed) = &environment.policy_allowed {
             if !allowed.contains(&self.id) {
                 unmet.push("policy".to_string());
@@ -487,6 +507,9 @@ impl CapabilityDescriptor {
         for transport in &req.transports {
             labels.push(format!("transport:{transport}"));
         }
+        for feature in &req.features {
+            labels.push(format!("feature:{feature}"));
+        }
         labels
     }
 }
@@ -510,6 +533,9 @@ pub struct CapabilityEnvironment {
     pub provider_versions: BTreeMap<String, String>,
     /// Available transport names (`iroh`, `tls`, ...).
     pub transports: BTreeSet<String>,
+    /// Runtime feature labels advertised by the adapters (open extension
+    /// point; plugins can require arbitrary labels here).
+    pub features: BTreeSet<String>,
     /// Local policy allow-list for capability existence; `None` means no
     /// additional restriction beyond configuration and preconditions.
     pub policy_allowed: Option<BTreeSet<NodeCapabilityId>>,
@@ -950,7 +976,10 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             builtin::EXEC_COMMAND,
             "1",
             "Run an argv-only command on this node (disabled by default).",
-            CapabilityRequirements::default(),
+            CapabilityRequirements {
+                features: vec!["exec.command".to_string()],
+                ..Default::default()
+            },
             limits(Some(1), None, Some(60), None),
             &[],
             &["operation_progress"],
@@ -964,6 +993,7 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             CapabilityRequirements {
                 nix: true,
                 network: true,
+                features: vec!["artifacts".to_string()],
                 ..Default::default()
             },
             limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
@@ -979,6 +1009,7 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             CapabilityRequirements {
                 nix: true,
                 network: true,
+                features: vec!["artifacts".to_string()],
                 ..Default::default()
             },
             limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
@@ -994,6 +1025,8 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             CapabilityRequirements {
                 nix: true,
                 network: true,
+                transports: vec!["iroh".to_string()],
+                features: vec!["artifacts".to_string()],
                 ..Default::default()
             },
             limits(Some(8), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
@@ -1187,6 +1220,8 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             CapabilityRequirements {
                 nix: true,
                 network: true,
+                transports: vec!["iroh".to_string()],
+                features: vec!["artifacts".to_string()],
                 ..Default::default()
             },
             limits(Some(8), Some(8 * 1024 * 1024 * 1024), None, None),
@@ -1263,6 +1298,7 @@ mod tests {
             provider_binaries,
             provider_versions,
             transports,
+            features: BTreeSet::new(),
             policy_allowed: None,
         }
     }

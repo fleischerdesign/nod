@@ -34,7 +34,7 @@ pub async fn execute_verify(
         Err(other) => return Err(ApiError::from(other)),
     };
     if output.is_machine() {
-        output.emit_success("audit_verify", &result)?;
+        output.emit_success(crate::application::catalog::cli_ops::AUDIT_VERIFY, &result)?;
         return Ok(());
     }
     if result.valid {

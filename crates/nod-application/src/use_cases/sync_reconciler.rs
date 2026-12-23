@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::catalog::CapabilityId;
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
 use crate::governance::{
@@ -174,9 +175,9 @@ impl SyncReconcilerUseCase {
         if self.authorization.is_some() && authorization.policy.is_some() {
             let hosts = select_hosts().await?;
             let capability = if options.dry_run {
-                "sync_plan"
+                CapabilityId::SyncPlan.as_str()
             } else {
-                "sync_apply"
+                CapabilityId::SyncApply.as_str()
             };
             let policy_now = nod_domain::time::now();
             let permit = evaluate_policy(
@@ -260,7 +261,7 @@ impl SyncReconcilerUseCase {
                         evaluate_policy(
                             &authorization.actor,
                             authorization.policy.as_deref(),
-                            "sync_apply",
+                            CapabilityId::SyncApply.as_str(),
                             &policy_hosts(&hosts),
                             nod_domain::time::now(),
                         )
@@ -341,9 +342,9 @@ impl SyncReconcilerUseCase {
                     &authorization.actor,
                     authorization.policy.as_deref(),
                     if options.dry_run {
-                        "sync_plan"
+                        CapabilityId::SyncPlan.as_str()
                     } else {
-                        "sync_apply"
+                        CapabilityId::SyncApply.as_str()
                     },
                     &policy_hosts(&hosts),
                     policy_now,
@@ -434,9 +435,9 @@ impl SyncReconcilerUseCase {
             }
             if evaluated.is_none() {
                 let capability = if options.dry_run {
-                    "sync_plan"
+                    CapabilityId::SyncPlan.as_str()
                 } else {
-                    "sync_apply"
+                    CapabilityId::SyncApply.as_str()
                 };
                 let policy_now = nod_domain::time::now();
                 let permit = evaluate_policy(
@@ -524,9 +525,9 @@ impl SyncReconcilerUseCase {
             Some((permit, policy_now)) => (permit, policy_now),
             None => {
                 let capability = if options.dry_run {
-                    "sync_plan"
+                    CapabilityId::SyncPlan.as_str()
                 } else {
-                    "sync_apply"
+                    CapabilityId::SyncApply.as_str()
                 };
                 let policy_now = nod_domain::time::now();
                 let permit = evaluate_policy(
@@ -652,7 +653,7 @@ impl SyncReconcilerUseCase {
         // cannot exist and cannot block the rollout. Naming it is enough - an
         // operator reading the journal should not have to infer the order.
         if matches!(
-            RolloutStrategy::parse(&options.strategy),
+            Some(options.strategy.clone()),
             Some(RolloutStrategy::Canary)
         ) {
             if let Some(first) = changed.first() {
@@ -671,19 +672,26 @@ impl SyncReconcilerUseCase {
                 ));
             }
             if options.plan {
-                // Unit detail is only honest for a closure that exists on this
-                // host: `dry-activate` is a local operation, and copying a
-                // closure to a remote host to ask it would be a deployment.
+                // Activation preview is only honest for a closure that exists
+                // on this host; the deployer adapter owns the host-specific
+                // preview implementation.
                 if let Some(self_host) = self_host.as_deref() {
                     for entry in plan.iter_mut().filter(|entry| entry.host == self_host) {
-                        entry.units = self.activation_units(&entry.target).await;
+                        if let Some(host) = hosts.iter().find(|host| host.name == entry.host) {
+                            let deployer = self.ctx.deployer_for(host);
+                            entry.units = deployer
+                                .activation_preview(host, &entry.target)
+                                .await
+                                .ok()
+                                .flatten();
+                        }
                     }
                 }
             }
             let digest = SyncPlanDigest::new(
                 head.clone(),
                 plan_hosts.clone(),
-                options.strategy.clone(),
+                options.strategy.as_str().to_string(),
                 options.batch_size,
                 options.concurrency,
                 options.fail_fast,
@@ -713,7 +721,7 @@ impl SyncReconcilerUseCase {
         let digest = SyncPlanDigest::new(
             head.clone(),
             plan_hosts,
-            options.strategy.clone(),
+            options.strategy.as_str().to_string(),
             options.batch_size,
             options.concurrency,
             options.fail_fast,
@@ -723,7 +731,7 @@ impl SyncReconcilerUseCase {
         let policy_constraints = permit.constraints.clone();
         self.ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
-            capability: "sync_apply".to_string(),
+            capability: CapabilityId::SyncApply.as_str().to_string(),
             permit,
             approvers: authorization
                 .policy
@@ -905,8 +913,7 @@ impl SyncReconcilerUseCase {
         cycle_id: &CycleId,
         constraints: &PolicyConstraints,
     ) -> Result<DeploymentOptions, NodError> {
-        let strategy = RolloutStrategy::parse(&options.strategy)
-            .ok_or_else(|| NodError::config(format!("unknown strategy '{}'", options.strategy)))?;
+        let strategy = options.strategy.clone();
         if options.concurrency == 0 {
             return Err(NodError::config("--concurrency must be at least 1"));
         }
@@ -936,44 +943,6 @@ impl SyncReconcilerUseCase {
     /// reports are sorted by host name so the output order does not depend on
     /// completion order. A build failure aborts the cycle: partial drift
     /// information would make the report lie about what the fleet runs.
-    /// Runs the target closure's `dry-activate` and keeps the unit lines.
-    ///
-    /// Only meaningful for a closure present on this host; a remote host would
-    /// have to receive the closure first, which is a deployment rather than a
-    /// plan. A failure to run it is not a plan failure: the entry simply has no
-    /// unit detail.
-    async fn activation_units(&self, closure: &Path) -> Option<String> {
-        let runner = self.ctx.process_runner_opt()?;
-        let binary = closure.join("bin/switch-to-configuration");
-        let args = vec!["dry-activate".to_string()];
-        let output = runner.run(&binary, &args, None).await.ok()?;
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push('\n');
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        Self::unit_summary(&text)
-    }
-
-    /// Keeps the lines that name a unit or a lifecycle action.
-    fn unit_summary(output: &str) -> Option<String> {
-        let mut lines: Vec<&str> = output
-            .lines()
-            .map(str::trim)
-            .filter(|line| {
-                !line.is_empty()
-                    && (line.contains("unit")
-                        || line.contains("restart")
-                        || line.contains("start")
-                        || line.contains("stop"))
-            })
-            .collect();
-        lines.dedup();
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
-    }
-
     /// Orders hosts so infrastructure the reconciler needs is deployed last.
     /// Hosts in `last_hosts` and the executing host declare a dependency on
     /// every other target, which the existing DAG planner turns into a final
@@ -1056,9 +1025,12 @@ impl SyncReconcilerUseCase {
         };
         let mut detail = outcome.failure.clone();
         match &outcome.health_verdict {
-            Some(HealthVerdict::Degraded { units }) => {
+            Some(HealthVerdict::Degraded { problems }) => {
                 result = SyncHostResult::Failed;
-                detail = Some(format!("degraded after activation: {}", units.join(", ")));
+                detail = Some(format!(
+                    "degraded after activation: {}",
+                    problems.join(", ")
+                ));
             }
             Some(HealthVerdict::Unverified { reason }) => {
                 detail = Some(format!("unverified: {reason}"));
@@ -1066,8 +1038,8 @@ impl SyncReconcilerUseCase {
             Some(HealthVerdict::PendingReboot) => {
                 detail = Some("reboot required before the change takes effect".to_string());
             }
-            Some(HealthVerdict::DegradedPreExisting { units }) => {
-                detail = Some(format!("pre-existing degradation: {}", units.join(", ")));
+            Some(HealthVerdict::DegradedPreExisting { problems }) => {
+                detail = Some(format!("pre-existing degradation: {}", problems.join(", ")));
             }
             Some(HealthVerdict::Healthy) | None => {}
         }
@@ -1171,16 +1143,8 @@ mod tests {
 
     #[test]
     fn deployment_options_reject_unknown_strategy() {
-        let options = SyncOptions {
-            strategy: "nope".to_string(),
-            ..Default::default()
-        };
-        assert!(SyncReconcilerUseCase::deployment_options(
-            &options,
-            &CycleId::generate(),
-            &PolicyConstraints::default()
-        )
-        .is_err());
+        assert!(RolloutStrategy::parse("nope").is_none());
+        assert!(serde_json::from_str::<SyncOptions>(r#"{"strategy":"nope"}"#).is_err());
     }
 
     #[test]
@@ -1235,7 +1199,7 @@ mod tests {
 
         let mut outcome = HostOutcome::new("a", DeploymentState::Completed);
         outcome.health_verdict = Some(HealthVerdict::Degraded {
-            units: vec!["crowdsec.service".to_string()],
+            problems: vec!["crowdsec.service".to_string()],
         });
 
         let report = SyncReconcilerUseCase::map_outcome(&outcome);
@@ -1769,20 +1733,6 @@ mod tests {
         assert_eq!(report.hosts[0].result, SyncHostResult::Unchanged);
     }
 
-    #[test]
-    fn unit_summary_keeps_lifecycle_lines_and_drops_noise() {
-        let output = "Checking switch inhibitors... done\nstopping the following units: a.service\nstarting the following units: b.service\nunrelated chatter\n";
-        let summary = SyncReconcilerUseCase::unit_summary(output).unwrap();
-        assert!(summary.contains("a.service"), "got: {summary}");
-        assert!(summary.contains("b.service"), "got: {summary}");
-        assert!(!summary.contains("unrelated"), "got: {summary}");
-    }
-
-    #[test]
-    fn unit_summary_is_none_without_lifecycle_lines() {
-        assert!(SyncReconcilerUseCase::unit_summary("nothing to do here\n").is_none());
-    }
-
     struct RecordingSink {
         events: std::sync::Mutex<Vec<Event>>,
     }
@@ -2161,7 +2111,7 @@ effect = "deny"
     #[test]
     fn deployment_options_combines_policy_canary_constraints() {
         let options = SyncOptions {
-            strategy: "canary".to_string(),
+            strategy: RolloutStrategy::Canary,
             canary_hold_secs: 45,
             require_canary_healthy: false,
             ..Default::default()
@@ -2178,7 +2128,7 @@ effect = "deny"
         assert!(deployment.require_canary_healthy);
 
         let options = SyncOptions {
-            strategy: "canary".to_string(),
+            strategy: RolloutStrategy::Canary,
             canary_hold_secs: 5,
             require_canary_healthy: true,
             ..Default::default()
@@ -2234,7 +2184,7 @@ effect = "deny"
         let ctx = context(git, store, evaluator, deployer);
         let options = SyncOptions {
             targets: vec!["atlas".to_string(), "boreas".to_string()],
-            strategy: "canary".to_string(),
+            strategy: RolloutStrategy::Canary,
             require_canary_healthy: true,
             ..Default::default()
         };

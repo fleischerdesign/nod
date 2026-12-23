@@ -266,15 +266,60 @@ impl JsonSchema for ArtifactHash {
     }
 }
 
-/// Artifact kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactKind {
+/// Open validated artifact kind identifier.
+///
+/// The core understands `generic` and `nix_store_closure`; other validated
+/// kind ids are carried through manifests and validated by the consuming
+/// adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ArtifactKind(String);
+
+impl ArtifactKind {
     /// Opaque content-addressed payload.
-    #[default]
-    Generic,
+    pub fn generic() -> Self {
+        Self("generic".into())
+    }
+
     /// A Nix store closure exported as a Nix export stream.
-    NixStoreClosure,
+    pub fn nix_store_closure() -> Self {
+        Self("nix_store_closure".into())
+    }
+
+    /// Parses and validates an open kind id.
+    pub fn parse(value: &str) -> Result<Self, ArtifactError> {
+        if value.is_empty() || value.trim() != value || value.len() > 64 {
+            return Err(ArtifactError::InvalidInput(format!(
+                "artifact kind `{value}` must be 1..=64 trimmed characters"
+            )));
+        }
+        if value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(ArtifactError::InvalidInput(format!(
+                "artifact kind `{value}` must not contain whitespace or control characters"
+            )));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    /// The kind id text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for ArtifactKind {
+    fn default() -> Self {
+        Self::generic()
+    }
+}
+
+impl std::fmt::Display for ArtifactKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Effective bounds applied to a manifest and transfer.
@@ -498,7 +543,7 @@ impl ArtifactManifest {
                 }
             }
         }
-        if self.kind == ArtifactKind::NixStoreClosure {
+        if self.kind == ArtifactKind::nix_store_closure() {
             let nix = self.nix.as_ref().ok_or_else(|| {
                 ArtifactError::ClosureIncomplete(
                     "Nix store closure manifest requires Nix metadata".into(),
@@ -718,27 +763,24 @@ impl ArtifactCancellation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactSource {
-    /// Transport name (`iroh` or `http`).
+    /// Open transport id (`iroh`, `http`, or a plugin-registered transport).
     pub transport: String,
-    /// Transport-specific address (Iroh endpoint ticket or HTTP cache base URL).
+    /// Transport-specific address (ticket, URL, ...).
     pub address: String,
 }
 
 impl ArtifactSource {
-    /// Builds an Iroh source from an endpoint ticket.
-    pub fn iroh(ticket: impl Into<String>) -> Self {
-        Self {
-            transport: "iroh".into(),
-            address: ticket.into(),
-        }
-    }
-
-    /// Builds an HTTP cache source from a base URL.
-    pub fn http(base_url: impl Into<String>) -> Self {
-        Self {
-            transport: "http".into(),
-            address: base_url.into(),
-        }
+    /// Builds a source descriptor with an explicit transport id.
+    pub fn new(
+        transport: impl Into<String>,
+        address: impl Into<String>,
+    ) -> Result<Self, ArtifactError> {
+        let source = Self {
+            transport: transport.into(),
+            address: address.into(),
+        };
+        source.validate()?;
+        Ok(source)
     }
 
     /// Resolves a CLI-style source string and optional explicit transport.
@@ -750,50 +792,53 @@ impl ArtifactSource {
             ));
         }
         let transport = match transport {
-            Some(value) => value.trim().to_ascii_lowercase(),
+            Some(value) => normalize_transport(value)?,
             None if address.starts_with("http://") || address.starts_with("https://") => {
-                "http".into()
+                "http".to_string()
             }
-            None if address.contains("://") => {
-                return Err(ArtifactError::InvalidInput(
-                    "unsupported artifact source URL scheme (expected http or https)".into(),
-                ))
+            None if let Some((scheme, _)) = address.split_once("://") => {
+                normalize_transport(scheme)?
             }
-            None => "iroh".into(),
+            None => "iroh".to_string(),
         };
-        if !matches!(transport.as_str(), "iroh" | "http") {
-            return Err(ArtifactError::InvalidInput(format!(
-                "unsupported artifact source transport `{transport}`"
-            )));
-        }
-        if transport == "http"
-            && !(address.starts_with("http://") || address.starts_with("https://"))
-        {
-            return Err(ArtifactError::InvalidInput(
-                "HTTP artifact source must be an http(s) URL".into(),
-            ));
-        }
-        Ok(Self {
+        let source = Self {
             transport,
             address: address.to_string(),
-        })
+        };
+        source.validate()?;
+        Ok(source)
     }
 
     /// Validates the source descriptor.
     pub fn validate(&self) -> Result<(), ArtifactError> {
-        if !matches!(self.transport.as_str(), "iroh" | "http") {
-            return Err(ArtifactError::InvalidInput(format!(
-                "unsupported artifact source transport `{}`",
-                self.transport
-            )));
-        }
+        normalize_transport(&self.transport)?;
         if self.address.trim().is_empty() || self.address.len() > 8192 {
             return Err(ArtifactError::InvalidInput(
                 "artifact source address is empty or too long".into(),
             ));
         }
+        if self.address.chars().any(char::is_control) {
+            return Err(ArtifactError::InvalidInput(
+                "artifact source address must not contain control characters".into(),
+            ));
+        }
         Ok(())
     }
+}
+
+fn normalize_transport(value: &str) -> Result<String, ArtifactError> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || normalized
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(ArtifactError::InvalidInput(format!(
+            "invalid artifact source transport `{value}`"
+        )));
+    }
+    Ok(normalized)
 }
 
 /// Chunking summary produced by a content-addressed cache.
@@ -1318,7 +1363,7 @@ mod tests {
         ArtifactManifest {
             artifact_id: "artifact-1".into(),
             version: 1,
-            kind: ArtifactKind::NixStoreClosure,
+            kind: ArtifactKind::nix_store_closure(),
             content_hash: hash,
             size_bytes: 5,
             chunks: vec![chunk],
@@ -1499,6 +1544,12 @@ mod tests {
                 .transport,
             "http"
         );
-        assert!(ArtifactSource::resolve("ftp://example", None).is_err());
+        assert_eq!(
+            ArtifactSource::resolve("custom://example", None)
+                .unwrap()
+                .transport,
+            "custom"
+        );
+        assert!(ArtifactSource::resolve("", None).is_err());
     }
 }

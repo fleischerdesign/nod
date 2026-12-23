@@ -3,30 +3,29 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Template type for repository scaffolding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InitTemplate {
-    /// Single-host minimal NixOS flake setup.
-    Minimal,
-    /// Multi-host fleet configuration with role and tag grouping.
-    Fleet,
-    /// Production server template with hardened services.
-    Server,
-}
+use crate::errors::NodError;
 
-impl std::str::FromStr for InitTemplate {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "minimal" => Ok(InitTemplate::Minimal),
-            "fleet" => Ok(InitTemplate::Fleet),
-            "server" => Ok(InitTemplate::Server),
-            other => Err(format!(
-                "unknown init template: '{other}' (expected: minimal, fleet, server)"
-            )),
-        }
+/// Validates an open template id or template directory path.
+pub fn validate_template_selector(value: &str) -> Result<(), NodError> {
+    if value.is_empty() {
+        return Err(NodError::config("init template must not be empty"));
     }
+    if value.trim() != value {
+        return Err(NodError::config(format!(
+            "init template `{value}` must not have leading or trailing whitespace"
+        )));
+    }
+    if value.len() > 512 {
+        return Err(NodError::config(format!(
+            "init template `{value}` is too long"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(NodError::config(format!(
+            "init template `{value}` must not contain control characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Options controlling repository initialization.
@@ -34,8 +33,8 @@ impl std::str::FromStr for InitTemplate {
 pub struct InitOptions {
     /// Destination directory for the new repository.
     pub target_dir: PathBuf,
-    /// Template style to scaffold.
-    pub template: InitTemplate,
+    /// Template id (built-in or user template) or path to a template directory.
+    pub template: String,
     /// Descriptive name for the flake / fleet.
     pub flake_name: String,
 }

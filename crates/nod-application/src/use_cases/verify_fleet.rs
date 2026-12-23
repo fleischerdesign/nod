@@ -84,13 +84,13 @@ impl VerifyFleetUseCase {
 fn report_for(host: &HostEntity, verdict: &HealthVerdict) -> Option<SyncHostReport> {
     let (result, detail) = match verdict {
         HealthVerdict::Healthy => return None,
-        HealthVerdict::Degraded { units } => (
+        HealthVerdict::Degraded { problems } => (
             SyncHostResult::Failed,
-            format!("degraded: {}", units.join(", ")),
+            format!("degraded: {}", problems.join(", ")),
         ),
-        HealthVerdict::DegradedPreExisting { units } => (
+        HealthVerdict::DegradedPreExisting { problems } => (
             SyncHostResult::Failed,
-            format!("pre-existing degradation: {}", units.join(", ")),
+            format!("pre-existing degradation: {}", problems.join(", ")),
         ),
         HealthVerdict::Unverified { reason } => {
             (SyncHostResult::Unchanged, format!("unverified: {reason}"))
@@ -291,7 +291,7 @@ mod tests {
     #[tokio::test]
     async fn a_degraded_verdict_becomes_a_failed_report() {
         let deployer = Arc::new(RecordingDeployer::new(vec![Ok(HealthVerdict::Degraded {
-            units: vec!["web.service".to_string()],
+            problems: vec!["web.service".to_string()],
         })]));
         let hosts = vec![host("web")];
         let mut state = SyncState::new("repo", "main");

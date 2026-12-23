@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::ApiError;
-use nod_domain::plan::DeploymentAction;
+use nod_domain::plan::RolloutStrategy;
 use nod_domain::watch::SyncOptions;
 
 pub use nod_domain::control::DaemonTarget;
@@ -67,30 +67,6 @@ impl TargetScope {
     }
 }
 
-/// Deployment action accepted by `fleet_plan` and `deploy_apply`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FleetAction {
-    /// Rebuild and activate the configuration.
-    #[default]
-    Switch,
-    /// Run `switch-to-configuration test`.
-    Test,
-    /// Run `switch-to-configuration boot`.
-    Boot,
-}
-
-impl FleetAction {
-    /// Maps onto the internal deployment action enum.
-    pub fn to_deployment_action(self) -> DeploymentAction {
-        match self {
-            FleetAction::Switch => DeploymentAction::Switch,
-            FleetAction::Test => DeploymentAction::Test,
-            FleetAction::Boot => DeploymentAction::Boot,
-        }
-    }
-}
-
 /// Input shared by `sync_plan` and `sync_apply`.
 ///
 /// Every option defaults from the existing reconciler options; only `scope`
@@ -108,7 +84,7 @@ pub struct SyncRunInput {
     pub branch: Option<String>,
     /// Rollout strategy: `all`, `canary` or `batch`.
     #[serde(default)]
-    pub strategy: Option<String>,
+    pub strategy: Option<RolloutStrategy>,
     /// Wave size for the batch strategy.
     #[serde(default)]
     pub batch_size: Option<usize>,

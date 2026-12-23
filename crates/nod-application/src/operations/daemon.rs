@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::{discover_hosts, OperationsContext};
 use nod_domain::control::{
@@ -190,7 +191,11 @@ pub async fn daemon_status(
     input: DaemonTarget,
 ) -> Result<DaemonStatusOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_status", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonStatus.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let snapshot = ctx.daemon()?.status(&target).await?;
     Ok(DaemonStatusOutput { snapshot })
 }
@@ -201,7 +206,11 @@ pub async fn daemon_metrics(
     input: DaemonTarget,
 ) -> Result<DaemonMetricsOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_metrics", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonMetrics.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let snapshot = ctx.daemon()?.status(&target).await?;
     Ok(DaemonMetricsOutput {
         metrics: snapshot.metrics,
@@ -221,7 +230,11 @@ pub async fn daemon_fleet_status(
         .filter(|host| host.nod_config.daemon.enable)
         .map(PolicyHost::from_host)
         .collect();
-    ctx.authorize("daemon_fleet_status", &daemon_hosts, now())?;
+    ctx.authorize(
+        CapabilityId::DaemonFleetStatus.as_str(),
+        &daemon_hosts,
+        now(),
+    )?;
 
     let mut tasks = JoinSet::new();
     for host in hosts {
@@ -320,7 +333,7 @@ pub async fn daemon_ownership(
 ) -> Result<DaemonOwnershipOutput, ApiError> {
     let hosts = discover_hosts(ctx).await?;
     let policy_hosts: Vec<PolicyHost> = hosts.iter().map(PolicyHost::from_host).collect();
-    ctx.authorize("daemon_ownership", &policy_hosts, now())?;
+    ctx.authorize(CapabilityId::DaemonOwnership.as_str(), &policy_hosts, now())?;
 
     let local = ctx.local_hostname();
     let mut entries: Vec<(DeclaredDaemon, bool)> = hosts
@@ -378,7 +391,11 @@ pub async fn daemon_events(
         None
     };
     let target = resolve_daemon_target(ctx, &input.target).await?;
-    ctx.authorize("daemon_events", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonEvents.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let page = ctx
         .daemon()?
         .events_read(&target, input.after.as_ref(), tail, Some(limit))
@@ -392,7 +409,11 @@ pub async fn daemon_events_follow(
     input: DaemonEventsInput,
 ) -> Result<EventSubscription, ApiError> {
     let target = resolve_daemon_target(ctx, &input.target).await?;
-    ctx.authorize("daemon_events", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonEvents.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let subscription = ctx.daemon()?.events_follow(&target, input.after).await?;
     Ok(subscription)
 }
@@ -403,7 +424,11 @@ pub async fn daemon_trigger(
     input: DaemonTarget,
 ) -> Result<DaemonTriggerOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_trigger", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonTrigger.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let outcome = ctx.daemon()?.trigger(&target).await?;
     Ok(DaemonTriggerOutput { outcome })
 }
@@ -414,7 +439,11 @@ pub async fn daemon_pause(
     input: DaemonTarget,
 ) -> Result<DaemonPauseOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_pause", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonPause.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     ctx.daemon()?.pause(&target).await?;
     Ok(DaemonPauseOutput { paused: true })
 }
@@ -425,7 +454,11 @@ pub async fn daemon_resume(
     input: DaemonTarget,
 ) -> Result<DaemonResumeOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_resume", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonResume.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     ctx.daemon()?.resume(&target).await?;
     Ok(DaemonResumeOutput { paused: false })
 }
@@ -436,7 +469,11 @@ pub async fn daemon_reload(
     input: DaemonTarget,
 ) -> Result<DaemonReloadOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_reload", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonReload.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     let providers = ctx.daemon()?.reload(&target).await?;
     Ok(DaemonReloadOutput { providers })
 }
@@ -447,7 +484,11 @@ pub async fn daemon_drain(
     input: DaemonTarget,
 ) -> Result<DaemonDrainOutput, ApiError> {
     let target = resolve_daemon_target(ctx, &input).await?;
-    ctx.authorize("daemon_drain", &[target_policy_host(ctx, &target)], now())?;
+    ctx.authorize(
+        CapabilityId::DaemonDrain.as_str(),
+        &[target_policy_host(ctx, &target)],
+        now(),
+    )?;
     ctx.daemon()?.drain(&target).await?;
     Ok(DaemonDrainOutput { draining: true })
 }

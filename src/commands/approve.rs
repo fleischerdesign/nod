@@ -1,12 +1,11 @@
 //! `nod approve` and `nod approvals`: approval management (P1 + H3).
 //!
-//! Approvals and pending requests are daemon-mediated when the local daemon is
-//! reachable. The legacy shared file store is used only as a standalone
-//! fallback when no mandatory system policy is loaded; with a system policy an
+//! Approvals and pending requests are daemon-first. Without a mandatory system
+//! policy the embedded CLI falls back to the current private-store layout;
+//! legacy shared-file stores are never used. With a system policy an
 //! unavailable daemon fails closed.
 
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,20 +13,20 @@ use colored::Colorize;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::application::catalog::CapabilityId;
+use crate::application::approval::ApprovalService;
 use crate::application::contract::ApiError;
 use crate::commands::output::OutputOptions;
 use crate::commands::wiring::default_state_dir;
 use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::governance::PolicySet;
 use crate::domain::ports::approval_store::{
-    Approval, ApprovalRequest, ApprovalRequestStatus, ApprovalStorePort,
+    Approval, ApprovalAdminPort, ApprovalError, ApprovalRequest, ApprovalRequestStatus,
 };
 use crate::domain::ports::daemon_control::DaemonControlError;
 use crate::domain::time::now;
 use crate::infrastructure::control::{local_daemon_socket, DaemonClient};
 use crate::infrastructure::identity;
-use crate::infrastructure::state::FileApprovalStore;
+use crate::infrastructure::state::PrivateApprovalStore;
 
 /// Output for `nod approvals`.
 #[derive(Debug, Clone, Serialize)]
@@ -79,9 +78,22 @@ fn has_system_policy(policy: Option<&Arc<PolicySet>>) -> bool {
     policy.is_some_and(|policy| policy.has_system())
 }
 
+fn map_approval_error(error: ApprovalError) -> ApiError {
+    match error {
+        ApprovalError::PolicyRequired => ApiError::policy_denied(
+            "approvals require a governance policy (--policy or [defaults].policy)",
+        ),
+        ApprovalError::Unavailable(detail) => ApiError::daemon_unavailable(detail),
+        ApprovalError::Io(detail) => {
+            ApiError::config(format!("approval store I/O failed: {detail}"))
+        }
+        other => ApiError::policy_approval_invalid(other.to_string(), other.reason()),
+    }
+}
+
 fn emit_approval(approval: &Approval, output: &OutputOptions) -> Result<(), ApiError> {
     if output.is_machine() {
-        output.emit_success("approve", approval)?;
+        output.emit_success(crate::application::catalog::cli_ops::APPROVE, approval)?;
         return Ok(());
     }
     println!("{} approval {}", "✓".green(), approval.id);
@@ -111,8 +123,7 @@ pub async fn execute_approve(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|error| ApiError::invalid_input(format!("invalid --request id: {error}")))?;
-    let ttl_duration = parse_ttl(&ttl)?;
-    let ttl_secs = ttl_duration.as_secs();
+    let ttl_secs = parse_ttl(&ttl)?.as_secs();
     let target = target_for(socket);
     let client = DaemonClient::from_env();
     match client
@@ -127,103 +138,35 @@ pub async fn execute_approve(
     {
         Ok(approval) => emit_approval(&approval, output),
         Err(DaemonControlError::Unavailable(detail)) => {
-            if request_uuid.is_some() {
-                return Err(ApiError::from(DaemonControlError::Unavailable(detail)));
-            }
-            if has_system_policy(policy.as_ref()) {
+            if request_uuid.is_some() || has_system_policy(policy.as_ref()) {
                 return Err(ApiError::daemon_unavailable(format!(
                     "cannot create approval through the local daemon: {detail}"
                 )));
             }
-            execute_approve_legacy(
-                policy,
-                capability,
-                plan_hash,
-                ttl_duration,
-                state_dir,
-                output,
-            )
-            .await
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            let store = Arc::new(PrivateApprovalStore::new(&state_dir));
+            let service = ApprovalService::new(store);
+            let actor = identity::current_actor();
+            let approval = service
+                .create(
+                    &actor,
+                    capability.as_deref(),
+                    plan_hash.as_deref(),
+                    Some(ttl_secs),
+                    None,
+                    policy.as_deref(),
+                    now(),
+                )
+                .await
+                .map_err(map_approval_error)?;
+            emit_approval(&approval, output)
         }
         Err(other) => Err(ApiError::from(other)),
     }
 }
 
-async fn execute_approve_legacy(
-    policy: Option<Arc<PolicySet>>,
-    capability: Option<String>,
-    plan_hash: Option<String>,
-    ttl: Duration,
-    state_dir: Option<PathBuf>,
-    output: &OutputOptions,
-) -> Result<(), ApiError> {
-    let Some(capability) = capability else {
-        return Err(ApiError::invalid_input(
-            "provide --capability or --request (pending requests require the daemon)",
-        ));
-    };
-    let capability_id = CapabilityId::from_str(&capability).map_err(ApiError::from)?;
-    let Some(policy) = policy else {
-        return Err(ApiError::policy_denied(
-            "approvals require a governance policy (--policy or [defaults].policy)",
-        ));
-    };
-    let actor = identity::current_actor();
-    if !actor.matches_any(policy.approvers()) {
-        return Err(ApiError::policy_approval_invalid(
-            format!(
-                "actor '{}' is not listed in the policy approvers",
-                actor.user
-            ),
-            "not_approver",
-        ));
-    }
-    let plan_hash = if matches!(
-        capability_id,
-        CapabilityId::RollbackApply | CapabilityId::ProviderRollback
-    ) {
-        if plan_hash.is_some() {
-            return Err(ApiError::plan_unsupported(format!(
-                "{} approvals must not carry a plan hash",
-                capability_id.as_str()
-            )));
-        }
-        None
-    } else {
-        let hash = plan_hash.ok_or_else(|| {
-            ApiError::plan_required(format!(
-                "--plan-hash is required for capability '{}'",
-                capability_id.as_str()
-            ))
-        })?;
-        if hash.trim().is_empty() {
-            return Err(ApiError::invalid_input("--plan-hash must not be empty"));
-        }
-        Some(hash)
-    };
-    let created_at = now();
-    let duration = chrono::Duration::from_std(ttl)
-        .map_err(|_| ApiError::invalid_input("approval ttl is too large"))?;
-    let expires_at = created_at + duration;
-    let approval = Approval {
-        id: Uuid::new_v4(),
-        capability: capability_id.as_str().to_string(),
-        plan_hash,
-        created_by: actor,
-        created_at,
-        expires_at,
-        used_at: None,
-    };
-    let state_dir = state_dir.unwrap_or_else(default_state_dir);
-    let store = FileApprovalStore::new(&state_dir);
-    store
-        .create(approval.clone())
-        .await
-        .map_err(ApiError::from)?;
-    emit_approval(&approval, output)
-}
-
-/// Lists pending requests and approvals from the daemon, or legacy fallback.
+/// Lists pending requests and approvals from the daemon, or the local private
+/// store when the daemon is unavailable and no system policy is active.
 pub async fn execute_list(
     policy: Option<Arc<PolicySet>>,
     socket: Option<String>,
@@ -241,12 +184,8 @@ pub async fn execute_list(
                 )));
             }
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
-            let store = FileApprovalStore::new(&state_dir);
-            let approvals = store.list().await.map_err(ApiError::from)?;
-            crate::domain::ports::approval_store::ApprovalSnapshot {
-                approvals,
-                requests: Vec::new(),
-            }
+            let store = PrivateApprovalStore::new(&state_dir);
+            store.snapshot().await.map_err(ApiError::from)?
         }
         Err(other) => return Err(ApiError::from(other)),
     };
@@ -255,7 +194,10 @@ pub async fn execute_list(
         requests: snapshot.requests,
     };
     if output.is_machine() {
-        output.emit_success("approvals", &output_value)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::APPROVALS,
+            &output_value,
+        )?;
         return Ok(());
     }
     if output_value.approvals.is_empty() && output_value.requests.is_empty() {
@@ -304,9 +246,4 @@ pub async fn execute_list(
         }
     }
     Ok(())
-}
-
-/// The approvals file for a state directory (useful for tests).
-pub fn approvals_path(state_dir: &Path) -> PathBuf {
-    FileApprovalStore::new(state_dir).path().to_path_buf()
 }

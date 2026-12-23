@@ -24,9 +24,10 @@ use nod_domain::errors::NodError;
 use nod_domain::host::{validate_role_labels, HostEntity};
 use nod_domain::identity::NodeId;
 use nod_domain::ports::config_store::ConfigStorePort;
+use nod_domain::secret::{SecretBackendDescriptor, SecretBackendId};
 
 /// File names searched bottom-up from the flake root / cwd.
-const CONFIG_FILE_NAMES: [&str; 2] = [".nod.toml", "nod.toml"];
+const CONFIG_FILE_NAME: &str = ".nod.toml";
 
 /// The `[defaults]` section: optional default flake root and policy path.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -172,6 +173,35 @@ pub struct TomlConfig {
     /// Operational defaults for this fleet (ADR-031).
     #[serde(default)]
     pub runtime: Option<TomlRuntime>,
+    /// Open secrets backend descriptors.
+    #[serde(default)]
+    pub secrets: Option<TomlSecrets>,
+}
+
+/// `[secrets]` — open secrets backend descriptors.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlSecrets {
+    #[serde(default)]
+    pub backends: HashMap<String, TomlSecretBackend>,
+}
+
+/// `[secrets.backends.<id>]` — one backend descriptor.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlSecretBackend {
+    #[serde(default)]
+    pub detection_paths: Vec<String>,
+    #[serde(default)]
+    pub secret_globs: Vec<String>,
+    #[serde(default)]
+    pub check_command: Vec<String>,
+    #[serde(default)]
+    pub rekey_command: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub settings: serde_json::Value,
 }
 
 /// `[runtime]` — operational values used when no flag or environment sits above them.
@@ -232,7 +262,7 @@ pub struct TomlConfigStore {
 }
 
 impl TomlConfigStore {
-    /// Builds the store for `root`, discovering `.nod.toml` (or `nod.toml`)
+    /// Builds the store for `root`, discovering `.nod.toml`
     /// by walking up from `root`.
     pub fn new(root: &Path) -> Result<Self, NodError> {
         let (toml, base) = match Self::discover(root) {
@@ -257,6 +287,27 @@ impl TomlConfigStore {
     /// The `[providers.<name>]` entry, when the configuration declares one.
     pub fn provider(&self, name: &str) -> Option<&TomlProvider> {
         self.toml.providers.get(name)
+    }
+
+    /// Configured open secrets backend descriptors.
+    pub fn secret_backends(&self) -> Result<Vec<SecretBackendDescriptor>, NodError> {
+        let Some(secrets) = &self.toml.secrets else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(secrets.backends.len());
+        for (id, backend) in &secrets.backends {
+            out.push(SecretBackendDescriptor {
+                id: SecretBackendId::parse(id)?,
+                detection_paths: backend.detection_paths.clone(),
+                secret_globs: backend.secret_globs.clone(),
+                check_command: backend.check_command.clone(),
+                rekey_command: backend.rekey_command.clone(),
+                env: backend.env.clone(),
+                settings: backend.settings.clone(),
+            });
+        }
+        out.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(out)
     }
 
     /// Every declared provider, in name order.
@@ -284,11 +335,9 @@ impl TomlConfigStore {
         let start = Self::absolute_start(start);
         let mut dir: Option<&Path> = Some(&start);
         while let Some(d) = dir {
-            for name in CONFIG_FILE_NAMES {
-                let candidate = d.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            let candidate = d.join(CONFIG_FILE_NAME);
+            if candidate.is_file() {
+                return Some(candidate);
             }
             dir = d.parent();
         }

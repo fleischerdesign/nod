@@ -35,6 +35,7 @@ use nod_domain::ports::store::StorePort;
 use nod_domain::ports::sync_lock::SyncLockPort;
 use nod_domain::ports::sync_state::SyncStatePort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
+use nod_domain::ports::topology_renderer::TopologyRendererPort;
 
 /// Resolves every port a use case may need from one seeded container.
 #[derive(Clone)]
@@ -50,6 +51,7 @@ pub struct AppContext {
     remote_store: Option<Arc<dyn StorePort>>,
     secret_port: Option<Arc<dyn SecretPort>>,
     iso_builder: Option<Arc<dyn IsoBuilderPort>>,
+    topology_renderer: Option<Arc<dyn TopologyRendererPort>>,
     git_port: Option<Arc<dyn GitPort>>,
     sync_state: Option<Arc<dyn SyncStatePort>>,
     event_sink: Option<Arc<dyn EventSink>>,
@@ -90,6 +92,7 @@ impl AppContext {
             remote_store: None,
             secret_port: None,
             iso_builder: None,
+            topology_renderer: None,
             git_port: None,
             sync_state: None,
             event_sink: None,
@@ -317,6 +320,19 @@ impl AppContext {
         self.iso_builder
             .clone()
             .ok_or_else(|| NodError::missing_binding("IsoBuilderPort"))
+    }
+
+    /// Registers the topology/inventory renderer registry.
+    pub fn with_topology_renderer(mut self, value: Arc<dyn TopologyRendererPort>) -> Self {
+        self.topology_renderer = Some(value);
+        self
+    }
+
+    /// Resolves the topology/inventory renderer port.
+    pub fn topology_renderer(&self) -> Result<Arc<dyn TopologyRendererPort>, NodError> {
+        self.topology_renderer
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("TopologyRendererPort"))
     }
 
     /// Registers the optional event sink.
@@ -688,7 +704,7 @@ mod tests {
             .unwrap()
             .record(nod_domain::audit::AuditEntry::new(
                 &host.name,
-                nod_domain::audit::AuditOperation::Deploy,
+                nod_domain::audit::AuditOperation::deploy(),
                 "completed",
             ))
             .await;

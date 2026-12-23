@@ -142,7 +142,10 @@ pub async fn execute_pull(
     guard.shutdown().await;
     let report = result?;
     if output.is_machine() {
-        output.emit_success("store_pull", &report)?;
+        output.emit_success(
+            crate::application::catalog::CapabilityId::StorePull.as_str(),
+            &report,
+        )?;
     } else {
         println!(
             "{} {} ({})",
@@ -198,7 +201,10 @@ pub async fn execute_serve(
     guard.shutdown().await;
     let served = result?;
     if output.is_machine() {
-        output.emit_success("store_serve", &served)?;
+        output.emit_success(
+            crate::application::catalog::CapabilityId::StoreServe.as_str(),
+            &served,
+        )?;
     } else {
         for artifact in &served.artifacts {
             println!(
@@ -242,7 +248,10 @@ pub async fn execute_cache_serve(
     guard.shutdown().await;
     let served = result?;
     if output.is_machine() {
-        output.emit_success("cache_serve", &served)?;
+        output.emit_success(
+            crate::application::catalog::CapabilityId::CacheServe.as_str(),
+            &served,
+        )?;
     } else {
         for artifact in &served.artifacts {
             println!(

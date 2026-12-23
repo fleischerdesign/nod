@@ -259,8 +259,8 @@ pub fn snapshot(
         return HealthSnapshot::clean();
     }
 
-    let mut restarts = std::collections::BTreeMap::new();
-    let mut extra_problems = Vec::new();
+    let mut counters = std::collections::BTreeMap::new();
+    let mut problems = Vec::new();
     for line in extra_output
         .lines()
         .map(str::trim)
@@ -269,28 +269,21 @@ pub fn snapshot(
         if let Some(rest) = line.strip_prefix("restart ") {
             if let Some((unit, count)) = rest.split_once(' ') {
                 if let Ok(count) = count.trim().parse::<u32>() {
-                    restarts.insert(unit.to_string(), count);
+                    counters.insert(unit.to_string(), count);
                     continue;
                 }
             }
         }
-        extra_problems.push(line.to_string());
+        problems.push(line.to_string());
+    }
+    if checks_failed_units(host) {
+        problems.extend(failed_units(failed_output));
+    }
+    if checks_restart_loops(host) {
+        problems.extend(restarting_units(restarting_output));
     }
 
-    HealthSnapshot {
-        failed_units: if checks_failed_units(host) {
-            failed_units(failed_output)
-        } else {
-            Vec::new()
-        },
-        restarting_units: if checks_restart_loops(host) {
-            restarting_units(restarting_output)
-        } else {
-            Vec::new()
-        },
-        extra_problems,
-        restarts,
-    }
+    HealthSnapshot { problems, counters }
 }
 
 /// Probe timeout for `host`.
@@ -666,7 +659,7 @@ esac
 
         let snapshot = snapshot(&host, "", "", "unit web.service: inactive (failed)\n");
         assert_eq!(
-            snapshot.extra_problems,
+            snapshot.sorted_problems(),
             vec!["unit web.service: inactive (failed)".to_string()]
         );
         assert!(!snapshot.is_clean());
@@ -675,8 +668,8 @@ esac
     #[test]
     fn a_restart_counter_line_is_parsed_into_the_snapshot() {
         let snapshot = snapshot(&host(), "", "", "restart web.service 2\n");
-        assert_eq!(snapshot.restarts.get("web.service"), Some(&2));
-        assert!(snapshot.extra_problems.is_empty());
+        assert_eq!(snapshot.counters.get("web.service"), Some(&2));
+        assert!(snapshot.problems.is_empty());
     }
 
     #[test]

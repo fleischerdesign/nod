@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::state::shared::{
-    create_shared_file_new, ensure_shared_dir, ensure_state_layout, migrate_legacy_shared_state,
-    shared_dir, write_atomic_shared,
+    create_shared_file_new, ensure_shared_dir, ensure_state_layout, shared_dir, write_atomic_shared,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ports::sync_state::SyncStatePort;
@@ -32,7 +31,6 @@ const LOCK_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 pub struct JsonSyncStateStore {
     base_dir: Option<PathBuf>,
     path: PathBuf,
-    legacy_path: Option<PathBuf>,
 }
 
 impl JsonSyncStateStore {
@@ -41,7 +39,6 @@ impl JsonSyncStateStore {
         Self {
             base_dir: Some(dir.to_path_buf()),
             path: shared_dir(dir).join(STATE_FILE),
-            legacy_path: Some(dir.join(STATE_FILE)),
         }
     }
 
@@ -50,7 +47,6 @@ impl JsonSyncStateStore {
         Self {
             base_dir: None,
             path,
-            legacy_path: None,
         }
     }
 
@@ -65,26 +61,7 @@ impl SyncStatePort for JsonSyncStateStore {
     async fn load(&self) -> Result<Option<SyncState>, NodError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(legacy) = &self.legacy_path {
-                    match fs::read(legacy) {
-                        Ok(bytes) => bytes,
-                        Err(legacy_error)
-                            if legacy_error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            return Ok(None)
-                        }
-                        Err(legacy_error) => {
-                            return Err(NodError::internal(format!(
-                                "cannot read sync state {}: {legacy_error}",
-                                legacy.display()
-                            )))
-                        }
-                    }
-                } else {
-                    return Ok(None);
-                }
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(NodError::internal(format!(
                     "cannot read sync state {}: {e}",
@@ -162,16 +139,12 @@ impl SyncLock {
     /// underneath them instead of waiting for the writer.
     pub fn held(dir: &Path) -> bool {
         let path = shared_dir(dir).join(LOCK_FILE);
-        if path.exists() && !lock_is_stale(&path) {
-            return true;
-        }
-        let legacy = dir.join(LOCK_FILE);
-        legacy.exists() && !lock_is_stale(&legacy)
+        path.exists() && !lock_is_stale(&path)
     }
 
     /// Acquires the lock, reclaiming it when the recorded owner is dead.
     pub fn acquire(dir: &Path) -> Result<Self, NodError> {
-        migrate_legacy_shared_state(dir).map_err(|e| {
+        ensure_state_layout(dir).map_err(|e| {
             NodError::internal(format!(
                 "cannot prepare state directory {}: {e}",
                 dir.display()

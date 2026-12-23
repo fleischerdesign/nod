@@ -1,21 +1,56 @@
 {
   "$defs": {
-    "FleetAction": {
-      "description": "Deployment action accepted by `fleet_plan` and `deploy_apply`.",
+    "DeploymentAction": {
+      "description": "What an individual target plan asks the pipeline to do.",
       "oneOf": [
         {
           "const": "switch",
-          "description": "Rebuild and activate the configuration.",
-          "type": "string"
-        },
-        {
-          "const": "test",
-          "description": "Run `switch-to-configuration test`.",
+          "description": "Rebuild and activate the NixOS configuration.",
           "type": "string"
         },
         {
           "const": "boot",
-          "description": "Run `switch-to-configuration boot`.",
+          "description": "Boot/toggle a host subsystem (forward-looking hook).",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run post-activation verification only.",
+          "type": "string"
+        },
+        {
+          "const": "dry_run",
+          "description": "Build & deploy the new closure without activating it.",
+          "type": "string"
+        },
+        {
+          "const": "build",
+          "description": "Build closures and create out-links without transferring or activating.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back a host to its previous generation (internal/event only).",
+          "type": "string"
+        }
+      ]
+    },
+    "RolloutStrategy": {
+      "description": "Fleet rollout strategy (ADR-005): the ordering spine for concurrency.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Every host at once, bounded by the concurrency budget.",
+          "type": "string"
+        },
+        {
+          "const": "canary",
+          "description": "Warm one host first, observe it, then run the remainder.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Fixed-size waves (`batch_size` from the options).",
           "type": "string"
         }
       ]
@@ -64,7 +99,7 @@
     "action": {
       "anyOf": [
         {
-          "$ref": "#/$defs/FleetAction"
+          "$ref": "#/$defs/DeploymentAction"
         },
         {
           "type": "null"
@@ -142,12 +177,16 @@
       "description": "Host scope (required)."
     },
     "strategy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutStrategy"
+        },
+        {
+          "type": "null"
+        }
+      ],
       "default": null,
-      "description": "Rollout strategy: `all`, `canary` or `batch`.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "Rollout strategy: `all`, `canary` or `batch`."
     }
   },
   "required": [

@@ -19,7 +19,8 @@ use crate::artifact::{
     DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
 };
 use crate::capability::{
-    builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet, NodeDescriptor, NodeLimits,
+    CapabilityDescriptor, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
+    NodeDescriptor, NodeLimits,
 };
 use crate::errors::NodError;
 use crate::host::validate_role_labels;
@@ -131,52 +132,6 @@ impl NodeConfig {
         self.exec.validate()?;
         self.artifacts.validate()?;
 
-        let enabled: Vec<&str> = self
-            .capabilities
-            .enabled
-            .iter()
-            .map(NodeCapabilityId::as_str)
-            .collect();
-        if enabled.contains(&builtin::EXEC_COMMAND) && !self.exec.command.enabled {
-            return Err(NodError::config(
-                "capability `exec.command` requires [exec.command] enabled = true",
-            ));
-        }
-        for capability in [
-            builtin::STORE_PULL,
-            builtin::STORE_PUSH,
-            builtin::STORE_SERVE,
-            builtin::CACHE_SERVE,
-        ] {
-            if enabled.contains(&capability) && !self.artifacts.enabled {
-                return Err(NodError::config(format!(
-                    "capability `{capability}` requires [artifacts] enabled = true"
-                )));
-            }
-        }
-        for capability in [builtin::STORE_SERVE, builtin::CACHE_SERVE] {
-            if enabled.contains(&capability) && !self.transport.iroh.enabled {
-                return Err(NodError::config(format!(
-                    "capability `{capability}` requires [transport.iroh] enabled = true"
-                )));
-            }
-        }
-        if enabled.contains(&builtin::TRANSPORT_IROH) && !self.transport.iroh.enabled {
-            return Err(NodError::config(
-                "capability `transport.iroh` requires [transport.iroh] enabled = true",
-            ));
-        }
-        if enabled.contains(&builtin::TRANSPORT_TLS)
-            && !self
-                .transport
-                .tls_fallback
-                .as_ref()
-                .is_some_and(|tls| tls.enabled)
-        {
-            return Err(NodError::config(
-                "capability `transport.tls` requires [transport.tls_fallback] enabled = true",
-            ));
-        }
         Ok(())
     }
 
@@ -189,32 +144,6 @@ impl NodeConfig {
         registry: &NodeCapabilitySet,
         environment: &CapabilityEnvironment,
     ) -> NodeDescriptor {
-        let mut configured = self.capabilities.enabled.clone();
-        if !self.exec.command.enabled {
-            configured.retain(|id| id.as_str() != builtin::EXEC_COMMAND);
-        }
-        if !self.transport.iroh.enabled {
-            configured.retain(|id| id.as_str() != builtin::TRANSPORT_IROH);
-        }
-        if !self
-            .transport
-            .tls_fallback
-            .as_ref()
-            .is_some_and(|tls| tls.enabled)
-        {
-            configured.retain(|id| id.as_str() != builtin::TRANSPORT_TLS);
-        }
-        if !self.artifacts.enabled {
-            configured.retain(|id| {
-                !matches!(
-                    id.as_str(),
-                    builtin::STORE_PULL
-                        | builtin::STORE_PUSH
-                        | builtin::STORE_SERVE
-                        | builtin::CACHE_SERVE
-                )
-            });
-        }
         NodeDescriptor {
             node_id: self.identity.node_id.clone().unwrap_or_default(),
             tenant: self.trust.tenant.clone(),
@@ -224,7 +153,7 @@ impl NodeConfig {
             roles: self.roles.clone(),
             agent_version: agent_version.into(),
             protocol_versions,
-            capabilities: registry.effective_capabilities(&configured, environment),
+            capabilities: registry.effective_capabilities(&self.capabilities.enabled, environment),
             limits: NodeLimits {
                 max_connections: self.transport.iroh.max_connections,
                 max_streams: self.transport.iroh.max_streams,
@@ -426,6 +355,9 @@ pub struct CapabilitiesConfig {
     /// Explicitly enabled capability ids. Empty means no capabilities.
     #[serde(default)]
     pub enabled: Vec<NodeCapabilityId>,
+    /// Plugin capability descriptors declared directly in node config.
+    #[serde(default)]
+    pub descriptors: Vec<CapabilityDescriptor>,
 }
 
 impl CapabilitiesConfig {
@@ -435,6 +367,16 @@ impl CapabilitiesConfig {
             if !seen.insert(id.clone()) {
                 return Err(NodError::config(format!(
                     "duplicate enabled capability `{id}`"
+                )));
+            }
+        }
+        let mut descriptor_ids = std::collections::BTreeSet::new();
+        for descriptor in &self.descriptors {
+            descriptor.validate()?;
+            if !descriptor_ids.insert(descriptor.id.clone()) {
+                return Err(NodError::config(format!(
+                    "duplicate capability descriptor `{}`",
+                    descriptor.id
                 )));
             }
         }
@@ -1039,6 +981,9 @@ pub struct ProviderNodeConfig {
     /// Capabilities this provider offers (for example `provider.run.cloudflare`).
     #[serde(default)]
     pub capabilities: Vec<NodeCapabilityId>,
+    /// Plugin capability descriptors declared by this provider config.
+    #[serde(default)]
+    pub capability_descriptors: Vec<CapabilityDescriptor>,
 }
 
 impl ProviderNodeConfig {
@@ -1056,6 +1001,16 @@ impl ProviderNodeConfig {
                 return Err(NodError::config(format!(
                     "duplicate capability `{capability}` for provider `{}`",
                     self.name
+                )));
+            }
+        }
+        let mut descriptor_ids = std::collections::BTreeSet::new();
+        for descriptor in &self.capability_descriptors {
+            descriptor.validate()?;
+            if !descriptor_ids.insert(descriptor.id.clone()) {
+                return Err(NodError::config(format!(
+                    "duplicate capability descriptor `{}` for provider `{}`",
+                    descriptor.id, self.name
                 )));
             }
         }
@@ -1416,6 +1371,7 @@ mod tests {
             provider_binaries: std::collections::BTreeSet::new(),
             provider_versions: BTreeMap::new(),
             transports,
+            features: std::collections::BTreeSet::new(),
             policy_allowed: None,
         }
     }
@@ -1598,31 +1554,46 @@ expected_capabilities = ["exec.build", "exec.activate"]
     }
 
     #[test]
-    fn exec_command_is_disabled_by_default_and_requires_explicit_enablement() {
+    fn exec_command_is_disabled_by_default_and_requires_runtime_feature() {
         let config = NodeConfig::parse("").unwrap();
         assert!(!config.exec.command.enabled);
-        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"exec.command\"]\n").is_err());
         let config = NodeConfig::parse(
             "[capabilities]\nenabled = [\"exec.command\"]\n[exec.command]\nenabled = true\n",
         )
         .unwrap();
-        let descriptor = config.descriptor(
+        let without_feature = config.descriptor(
             "3.0.0",
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &env(),
         );
+        assert!(!without_feature.has_capability(&NodeCapabilityId::parse("exec.command").unwrap()));
+        let mut enabled = env();
+        enabled.features.insert("exec.command".to_string());
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &enabled,
+        );
         assert!(descriptor.has_capability(&NodeCapabilityId::parse("exec.command").unwrap()));
     }
 
     #[test]
-    fn transport_capabilities_require_transport_enablement() {
-        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"transport.iroh\"]\n").is_err());
-        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"transport.tls\"]\n").is_err());
+    fn transport_capabilities_follow_runtime_transport_preconditions() {
         let config = NodeConfig::parse(
             "[capabilities]\nenabled = [\"transport.iroh\"]\n[transport.iroh]\nenabled = true\n",
         )
         .unwrap();
+        let mut environment = env();
+        environment.transports.remove("iroh");
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("transport.iroh").unwrap()));
         let descriptor = config.descriptor(
             "3.0.0",
             vec!["nod-node/1".to_string()],
@@ -1758,16 +1729,7 @@ max_streams = 64
     }
 
     #[test]
-    fn artifacts_capabilities_require_artifacts_and_iroh_for_serving() {
-        assert!(NodeConfig::parse("[capabilities]\nenabled = [\"store.pull\"]\n").is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"store.serve\"]\n[artifacts]\nenabled = true\n"
-        )
-        .is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"cache.serve\"]\n[artifacts]\nenabled = true\n"
-        )
-        .is_err());
+    fn artifacts_capabilities_follow_runtime_feature_and_transport_preconditions() {
         let config = NodeConfig::parse(
             r#"
 [capabilities]
@@ -1784,6 +1746,25 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
 "#,
         )
         .unwrap();
+        let mut environment = env();
+        environment.features.insert("artifacts".to_string());
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        for id in ["store.pull", "store.serve", "cache.serve"] {
+            assert!(descriptor.has_capability(&NodeCapabilityId::parse(id).unwrap()));
+        }
+        environment.features.remove("artifacts");
+        let descriptor = config.descriptor(
+            "3.0.0",
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("store.pull").unwrap()));
         assert!(config.artifacts.enabled);
         assert_eq!(config.artifacts.limits().max_parallel_pulls, 4);
         assert_eq!(

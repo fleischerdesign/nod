@@ -1,5 +1,43 @@
 {
   "$defs": {
+    "ApprovalPlanPolicy": {
+      "description": "Whether an approval target accepts a plan hash.",
+      "oneOf": [
+        {
+          "const": "required",
+          "description": "A non-empty plan hash is required.",
+          "type": "string"
+        },
+        {
+          "const": "forbidden",
+          "description": "A plan hash is rejected.",
+          "type": "string"
+        },
+        {
+          "const": "optional",
+          "description": "A plan hash is optional (open operation ids and non-plan operations).",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalTargetPolicy": {
+      "description": "Metadata describing whether an operation accepts approvals and how its\napproval binds to a plan hash. The application catalog derives this from\ncapability descriptors; open/plugin operation ids default to optional.",
+      "properties": {
+        "accepted": {
+          "description": "Whether the operation accepts approvals at all.",
+          "type": "boolean"
+        },
+        "plan": {
+          "$ref": "#/$defs/ApprovalPlanPolicy",
+          "description": "Plan-hash binding rule."
+        }
+      },
+      "required": [
+        "accepted",
+        "plan"
+      ],
+      "type": "object"
+    },
     "CapabilitiesListOutput": {
       "description": "Output for `capabilities_list`.",
       "properties": {
@@ -50,6 +88,10 @@
         "annotations": {
           "$ref": "#/$defs/CapabilityAnnotations",
           "description": "Derived annotation hints."
+        },
+        "approval": {
+          "$ref": "#/$defs/ApprovalTargetPolicy",
+          "description": "Approval/plan-binding metadata."
         },
         "description": {
           "description": "Human description.",
@@ -125,6 +167,7 @@
         "streaming_events",
         "mcp_exposed",
         "required_node_capabilities",
+        "approval",
         "annotations",
         "input_schema",
         "output_schema"
@@ -133,19 +176,28 @@
     },
     "CapabilityGroup": {
       "description": "Grouping used by documentation and UI listings.",
-      "enum": [
-        "meta",
-        "fleet",
-        "deploy",
-        "sync",
-        "daemon",
-        "provider",
-        "audit",
-        "approval",
-        "store",
-        "cache"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "meta",
+            "fleet",
+            "deploy",
+            "sync",
+            "daemon",
+            "provider",
+            "audit",
+            "approval",
+            "store",
+            "cache"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "CLI-only utility command or control-plane client operation.",
+          "type": "string"
+        }
+      ]
     },
     "CapabilityId": {
       "description": "Stable identifier of one catalog operation.",

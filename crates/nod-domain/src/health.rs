@@ -12,24 +12,22 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// What the health probes observed at one moment.
+///
+/// The snapshot is intentionally probe-agnostic: probes report problem labels
+/// and optional monotonic counters, and the domain compares snapshots without
+/// knowing whether the labels name systemd units, containers, HTTP checks or
+/// anything else.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HealthSnapshot {
-    /// Units systemd reports as failed.
-    pub failed_units: Vec<String>,
-    /// Units systemd is restarting on its own (`activating`/`auto-restart`).
-    pub restarting_units: Vec<String>,
-    /// Problems from declared units and probes, already rendered by the probe.
-    ///
-    /// Kept generic so a new probe kind does not change the snapshot type; the
-    /// line names what failed (`unit web.service: inactive`, `http …`).
+    /// Problems reported by probes (failed units/services, failed checks, ...).
     #[serde(default)]
-    pub extra_problems: Vec<String>,
-    /// Automatic restart counters, when the probe reported them.
+    pub problems: Vec<String>,
+    /// Monotonic counters reported by probes, keyed by observed item.
     ///
-    /// A unit that restarts quickly can be `active` at the sample; the counter
-    /// is the only evidence of the loop. Compared against the baseline.
+    /// A counter that grows quickly can still look clean at the sample; the
+    /// counter is the only evidence of a loop. Compared against the baseline.
     #[serde(default)]
-    pub restarts: std::collections::BTreeMap<String, u32>,
+    pub counters: std::collections::BTreeMap<String, u32>,
 }
 
 impl HealthSnapshot {
@@ -38,25 +36,17 @@ impl HealthSnapshot {
         Self::default()
     }
 
-    /// Every unit that is degraded, deduplicated and ordered.
-    ///
-    /// A unit can be both failed and restarting; it is one problem, not two.
-    pub fn problems(&self) -> Vec<String> {
-        let mut units: Vec<String> = self
-            .failed_units
-            .iter()
-            .chain(self.restarting_units.iter())
-            .chain(self.extra_problems.iter())
-            .cloned()
-            .collect();
-        units.sort();
-        units.dedup();
-        units
+    /// Every problem, deduplicated and ordered.
+    pub fn sorted_problems(&self) -> Vec<String> {
+        let mut problems = self.problems.clone();
+        problems.sort();
+        problems.dedup();
+        problems
     }
 
     /// Whether this snapshot shows no problem at all.
     pub fn is_clean(&self) -> bool {
-        self.problems().is_empty()
+        self.sorted_problems().is_empty()
     }
 }
 
@@ -69,14 +59,14 @@ pub enum HealthVerdict {
     /// At least one problem appeared that the baseline did not have. This is
     /// the deployment's own damage and the only verdict that may roll back.
     Degraded {
-        /// Units that regressed, ordered.
-        units: Vec<String>,
+        /// Problems that regressed, ordered.
+        problems: Vec<String>,
     },
     /// Problems exist, but every one of them was already there before the
     /// activation. Reported, never punished.
     DegradedPreExisting {
-        /// Units that were already degraded, ordered.
-        units: Vec<String>,
+        /// Problems that were already degraded, ordered.
+        problems: Vec<String>,
     },
     /// The deployment could not be observed: checks are disabled, or the probe
     /// itself failed. Never reported as healthy, never rolled back.
@@ -98,11 +88,11 @@ impl HealthVerdict {
         matches!(self, Self::Degraded { .. })
     }
 
-    /// The units this verdict names, ordered.
-    pub fn units(&self) -> &[String] {
+    /// The problems this verdict names, ordered.
+    pub fn problems(&self) -> &[String] {
         match self {
             Self::Healthy | Self::PendingReboot | Self::Unverified { .. } => &[],
-            Self::Degraded { units } | Self::DegradedPreExisting { units } => units,
+            Self::Degraded { problems } | Self::DegradedPreExisting { problems } => problems,
         }
     }
 
@@ -154,27 +144,27 @@ impl DeploymentReport {
 /// 2. No usable baseline: `Degraded`. Not knowing what the host looked like is
 ///    not evidence that the deployment was harmless.
 /// 3. Every current problem was already a problem: `DegradedPreExisting`.
-/// 4. Anything else appeared: `Degraded`, naming only the units that regressed.
+/// 4. Anything else appeared: `Degraded`, naming only the problems that regressed.
 pub fn verdict_against(
     baseline: Option<&HealthSnapshot>,
     current: &HealthSnapshot,
-    allowed_restarts: u32,
+    allowed_counter_increase: u32,
 ) -> HealthVerdict {
-    let mut current_problems = current.problems();
+    let mut current_problems = current.sorted_problems();
 
-    let mut restarted = Vec::new();
-    for (unit, count) in &current.restarts {
+    let mut looping = Vec::new();
+    for (item, count) in &current.counters {
         let before = baseline
-            .and_then(|baseline| baseline.restarts.get(unit))
+            .and_then(|baseline| baseline.counters.get(item))
             .copied()
             .unwrap_or(0);
-        if *count > before.saturating_add(allowed_restarts) {
-            restarted.push(unit.clone());
+        if *count > before.saturating_add(allowed_counter_increase) {
+            looping.push(item.clone());
         }
     }
-    for unit in restarted {
-        if !current_problems.contains(&unit) {
-            current_problems.push(unit);
+    for item in looping {
+        if !current_problems.contains(&item) {
+            current_problems.push(item);
         }
     }
     current_problems.sort();
@@ -185,23 +175,25 @@ pub fn verdict_against(
 
     let Some(baseline) = baseline else {
         return HealthVerdict::Degraded {
-            units: current_problems,
+            problems: current_problems,
         };
     };
 
-    let before = baseline.problems();
+    let before = baseline.sorted_problems();
     let regressed: Vec<String> = current_problems
         .iter()
-        .filter(|unit| !before.contains(unit))
+        .filter(|item| !before.contains(item))
         .cloned()
         .collect();
 
     if regressed.is_empty() {
         HealthVerdict::DegradedPreExisting {
-            units: current_problems,
+            problems: current_problems,
         }
     } else {
-        HealthVerdict::Degraded { units: regressed }
+        HealthVerdict::Degraded {
+            problems: regressed,
+        }
     }
 }
 
@@ -210,18 +202,18 @@ mod tests {
     use super::*;
 
     fn snapshot(failed: &[&str], restarting: &[&str]) -> HealthSnapshot {
+        let mut problems: Vec<String> = failed.iter().map(|item| item.to_string()).collect();
+        problems.extend(restarting.iter().map(|item| item.to_string()));
         HealthSnapshot {
-            failed_units: failed.iter().map(|unit| unit.to_string()).collect(),
-            restarting_units: restarting.iter().map(|unit| unit.to_string()).collect(),
-            extra_problems: Vec::new(),
-            restarts: std::collections::BTreeMap::new(),
+            problems,
+            counters: std::collections::BTreeMap::new(),
         }
     }
 
     #[test]
     fn different_probe_kinds_for_the_same_unit_are_one_problem() {
         let snap = snapshot(&["crowdsec.service"], &["crowdsec.service"]);
-        assert_eq!(snap.problems(), vec!["crowdsec.service".to_string()]);
+        assert_eq!(snap.sorted_problems(), vec!["crowdsec.service".to_string()]);
     }
 
     #[test]
@@ -242,7 +234,7 @@ mod tests {
         assert_eq!(
             verdict_against(None, &current, 0),
             HealthVerdict::Degraded {
-                units: vec!["new.service".to_string()]
+                problems: vec!["new.service".to_string()]
             }
         );
     }
@@ -256,7 +248,7 @@ mod tests {
         assert_eq!(
             verdict,
             HealthVerdict::DegradedPreExisting {
-                units: vec!["old.service".to_string()]
+                problems: vec!["old.service".to_string()]
             }
         );
         assert!(!verdict.is_failure());
@@ -270,7 +262,7 @@ mod tests {
         assert_eq!(
             verdict_against(Some(&baseline), &current, 0),
             HealthVerdict::Degraded {
-                units: vec!["loop.service".to_string(), "new.service".to_string()]
+                problems: vec!["loop.service".to_string(), "new.service".to_string()]
             }
         );
     }
@@ -282,7 +274,7 @@ mod tests {
 
         let verdict = verdict_against(Some(&baseline), &current, 0);
         assert!(verdict.is_failure());
-        assert_eq!(verdict.units(), &["crowdsec.service".to_string()]);
+        assert_eq!(verdict.problems(), &["crowdsec.service".to_string()]);
     }
 
     #[test]
@@ -299,14 +291,14 @@ mod tests {
     fn an_extra_problem_is_part_of_the_verdict() {
         let baseline = HealthSnapshot::clean();
         let current = HealthSnapshot {
-            extra_problems: vec!["unit web.service: inactive (failed)".to_string()],
+            problems: vec!["unit web.service: inactive (failed)".to_string()],
             ..HealthSnapshot::clean()
         };
 
         let verdict = verdict_against(Some(&baseline), &current, 0);
         assert!(verdict.is_failure());
         assert_eq!(
-            verdict.units(),
+            verdict.problems(),
             &["unit web.service: inactive (failed)".to_string()]
         );
     }
@@ -314,21 +306,21 @@ mod tests {
     #[test]
     fn a_restart_counter_above_the_allowed_increase_is_a_failure() {
         let mut baseline = snapshot(&[], &[]);
-        baseline.restarts.insert("web.service".to_string(), 1);
+        baseline.counters.insert("web.service".to_string(), 1);
         let mut current = snapshot(&[], &[]);
-        current.restarts.insert("web.service".to_string(), 2);
+        current.counters.insert("web.service".to_string(), 2);
 
         let verdict = verdict_against(Some(&baseline), &current, 0);
         assert!(verdict.is_failure());
-        assert_eq!(verdict.units(), &["web.service".to_string()]);
+        assert_eq!(verdict.problems(), &["web.service".to_string()]);
     }
 
     #[test]
     fn an_allowed_restart_increase_is_healthy() {
         let mut baseline = snapshot(&[], &[]);
-        baseline.restarts.insert("web.service".to_string(), 1);
+        baseline.counters.insert("web.service".to_string(), 1);
         let mut current = snapshot(&[], &[]);
-        current.restarts.insert("web.service".to_string(), 2);
+        current.counters.insert("web.service".to_string(), 2);
 
         assert_eq!(
             verdict_against(Some(&baseline), &current, 1),
@@ -339,9 +331,9 @@ mod tests {
     #[test]
     fn an_unchanged_counter_is_not_a_regression() {
         let mut baseline = snapshot(&[], &[]);
-        baseline.restarts.insert("web.service".to_string(), 5);
+        baseline.counters.insert("web.service".to_string(), 5);
         let mut current = snapshot(&[], &[]);
-        current.restarts.insert("web.service".to_string(), 5);
+        current.counters.insert("web.service".to_string(), 5);
 
         assert_eq!(
             verdict_against(Some(&baseline), &current, 0),
@@ -352,7 +344,7 @@ mod tests {
     #[test]
     fn a_restart_without_baseline_is_degraded() {
         let mut current = snapshot(&[], &[]);
-        current.restarts.insert("web.service".to_string(), 1);
+        current.counters.insert("web.service".to_string(), 1);
 
         assert!(verdict_against(None, &current, 0).is_failure());
     }

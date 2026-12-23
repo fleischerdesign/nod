@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use crate::use_cases::audit_log::AuditLogUseCase;
@@ -33,7 +34,7 @@ pub async fn audit_list(
     ctx: &OperationsContext,
     input: AuditListInput,
 ) -> Result<AuditListOutput, ApiError> {
-    ctx.authorize("audit_list", &[], now())?;
+    ctx.authorize(CapabilityId::AuditList.as_str(), &[], now())?;
     let app = ctx.app()?;
     let use_case = AuditLogUseCase::new(app);
     let entries = use_case
@@ -205,7 +206,7 @@ mod tests {
         let entry = AuditEntry::at(
             from_unix_secs(1_700_000_000),
             "atlas",
-            AuditOperation::Deploy,
+            AuditOperation::deploy(),
             "completed",
         )
         .with_revision("abc123");

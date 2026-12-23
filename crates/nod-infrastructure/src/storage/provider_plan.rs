@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::state::shared::{
-    ensure_shared_dir, migrate_legacy_shared_state, shared_dir, write_atomic_shared,
+    ensure_shared_dir, ensure_state_layout, shared_dir, write_atomic_shared,
 };
 use nod_domain::errors::NodError;
 use nod_domain::provider::RollbackPlan;
@@ -16,7 +16,6 @@ use nod_domain::provider::RollbackPlan;
 pub struct ProviderPlanStore {
     base: PathBuf,
     root: PathBuf,
-    legacy_root: PathBuf,
 }
 
 impl ProviderPlanStore {
@@ -25,7 +24,6 @@ impl ProviderPlanStore {
         Self {
             base: state_dir.to_path_buf(),
             root: shared_dir(state_dir).join("providers"),
-            legacy_root: state_dir.join("providers"),
         }
     }
 
@@ -46,7 +44,7 @@ impl ProviderPlanStore {
     /// Records `plan`, replacing any previous plan for the same provider.
     pub fn save(&self, plan: &RollbackPlan) -> Result<(), NodError> {
         let path = self.path(&plan.provider)?;
-        migrate_legacy_shared_state(&self.base).map_err(|error| {
+        ensure_state_layout(&self.base).map_err(|error| {
             NodError::config(format!(
                 "cannot prepare plan directory {}: {error}",
                 self.base.display()
@@ -71,24 +69,7 @@ impl ProviderPlanStore {
         let path = self.path(provider)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let legacy = self.legacy_root.join(
-                    path.file_name()
-                        .ok_or_else(|| NodError::config("invalid plan path"))?,
-                );
-                match std::fs::read_to_string(&legacy) {
-                    Ok(raw) => raw,
-                    Err(legacy_error) if legacy_error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None)
-                    }
-                    Err(legacy_error) => {
-                        return Err(NodError::config(format!(
-                            "cannot read plan {}: {legacy_error}",
-                            legacy.display()
-                        )))
-                    }
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(NodError::config(format!(
                     "cannot read plan {}: {error}",
@@ -105,22 +86,14 @@ impl ProviderPlanStore {
     /// Removes the plan for `provider` after a completed rollback.
     pub fn clear(&self, provider: &str) -> Result<(), NodError> {
         let path = self.path(provider)?;
-        let legacy = self
-            .legacy_root
-            .join(path.file_name().unwrap_or_else(|| path.as_os_str()));
-        for candidate in [path, legacy] {
-            match std::fs::remove_file(&candidate) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(NodError::config(format!(
-                        "cannot remove plan {}: {error}",
-                        candidate.display()
-                    )))
-                }
-            }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(NodError::config(format!(
+                "cannot remove plan {}: {error}",
+                path.display()
+            ))),
         }
-        Ok(())
     }
 }
 

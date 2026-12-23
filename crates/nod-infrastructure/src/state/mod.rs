@@ -12,8 +12,8 @@ pub mod shared;
 pub mod sync_lock;
 
 pub use agent_store::FileAgentCredentialStore;
-pub use approval_store::{FileApprovalStore, PrivateApprovalStore};
-pub use audit_store::{AuditPublicKeyFile, PrivateAuditStore};
+pub use approval_store::PrivateApprovalStore;
+pub use audit_store::{AuditPublicKeyFile, LocalAuditStore, PrivateAuditStore};
 pub use daemon_approval::DaemonApprovalStore;
 pub use daemon_audit::DaemonAuditStore;
 pub use event_journal::{

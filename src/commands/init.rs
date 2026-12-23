@@ -4,12 +4,12 @@ use colored::Colorize;
 use std::path::PathBuf;
 
 use crate::domain::errors::NodError;
-use crate::domain::provision::{InitOptions, InitTemplate};
+use crate::domain::provision::InitOptions;
 use crate::node::local::scaffold_flake::ScaffoldFlakeUseCase;
 
 pub fn execute(
     dir: Option<PathBuf>,
-    template: InitTemplate,
+    template: String,
     name: Option<String>,
 ) -> Result<(), NodError> {
     let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
@@ -54,7 +54,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test-init");
 
-        let res = execute(Some(path.clone()), InitTemplate::Minimal, None);
+        let res = execute(Some(path.clone()), "minimal".to_string(), None);
         assert!(res.is_ok());
         assert!(path.join("flake.nix").exists());
         assert!(path.join(".nod.toml").exists());

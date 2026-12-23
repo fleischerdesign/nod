@@ -667,8 +667,8 @@
         {
           "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
           "properties": {
-            "units": {
-              "description": "Units that regressed, ordered.",
+            "problems": {
+              "description": "Problems that regressed, ordered.",
               "items": {
                 "type": "string"
               },
@@ -681,15 +681,15 @@
           },
           "required": [
             "verdict",
-            "units"
+            "problems"
           ],
           "type": "object"
         },
         {
           "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
           "properties": {
-            "units": {
-              "description": "Units that were already degraded, ordered.",
+            "problems": {
+              "description": "Problems that were already degraded, ordered.",
               "items": {
                 "type": "string"
               },
@@ -702,7 +702,7 @@
           },
           "required": [
             "verdict",
-            "units"
+            "problems"
           ],
           "type": "object"
         },

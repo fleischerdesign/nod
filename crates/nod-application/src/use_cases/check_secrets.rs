@@ -44,7 +44,7 @@ mod tests {
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::secret::SecretPort;
-    use nod_domain::secret::{RekeyOptions, RekeyReport, SecretProvider};
+    use nod_domain::secret::{RekeyOptions, RekeyReport, SecretBackendId};
     use std::path::PathBuf;
 
     mock! {
@@ -82,7 +82,7 @@ mod tests {
         secret_mock.expect_check_secrets().returning(|host, _| {
             Ok(SecretCheckReport {
                 host_name: host.name.clone(),
-                provider: SecretProvider::None,
+                provider: SecretBackendId::none(),
                 secrets_count: 0,
                 valid: true,
                 details: Vec::new(),

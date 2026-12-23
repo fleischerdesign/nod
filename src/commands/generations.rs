@@ -54,7 +54,10 @@ pub async fn execute(
     let host_generations = use_case.execute(&targets).await?;
 
     if output.is_machine() {
-        output.emit_success("generations", &host_generations)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::GENERATIONS,
+            &host_generations,
+        )?;
         return Ok(());
     }
 

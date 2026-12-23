@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::plan::RolloutStrategy;
+
 /// Options controlling interactive watch mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchOptions {
@@ -46,7 +48,7 @@ pub struct SyncOptions {
     /// Directory holding the reconciler state document.
     pub state_dir: PathBuf,
     /// Rollout strategy (`all` / `canary` / `batch`).
-    pub strategy: String,
+    pub strategy: RolloutStrategy,
     /// Wave size for `batch`.
     pub batch_size: usize,
     /// Maximum in-flight hosts.
@@ -99,7 +101,7 @@ impl Default for SyncOptions {
             tag: None,
             role: None,
             state_dir: PathBuf::from("/var/lib/nod"),
-            strategy: "batch".to_string(),
+            strategy: RolloutStrategy::Batch,
             batch_size: 1,
             concurrency: 4,
             fail_fast: false,

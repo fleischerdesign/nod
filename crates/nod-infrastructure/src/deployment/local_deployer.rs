@@ -440,6 +440,14 @@ impl DeployerPort for LocalDeployer {
         verify_local_health(host, None, &[], &self.lock_path).await
     }
 
+    async fn activation_preview(
+        &self,
+        _host: &HostEntity,
+        closure: &Path,
+    ) -> Result<Option<String>, NodError> {
+        Ok(activation::preview_units(closure).await)
+    }
+
     async fn rollback(&self, host: &HostEntity) -> Result<(), NodError> {
         tracing::info!(
             host = %host.name,

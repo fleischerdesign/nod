@@ -36,7 +36,7 @@ pub mod store;
 pub mod sync;
 
 pub use crate::catalog::validate_scope;
-pub use inputs::{DaemonTarget, FleetAction, SyncRunInput, TargetScope};
+pub use inputs::{DaemonTarget, SyncRunInput, TargetScope};
 
 /// Shared context passed to every operation.
 #[derive(Clone)]

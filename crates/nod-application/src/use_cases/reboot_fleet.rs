@@ -7,12 +7,13 @@ use tokio::time::sleep;
 use crate::context::AppContext;
 use nod_domain::errors::NodError;
 use nod_domain::host::HostEntity;
+use nod_domain::plan::RolloutStrategy;
 
 /// Parameters controlling the fleet reboot operation.
 #[derive(Debug, Clone)]
 pub struct RebootOptions {
     /// Strategy: 'all', 'canary', or 'batch'.
-    pub strategy: String,
+    pub strategy: RolloutStrategy,
     /// Batch size for 'batch' strategy.
     pub batch_size: usize,
     /// Concurrency limit per wave.
@@ -26,7 +27,7 @@ pub struct RebootOptions {
 impl Default for RebootOptions {
     fn default() -> Self {
         Self {
-            strategy: "all".to_string(),
+            strategy: RolloutStrategy::All,
             batch_size: 0,
             concurrency: 4,
             wait: true,
@@ -98,7 +99,7 @@ impl RebootFleetUseCase {
                     };
                     let mut entry = nod_domain::audit::AuditEntry::new(
                         &host.name,
-                        nod_domain::audit::AuditOperation::Deploy,
+                        nod_domain::audit::AuditOperation::deploy(),
                         outcome_str,
                     )
                     .with_duration_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -164,15 +165,15 @@ impl RebootFleetUseCase {
 
 fn partition_into_waves<'a>(
     targets: &'a [HostEntity],
-    strategy: &str,
+    strategy: &RolloutStrategy,
     batch_size: usize,
 ) -> Vec<Vec<&'a HostEntity>> {
     match strategy {
-        "canary" if targets.len() > 1 => {
+        RolloutStrategy::Canary if targets.len() > 1 => {
             let (first, rest) = targets.split_at(1);
             vec![first.iter().collect(), rest.iter().collect()]
         }
-        "batch" if batch_size > 0 => targets
+        RolloutStrategy::Batch if batch_size > 0 => targets
             .chunks(batch_size)
             .map(|chunk| chunk.iter().collect())
             .collect(),

@@ -19,6 +19,7 @@ use crate::daemon::EventSubscription;
 use nod_application::agent::AgentService;
 use nod_application::approval::ApprovalService;
 use nod_application::audit::AuditService;
+use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::governance::evaluate_policy;
@@ -739,10 +740,17 @@ impl DaemonRuntime {
         let environment = config.runtime_environment.clone().unwrap_or_else(|| {
             nod_infrastructure::capabilities::detect_runtime_environment(&config.node_config)
         });
+        let mut capability_registry = config.capability_registry.clone();
+        if let Err(error) = nod_infrastructure::capabilities::register_configured_capabilities(
+            &mut capability_registry,
+            &config.node_config,
+        ) {
+            tracing::error!(%error, "cannot load configured plugin capability descriptors");
+        }
         let mut node_descriptor = config.node_config.descriptor(
             config.version.clone(),
             vec![format!("{NODE_PROTOCOL_NAME}/{NODE_PROTOCOL_VERSION}")],
-            &config.capability_registry,
+            &capability_registry,
             &environment,
         );
         if let Some(keypair) = &config.node_keypair {
@@ -1099,7 +1107,7 @@ impl DaemonRuntime {
                             &ctx,
                             &config,
                             &policy_slot,
-                            "sync_apply",
+                            CapabilityId::SyncApply.as_str(),
                             config.options.interval_secs,
                         ) {
                             next_sweep = Instant::now() + deferral.delay;
@@ -1140,7 +1148,7 @@ impl DaemonRuntime {
                                 &ctx,
                                 &config,
                                 &policy_slot,
-                                "provider_apply",
+                                CapabilityId::ProviderApply.as_str(),
                                 providers[index].interval_secs,
                             ) {
                                 providers[index]
@@ -1176,7 +1184,7 @@ impl DaemonRuntime {
                             &ctx,
                             &config,
                             &policy_slot,
-                            "provider_apply",
+                            CapabilityId::ProviderApply.as_str(),
                             providers[index].interval_secs,
                         ) {
                             providers[index]
@@ -1221,7 +1229,7 @@ impl DaemonRuntime {
                             &ctx,
                             &config,
                             &policy_slot,
-                            "provider_apply",
+                            CapabilityId::ProviderApply.as_str(),
                             providers[index].interval_secs,
                         ) {
                             providers[index]
@@ -1252,7 +1260,7 @@ impl DaemonRuntime {
                             &ctx,
                             &config,
                             &policy_slot,
-                            "sync_apply",
+                            CapabilityId::SyncApply.as_str(),
                             config.options.interval_secs,
                         ) {
                             next_sweep = Instant::now() + deferral.delay;
@@ -2226,7 +2234,7 @@ async fn run_provider_task(
                 "provider reconcile"
             );
             let run_id = RunId::generate();
-            let mut entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, audit_outcome)
+            let mut entry = AuditEntry::new(&spec.name, AuditOperation::reconcile(), audit_outcome)
                 .with_duration_ms(duration_ms)
                 .with_actor(ctx.actor())
                 .with_run_id(Some(run_id));
@@ -2264,7 +2272,7 @@ async fn run_provider_task(
         }
         Err(error) => {
             let detail = error.to_string();
-            let entry = AuditEntry::new(&spec.name, AuditOperation::Reconcile, "failed")
+            let entry = AuditEntry::new(&spec.name, AuditOperation::reconcile(), "failed")
                 .with_duration_ms(duration_ms)
                 .with_detail(detail.clone())
                 .with_actor(ctx.actor())
@@ -2963,7 +2971,7 @@ mod tests {
             gate_interval_secs: 0,
             jitter_percent: 0,
             concurrency: 1,
-            strategy: "all".to_string(),
+            strategy: nod_domain::plan::RolloutStrategy::All,
             state_dir: PathBuf::from("/tmp/nod-runtime-test-state"),
             ..Default::default()
         }
@@ -4025,6 +4033,7 @@ max_streams = 32
             provider_binaries: std::collections::BTreeSet::new(),
             provider_versions: std::collections::BTreeMap::new(),
             transports,
+            features: std::collections::BTreeSet::new(),
             policy_allowed: None,
         };
         let config = DaemonConfig::new("/flake", options())

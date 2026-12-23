@@ -157,10 +157,19 @@ pub async fn execute(
     // The audit is part of the run, not of the output format.
     {
         use crate::domain::ports::audit_store::AuditStorePort;
-        let store = crate::infrastructure::storage::json_audit_store::JsonAuditStore::from_env();
+        let store = crate::infrastructure::state::DaemonAuditStore::new(
+            std::sync::Arc::new(crate::infrastructure::control::DaemonClient::from_env()),
+            crate::domain::control::ResolvedDaemonTarget::Local {
+                socket: crate::infrastructure::control::local_daemon_socket(),
+            },
+            Some(std::sync::Arc::new(
+                crate::infrastructure::state::LocalAuditStore::new(state_dir),
+            )),
+            Some(state_dir.join("private").join("audit.jsonl")),
+        );
         let entry = crate::domain::audit::AuditEntry::new(
             &report.provider,
-            crate::domain::audit::AuditOperation::Provider,
+            crate::domain::audit::AuditOperation::provider(),
             outcome,
         )
         .with_actor(Some(crate::infrastructure::identity::current_actor()));
@@ -193,7 +202,7 @@ pub async fn execute(
                 NodError::provider(format!("{} resource(s) failed", report.failed.len())).into();
             return Err(error.with_details(value));
         }
-        output.emit_success("provider_adopt", &value)?;
+        output.emit_success(crate::application::catalog::cli_ops::PROVIDER_ADOPT, &value)?;
         return Ok(());
     }
 

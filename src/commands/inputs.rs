@@ -18,7 +18,7 @@ pub async fn execute(
     let inputs = use_case.execute(flake_path).await?;
 
     if output.is_machine() {
-        output.emit_success("inputs", &inputs)?;
+        output.emit_success(crate::application::catalog::cli_ops::INPUTS, &inputs)?;
         return Ok(());
     }
 

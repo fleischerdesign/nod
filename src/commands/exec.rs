@@ -128,7 +128,7 @@ pub async fn execute(
                 error.with_details(serde_json::to_value(&rows).unwrap_or(serde_json::Value::Null))
             );
         }
-        output.emit_success("exec", &rows)?;
+        output.emit_success(crate::application::catalog::cli_ops::EXEC, &rows)?;
         return Ok(());
     }
 

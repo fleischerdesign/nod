@@ -6,12 +6,12 @@ use std::sync::Arc;
 use crate::application::context::AppContext;
 use crate::application::use_cases::render_graph::RenderGraphUseCase;
 use crate::domain::errors::NodError;
-use crate::domain::topology::GraphFormat;
+use crate::domain::topology::FormatId;
 
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
-    format: GraphFormat,
+    format: FormatId,
     verbose: bool,
 ) -> Result<(), NodError> {
     let use_case = RenderGraphUseCase::new(Arc::new(ctx));
@@ -61,9 +61,18 @@ mod tests {
             Arc::new(eval),
             Arc::new(MockFakeDeployer::new()),
             Arc::new(MockFakeDeployer::new()),
-        );
+        )
+        .with_topology_renderer(Arc::new(
+            crate::infrastructure::topology_render::TopologyRendererRegistry::new(),
+        ));
 
-        let res = execute(ctx, Path::new("."), GraphFormat::Mermaid, false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            FormatId::parse("mermaid").unwrap(),
+            false,
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

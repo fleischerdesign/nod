@@ -1,8 +1,9 @@
 //! Client-side audit store backed by the daemon control socket (H4).
 //!
-//! Operations ask the daemon first; when the daemon is unreachable the legacy
-//! per-user JSON store is used only if no mandatory system policy is loaded.
-//! With a system policy the operation fails closed with `audit.unavailable`.
+//! Audit is daemon-first. Without a mandatory system policy the embedded CLI
+//! may fall back to the local private audit store (same `<state>/private`
+//! layout as the daemon); with a mandatory system policy or no fallback an
+//! unreachable daemon fails closed with `audit.unavailable`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +34,8 @@ fn control_error_to_nod(error: DaemonControlError) -> NodError {
     }
 }
 
-/// Audit store that records/reads via daemon control with optional fallback.
+/// Audit store that records/reads via daemon control with an optional local
+/// private-store fallback.
 pub struct DaemonAuditStore {
     client: Arc<dyn DaemonControlPort>,
     target: ResolvedDaemonTarget,
@@ -93,13 +95,10 @@ impl AuditStorePort for DaemonAuditStore {
     async fn preflight(&self) -> Result<(), NodError> {
         match self.client.audit_info(&self.target).await {
             Ok(_) => Ok(()),
-            Err(DaemonControlError::Unavailable(detail)) => {
-                if self.fallback.is_some() {
-                    Ok(())
-                } else {
-                    Err(NodError::policy("audit.unavailable", detail, true))
-                }
-            }
+            Err(DaemonControlError::Unavailable(detail)) => match &self.fallback {
+                Some(fallback) => fallback.preflight().await,
+                None => Err(NodError::policy("audit.unavailable", detail, true)),
+            },
             Err(other) => Err(control_error_to_nod(other)),
         }
     }
@@ -114,14 +113,12 @@ impl AuditStorePort for DaemonAuditStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::json_audit_store::JsonAuditStore;
     use nod_domain::actor::Actor;
     use nod_domain::audit::{AuditEntry, AuditOperation};
     use nod_domain::control::{EventSubscription, RuntimeSnapshot, TriggerOutcome};
     use nod_domain::event::{EventCursor, EventsPage};
     use nod_domain::ports::approval_store::{Approval, ApprovalRequest, ApprovalSnapshot};
     use nod_domain::ports::audit_store::{AuditInfo, AuditStorePort, AuditVerifyResult};
-    use tempfile::tempdir;
 
     #[derive(Debug, Clone)]
     struct FailingDaemon {
@@ -247,32 +244,35 @@ mod tests {
     }
 
     fn entry() -> AuditEntry {
-        AuditEntry::new("atlas", AuditOperation::Deploy, "completed")
+        AuditEntry::new("atlas", AuditOperation::deploy(), "completed")
     }
 
     #[tokio::test]
-    async fn unavailable_daemon_falls_back_to_legacy_store_when_configured() {
-        let dir = tempdir().unwrap();
-        let legacy = Arc::new(JsonAuditStore::at(dir.path().join("history.json")));
+    async fn unavailable_daemon_fails_closed() {
         let client: Arc<dyn DaemonControlPort> = Arc::new(FailingDaemon {
             error: DaemonControlError::Unavailable("down".into()),
         });
-        let store = DaemonAuditStore::new(
-            client.clone(),
-            target(),
-            Some(legacy.clone()),
-            Some(dir.path().join("private/audit.jsonl")),
-        );
-        store.record(entry()).await.unwrap();
-        let listed = store.entries(None, None).await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert!(store.preflight().await.is_ok());
-
-        let strict = DaemonAuditStore::new(client, target(), None, None);
-        assert!(strict.preflight().await.is_err());
-        let error = strict.record(entry()).await.unwrap_err();
+        let store = DaemonAuditStore::new(client, target(), None, None);
+        assert!(store.preflight().await.is_err());
+        let error = store.record(entry()).await.unwrap_err();
         let api: nod_application::contract::ApiError = error.into();
         assert_eq!(api.body.code, "audit.unavailable");
+    }
+
+    #[tokio::test]
+    async fn unavailable_daemon_falls_back_to_local_private_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let client: Arc<dyn DaemonControlPort> = Arc::new(FailingDaemon {
+            error: DaemonControlError::Unavailable("down".into()),
+        });
+        let fallback = Arc::new(crate::state::LocalAuditStore::new(dir.path()));
+        let store = DaemonAuditStore::new(client, target(), Some(fallback), None);
+        store.preflight().await.unwrap();
+        store.record(entry()).await.unwrap();
+        let entries = store.entries(None, None).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].host, "atlas");
+        assert!(entries[0].is_signed());
     }
 
     #[tokio::test]

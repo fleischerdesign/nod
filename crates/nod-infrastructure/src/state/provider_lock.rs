@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::state::shared::{
-    create_shared_file_new, ensure_shared_dir, migrate_legacy_shared_state, shared_dir,
+    create_shared_file_new, ensure_shared_dir, ensure_state_layout, shared_dir,
 };
 use nod_domain::errors::NodError;
 
@@ -36,7 +36,7 @@ impl ProviderLock {
         }
 
         let directory = shared_dir(state_dir).join("providers");
-        migrate_legacy_shared_state(state_dir).map_err(|error| {
+        ensure_state_layout(state_dir).map_err(|error| {
             NodError::internal(format!(
                 "cannot prepare state directory {}: {error}",
                 state_dir.display()
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn a_dead_owner_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("providers");
+        let path = dir.path().join("shared/providers");
         fs::create_dir_all(&path).unwrap();
         // A pid that cannot exist: the kernel's pid_max is far below this.
         fs::write(path.join("cloudflare.lock"), "999999999\n").unwrap();

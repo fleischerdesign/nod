@@ -8,7 +8,10 @@
 //! mutating CLI-only commands are audited through the daemon audit store when
 //! it is active.
 
-use crate::application::catalog::Effect;
+use crate::application::catalog::{
+    cli_operation, cli_operation_by_capability, cli_ops, spec as catalog_spec, CapabilityGroup,
+    CapabilityId, CliOperationSpec, Effect,
+};
 use crate::application::contract::ApiError;
 use crate::application::governance::{evaluate_policy, PolicyFailure};
 use crate::commands::wiring::Governance;
@@ -17,20 +20,33 @@ use crate::config::options::{
     SyncCommand,
 };
 use crate::domain::audit::{AuditEntry, AuditOperation};
+use crate::domain::ports::approval_store::ApprovalTargetPolicy;
 use crate::domain::time::now;
 
-/// One CLI-only capability classification.
+/// One CLI-only capability classification derived from the metadata registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CliCapabilitySpec {
     /// Stable policy capability id (`cli_*`).
     pub id: &'static str,
+    /// Envelope operation id.
+    pub operation: &'static str,
     /// Effect class for authorization, audit and documentation.
     pub effect: Effect,
+    /// Grouping metadata from the descriptor table.
+    pub group: CapabilityGroup,
+    /// Approval/plan-binding metadata from the descriptor table.
+    pub approval: ApprovalTargetPolicy,
 }
 
 impl CliCapabilitySpec {
-    const fn new(id: &'static str, effect: Effect) -> Self {
-        Self { id, effect }
+    const fn from_operation(row: &CliOperationSpec, effect: Effect) -> Self {
+        Self {
+            id: row.capability,
+            operation: row.operation,
+            effect,
+            group: row.group,
+            approval: row.approval,
+        }
     }
 
     /// Whether the command may change local or remote state.
@@ -58,164 +74,193 @@ pub enum CliPolicyClass {
 pub fn classify_command(command: &Commands) -> CliPolicyClass {
     match command {
         Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
-            already("deploy_apply", "catalog_operation")
+            already_catalog(CapabilityId::DeployApply)
         }
-        Commands::Build { .. } => cli("cli_build", Effect::StateChanging),
-        Commands::Check { .. } => cli("cli_check", Effect::ReadOnly),
-        Commands::Mcp { .. } => already("mcp", "mcp_tool_policy"),
-        Commands::Capabilities => already("capabilities_list", "catalog_operation"),
-        Commands::Approve { .. } => already("approval.create", "daemon_control"),
-        Commands::Approvals { .. } => already("approval.list", "daemon_control"),
+        Commands::Build { .. } => cli_op(cli_ops::BUILD, None),
+        Commands::Check { .. } => cli_op(cli_ops::CHECK, None),
+        Commands::Mcp { .. } => already_control(cli_ops::MCP),
+        Commands::Capabilities => already_catalog(CapabilityId::CapabilitiesList),
+        Commands::Approve { .. } => already_control(cli_ops::APPROVE),
+        Commands::Approvals { .. } => already_control(cli_ops::APPROVALS),
         Commands::Agent { command } => match command {
             crate::config::options::AgentCommands::Add { .. } => {
-                already("agent.add", "daemon_control")
+                already_control(cli_ops::AGENT_ADD)
             }
             crate::config::options::AgentCommands::List { .. } => {
-                already("agent.list", "daemon_control")
+                already_control(cli_ops::AGENT_LIST)
             }
             crate::config::options::AgentCommands::Revoke { .. } => {
-                already("agent.revoke", "daemon_control")
+                already_control(cli_ops::AGENT_REVOKE)
             }
             crate::config::options::AgentCommands::Rotate { .. } => {
-                already("agent.rotate", "daemon_control")
+                already_control(cli_ops::AGENT_ROTATE)
             }
         },
-        Commands::Status { .. } => already("fleet_status", "catalog_operation"),
-        Commands::Diff { .. } => already("fleet_diff", "catalog_operation"),
-        Commands::Plan { .. } => already("fleet_plan", "catalog_operation"),
-        Commands::Rollback { .. } => already("rollback_apply", "catalog_operation"),
-        Commands::Drift { .. } => already("fleet_drift", "catalog_operation"),
-        Commands::Audit { verify: true, .. } => already("audit.verify", "daemon_control"),
-        Commands::Audit { verify: false, .. } => already("audit_list", "catalog_operation"),
-        Commands::Exec { .. } => cli("cli_exec", Effect::Destructive),
-        Commands::Dashboard { .. } => cli("cli_dashboard", Effect::ReadOnly),
-        Commands::Inputs { .. } => cli("cli_inputs", Effect::ReadOnly),
-        Commands::Metadata { .. } => cli("cli_metadata", Effect::ReadOnly),
-        Commands::Update { .. } => cli("cli_update", Effect::StateChanging),
-        Commands::Generations { .. } => cli("cli_generations", Effect::ReadOnly),
-        Commands::Gc { dry_run, .. } => cli(
-            "cli_gc",
+        Commands::Status { .. } => already_catalog(CapabilityId::FleetStatus),
+        Commands::Diff { .. } => already_catalog(CapabilityId::FleetDiff),
+        Commands::Plan { .. } => already_catalog(CapabilityId::FleetPlan),
+        Commands::Rollback { .. } => already_catalog(CapabilityId::RollbackApply),
+        Commands::Drift { .. } => already_catalog(CapabilityId::FleetDrift),
+        Commands::Audit { verify: true, .. } => already_control(cli_ops::AUDIT_VERIFY),
+        Commands::Audit { verify: false, .. } => already_catalog(CapabilityId::AuditList),
+        Commands::Exec { .. } => cli_op(cli_ops::EXEC, None),
+        Commands::Dashboard { .. } => cli_op(cli_ops::DASHBOARD, None),
+        Commands::Inputs { .. } => cli_op(cli_ops::INPUTS, None),
+        Commands::Metadata { .. } => cli_op(cli_ops::METADATA, None),
+        Commands::Update { .. } => cli_op(cli_ops::UPDATE, None),
+        Commands::Generations { .. } => cli_op(cli_ops::GENERATIONS, None),
+        Commands::Gc { dry_run, .. } => cli_op(
+            cli_ops::GC,
             if *dry_run {
-                Effect::ReadOnly
+                Some(Effect::ReadOnly)
             } else {
-                Effect::Destructive
+                None
             },
         ),
-        Commands::Copy { .. } => cli("cli_copy", Effect::StateChanging),
-        Commands::Eval { .. } => cli("cli_eval", Effect::ReadOnly),
-        Commands::Info { .. } => cli("cli_info", Effect::ReadOnly),
-        Commands::Reboot { .. } => cli("cli_reboot", Effect::Destructive),
+        Commands::Copy { .. } => cli_op(cli_ops::COPY, None),
+        Commands::Eval { .. } => cli_op(cli_ops::EVAL, None),
+        Commands::Info { .. } => cli_op(cli_ops::INFO, None),
+        Commands::Reboot { .. } => cli_op(cli_ops::REBOOT, None),
         Commands::Secrets { command } => match command {
-            SecretCommands::Check { .. } => cli("cli_secret", Effect::ReadOnly),
-            SecretCommands::Rekey { dry_run, .. } => cli(
-                "cli_secret",
+            SecretCommands::Check { .. } => cli_op(cli_ops::SECRETS_CHECK, None),
+            SecretCommands::Rekey { dry_run, .. } => cli_op(
+                cli_ops::SECRETS_REKEY,
                 if *dry_run {
-                    Effect::ReadOnly
+                    Some(Effect::ReadOnly)
                 } else {
-                    Effect::StateChanging
+                    None
                 },
             ),
         },
         Commands::Provider { command } => match command {
-            ProviderCommands::List { .. }
-            | ProviderCommands::Inspect { .. }
-            | ProviderCommands::Schema { .. } => cli("cli_provider", Effect::ReadOnly),
-            ProviderCommands::Test { write, .. } => cli(
-                "cli_provider",
+            ProviderCommands::List { .. } => cli_op(cli_ops::PROVIDER_LIST, None),
+            ProviderCommands::Inspect { .. } => cli_op(cli_ops::PROVIDER_INSPECT, None),
+            ProviderCommands::Schema { .. } => cli_op(cli_ops::PROVIDER_SCHEMA, None),
+            ProviderCommands::Test { write, .. } => cli_op(
+                cli_ops::PROVIDER_TEST,
                 if *write {
-                    Effect::StateChanging
+                    Some(Effect::StateChanging)
                 } else {
-                    Effect::ReadOnly
+                    None
                 },
             ),
-            ProviderCommands::Adopt { apply, .. } => cli(
-                "cli_provider",
+            ProviderCommands::Adopt { apply, .. } => cli_op(
+                cli_ops::PROVIDER_ADOPT,
                 if *apply {
-                    Effect::StateChanging
+                    Some(Effect::StateChanging)
                 } else {
-                    Effect::ReadOnly
+                    None
                 },
             ),
-            ProviderCommands::Status { .. } => already("provider_status", "catalog_operation"),
+            ProviderCommands::Status { .. } => already_catalog(CapabilityId::ProviderStatus),
         },
-        Commands::Config { .. } => cli("cli_config", Effect::ReadOnly),
+        Commands::Config { .. } => cli_op(cli_ops::CONFIG, None),
         Commands::Reconcile {
             apply, rollback, ..
         } => {
             if *rollback {
-                already("provider_rollback", "provider_use_case")
+                already_catalog(CapabilityId::ProviderRollback)
             } else if *apply {
-                already("provider_apply", "provider_use_case")
+                already_catalog(CapabilityId::ProviderApply)
             } else {
-                already("provider_plan", "provider_use_case")
+                already_catalog(CapabilityId::ProviderPlan)
             }
         }
         Commands::Store {
             command: StoreCommands::Optimize { .. },
-        } => cli("cli_store", Effect::StateChanging),
+        } => cli_op(cli_ops::STORE_OPTIMIZE, None),
         Commands::Store {
             command: StoreCommands::Pull { .. },
-        } => already("store_pull", "catalog_operation"),
+        } => already_catalog(CapabilityId::StorePull),
         Commands::Store {
             command: StoreCommands::Serve { .. },
-        } => already("store_serve", "catalog_operation"),
+        } => already_catalog(CapabilityId::StoreServe),
         Commands::Cache {
             command: CacheCommands::Push { dry_run, .. },
-        } => cli(
-            "cli_cache",
+        } => cli_op(
+            cli_ops::CACHE_PUSH,
             if *dry_run {
-                Effect::ReadOnly
+                Some(Effect::ReadOnly)
             } else {
-                Effect::StateChanging
+                None
             },
         ),
         Commands::Cache {
             command: CacheCommands::Serve { .. },
-        } => already("cache_serve", "catalog_operation"),
-        Commands::Graph { .. } => cli("cli_graph", Effect::ReadOnly),
-        Commands::Export { .. } => cli("cli_export", Effect::ReadOnly),
-        Commands::Init { .. } => cli("cli_init", Effect::StateChanging),
-        Commands::Iso { .. } => cli("cli_iso", Effect::StateChanging),
-        Commands::Watch { .. } => cli("cli_watch", Effect::ReadOnly),
+        } => already_catalog(CapabilityId::CacheServe),
+        Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
+        Commands::Export { .. } => cli_op(cli_ops::EXPORT, None),
+        Commands::Init { .. } => cli_op(cli_ops::INIT, None),
+        Commands::Iso { .. } => cli_op(cli_ops::ISO, None),
+        Commands::Watch { .. } => cli_op(cli_ops::WATCH, None),
         Commands::Sync { sync, command, .. } => match command {
-            Some(SyncCommand::Status { .. }) => already("sync_status", "catalog_operation"),
+            Some(SyncCommand::Status { .. }) => already_catalog(CapabilityId::SyncStatus),
             None => {
                 if sync.dry_run || sync.plan {
-                    already("sync_plan", "sync_use_case")
+                    already_catalog(CapabilityId::SyncPlan)
                 } else {
-                    already("sync_apply", "sync_use_case")
+                    already_catalog(CapabilityId::SyncApply)
                 }
             }
         },
         Commands::Daemon { command, .. } => match command {
-            None => already("daemon", "daemon_runtime"),
+            None => already_control(cli_ops::DAEMON),
             Some(DaemonCommands::Status { all: true, .. }) => {
-                already("daemon_fleet_status", "catalog_operation")
+                already_catalog(CapabilityId::DaemonFleetStatus)
             }
-            Some(DaemonCommands::Status { .. }) => already("daemon_status", "catalog_operation"),
-            Some(DaemonCommands::Metrics { .. }) => already("daemon_metrics", "catalog_operation"),
+            Some(DaemonCommands::Status { .. }) => already_catalog(CapabilityId::DaemonStatus),
+            Some(DaemonCommands::Metrics { .. }) => already_catalog(CapabilityId::DaemonMetrics),
             Some(DaemonCommands::Ownership { .. }) => {
-                already("daemon_ownership", "catalog_operation")
+                already_catalog(CapabilityId::DaemonOwnership)
             }
-            Some(DaemonCommands::Events { .. }) => already("daemon_events", "catalog_operation"),
-            Some(DaemonCommands::Trigger { .. }) => already("daemon_trigger", "catalog_operation"),
-            Some(DaemonCommands::Pause { .. }) => already("daemon_pause", "catalog_operation"),
-            Some(DaemonCommands::Resume { .. }) => already("daemon_resume", "catalog_operation"),
-            Some(DaemonCommands::Reload { .. }) => already("daemon_reload", "catalog_operation"),
-            Some(DaemonCommands::Drain { .. }) => already("daemon_drain", "catalog_operation"),
+            Some(DaemonCommands::Events { .. }) => already_catalog(CapabilityId::DaemonEvents),
+            Some(DaemonCommands::Trigger { .. }) => already_catalog(CapabilityId::DaemonTrigger),
+            Some(DaemonCommands::Pause { .. }) => already_catalog(CapabilityId::DaemonPause),
+            Some(DaemonCommands::Resume { .. }) => already_catalog(CapabilityId::DaemonResume),
+            Some(DaemonCommands::Reload { .. }) => already_catalog(CapabilityId::DaemonReload),
+            Some(DaemonCommands::Drain { .. }) => already_catalog(CapabilityId::DaemonDrain),
         },
     }
 }
 
-const fn already(capability: &'static str, mechanism: &'static str) -> CliPolicyClass {
+fn already_catalog(id: CapabilityId) -> CliPolicyClass {
+    let spec = catalog_spec(id);
     CliPolicyClass::AlreadyEnforced {
-        capability,
-        mechanism,
+        capability: spec.id.as_str(),
+        mechanism: "catalog_operation",
     }
 }
 
-const fn cli(id: &'static str, effect: Effect) -> CliPolicyClass {
-    CliPolicyClass::Cli(CliCapabilitySpec::new(id, effect))
+fn already_control(operation: &'static str) -> CliPolicyClass {
+    let row = cli_operation(operation).expect("control operation metadata must exist");
+    CliPolicyClass::AlreadyEnforced {
+        capability: row.capability,
+        mechanism: row.mechanism,
+    }
+}
+
+fn cli_op(operation: &'static str, effect: Option<Effect>) -> CliPolicyClass {
+    let row = cli_operation(operation).expect("CLI operation metadata must exist");
+    CliPolicyClass::Cli(CliCapabilitySpec::from_operation(
+        row,
+        effect.unwrap_or(row.effect),
+    ))
+}
+
+/// Envelope operation id for a CLI command, derived from the shared metadata.
+pub fn operation_id(command: &Commands) -> &'static str {
+    match classify_command(command) {
+        CliPolicyClass::Cli(spec) => spec.operation,
+        CliPolicyClass::AlreadyEnforced { capability, .. } => {
+            if let Ok(id) = capability.parse::<CapabilityId>() {
+                id.as_str()
+            } else {
+                cli_operation_by_capability(capability)
+                    .map(|row| row.operation)
+                    .unwrap_or(capability)
+            }
+        }
+    }
 }
 
 /// Authorizes a CLI-only command before dispatch; already-enforced commands
@@ -272,7 +317,7 @@ pub async fn audit_cli_command(
     let Some(store) = &governance.audit_store else {
         return Ok(());
     };
-    let entry = AuditEntry::new("local", AuditOperation::Cli, outcome)
+    let entry = AuditEntry::new("local", AuditOperation::cli(), outcome)
         .with_actor(Some(governance.actor.clone()))
         .with_detail(format!(
             "cli {} effect={}",
@@ -369,7 +414,15 @@ mod tests {
 
     /// Every CLI leaf command with its expected classification.
     fn samples() -> Vec<(&'static [&'static str], CliPolicyClass)> {
-        let cli = |id, effect| CliPolicyClass::Cli(CliCapabilitySpec { id, effect });
+        let cli = |id, effect| {
+            CliPolicyClass::Cli(CliCapabilitySpec {
+                id,
+                operation: "",
+                effect,
+                group: CapabilityGroup::Cli,
+                approval: ApprovalTargetPolicy::unsupported(),
+            })
+        };
         let enforced = |capability| CliPolicyClass::AlreadyEnforced {
             capability,
             mechanism: "test",
@@ -596,6 +649,19 @@ mod tests {
     }
 
     #[test]
+    fn every_cli_command_has_a_derived_operation_id() {
+        for (args, _) in samples() {
+            let command = parse(args);
+            let operation = operation_id(&command);
+            assert!(!operation.is_empty(), "args: {args:?}");
+            let class = classify_command(&command);
+            if let CliPolicyClass::Cli(spec) = class {
+                assert_eq!(operation, spec.operation, "args: {args:?}");
+            }
+        }
+    }
+
+    #[test]
     fn already_enforced_commands_are_not_evaluated_twice() {
         let deny = policy("version = 1\ndefault = \"deny\"\n");
         let governance = governance(actor(1000, "alice", None), Some(deny));
@@ -722,7 +788,7 @@ effect = "require_approval"
         {
             let entries = store.entries.lock().unwrap();
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].operation, AuditOperation::Cli);
+            assert_eq!(entries[0].operation, AuditOperation::cli());
             assert_eq!(entries[0].outcome, "completed");
             assert!(entries[0]
                 .detail

@@ -177,59 +177,8 @@
       "type": "object"
     },
     "AuditOperation": {
-      "description": "What kind of operation produced an audit entry.",
-      "oneOf": [
-        {
-          "const": "deploy",
-          "description": "A fleet deployment (switch/test/boot or reboot).",
-          "type": "string"
-        },
-        {
-          "const": "rollback",
-          "description": "A single-host rollback.",
-          "type": "string"
-        },
-        {
-          "const": "sync",
-          "description": "A reconciliation cycle.",
-          "type": "string"
-        },
-        {
-          "const": "provider",
-          "description": "A provider-specific operation.",
-          "type": "string"
-        },
-        {
-          "const": "reconcile",
-          "description": "A provider reconcile run.",
-          "type": "string"
-        },
-        {
-          "const": "agent",
-          "description": "Agent credential administration.",
-          "type": "string"
-        },
-        {
-          "const": "approval",
-          "description": "Approval creation, request or consumption.",
-          "type": "string"
-        },
-        {
-          "const": "store",
-          "description": "Artifact/store transfer, export, import or cache serving.",
-          "type": "string"
-        },
-        {
-          "const": "cli",
-          "description": "CLI-only utility command.",
-          "type": "string"
-        },
-        {
-          "const": "command",
-          "description": "Optional argv-only `exec.command` invocation.",
-          "type": "string"
-        }
-      ]
+      "description": "Open operation id/category recorded in an audit entry.\n\nCore operations use the associated constructors below; plugins and CLI\ncapabilities may record any validated operation id (trimmed, non-empty,\nbounded, no whitespace or control characters).",
+      "type": "string"
     },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",

@@ -34,9 +34,21 @@ pub async fn execute(
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     // `--continue-on-error` is the inverse of `--fail-fast`.
-    let continue_on_error = on_error.map(|mode| mode == "continue").unwrap_or(false);
+    let continue_on_error = match on_error {
+        None | Some("fail-fast") => false,
+        Some("continue") => true,
+        Some(other) => {
+            return Err(ApiError::invalid_input(format!(
+                "unknown --on-error mode '{other}' (expected fail-fast or continue)"
+            )))
+        }
+    };
     let effective_fail_fast = !continue_on_error && fail_fast;
-    let parsed_action = DeploymentAction::parse(action).unwrap_or(DeploymentAction::Switch);
+    let parsed_action = DeploymentAction::parse(action).ok_or_else(|| {
+        ApiError::invalid_input(format!(
+            "unknown deployment action '{action}' (expected switch, boot, test, dry-run, build or rollback)"
+        ))
+    })?;
 
     execute_lifecycle(
         ctx,

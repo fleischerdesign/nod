@@ -223,7 +223,7 @@ fn test_options(dir: &Path) -> SyncOptions {
         gate_interval_secs: 0,
         jitter_percent: 0,
         concurrency: 1,
-        strategy: "all".to_string(),
+        strategy: nod_domain::plan::RolloutStrategy::All,
         state_dir: dir.to_path_buf(),
         ..Default::default()
     }
@@ -769,7 +769,7 @@ async fn audit_record_list_verify_agent_and_actor_override_over_control_socket()
 
     let mut entry = nod::domain::audit::AuditEntry::new(
         "atlas",
-        nod::domain::audit::AuditOperation::Deploy,
+        nod::domain::audit::AuditOperation::deploy(),
         "completed",
     )
     .with_actor(Some(base_actor.clone()));
@@ -810,7 +810,7 @@ async fn audit_record_list_verify_agent_and_actor_override_over_control_socket()
     let token_client = DaemonClient::new().with_agent_token(Some(issued.token));
     let mut agent_entry = nod::domain::audit::AuditEntry::new(
         "boreas",
-        nod::domain::audit::AuditOperation::Sync,
+        nod::domain::audit::AuditOperation::sync(),
         "deployed",
     );
     agent_entry.actor = None;

@@ -33,6 +33,17 @@ pub trait DeployerPort: Send + Sync {
         verbose: bool,
     ) -> Result<DeploymentReport, NodError>;
 
+    /// Previews what activating `closure` would change on `host` without
+    /// activating anything. Adapters that have no preview return `Ok(None)`.
+    async fn activation_preview(
+        &self,
+        host: &HostEntity,
+        closure: &Path,
+    ) -> Result<Option<String>, NodError> {
+        let _ = (host, closure);
+        Ok(None)
+    }
+
     /// Reverts a host to its previously known-good generation profile.
     async fn rollback(&self, host: &HostEntity) -> Result<(), NodError>;
 

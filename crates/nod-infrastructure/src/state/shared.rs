@@ -85,6 +85,7 @@ pub fn ensure_state_layout(state_dir: &Path) -> io::Result<()> {
     if state_dir.as_os_str().is_empty() || state_dir == Path::new(".") {
         return Ok(());
     }
+    reject_legacy_state_layout(state_dir)?;
     let existed = state_dir.exists();
     if !existed {
         fs::create_dir_all(state_dir)?;
@@ -102,47 +103,32 @@ pub fn ensure_state_layout(state_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Moves a legacy shared file or directory into the shared subdirectory.
-fn move_legacy_path(src: &Path, dst: &Path) -> io::Result<()> {
-    if !src.exists() || dst.exists() {
+/// Rejects legacy pre-layout state files at the state root or the removed
+/// standalone approval fallback. One current on-disk layout is supported; old
+/// layouts must be migrated out of band.
+pub fn reject_legacy_state_layout(state_dir: &Path) -> io::Result<()> {
+    if state_dir.as_os_str().is_empty() || state_dir == Path::new(".") || !state_dir.exists() {
         return Ok(());
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(src, dst)
-}
-
-/// Migrates current-phase shared files from the state root into `shared/`.
-///
-/// Existing files in `<state-dir>` (phase D layout) are moved when the new
-/// path is absent; existing new files always win and legacy files are left
-/// untouched. Legacy approvals are migrated separately by the daemon.
-pub fn migrate_legacy_shared_state(state_dir: &Path) -> io::Result<()> {
-    ensure_state_layout(state_dir)?;
-    let shared = shared_dir(state_dir);
-    for name in ["state.json", "sync.lock", "events.jsonl"] {
-        move_legacy_path(&state_dir.join(name), &shared.join(name))?;
-    }
-    if let Ok(entries) = fs::read_dir(state_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("events.jsonl.") {
-                move_legacy_path(&entry.path(), &shared.join(&name))?;
-            }
-        }
-    }
-    let legacy_providers = state_dir.join("providers");
-    let shared_providers = shared.join("providers");
-    if legacy_providers.is_dir() {
-        if !shared_providers.exists() {
-            move_legacy_path(&legacy_providers, &shared_providers)?;
-            ensure_shared_dir(&shared_providers)?;
-        } else {
-            for entry in fs::read_dir(&legacy_providers)?.flatten() {
-                move_legacy_path(&entry.path(), &shared_providers.join(entry.file_name()))?;
-            }
+    for relative in [
+        "state.json",
+        "sync.lock",
+        "events.jsonl",
+        "approvals.json",
+        "approvals.lock",
+        "providers",
+        "shared/approvals.json",
+        "shared/approvals.lock",
+    ] {
+        let path = state_dir.join(relative);
+        if path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "legacy state layout detected at {}; remove or migrate it out of band",
+                    path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -325,6 +311,7 @@ pub(crate) fn write_atomic_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Opens (creating when needed) a shared `flock` target with mode `0660`.
+#[cfg(test)]
 pub(crate) fn open_shared_lock(path: &Path) -> io::Result<File> {
     ensure_shared_dir(parent_of(path))?;
     let file = match OpenOptions::new()
@@ -453,46 +440,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_shared_files_migrate_into_shared_subdirectory() {
-        let dir = tempdir().unwrap();
-        let state_dir = dir.path().join("nod");
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(state_dir.join("state.json"), "{\"version\":2}").unwrap();
-        fs::write(state_dir.join("events.jsonl"), "line\n").unwrap();
-        fs::write(state_dir.join("events.jsonl.1"), "old\n").unwrap();
-        fs::create_dir_all(state_dir.join("providers")).unwrap();
-        fs::write(state_dir.join("providers/example.ownership.json"), "{}").unwrap();
-
-        migrate_legacy_shared_state(&state_dir).unwrap();
-
-        let shared = shared_dir(&state_dir);
-        assert_eq!(
-            fs::read_to_string(shared.join("state.json")).unwrap(),
-            "{\"version\":2}"
-        );
-        assert_eq!(
-            fs::read_to_string(shared.join("events.jsonl")).unwrap(),
-            "line\n"
-        );
-        assert_eq!(
-            fs::read_to_string(shared.join("events.jsonl.1")).unwrap(),
-            "old\n"
-        );
-        assert_eq!(
-            fs::read_to_string(shared.join("providers/example.ownership.json")).unwrap(),
-            "{}"
-        );
-        assert!(!state_dir.join("state.json").exists());
-        assert!(!state_dir.join("providers").exists());
-        assert_eq!(
-            fs::metadata(shared.join("providers"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            SHARED_DIR_MODE & 0o777
-        );
-        // Idempotent on the new layout.
-        migrate_legacy_shared_state(&state_dir).unwrap();
+    fn legacy_state_layout_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("state.json"), "{}").unwrap();
+        let error = ensure_state_layout(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("legacy state layout"));
     }
 }

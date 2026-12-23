@@ -65,7 +65,10 @@ pub async fn execute_optimize(
             return Err(error
                 .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
         }
-        output.emit_success("store_optimize", &reports)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::STORE_OPTIMIZE,
+            &reports,
+        )?;
         return Ok(());
     }
 

@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use schemars::{schema_for, JsonSchema};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -34,129 +35,560 @@ use crate::operations::sync::SyncStatusInput;
 use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
 use nod_domain::event::EventsPage;
-use nod_domain::ports::approval_store::ApprovalRequest;
+use nod_domain::ports::approval_store::{ApprovalRequest, ApprovalTargetPolicy};
 use nod_domain::sync::{SyncReport, SyncStatus};
 
-/// Stable identifier of one catalog operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CapabilityId {
-    CapabilitiesList,
-    FleetStatus,
-    FleetPlan,
-    FleetDiff,
-    FleetDrift,
-    DeployApply,
-    RollbackApply,
-    SyncStatus,
-    SyncPlan,
-    SyncApply,
-    DaemonStatus,
-    DaemonMetrics,
-    DaemonFleetStatus,
-    DaemonOwnership,
-    DaemonEvents,
-    DaemonTrigger,
-    DaemonPause,
-    DaemonResume,
-    DaemonReload,
-    DaemonDrain,
-    ProviderStatus,
-    ProviderPlan,
-    ProviderApply,
-    ProviderRollback,
-    AuditList,
-    ApprovalRequest,
-    StorePull,
-    StoreServe,
-    CacheServe,
-}
-
-impl CapabilityId {
-    /// Every capability in catalog order.
-    pub const ALL: [CapabilityId; 29] = [
-        CapabilityId::CapabilitiesList,
-        CapabilityId::FleetStatus,
-        CapabilityId::FleetPlan,
-        CapabilityId::FleetDiff,
-        CapabilityId::FleetDrift,
-        CapabilityId::DeployApply,
-        CapabilityId::RollbackApply,
-        CapabilityId::SyncStatus,
-        CapabilityId::SyncPlan,
-        CapabilityId::SyncApply,
-        CapabilityId::DaemonStatus,
-        CapabilityId::DaemonMetrics,
-        CapabilityId::DaemonFleetStatus,
-        CapabilityId::DaemonOwnership,
-        CapabilityId::DaemonEvents,
-        CapabilityId::DaemonTrigger,
-        CapabilityId::DaemonPause,
-        CapabilityId::DaemonResume,
-        CapabilityId::DaemonReload,
-        CapabilityId::DaemonDrain,
-        CapabilityId::ProviderStatus,
-        CapabilityId::ProviderPlan,
-        CapabilityId::ProviderApply,
-        CapabilityId::ProviderRollback,
-        CapabilityId::AuditList,
-        CapabilityId::ApprovalRequest,
-        CapabilityId::StorePull,
-        CapabilityId::StoreServe,
-        CapabilityId::CacheServe,
-    ];
-
-    /// The stable operation id / MCP tool name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CapabilityId::CapabilitiesList => "capabilities_list",
-            CapabilityId::FleetStatus => "fleet_status",
-            CapabilityId::FleetPlan => "fleet_plan",
-            CapabilityId::FleetDiff => "fleet_diff",
-            CapabilityId::FleetDrift => "fleet_drift",
-            CapabilityId::DeployApply => "deploy_apply",
-            CapabilityId::RollbackApply => "rollback_apply",
-            CapabilityId::SyncStatus => "sync_status",
-            CapabilityId::SyncPlan => "sync_plan",
-            CapabilityId::SyncApply => "sync_apply",
-            CapabilityId::DaemonStatus => "daemon_status",
-            CapabilityId::DaemonMetrics => "daemon_metrics",
-            CapabilityId::DaemonFleetStatus => "daemon_fleet_status",
-            CapabilityId::DaemonOwnership => "daemon_ownership",
-            CapabilityId::DaemonEvents => "daemon_events",
-            CapabilityId::DaemonTrigger => "daemon_trigger",
-            CapabilityId::DaemonPause => "daemon_pause",
-            CapabilityId::DaemonResume => "daemon_resume",
-            CapabilityId::DaemonReload => "daemon_reload",
-            CapabilityId::DaemonDrain => "daemon_drain",
-            CapabilityId::ProviderStatus => "provider_status",
-            CapabilityId::ProviderPlan => "provider_plan",
-            CapabilityId::ProviderApply => "provider_apply",
-            CapabilityId::ProviderRollback => "provider_rollback",
-            CapabilityId::AuditList => "audit_list",
-            CapabilityId::ApprovalRequest => "approval_request",
-            CapabilityId::StorePull => "store_pull",
-            CapabilityId::StoreServe => "store_serve",
-            CapabilityId::CacheServe => "cache_serve",
+macro_rules! define_catalog {
+    ($(
+        $variant:ident => $id:literal, {
+            $($field:tt)*
+        }, handler: $handler:path, input: $input:ty, output: $output:ty;
+    )+) => {
+        /// Stable identifier of one catalog operation.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        #[serde(rename_all = "snake_case")]
+        pub enum CapabilityId {
+            $($variant),+
         }
-    }
+
+        impl CapabilityId {
+            /// The stable operation id / MCP tool name.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(CapabilityId::$variant => $id),+
+                }
+            }
+        }
+
+        impl fmt::Display for CapabilityId {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for CapabilityId {
+            type Err = NodError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($id => Ok(CapabilityId::$variant),)+
+                    _ => Err(NodError::config(format!("unknown capability '{value}'"))),
+                }
+            }
+        }
+
+        static CATALOG: [CapabilitySpec; [$(stringify!($variant)),+].len()] = [
+            $(
+                CapabilitySpec {
+                    id: CapabilityId::$variant,
+                    $($field)*
+                }
+            ),+
+        ];
+
+        /// Executes one capability by id with JSON arguments and returns the
+        /// serialized operation output (not wrapped in an envelope).
+        pub async fn execute_capability(
+            id: CapabilityId,
+            ctx: &crate::operations::OperationsContext,
+            args: Value,
+        ) -> Result<Value, ApiError> {
+            match id {
+                $(
+                    CapabilityId::$variant => {
+                        let input: $input = parse_input(id, args)?;
+                        serialize_output(id, $handler(ctx, input).await?)
+                    }
+                ),+
+            }
+        }
+    };
 }
 
-impl fmt::Display for CapabilityId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+define_catalog! {
+    CapabilitiesList => "capabilities_list", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "List capabilities",
+        description:
+        "List every operation in the nod control-plane catalog with metadata and schemas.",
+        group: CapabilityGroup::Meta,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<CapabilitiesListInput>(),
+        output_schema: || envelope_schema::<CapabilitiesListOutput>(),
+    }, handler: crate::operations::capabilities::capabilities_list, input: CapabilitiesListInput, output: CapabilitiesListOutput;
+    FleetStatus => "fleet_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Fleet status",
+        description: "Report discovered hosts and their live reachability.",
+        group: CapabilityGroup::Fleet,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Optional,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status", "exec.probe"],
+        input_schema: || schema_of::<FleetStatusInput>(),
+        output_schema: || envelope_schema::<FleetStatusOutput>(),
+    }, handler: crate::operations::fleet::fleet_status, input: FleetStatusInput, output: FleetStatusOutput;
+    FleetPlan => "fleet_plan", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Fleet plan",
+        description:
+        "Build toplevel closures and preview a deployment without activating any host.",
+        group: CapabilityGroup::Fleet,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build"],
+        input_schema: || schema_of::<FleetPlanInput>(),
+        output_schema: || envelope_schema::<FleetPlanOutput>(),
+    }, handler: crate::operations::fleet::fleet_plan, input: FleetPlanInput, output: FleetPlanOutput;
+    FleetDiff => "fleet_diff", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Fleet diff",
+        description: "Compare each selected host's live closure with a freshly built closure.",
+        group: CapabilityGroup::Fleet,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
+        input_schema: || schema_of::<FleetDiffInput>(),
+        output_schema: || envelope_schema::<FleetDiffOutput>(),
+    }, handler: crate::operations::fleet::fleet_diff, input: FleetDiffInput, output: FleetDiffOutput;
+    FleetDrift => "fleet_drift", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Fleet drift",
+        description: "Detect configuration drift between live closures and the flake.",
+        group: CapabilityGroup::Fleet,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
+        input_schema: || schema_of::<FleetDriftInput>(),
+        output_schema: || envelope_schema::<FleetDriftOutput>(),
+    }, handler: crate::operations::fleet::fleet_drift, input: FleetDriftInput, output: FleetDriftOutput;
+    DeployApply => "deploy_apply", {
+        approval: ApprovalTargetPolicy::plan_required(),
+        title: "Deploy fleet",
+        description: "Rebuild and activate selected hosts with the configured rollout policy.",
+        group: CapabilityGroup::Deploy,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build", "exec.activate", "exec.health"],
+        input_schema: || schema_of::<DeployApplyInput>(),
+        output_schema: || envelope_schema::<DeploymentOutput>(),
+    }, handler: crate::operations::fleet::deploy_apply, input: DeployApplyInput, output: DeploymentOutput;
+    RollbackApply => "rollback_apply", {
+        approval: ApprovalTargetPolicy::plan_forbidden(),
+        title: "Rollback host",
+        description: "Revert exactly one host to its previous NixOS profile generation.",
+        group: CapabilityGroup::Deploy,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::SingleHost,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.rollback", "exec.health"],
+        input_schema: || schema_of::<RollbackApplyInput>(),
+        output_schema: || envelope_schema::<RollbackOutput>(),
+    }, handler: crate::operations::fleet::rollback_apply, input: RollbackApplyInput, output: RollbackOutput;
+    SyncStatus => "sync_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Sync status",
+        description: "Show the reconciler's revisions, stored state and optional per-host drift.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Optional,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.status"],
+        input_schema: || schema_of::<SyncStatusInput>(),
+        output_schema: || envelope_schema::<SyncStatus>(),
+    }, handler: crate::operations::sync::sync_status, input: SyncStatusInput, output: SyncStatus;
+    SyncPlan => "sync_plan", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Sync plan",
+        description: "Run one dry-run reconciliation cycle and report what would change.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.status"],
+        input_schema: || schema_of::<SyncRunInput>(),
+        output_schema: || envelope_schema::<SyncReport>(),
+    }, handler: crate::operations::sync::sync_plan, input: SyncRunInput, output: SyncReport;
+    SyncApply => "sync_apply", {
+        approval: ApprovalTargetPolicy::plan_required(),
+        title: "Sync apply",
+        description: "Run one real reconciliation cycle; the same head is a no-op.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
+        input_schema: || schema_of::<SyncRunInput>(),
+        output_schema: || envelope_schema::<SyncReport>(),
+    }, handler: crate::operations::sync::sync_apply, input: SyncRunInput, output: SyncReport;
+    DaemonStatus => "daemon_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon status",
+        description: "Read a daemon's runtime snapshot.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonStatusOutput>(),
+    }, handler: crate::operations::daemon::daemon_status, input: DaemonTarget, output: DaemonStatusOutput;
+    DaemonMetrics => "daemon_metrics", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon metrics",
+        description: "Read a daemon's runtime counters and gauges.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonMetricsOutput>(),
+    }, handler: crate::operations::daemon::daemon_metrics, input: DaemonTarget, output: DaemonMetricsOutput;
+    DaemonFleetStatus => "daemon_fleet_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon fleet status",
+        description:
+        "Query every discovered host's daemon concurrently and report per-host results.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status", "exec.probe"],
+        input_schema: || schema_of::<DaemonFleetStatusInput>(),
+        output_schema: || envelope_schema::<DaemonFleetStatusOutput>(),
+    }, handler: crate::operations::daemon::daemon_fleet_status, input: DaemonFleetStatusInput, output: DaemonFleetStatusOutput;
+    DaemonOwnership => "daemon_ownership", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon ownership",
+        description: "Report declared daemon ownership scopes and conservative overlap conflicts.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<DaemonOwnershipInput>(),
+        output_schema: || envelope_schema::<DaemonOwnershipOutput>(),
+    }, handler: crate::operations::daemon::daemon_ownership, input: DaemonOwnershipInput, output: DaemonOwnershipOutput;
+    DaemonEvents => "daemon_events", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon events",
+        description: "Read a page of sequenced events from a daemon journal.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.events"],
+        input_schema: || schema_of::<DaemonEventsInput>(),
+        output_schema: || envelope_schema::<EventsPage>(),
+    }, handler: crate::operations::daemon::daemon_events, input: DaemonEventsInput, output: EventsPage;
+    DaemonTrigger => "daemon_trigger", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon trigger",
+        description: "Trigger a reconciliation sweep now, or queue it behind the active activity.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonTriggerOutput>(),
+    }, handler: crate::operations::daemon::daemon_trigger, input: DaemonTarget, output: DaemonTriggerOutput;
+    DaemonPause => "daemon_pause", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon pause",
+        description: "Pause new sweeps and provider runs.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonPauseOutput>(),
+    }, handler: crate::operations::daemon::daemon_pause, input: DaemonTarget, output: DaemonPauseOutput;
+    DaemonResume => "daemon_resume", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon resume",
+        description: "Resume paused daemon scheduling.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonResumeOutput>(),
+    }, handler: crate::operations::daemon::daemon_resume, input: DaemonTarget, output: DaemonResumeOutput;
+    DaemonReload => "daemon_reload", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon reload",
+        description: "Reload the daemon's providers and fleet declaration.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonReloadOutput>(),
+    }, handler: crate::operations::daemon::daemon_reload, input: DaemonTarget, output: DaemonReloadOutput;
+    DaemonDrain => "daemon_drain", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Daemon drain",
+        description: "Drain the daemon: finish the active activity and stop cleanly.",
+        group: CapabilityGroup::Daemon,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.sync"],
+        input_schema: || schema_of::<DaemonTarget>(),
+        output_schema: || envelope_schema::<DaemonDrainOutput>(),
+    }, handler: crate::operations::daemon::daemon_drain, input: DaemonTarget, output: DaemonDrainOutput;
+    ProviderStatus => "provider_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Provider status",
+        description: "Summarise every declared provider without applying changes.",
+        group: CapabilityGroup::Provider,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
+        input_schema: || schema_of::<ProviderStatusInput>(),
+        output_schema: || envelope_schema::<ProviderStatusOutput>(),
+    }, handler: crate::operations::provider::provider_status, input: ProviderStatusInput, output: ProviderStatusOutput;
+    ProviderPlan => "provider_plan", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Provider plan",
+        description: "Observe and plan one declared provider without applying changes.",
+        group: CapabilityGroup::Provider,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
+        input_schema: || schema_of::<ProviderPlanInput>(),
+        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
+    }, handler: crate::operations::provider::provider_plan, input: ProviderPlanInput, output: ProviderReconcileOutput;
+    ProviderApply => "provider_apply", {
+        approval: ApprovalTargetPolicy::plan_required(),
+        title: "Provider apply",
+        description: "Converge one declared provider to its declared desired state.",
+        group: CapabilityGroup::Provider,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
+        input_schema: || schema_of::<ProviderApplyInput>(),
+        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
+    }, handler: crate::operations::provider::provider_apply, input: ProviderApplyInput, output: ProviderReconcileOutput;
+    ProviderRollback => "provider_rollback", {
+        approval: ApprovalTargetPolicy::plan_forbidden(),
+        title: "Provider rollback",
+        description: "Undo the last recorded plan for one declared provider.",
+        group: CapabilityGroup::Provider,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
+        input_schema: || schema_of::<ProviderRollbackInput>(),
+        output_schema: || envelope_schema::<ProviderRollbackOutput>(),
+    }, handler: crate::operations::provider::provider_rollback, input: ProviderRollbackInput, output: ProviderRollbackOutput;
+    AuditList => "audit_list", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Audit list",
+        description: "Read recorded operational audit entries, newest first.",
+        group: CapabilityGroup::Audit,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["sign.audit"],
+        input_schema: || schema_of::<AuditListInput>(),
+        output_schema: || envelope_schema::<AuditListOutput>(),
+    }, handler: crate::operations::audit::audit_list, input: AuditListInput, output: AuditListOutput;
+    ApprovalRequest => "approval_request", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Request approval",
+        description:
+        "Create a pending approval request for a destructive capability; an approver can approve it by id.",
+        group: CapabilityGroup::Approval,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["approvals.mediate"],
+        input_schema: || schema_of::<ApprovalRequestInput>(),
+        output_schema: || envelope_schema::<ApprovalRequest>(),
+    }, handler: crate::operations::approval::approval_request, input: ApprovalRequestInput, output: ApprovalRequest;
+    StorePull => "store_pull", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Pull store artifact",
+        description:
+        "Pull a content-addressed artifact or Nix store closure over Iroh blobs, verify hashes, signatures and closure completeness, and import it into the local Nix store.",
+        group: CapabilityGroup::Store,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["store.pull"],
+        input_schema: || schema_of::<StorePullInput>(),
+        output_schema: || envelope_schema::<nod_domain::artifact::ArtifactPullReport>(),
+    }, handler: crate::operations::store::store_pull, input: StorePullInput, output: nod_domain::artifact::ArtifactPullReport;
+    StoreServe => "store_serve", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Serve store artifact",
+        description:
+        "Export explicit Nix store closures into the content-addressed cache and allow trusted peers to fetch them over Iroh blobs.",
+        group: CapabilityGroup::Store,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["store.serve"],
+        input_schema: || schema_of::<StoreServeInput>(),
+        output_schema: || envelope_schema::<StoreServeOutput>(),
+    }, handler: crate::operations::store::store_serve, input: StoreServeInput, output: StoreServeOutput;
+    CacheServe => "cache_serve", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Serve local cache",
+        description:
+        "Expose explicitly named cached artifacts or blob hashes to trusted peers through the local artifact cache.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.serve"],
+        input_schema: || schema_of::<CacheServeInput>(),
+        output_schema: || envelope_schema::<CacheServeOutput>(),
+    }, handler: crate::operations::store::cache_serve, input: CacheServeInput, output: CacheServeOutput;
 }
 
-impl FromStr for CapabilityId {
-    type Err = NodError;
+fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
+    serde_json::from_value(args).map_err(|error| {
+        ApiError::invalid_input(format!("invalid arguments for {}: {error}", id.as_str()))
+    })
+}
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        CapabilityId::ALL
-            .into_iter()
-            .find(|id| id.as_str() == value)
-            .ok_or_else(|| NodError::config(format!("unknown capability '{value}'")))
-    }
+fn serialize_output<T: Serialize>(id: CapabilityId, output: T) -> Result<Value, ApiError> {
+    serde_json::to_value(output).map_err(|error| {
+        ApiError::internal(format!("cannot serialize {} output: {error}", id.as_str()))
+    })
 }
 
 /// Whether an operation changes nothing, changes state, or is destructive.
@@ -211,6 +643,8 @@ pub enum CapabilityGroup {
     Approval,
     Store,
     Cache,
+    /// CLI-only utility command or control-plane client operation.
+    Cli,
 }
 
 /// MCP-style annotation mapping derived from a capability spec.
@@ -253,6 +687,8 @@ pub struct CapabilitySpec {
     pub mcp_exposed: bool,
     /// Node capabilities required to execute this operation.
     pub required_node_capabilities: &'static [&'static str],
+    /// Approval/plan-binding metadata for this operation.
+    pub approval: ApprovalTargetPolicy,
     /// Input JSON Schema generator.
     pub input_schema: fn() -> Value,
     /// Output envelope JSON Schema generator.
@@ -292,6 +728,7 @@ impl CapabilitySpec {
                         .expect("catalog required capability must be a valid node capability id")
                 })
                 .collect(),
+            approval: self.approval,
             annotations: self.annotations(),
             input_schema: (self.input_schema)(),
             output_schema: (self.output_schema)(),
@@ -326,6 +763,8 @@ pub struct CapabilityDescriptor {
     pub mcp_exposed: bool,
     /// Node capabilities required to execute this operation.
     pub required_node_capabilities: Vec<NodeCapabilityId>,
+    /// Approval/plan-binding metadata.
+    pub approval: ApprovalTargetPolicy,
     /// Derived annotation hints.
     pub annotations: CapabilityAnnotations,
     /// JSON Schema of the operation input.
@@ -342,480 +781,6 @@ fn envelope_schema<T: JsonSchema>() -> Value {
     schema_of::<Envelope<T>>()
 }
 
-static CATALOG: [CapabilitySpec; 29] = [
-    CapabilitySpec {
-        id: CapabilityId::CapabilitiesList,
-        title: "List capabilities",
-        description:
-            "List every operation in the nod control-plane catalog with metadata and schemas.",
-        group: CapabilityGroup::Meta,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: false,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: false,
-        required_node_capabilities: &["exec.status"],
-        input_schema: || schema_of::<CapabilitiesListInput>(),
-        output_schema: || envelope_schema::<CapabilitiesListOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::FleetStatus,
-        title: "Fleet status",
-        description: "Report discovered hosts and their live reachability.",
-        group: CapabilityGroup::Fleet,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Optional,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.status", "exec.probe"],
-        input_schema: || schema_of::<FleetStatusInput>(),
-        output_schema: || envelope_schema::<FleetStatusOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::FleetPlan,
-        title: "Fleet plan",
-        description:
-            "Build toplevel closures and preview a deployment without activating any host.",
-        group: CapabilityGroup::Fleet,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.eval", "exec.build"],
-        input_schema: || schema_of::<FleetPlanInput>(),
-        output_schema: || envelope_schema::<FleetPlanOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::FleetDiff,
-        title: "Fleet diff",
-        description: "Compare each selected host's live closure with a freshly built closure.",
-        group: CapabilityGroup::Fleet,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
-        input_schema: || schema_of::<FleetDiffInput>(),
-        output_schema: || envelope_schema::<FleetDiffOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::FleetDrift,
-        title: "Fleet drift",
-        description: "Detect configuration drift between live closures and the flake.",
-        group: CapabilityGroup::Fleet,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
-        input_schema: || schema_of::<FleetDriftInput>(),
-        output_schema: || envelope_schema::<FleetDriftOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DeployApply,
-        title: "Deploy fleet",
-        description: "Rebuild and activate selected hosts with the configured rollout policy.",
-        group: CapabilityGroup::Deploy,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::NonIdempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.eval", "exec.build", "exec.activate", "exec.health"],
-        input_schema: || schema_of::<DeployApplyInput>(),
-        output_schema: || envelope_schema::<DeploymentOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::RollbackApply,
-        title: "Rollback host",
-        description: "Revert exactly one host to its previous NixOS profile generation.",
-        group: CapabilityGroup::Deploy,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::SingleHost,
-        idempotency: Idempotency::NonIdempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.rollback", "exec.health"],
-        input_schema: || schema_of::<RollbackApplyInput>(),
-        output_schema: || envelope_schema::<RollbackOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::SyncStatus,
-        title: "Sync status",
-        description: "Show the reconciler's revisions, stored state and optional per-host drift.",
-        group: CapabilityGroup::Sync,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Optional,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["git.sync", "exec.status"],
-        input_schema: || schema_of::<SyncStatusInput>(),
-        output_schema: || envelope_schema::<SyncStatus>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::SyncPlan,
-        title: "Sync plan",
-        description: "Run one dry-run reconciliation cycle and report what would change.",
-        group: CapabilityGroup::Sync,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.status"],
-        input_schema: || schema_of::<SyncRunInput>(),
-        output_schema: || envelope_schema::<SyncReport>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::SyncApply,
-        title: "Sync apply",
-        description: "Run one real reconciliation cycle; the same head is a no-op.",
-        group: CapabilityGroup::Sync,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::Required,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
-        input_schema: || schema_of::<SyncRunInput>(),
-        output_schema: || envelope_schema::<SyncReport>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonStatus,
-        title: "Daemon status",
-        description: "Read a daemon's runtime snapshot.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.status"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonStatusOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonMetrics,
-        title: "Daemon metrics",
-        description: "Read a daemon's runtime counters and gauges.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.status"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonMetricsOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonFleetStatus,
-        title: "Daemon fleet status",
-        description:
-            "Query every discovered host's daemon concurrently and report per-host results.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.status", "exec.probe"],
-        input_schema: || schema_of::<DaemonFleetStatusInput>(),
-        output_schema: || envelope_schema::<DaemonFleetStatusOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonOwnership,
-        title: "Daemon ownership",
-        description: "Report declared daemon ownership scopes and conservative overlap conflicts.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.status"],
-        input_schema: || schema_of::<DaemonOwnershipInput>(),
-        output_schema: || envelope_schema::<DaemonOwnershipOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonEvents,
-        title: "Daemon events",
-        description: "Read a page of sequenced events from a daemon journal.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["exec.events"],
-        input_schema: || schema_of::<DaemonEventsInput>(),
-        output_schema: || envelope_schema::<EventsPage>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonTrigger,
-        title: "Daemon trigger",
-        description: "Trigger a reconciliation sweep now, or queue it behind the active activity.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::NonIdempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["coordinate.sync"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonTriggerOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonPause,
-        title: "Daemon pause",
-        description: "Pause new sweeps and provider runs.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["coordinate.sync"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonPauseOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonResume,
-        title: "Daemon resume",
-        description: "Resume paused daemon scheduling.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["coordinate.sync"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonResumeOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonReload,
-        title: "Daemon reload",
-        description: "Reload the daemon's providers and fleet declaration.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["coordinate.sync"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonReloadOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::DaemonDrain,
-        title: "Daemon drain",
-        description: "Drain the daemon: finish the active activity and stop cleanly.",
-        group: CapabilityGroup::Daemon,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["coordinate.sync"],
-        input_schema: || schema_of::<DaemonTarget>(),
-        output_schema: || envelope_schema::<DaemonDrainOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::ProviderStatus,
-        title: "Provider status",
-        description: "Summarise every declared provider without applying changes.",
-        group: CapabilityGroup::Provider,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderStatusInput>(),
-        output_schema: || envelope_schema::<ProviderStatusOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::ProviderPlan,
-        title: "Provider plan",
-        description: "Observe and plan one declared provider without applying changes.",
-        group: CapabilityGroup::Provider,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderPlanInput>(),
-        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::ProviderApply,
-        title: "Provider apply",
-        description: "Converge one declared provider to its declared desired state.",
-        group: CapabilityGroup::Provider,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderApplyInput>(),
-        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::ProviderRollback,
-        title: "Provider rollback",
-        description: "Undo the last recorded plan for one declared provider.",
-        group: CapabilityGroup::Provider,
-        effect: Effect::Destructive,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::NonIdempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderRollbackInput>(),
-        output_schema: || envelope_schema::<ProviderRollbackOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::AuditList,
-        title: "Audit list",
-        description: "Read recorded operational audit entries, newest first.",
-        group: CapabilityGroup::Audit,
-        effect: Effect::ReadOnly,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Pure,
-        open_world: false,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["sign.audit"],
-        input_schema: || schema_of::<AuditListInput>(),
-        output_schema: || envelope_schema::<AuditListOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::ApprovalRequest,
-        title: "Request approval",
-        description:
-            "Create a pending approval request for a destructive capability; an approver can approve it by id.",
-        group: CapabilityGroup::Approval,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::NonIdempotent,
-        open_world: false,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["approvals.mediate"],
-        input_schema: || schema_of::<ApprovalRequestInput>(),
-        output_schema: || envelope_schema::<ApprovalRequest>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::StorePull,
-        title: "Pull store artifact",
-        description:
-            "Pull a content-addressed artifact or Nix store closure over Iroh blobs, verify hashes, signatures and closure completeness, and import it into the local Nix store.",
-        group: CapabilityGroup::Store,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["store.pull"],
-        input_schema: || schema_of::<StorePullInput>(),
-        output_schema: || envelope_schema::<nod_domain::artifact::ArtifactPullReport>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::StoreServe,
-        title: "Serve store artifact",
-        description:
-            "Export explicit Nix store closures into the content-addressed cache and allow trusted peers to fetch them over Iroh blobs.",
-        group: CapabilityGroup::Store,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: true,
-        streaming_events: true,
-        mcp_exposed: true,
-        required_node_capabilities: &["store.serve"],
-        input_schema: || schema_of::<StoreServeInput>(),
-        output_schema: || envelope_schema::<StoreServeOutput>(),
-    },
-    CapabilitySpec {
-        id: CapabilityId::CacheServe,
-        title: "Serve local cache",
-        description:
-            "Expose explicitly named cached artifacts or blob hashes to trusted peers through the local artifact cache.",
-        group: CapabilityGroup::Cache,
-        effect: Effect::StateChanging,
-        scope: ScopeRequirement::None,
-        idempotency: Idempotency::Idempotent,
-        open_world: true,
-        long_running: false,
-        streaming_events: false,
-        mcp_exposed: true,
-        required_node_capabilities: &["cache.serve"],
-        input_schema: || schema_of::<CacheServeInput>(),
-        output_schema: || envelope_schema::<CacheServeOutput>(),
-    },
-];
-
 /// The full v1 catalog in deterministic order.
 pub fn catalog() -> &'static [CapabilitySpec] {
     &CATALOG
@@ -827,6 +792,447 @@ pub fn spec(id: CapabilityId) -> &'static CapabilitySpec {
         .iter()
         .find(|entry| entry.id == id)
         .expect("every CapabilityId has a catalog entry")
+}
+
+/// Approval metadata for an operation id. Known catalog operations use their
+/// descriptor metadata; open/plugin operation ids are accepted with an optional
+/// plan hash.
+pub fn approval_policy_for(capability: &str) -> ApprovalTargetPolicy {
+    CapabilityId::from_str(capability)
+        .map(|id| spec(id).approval)
+        .unwrap_or_else(|_| ApprovalTargetPolicy::open())
+}
+
+/// Stable operation ids for CLI leaves that are not core catalog operations.
+pub mod cli_ops {
+    pub const APPROVE: &str = "approve";
+    pub const APPROVALS: &str = "approvals";
+    pub const AGENT_ADD: &str = "agent_add";
+    pub const AGENT_LIST: &str = "agent_list";
+    pub const AGENT_REVOKE: &str = "agent_revoke";
+    pub const AGENT_ROTATE: &str = "agent_rotate";
+    pub const MCP: &str = "mcp";
+    pub const AUDIT_VERIFY: &str = "audit_verify";
+    pub const DAEMON: &str = "daemon";
+    pub const BUILD: &str = "build";
+    pub const CHECK: &str = "check";
+    pub const EXEC: &str = "exec";
+    pub const DASHBOARD: &str = "dashboard";
+    pub const INPUTS: &str = "inputs";
+    pub const METADATA: &str = "metadata";
+    pub const UPDATE: &str = "update";
+    pub const GENERATIONS: &str = "generations";
+    pub const GC: &str = "gc";
+    pub const COPY: &str = "copy";
+    pub const EVAL: &str = "eval";
+    pub const INFO: &str = "info";
+    pub const REBOOT: &str = "reboot";
+    pub const SECRETS_CHECK: &str = "secrets_check";
+    pub const SECRETS_REKEY: &str = "secrets_rekey";
+    pub const PROVIDER_LIST: &str = "provider_list";
+    pub const PROVIDER_INSPECT: &str = "provider_inspect";
+    pub const PROVIDER_SCHEMA: &str = "provider_schema";
+    pub const PROVIDER_TEST: &str = "provider_test";
+    pub const PROVIDER_ADOPT: &str = "provider_adopt";
+    pub const CONFIG: &str = "config";
+    pub const STORE_OPTIMIZE: &str = "store_optimize";
+    pub const CACHE_PUSH: &str = "cache_push";
+    pub const GRAPH: &str = "graph";
+    pub const EXPORT: &str = "export";
+    pub const INIT: &str = "init";
+    pub const ISO: &str = "iso";
+    pub const WATCH: &str = "watch";
+}
+
+/// Metadata for a CLI leaf operation that is not a core catalog operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliOperationSpec {
+    /// Envelope operation id.
+    pub operation: &'static str,
+    /// Policy capability id.
+    pub capability: &'static str,
+    /// Layer that enforces policy for this operation.
+    pub mechanism: &'static str,
+    /// Human title.
+    pub title: &'static str,
+    /// Human description.
+    pub description: &'static str,
+    /// Grouping used for listings/documentation.
+    pub group: CapabilityGroup,
+    /// Effect class for policy and audit.
+    pub effect: Effect,
+    /// Approval/plan-binding metadata.
+    pub approval: ApprovalTargetPolicy,
+}
+
+macro_rules! cli_operation {
+    ($operation:expr, $capability:expr, $mechanism:expr, $title:expr, $description:expr, $group:expr, $effect:expr) => {
+        CliOperationSpec {
+            operation: $operation,
+            capability: $capability,
+            mechanism: $mechanism,
+            title: $title,
+            description: $description,
+            group: $group,
+            effect: $effect,
+            approval: ApprovalTargetPolicy::unsupported(),
+        }
+    };
+}
+
+static CLI_OPERATIONS: &[CliOperationSpec] = &[
+    cli_operation!(
+        cli_ops::APPROVE,
+        "approval.create",
+        "daemon_control",
+        "Approve capability",
+        "Create an approval or approve a pending request.",
+        CapabilityGroup::Approval,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::APPROVALS,
+        "approval.list",
+        "daemon_control",
+        "List approvals",
+        "List pending requests and recorded approvals.",
+        CapabilityGroup::Approval,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::AGENT_ADD,
+        "agent.add",
+        "daemon_control",
+        "Add agent",
+        "Create a local agent credential.",
+        CapabilityGroup::Daemon,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::AGENT_LIST,
+        "agent.list",
+        "daemon_control",
+        "List agents",
+        "List local agent credentials.",
+        CapabilityGroup::Daemon,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::AGENT_REVOKE,
+        "agent.revoke",
+        "daemon_control",
+        "Revoke agent",
+        "Revoke a local agent credential.",
+        CapabilityGroup::Daemon,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::AGENT_ROTATE,
+        "agent.rotate",
+        "daemon_control",
+        "Rotate agent",
+        "Rotate a local agent token.",
+        CapabilityGroup::Daemon,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::MCP,
+        "mcp",
+        "mcp_tool_policy",
+        "MCP server",
+        "Run the MCP adapter over the shared catalog.",
+        CapabilityGroup::Meta,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::AUDIT_VERIFY,
+        "audit.verify",
+        "daemon_control",
+        "Verify audit",
+        "Verify the daemon signed audit chain.",
+        CapabilityGroup::Audit,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::DAEMON,
+        "daemon",
+        "daemon_runtime",
+        "Daemon runtime",
+        "Run or control the local node runtime daemon.",
+        CapabilityGroup::Daemon,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::BUILD,
+        "cli_build",
+        "cli_policy",
+        "Build",
+        "Build host closures without activating them.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::CHECK,
+        "cli_check",
+        "cli_policy",
+        "Check",
+        "Validate configuration and fleet definitions.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::EXEC,
+        "cli_exec",
+        "cli_policy",
+        "Exec",
+        "Run an argv command on selected hosts.",
+        CapabilityGroup::Cli,
+        Effect::Destructive
+    ),
+    cli_operation!(
+        cli_ops::DASHBOARD,
+        "cli_dashboard",
+        "cli_policy",
+        "Dashboard",
+        "Render the local fleet dashboard.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::INPUTS,
+        "cli_inputs",
+        "cli_policy",
+        "Inputs",
+        "Inspect flake inputs.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::METADATA,
+        "cli_metadata",
+        "cli_policy",
+        "Metadata",
+        "Inspect flake metadata.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::UPDATE,
+        "cli_update",
+        "cli_policy",
+        "Update",
+        "Update flake inputs.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::GENERATIONS,
+        "cli_generations",
+        "cli_policy",
+        "Generations",
+        "List system generations.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::GC,
+        "cli_gc",
+        "cli_policy",
+        "Garbage collect",
+        "Collect garbage on selected hosts.",
+        CapabilityGroup::Cli,
+        Effect::Destructive
+    ),
+    cli_operation!(
+        cli_ops::COPY,
+        "cli_copy",
+        "cli_policy",
+        "Copy closure",
+        "Copy a closure to selected hosts.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::EVAL,
+        "cli_eval",
+        "cli_policy",
+        "Eval",
+        "Evaluate a flake expression.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::INFO,
+        "cli_info",
+        "cli_policy",
+        "Info",
+        "Show host information.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::REBOOT,
+        "cli_reboot",
+        "cli_policy",
+        "Reboot",
+        "Reboot selected hosts.",
+        CapabilityGroup::Cli,
+        Effect::Destructive
+    ),
+    cli_operation!(
+        cli_ops::SECRETS_CHECK,
+        "cli_secret",
+        "cli_policy",
+        "Check secrets",
+        "Verify secret backend configuration.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::SECRETS_REKEY,
+        "cli_secret",
+        "cli_policy",
+        "Rekey secrets",
+        "Rekey secrets through configured backends.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::PROVIDER_LIST,
+        "cli_provider",
+        "cli_policy",
+        "List providers",
+        "List provider manifests.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::PROVIDER_INSPECT,
+        "cli_provider",
+        "cli_policy",
+        "Inspect provider",
+        "Print a provider handshake.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::PROVIDER_SCHEMA,
+        "cli_provider",
+        "cli_policy",
+        "Provider schema",
+        "Print a provider settings schema.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::PROVIDER_TEST,
+        "cli_provider",
+        "cli_policy",
+        "Test provider",
+        "Run provider protocol conformance checks.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::PROVIDER_ADOPT,
+        "cli_provider",
+        "cli_policy",
+        "Adopt provider resources",
+        "Adopt existing provider resources into fleet ownership.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::CONFIG,
+        "cli_config",
+        "cli_policy",
+        "Config",
+        "Show effective operational configuration.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::STORE_OPTIMIZE,
+        "cli_store",
+        "cli_policy",
+        "Optimize store",
+        "Optimize and deduplicate the Nix store.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::CACHE_PUSH,
+        "cli_cache",
+        "cli_policy",
+        "Push cache",
+        "Push closures to a binary cache.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::GRAPH,
+        "cli_graph",
+        "cli_policy",
+        "Graph",
+        "Render the fleet dependency graph.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::EXPORT,
+        "cli_export",
+        "cli_policy",
+        "Export",
+        "Export fleet inventory.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+    cli_operation!(
+        cli_ops::INIT,
+        "cli_init",
+        "cli_policy",
+        "Init",
+        "Scaffold a new nod flake.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::ISO,
+        "cli_iso",
+        "cli_policy",
+        "ISO",
+        "Build an installation image.",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::WATCH,
+        "cli_watch",
+        "cli_policy",
+        "Watch",
+        "Watch flake evaluation output.",
+        CapabilityGroup::Cli,
+        Effect::ReadOnly
+    ),
+];
+
+/// All CLI-only/control operation metadata in table order.
+pub fn cli_operations() -> &'static [CliOperationSpec] {
+    CLI_OPERATIONS
+}
+
+/// Looks up CLI operation metadata by envelope operation id.
+pub fn cli_operation(operation: &str) -> Option<&'static CliOperationSpec> {
+    CLI_OPERATIONS
+        .iter()
+        .find(|entry| entry.operation == operation)
+}
+
+/// Looks up CLI operation metadata by policy capability id (first match).
+pub fn cli_operation_by_capability(capability: &str) -> Option<&'static CliOperationSpec> {
+    CLI_OPERATIONS
+        .iter()
+        .find(|entry| entry.capability == capability)
 }
 
 /// Builds the descriptor for one operation.
@@ -874,7 +1280,10 @@ mod tests {
         let entries = catalog();
         assert_eq!(entries.len(), 29);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
-        assert_eq!(ids, CapabilityId::ALL.to_vec());
+        assert_eq!(
+            ids,
+            catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
+        );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
         assert_eq!(unique.len(), 29);
 
@@ -1034,6 +1443,92 @@ mod tests {
         assert!(validate_scope(ScopeRequirement::SingleHost, &one).is_ok());
         let glob = TargetScope::from_host("web-*");
         assert!(validate_scope(ScopeRequirement::SingleHost, &glob).is_err());
+    }
+
+    #[test]
+    fn cli_operation_registry_is_complete_unique_and_resolvable() {
+        let mut operations = HashSet::new();
+        for entry in cli_operations() {
+            assert!(
+                operations.insert(entry.operation),
+                "duplicate {}",
+                entry.operation
+            );
+            assert!(!entry.capability.is_empty());
+            assert!(!entry.mechanism.is_empty());
+            assert_eq!(
+                cli_operation(entry.operation).map(|found| found.operation),
+                Some(entry.operation)
+            );
+            assert_eq!(
+                cli_operation_by_capability(entry.capability).map(|found| found.capability),
+                Some(entry.capability)
+            );
+            if entry.mechanism == "cli_policy" {
+                assert!(entry.capability.starts_with("cli_"), "{}", entry.capability);
+            }
+        }
+        for operation in [
+            cli_ops::APPROVE,
+            cli_ops::APPROVALS,
+            cli_ops::AGENT_ADD,
+            cli_ops::AGENT_LIST,
+            cli_ops::AGENT_REVOKE,
+            cli_ops::AGENT_ROTATE,
+            cli_ops::MCP,
+            cli_ops::AUDIT_VERIFY,
+            cli_ops::DAEMON,
+            cli_ops::BUILD,
+            cli_ops::CHECK,
+            cli_ops::EXEC,
+            cli_ops::DASHBOARD,
+            cli_ops::INPUTS,
+            cli_ops::METADATA,
+            cli_ops::UPDATE,
+            cli_ops::GENERATIONS,
+            cli_ops::GC,
+            cli_ops::COPY,
+            cli_ops::EVAL,
+            cli_ops::INFO,
+            cli_ops::REBOOT,
+            cli_ops::SECRETS_CHECK,
+            cli_ops::SECRETS_REKEY,
+            cli_ops::PROVIDER_LIST,
+            cli_ops::PROVIDER_INSPECT,
+            cli_ops::PROVIDER_SCHEMA,
+            cli_ops::PROVIDER_TEST,
+            cli_ops::PROVIDER_ADOPT,
+            cli_ops::CONFIG,
+            cli_ops::STORE_OPTIMIZE,
+            cli_ops::CACHE_PUSH,
+            cli_ops::GRAPH,
+            cli_ops::EXPORT,
+            cli_ops::INIT,
+            cli_ops::ISO,
+            cli_ops::WATCH,
+        ] {
+            assert!(cli_operation(operation).is_some(), "missing {operation}");
+        }
+    }
+
+    #[test]
+    fn open_operation_ids_use_optional_approval_policy() {
+        assert_eq!(
+            approval_policy_for("plugin.custom_action"),
+            ApprovalTargetPolicy::open()
+        );
+        assert_eq!(
+            approval_policy_for("deploy_apply"),
+            ApprovalTargetPolicy::plan_required()
+        );
+        assert_eq!(
+            approval_policy_for("rollback_apply"),
+            ApprovalTargetPolicy::plan_forbidden()
+        );
+        assert_eq!(
+            approval_policy_for("fleet_status"),
+            ApprovalTargetPolicy::unsupported()
+        );
     }
 
     #[test]

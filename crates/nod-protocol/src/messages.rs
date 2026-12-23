@@ -1743,7 +1743,7 @@ mod tests {
         let manifest = ArtifactManifest {
             artifact_id: "a-1".into(),
             version: 1,
-            kind: ArtifactKind::Generic,
+            kind: ArtifactKind::generic(),
             content_hash: ArtifactHash::parse_hex(&"a".repeat(64)).unwrap(),
             size_bytes: 10,
             chunks: vec![

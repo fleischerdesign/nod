@@ -169,19 +169,8 @@
       "type": "object"
     },
     "ArtifactKind": {
-      "description": "Artifact kind.",
-      "oneOf": [
-        {
-          "const": "generic",
-          "description": "Opaque content-addressed payload.",
-          "type": "string"
-        },
-        {
-          "const": "nix_store_closure",
-          "description": "A Nix store closure exported as a Nix export stream.",
-          "type": "string"
-        }
-      ]
+      "description": "Open validated artifact kind identifier.\n\nThe core understands `generic` and `nix_store_closure`; other validated\nkind ids are carried through manifests and validated by the consuming\nadapter.",
+      "type": "string"
     },
     "ArtifactManifest": {
       "additionalProperties": false,
@@ -887,6 +876,7 @@
           "$ref": "#/$defs/CapabilityRequirements",
           "default": {
             "architectures": [],
+            "features": [],
             "network": false,
             "nix": false,
             "provider_binary": null,
@@ -976,6 +966,14 @@
         "architectures": {
           "default": [],
           "description": "Supported architectures; empty means any architecture.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "features": {
+          "default": [],
+          "description": "Required runtime feature labels (open extension point for adapters and\nplugins, for example `artifacts` or `exec.command`).",
           "items": {
             "type": "string"
           },

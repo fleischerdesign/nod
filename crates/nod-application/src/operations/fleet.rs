@@ -7,6 +7,7 @@ use std::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::CapabilityId;
 use crate::catalog::ScopeRequirement;
 use crate::concurrency::{map_bounded, DEFAULT_QUERY_CONCURRENCY};
 use crate::context::AppContext;
@@ -31,7 +32,7 @@ use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
 use nod_domain::time::now;
 
-use super::inputs::{FleetAction, TargetScope};
+use super::inputs::TargetScope;
 
 /// Input for `fleet_status`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -85,7 +86,11 @@ pub async fn fleet_status(
             "no hosts matched the given target/tag/role filters",
         ));
     }
-    ctx.authorize("fleet_status", &policy_hosts(&selected), now())?;
+    ctx.authorize(
+        CapabilityId::FleetStatus.as_str(),
+        &policy_hosts(&selected),
+        now(),
+    )?;
 
     let app_for_tasks = app.clone();
     let statuses = map_bounded(selected, DEFAULT_QUERY_CONCURRENCY, move |host| {
@@ -114,7 +119,7 @@ pub struct FleetPlanInput {
     pub scope: TargetScope,
     /// Action to preview; defaults to `switch`.
     #[serde(default)]
-    pub action: Option<FleetAction>,
+    pub action: Option<DeploymentAction>,
 }
 
 /// One host in a fleet plan.
@@ -216,9 +221,13 @@ pub async fn fleet_plan(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
-    ctx.authorize("fleet_plan", &policy_hosts(&staged), now())?;
+    ctx.authorize(
+        CapabilityId::FleetPlan.as_str(),
+        &policy_hosts(&staged),
+        now(),
+    )?;
 
-    let action = input.action.unwrap_or_default().to_deployment_action();
+    let action = input.action.unwrap_or_default();
     let options = DeploymentOptions {
         dry_run: true,
         concurrency: DEFAULT_QUERY_CONCURRENCY,
@@ -236,7 +245,7 @@ pub async fn fleet_plan(
     };
     let events = OperationEvents::start(
         &app,
-        "fleet_plan",
+        CapabilityId::FleetPlan.as_str(),
         staged.iter().map(|host| host.name.clone()).collect(),
     );
     let result: Result<FleetPlanOutput, ApiError> = async {
@@ -341,10 +350,14 @@ pub async fn fleet_diff(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
-    ctx.authorize("fleet_diff", &policy_hosts(&staged), now())?;
+    ctx.authorize(
+        CapabilityId::FleetDiff.as_str(),
+        &policy_hosts(&staged),
+        now(),
+    )?;
     let events = OperationEvents::start(
         &app,
-        "fleet_diff",
+        CapabilityId::FleetDiff.as_str(),
         staged.iter().map(|host| host.name.clone()).collect(),
     );
     let result: Result<FleetDiffOutput, ApiError> = async {
@@ -487,10 +500,14 @@ pub async fn fleet_drift(
         &input.scope,
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
-    ctx.authorize("fleet_drift", &policy_hosts(&staged), now())?;
+    ctx.authorize(
+        CapabilityId::FleetDrift.as_str(),
+        &policy_hosts(&staged),
+        now(),
+    )?;
     let events = OperationEvents::start(
         &app,
-        "fleet_drift",
+        CapabilityId::FleetDrift.as_str(),
         staged.iter().map(|host| host.name.clone()).collect(),
     );
     let result: Result<FleetDriftOutput, ApiError> = async {
@@ -546,10 +563,10 @@ pub struct DeployApplyInput {
     pub scope: TargetScope,
     /// Deployment action; defaults to `switch`.
     #[serde(default)]
-    pub action: Option<FleetAction>,
+    pub action: Option<DeploymentAction>,
     /// Rollout strategy: `all`, `canary` or `batch`.
     #[serde(default)]
-    pub strategy: Option<String>,
+    pub strategy: Option<RolloutStrategy>,
     /// Wave size for the batch strategy.
     #[serde(default)]
     pub batch_size: Option<usize>,
@@ -627,8 +644,12 @@ pub async fn deploy_apply_inner(
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
     let now = now();
-    let permit = ctx.authorize("deploy_apply", &policy_hosts(&staged), now)?;
-    let action = input.action.unwrap_or_default().to_deployment_action();
+    let permit = ctx.authorize(
+        CapabilityId::DeployApply.as_str(),
+        &policy_hosts(&staged),
+        now,
+    )?;
+    let action = input.action.unwrap_or_default();
     if !dry_run {
         let needs_plan = permit.constraints.plan_required
             || input.plan_hash.is_some()
@@ -641,7 +662,7 @@ pub async fn deploy_apply_inner(
         };
         ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
-            capability: "deploy_apply".to_string(),
+            capability: CapabilityId::DeployApply.as_str().to_string(),
             permit: permit.clone(),
             approvers: ctx.approvers(),
             computed_plan_hash,
@@ -658,13 +679,7 @@ pub async fn deploy_apply_inner(
     let (canary_hold_secs, require_canary_healthy) = permit
         .constraints
         .effective_canary_gate(input.canary_hold_secs, input.require_canary_healthy);
-    let strategy_name = input.strategy.as_deref().unwrap_or("batch");
-    let strategy = RolloutStrategy::parse(strategy_name).ok_or_else(|| {
-        ApiError::from(NodError::config(format!(
-            "unknown rollout strategy '{}'",
-            strategy_name
-        )))
-    })?;
+    let strategy = input.strategy.unwrap_or(RolloutStrategy::Batch);
     let concurrency = input.concurrency.unwrap_or(4);
     if concurrency == 0 {
         return Err(ApiError::from(NodError::config(
@@ -708,7 +723,7 @@ pub async fn deploy_apply_inner(
                 _ => "failed",
             };
             let mut entry =
-                AuditEntry::new(&outcome.host_name, AuditOperation::Deploy, outcome_label)
+                AuditEntry::new(&outcome.host_name, AuditOperation::deploy(), outcome_label)
                     .with_duration_ms(outcome.duration_ms.unwrap_or(duration_ms))
                     .with_actor(Some(ctx.actor()))
                     .with_run_id(Some(run_id.clone()));
@@ -814,13 +829,13 @@ pub async fn rollback_host_with_approval(
     let app = ctx.app()?;
     let now = now();
     let permit = ctx.authorize(
-        "rollback_apply",
+        CapabilityId::RollbackApply.as_str(),
         &[nod_domain::governance::PolicyHost::from_host(host)],
         now,
     )?;
     ctx.preflight_audit().await?;
     enforce_destructive(DestructiveCheck {
-        capability: "rollback_apply".to_string(),
+        capability: CapabilityId::RollbackApply.as_str().to_string(),
         permit,
         approvers: ctx.approvers(),
         computed_plan_hash: None,
@@ -840,7 +855,7 @@ pub async fn rollback_host_with_approval(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     super::audit::record_strict(
         ctx,
-        AuditEntry::new(&host.name, AuditOperation::Rollback, "rolled_back")
+        AuditEntry::new(&host.name, AuditOperation::rollback(), "rolled_back")
             .with_duration_ms(duration_ms)
             .with_actor(Some(ctx.actor()))
             .with_run_id(Some(run_id)),
@@ -1067,9 +1082,13 @@ mod tests {
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current"))));
         let app = AppContext::new(
             Arc::new(eval),
-            Arc::new(MockFakeDeployer::new()),
+            Arc::new(local),
             Arc::new(MockFakeDeployer::new()),
         )
         .with_config_store(Arc::new(store));
@@ -1077,7 +1096,7 @@ mod tests {
             &ctx(app),
             FleetPlanInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Test),
+                action: Some(DeploymentAction::Test),
             },
         )
         .await
@@ -1149,7 +1168,7 @@ mod tests {
             .times(1)
             .withf(|entry| {
                 entry.host == "jello"
-                    && entry.operation == nod_domain::audit::AuditOperation::Deploy
+                    && entry.operation == nod_domain::audit::AuditOperation::deploy()
                     && entry.outcome == "completed"
                     && entry.duration_ms.is_some()
                     && entry
@@ -1177,8 +1196,8 @@ mod tests {
             &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1233,8 +1252,8 @@ mod tests {
             &ctx(app),
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1290,8 +1309,8 @@ mod tests {
             &ctx(app),
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1331,8 +1350,8 @@ mod tests {
             &ctx(app),
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1376,8 +1395,8 @@ mod tests {
             &ctx(app),
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1426,7 +1445,7 @@ mod tests {
             .times(1)
             .withf(|entry| {
                 entry.host == "rollins"
-                    && entry.operation == nod_domain::audit::AuditOperation::Rollback
+                    && entry.operation == nod_domain::audit::AuditOperation::rollback()
                     && entry.outcome == "rolled_back"
                     && entry.duration_ms.is_some()
             })
@@ -1634,6 +1653,9 @@ require_plan = true
         store.expect_apply_to().returning(Ok);
         let mut local = MockFakeDeployer::new();
         local.expect_deploy_and_activate().times(0);
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current"))));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1648,8 +1670,8 @@ require_plan = true
             &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1669,8 +1691,8 @@ require_plan = true
             &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1714,6 +1736,9 @@ require_plan = true
             .expect_deploy_and_activate()
             .times(1)
             .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current"))));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1730,7 +1755,7 @@ require_plan = true
             &op_ctx,
             FleetPlanInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
+                action: Some(DeploymentAction::Switch),
             },
         )
         .await
@@ -1740,8 +1765,8 @@ require_plan = true
             &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1763,8 +1788,8 @@ require_plan = true
             &op_ctx,
             DeployApplyInput {
                 scope: TargetScope::from_host("jello"),
-                action: Some(FleetAction::Switch),
-                strategy: Some("all".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::All),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1939,8 +1964,8 @@ require_canary_healthy = true
                     all: true,
                     ..Default::default()
                 },
-                action: Some(FleetAction::Switch),
-                strategy: Some("canary".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::Canary),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),
@@ -1997,8 +2022,8 @@ require_canary_healthy = true
                     all: true,
                     ..Default::default()
                 },
-                action: Some(FleetAction::Switch),
-                strategy: Some("canary".to_string()),
+                action: Some(DeploymentAction::Switch),
+                strategy: Some(RolloutStrategy::Canary),
                 batch_size: Some(0),
                 concurrency: Some(1),
                 fail_fast: Some(false),

@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::ArtifactPullRequest;
+use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::governance::{enforce_destructive, DestructiveCheck};
 use crate::observability::OperationEvents;
@@ -102,10 +103,10 @@ pub async fn store_pull(
     input: StorePullInput,
 ) -> Result<ArtifactPullReport, ApiError> {
     let now_ts = now();
-    let permit = ctx.authorize("store_pull", &[], now_ts)?;
+    let permit = ctx.authorize(CapabilityId::StorePull.as_str(), &[], now_ts)?;
     ctx.preflight_audit().await?;
     enforce_destructive(DestructiveCheck {
-        capability: "store_pull".into(),
+        capability: CapabilityId::StorePull.as_str().to_string(),
         permit,
         approvers: ctx.approvers(),
         computed_plan_hash: None,
@@ -124,7 +125,7 @@ pub async fn store_pull(
         Some(value) => Some(ArtifactHash::parse_hex(value)?),
         None => None,
     };
-    let events = OperationEvents::start(&app, "store_pull", Vec::new());
+    let events = OperationEvents::start(&app, CapabilityId::StorePull.as_str(), Vec::new());
     let progress_events = events.clone();
     let progress = Some(Arc::new(move |event: ArtifactProgress| {
         let message = event.message.clone().unwrap_or_else(|| {
@@ -153,7 +154,7 @@ pub async fn store_pull(
             events.finish(true, None);
             record_strict(
                 ctx,
-                AuditEntry::new("local", AuditOperation::Store, "completed")
+                AuditEntry::new("local", AuditOperation::store(), "completed")
                     .with_duration_ms(duration_ms)
                     .with_actor(Some(ctx.actor()))
                     .with_detail(format!(
@@ -171,7 +172,7 @@ pub async fn store_pull(
             events.finish(false, Some(error.to_string()));
             record(
                 ctx,
-                AuditEntry::new("local", AuditOperation::Store, "failed")
+                AuditEntry::new("local", AuditOperation::store(), "failed")
                     .with_duration_ms(duration_ms)
                     .with_actor(Some(ctx.actor()))
                     .with_detail(error.to_string()),
@@ -198,10 +199,10 @@ pub async fn store_serve(
         ));
     }
     let now_ts = now();
-    let permit = ctx.authorize("store_serve", &[], now_ts)?;
+    let permit = ctx.authorize(CapabilityId::StoreServe.as_str(), &[], now_ts)?;
     ctx.preflight_audit().await?;
     enforce_destructive(DestructiveCheck {
-        capability: "store_serve".into(),
+        capability: CapabilityId::StoreServe.as_str().to_string(),
         permit,
         approvers: ctx.approvers(),
         computed_plan_hash: None,
@@ -215,7 +216,7 @@ pub async fn store_serve(
     .map_err(ApiError::from)?;
     let app = ctx.app()?;
     let service = app.artifact_service().map_err(ApiError::from)?;
-    let events = OperationEvents::start(&app, "store_serve", Vec::new());
+    let events = OperationEvents::start(&app, CapabilityId::StoreServe.as_str(), Vec::new());
     let progress_events = events.clone();
     let progress = Some(Arc::new(move |event: ArtifactProgress| {
         let message = event.message.clone().unwrap_or_else(|| {
@@ -255,7 +256,7 @@ pub async fn store_serve(
                 .join(",");
             record_strict(
                 ctx,
-                AuditEntry::new("local", AuditOperation::Store, "completed")
+                AuditEntry::new("local", AuditOperation::store(), "completed")
                     .with_duration_ms(duration_ms)
                     .with_actor(Some(ctx.actor()))
                     .with_detail(format!("store_serve {detail}")),
@@ -266,7 +267,7 @@ pub async fn store_serve(
             events.finish(false, Some(error.to_string()));
             record(
                 ctx,
-                AuditEntry::new("local", AuditOperation::Store, "failed")
+                AuditEntry::new("local", AuditOperation::store(), "failed")
                     .with_duration_ms(duration_ms)
                     .with_actor(Some(ctx.actor()))
                     .with_detail(error.to_string()),
@@ -288,10 +289,10 @@ pub async fn cache_serve(
         ));
     }
     let now_ts = now();
-    let permit = ctx.authorize("cache_serve", &[], now_ts)?;
+    let permit = ctx.authorize(CapabilityId::CacheServe.as_str(), &[], now_ts)?;
     ctx.preflight_audit().await?;
     enforce_destructive(DestructiveCheck {
-        capability: "cache_serve".into(),
+        capability: CapabilityId::CacheServe.as_str().to_string(),
         permit,
         approvers: ctx.approvers(),
         computed_plan_hash: None,
@@ -323,7 +324,7 @@ pub async fn cache_serve(
     );
     record_strict(
         ctx,
-        AuditEntry::new("local", AuditOperation::Store, "completed")
+        AuditEntry::new("local", AuditOperation::store(), "completed")
             .with_duration_ms(duration_ms)
             .with_actor(Some(ctx.actor()))
             .with_detail(detail),
@@ -524,7 +525,7 @@ mod tests {
         let now_ts = now();
         let approval = Approval {
             id: uuid::Uuid::new_v4(),
-            capability: "store_serve".into(),
+            capability: CapabilityId::StoreServe.as_str().to_string(),
             plan_hash: None,
             created_by: approver.clone(),
             created_at: now_ts,
@@ -561,7 +562,7 @@ mod tests {
         assert!(approvals.list().await.unwrap()[0].used_at.is_some());
         let entries = audit.entries.lock().unwrap().clone();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].operation, AuditOperation::Store);
+        assert_eq!(entries[0].operation, AuditOperation::store());
         assert_eq!(entries[0].outcome, "completed");
         assert!(entries[0].detail.as_deref().unwrap().contains("served"));
         let events = sink.events.lock().unwrap().clone();

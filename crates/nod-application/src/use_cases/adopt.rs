@@ -13,7 +13,7 @@ use crate::use_cases::reconcile::{check_capabilities, describe_failure};
 use nod_domain::adoption::{decide, Decision};
 use nod_domain::errors::NodError;
 use nod_domain::ports::provider_runtime::ProviderFactoryPort;
-use nod_domain::provider::{DesiredResource, OwnershipMode};
+use nod_domain::provider::{AdoptResponse, DesiredResource, OwnershipMode};
 
 /// What an adoption run should do.
 #[derive(Debug, Clone, Default)]
@@ -125,7 +125,16 @@ pub async fn execute(
     let mut adopted_resources = Vec::new();
     let mut failed = Vec::new();
     if options.apply && !eligible.is_empty() {
-        let result = provider.adopt(settings, &eligible).await?;
+        let raw = provider
+            .invoke_operation(
+                "adopt",
+                settings,
+                serde_json::json!({ "resources": eligible }),
+            )
+            .await?;
+        let result: AdoptResponse = serde_json::from_value(raw).map_err(|error| {
+            NodError::provider(format!("provider sent an invalid adopt response: {error}"))
+        })?;
         for resource in &eligible {
             match result.adopted.iter().find(|entry| entry.id == resource.id) {
                 Some(entry) if entry.ok => {

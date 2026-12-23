@@ -66,7 +66,7 @@ pub async fn execute_push(
             return Err(error
                 .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
         }
-        output.emit_success("cache_push", &reports)?;
+        output.emit_success(crate::application::catalog::cli_ops::CACHE_PUSH, &reports)?;
         return Ok(());
     }
 

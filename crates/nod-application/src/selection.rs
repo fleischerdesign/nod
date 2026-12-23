@@ -5,6 +5,7 @@
 //! combined by boolean AND, so the selector is order free and never touches
 //! Nix or any transport.
 
+use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
 use nod_domain::host::HostEntity;
 
@@ -45,7 +46,7 @@ impl TargetRequirement {
                     || host
                         .expected_capabilities
                         .iter()
-                        .any(|capability| capability.as_str() == "exec.command")
+                        .any(|capability| capability.as_str() == builtin::EXEC_COMMAND)
             }
             TargetRequirement::Build => {
                 host.is_self
@@ -53,7 +54,7 @@ impl TargetRequirement {
                     || host
                         .expected_capabilities
                         .iter()
-                        .any(|capability| capability.as_str() == "exec.build")
+                        .any(|capability| capability.as_str() == builtin::EXEC_BUILD)
             }
             TargetRequirement::RunningSystem => true,
         }

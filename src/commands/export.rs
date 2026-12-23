@@ -6,12 +6,12 @@ use std::sync::Arc;
 use crate::application::context::AppContext;
 use crate::application::use_cases::export_inventory::ExportInventoryUseCase;
 use crate::domain::errors::NodError;
-use crate::domain::topology::ExportFormat;
+use crate::domain::topology::FormatId;
 
 pub async fn execute(
     ctx: AppContext,
     flake_path: &Path,
-    format: ExportFormat,
+    format: FormatId,
     verbose: bool,
 ) -> Result<(), NodError> {
     let use_case = ExportInventoryUseCase::new(Arc::new(ctx));
@@ -61,9 +61,18 @@ mod tests {
             Arc::new(eval),
             Arc::new(MockFakeDeployer::new()),
             Arc::new(MockFakeDeployer::new()),
-        );
+        )
+        .with_topology_renderer(Arc::new(
+            crate::infrastructure::topology_render::TopologyRendererRegistry::new(),
+        ));
 
-        let res = execute(ctx, Path::new("."), ExportFormat::Ansible, false).await;
+        let res = execute(
+            ctx,
+            Path::new("."),
+            FormatId::parse("ansible").unwrap(),
+            false,
+        )
+        .await;
         assert!(res.is_ok());
     }
 }

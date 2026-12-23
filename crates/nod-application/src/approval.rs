@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
+use crate::catalog::approval_policy_for;
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
@@ -89,7 +90,7 @@ impl ApprovalService {
         let capability = capability.ok_or_else(|| {
             ApprovalError::InvalidInput("capability is required without --request".to_string())
         })?;
-        validate_approval_target(capability, plan_hash)?;
+        validate_approval_target(capability, plan_hash, approval_policy_for(capability))?;
         let ttl = validate_approval_ttl(ttl_secs)?;
         let expires_at = approval_expiry(now, ttl)?;
         let approval = Approval {
@@ -118,7 +119,7 @@ impl ApprovalService {
         ttl_secs: Option<u64>,
         now: Timestamp,
     ) -> Result<ApprovalRequest, ApprovalError> {
-        validate_approval_target(capability, plan_hash)?;
+        validate_approval_target(capability, plan_hash, approval_policy_for(capability))?;
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(ApprovalError::InvalidInput(
@@ -405,6 +406,41 @@ mod tests {
             .unwrap();
         assert_eq!(approval.created_by, alice);
         assert_eq!(approval.expires_at, now + chrono::Duration::seconds(900));
+    }
+
+    #[tokio::test]
+    async fn open_operation_ids_are_accepted_with_optional_plan_binding() {
+        let (service, _) = service();
+        let alice = actor(1000, "alice");
+        let policy = policy();
+        let now = from_unix_secs(1_700_000_000);
+        let with_plan = service
+            .create(
+                &alice,
+                Some("plugin.custom_action"),
+                Some("sha256:plugin"),
+                None,
+                None,
+                Some(&policy),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_plan.capability, "plugin.custom_action");
+        assert_eq!(with_plan.plan_hash.as_deref(), Some("sha256:plugin"));
+        let without_plan = service
+            .create(
+                &alice,
+                Some("plugin.custom_action"),
+                None,
+                None,
+                None,
+                Some(&policy),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(without_plan.plan_hash, None);
     }
 
     #[tokio::test]

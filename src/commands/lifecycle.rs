@@ -8,11 +8,11 @@ use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
 use crate::application::operations::fleet::{deploy_apply_inner, DeployApplyInput};
-use crate::application::operations::{FleetAction, OperationsContext, TargetScope};
+use crate::application::operations::{OperationsContext, TargetScope};
 use crate::commands::output::OutputOptions;
 use crate::domain::deployment::DeploymentState;
 use crate::domain::errors::NodError;
-use crate::domain::plan::DeploymentAction;
+use crate::domain::plan::{DeploymentAction, RolloutStrategy};
 
 /// Input parameters for a lifecycle deployment command.
 #[derive(Debug, Clone)]
@@ -49,9 +49,7 @@ pub async fn execute_lifecycle(
         )));
     }
     let fleet_action = match action {
-        DeploymentAction::Switch => FleetAction::Switch,
-        DeploymentAction::Test => FleetAction::Test,
-        DeploymentAction::Boot => FleetAction::Boot,
+        DeploymentAction::Switch | DeploymentAction::Test | DeploymentAction::Boot => action,
         other => {
             return Err(ApiError::from(NodError::config(format!(
                 "unsupported deployment action '{}'",
@@ -59,6 +57,12 @@ pub async fn execute_lifecycle(
             ))))
         }
     };
+    let strategy = RolloutStrategy::parse(params.strategy).ok_or_else(|| {
+        ApiError::from(NodError::config(format!(
+            "unknown rollout strategy '{}'",
+            params.strategy
+        )))
+    })?;
 
     let mut scope = TargetScope {
         target: params.target.map(str::to_string),
@@ -74,7 +78,7 @@ pub async fn execute_lifecycle(
     let input = DeployApplyInput {
         scope,
         action: Some(fleet_action),
-        strategy: Some(params.strategy.to_string()),
+        strategy: Some(strategy),
         batch_size: Some(params.batch_size),
         concurrency: Some(params.concurrency),
         fail_fast: Some(params.fail_fast),

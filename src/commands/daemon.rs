@@ -36,7 +36,7 @@ use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
 use crate::domain::watch::SyncOptions;
 use crate::infrastructure::control::DaemonClient;
-use crate::infrastructure::state::shared::{ensure_state_layout, migrate_legacy_shared_state};
+use crate::infrastructure::state::shared::ensure_state_layout;
 use crate::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
     TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
@@ -67,12 +67,6 @@ pub async fn execute(
             options.state_dir.display()
         ))
     })?;
-    migrate_legacy_shared_state(&options.state_dir).map_err(|error| {
-        NodError::config(format!(
-            "cannot migrate shared state in {}: {error}",
-            options.state_dir.display()
-        ))
-    })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
     let private_audit = Arc::new(PrivateAuditStore::open(&options.state_dir)?);
     let audit_service = Arc::new(AuditService::new(private_audit.clone()));
@@ -82,12 +76,13 @@ pub async fn execute(
     let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
     let agent_service = Arc::new(AgentService::new(agent_store));
     let approval_store = Arc::new(PrivateApprovalStore::new(&options.state_dir));
-    approval_store.migrate_legacy()?;
     let approval_service = Arc::new(ApprovalService::new(approval_store));
     let node_config = match node_config {
         Some(path) => crate::infrastructure::config::node_config::load(path)?,
         None => NodeConfig::default(),
     };
+    let capability_registry =
+        crate::infrastructure::capabilities::load_capability_registry(&node_config)?;
     let node_identity =
         crate::infrastructure::identity_store::load_or_generate_node_identity(&node_config)?;
     let node_identity_id = node_identity.as_ref().map(|keypair| keypair.node_id());
@@ -102,6 +97,7 @@ pub async fn execute(
         .with_approval_service(approval_service)
         .with_audit_service(audit_service)
         .with_node_config(node_config)
+        .with_capability_registry(capability_registry)
         .with_node_identity(node_identity_id)
         .with_node_keypair(node_keypair);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
@@ -165,7 +161,10 @@ pub async fn execute_subcommand(
             if all {
                 let result = daemon_fleet_status(&op_ctx, DaemonFleetStatusInput {}).await?;
                 if output.is_machine() {
-                    output.emit_success("daemon_fleet_status", &result)?;
+                    output.emit_success(
+                        crate::application::catalog::CapabilityId::DaemonFleetStatus.as_str(),
+                        &result,
+                    )?;
                 } else {
                     render_fleet_status(&result);
                 }
@@ -174,7 +173,10 @@ pub async fn execute_subcommand(
             let target = endpoint_target(&endpoint);
             let result = daemon_status(&op_ctx, target).await?;
             if output.is_machine() {
-                output.emit_success("daemon_status", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonStatus.as_str(),
+                    &result,
+                )?;
             } else {
                 render_status(&result.snapshot);
             }
@@ -183,7 +185,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Metrics { endpoint, format } => {
             let result = daemon_metrics(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_metrics", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonMetrics.as_str(),
+                    &result,
+                )?;
             } else if matches!(format, DaemonMetricsFormat::Json) {
                 write_json_line(&Envelope::success("daemon_metrics", &result))?;
             } else {
@@ -194,7 +199,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Ownership { endpoint: _ } => {
             let result = daemon_ownership(&op_ctx, DaemonOwnershipInput {}).await?;
             if output.is_machine() {
-                output.emit_success("daemon_ownership", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonOwnership.as_str(),
+                    &result,
+                )?;
             } else {
                 render_ownership(&result);
             }
@@ -262,7 +270,10 @@ pub async fn execute_subcommand(
             };
             let page = daemon_events(&op_ctx, input).await?;
             if output.is_machine() {
-                output.emit_success("daemon_events", &page)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonEvents.as_str(),
+                    &page,
+                )?;
             } else {
                 render_events_page(&page);
             }
@@ -271,7 +282,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Trigger { endpoint } => {
             let result = daemon_trigger(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_trigger", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonTrigger.as_str(),
+                    &result,
+                )?;
             } else {
                 println!(
                     "{} Trigger {}",
@@ -288,7 +302,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Pause { endpoint } => {
             let result = daemon_pause(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_pause", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonPause.as_str(),
+                    &result,
+                )?;
             } else {
                 println!("{} Daemon paused.", "✓".green());
             }
@@ -297,7 +314,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Resume { endpoint } => {
             let result = daemon_resume(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_resume", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonResume.as_str(),
+                    &result,
+                )?;
             } else {
                 println!("{} Daemon resumed.", "✓".green());
             }
@@ -306,7 +326,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Reload { endpoint } => {
             let result = daemon_reload(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_reload", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonReload.as_str(),
+                    &result,
+                )?;
             } else {
                 println!("{} Reloaded {} provider(s).", "✓".green(), result.providers);
             }
@@ -315,7 +338,10 @@ pub async fn execute_subcommand(
         DaemonCommands::Drain { endpoint } => {
             let result = daemon_drain(&op_ctx, endpoint_target(&endpoint)).await?;
             if output.is_machine() {
-                output.emit_success("daemon_drain", &result)?;
+                output.emit_success(
+                    crate::application::catalog::CapabilityId::DaemonDrain.as_str(),
+                    &result,
+                )?;
             } else {
                 println!("{} Daemon draining.", "→".cyan());
             }

@@ -13,10 +13,11 @@ use crate::event::RunId;
 use crate::host::{BuilderHost, HostEntity};
 
 /// What an individual target plan asks the pipeline to do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeploymentAction {
     /// Rebuild and activate the NixOS configuration.
+    #[default]
     Switch,
     /// Boot/toggle a host subsystem (forward-looking hook).
     Boot,
@@ -51,23 +52,35 @@ impl DeploymentAction {
             "test" => Some(DeploymentAction::Test),
             "dry-run" => Some(DeploymentAction::DryRun),
             "build" => Some(DeploymentAction::Build),
+            "rollback" => Some(DeploymentAction::Rollback),
             _ => None,
         }
     }
 }
 
 /// Fleet rollout strategy (ADR-005): the ordering spine for concurrency.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum RolloutStrategy {
     /// Every host at once, bounded by the concurrency budget.
     All,
     /// Warm one host first, observe it, then run the remainder.
     Canary,
     /// Fixed-size waves (`batch_size` from the options).
+    #[default]
     Batch,
 }
 
 impl RolloutStrategy {
+    /// Canonical string form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RolloutStrategy::All => "all",
+            RolloutStrategy::Canary => "canary",
+            RolloutStrategy::Batch => "batch",
+        }
+    }
+
     /// Parses a CLI `--strategy <all|canary|batch>` value, or `None`.
     pub fn parse(s: &str) -> Option<RolloutStrategy> {
         match s.to_lowercase().as_str() {

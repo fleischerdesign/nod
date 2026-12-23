@@ -614,7 +614,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Agent,
+                nod_domain::audit::AuditOperation::agent(),
                 format!(
                     "agent add {} id={}",
                     issued.credential.agent, issued.credential.id
@@ -657,7 +657,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Agent,
+                nod_domain::audit::AuditOperation::agent(),
                 format!("agent revoke {} id={}", revoked.agent, revoked.id),
             )
             .await?;
@@ -677,7 +677,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Agent,
+                nod_domain::audit::AuditOperation::agent(),
                 format!(
                     "agent rotate {} id={}",
                     issued.credential.agent, issued.credential.id
@@ -713,7 +713,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Approval,
+                nod_domain::audit::AuditOperation::approval(),
                 format!(
                     "approval create {} capability={}",
                     approval.id, approval.capability
@@ -747,7 +747,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Approval,
+                nod_domain::audit::AuditOperation::approval(),
                 format!(
                     "approval request {} capability={}",
                     approval_request.id, approval_request.capability
@@ -786,7 +786,7 @@ async fn dispatch_request(
             record_admin_audit(
                 handle,
                 actor,
-                nod_domain::audit::AuditOperation::Approval,
+                nod_domain::audit::AuditOperation::approval(),
                 format!(
                     "approval consume {} capability={}",
                     approval.id, approval.capability

@@ -60,7 +60,7 @@ pub async fn execute(command: AgentCommands, output: &OutputOptions) -> Result<(
                 .agent_add(&local_target(&socket), &name, owner.as_deref())
                 .await?;
             if output.is_machine() {
-                output.emit_success("agent_add", &issued)?;
+                output.emit_success(crate::application::catalog::cli_ops::AGENT_ADD, &issued)?;
             } else {
                 print_issued(&issued);
             }
@@ -68,7 +68,10 @@ pub async fn execute(command: AgentCommands, output: &OutputOptions) -> Result<(
         AgentCommands::List { socket } => {
             let agents = client.agent_list(&local_target(&socket)).await?;
             if output.is_machine() {
-                output.emit_success("agent_list", &serde_json::json!({ "agents": agents }))?;
+                output.emit_success(
+                    crate::application::catalog::cli_ops::AGENT_LIST,
+                    &serde_json::json!({ "agents": agents }),
+                )?;
             } else if agents.is_empty() {
                 println!("No agent credentials recorded.");
             } else {
@@ -80,7 +83,8 @@ pub async fn execute(command: AgentCommands, output: &OutputOptions) -> Result<(
         AgentCommands::Revoke { name, socket } => {
             let revoked = client.agent_revoke(&local_target(&socket), &name).await?;
             if output.is_machine() {
-                output.emit_success("agent_revoke", &revoked)?;
+                output
+                    .emit_success(crate::application::catalog::cli_ops::AGENT_REVOKE, &revoked)?;
             } else {
                 println!("{} Revoked agent {}", "✓".green(), revoked.agent);
             }
@@ -88,7 +92,7 @@ pub async fn execute(command: AgentCommands, output: &OutputOptions) -> Result<(
         AgentCommands::Rotate { name, socket } => {
             let issued = client.agent_rotate(&local_target(&socket), &name).await?;
             if output.is_machine() {
-                output.emit_success("agent_rotate", &issued)?;
+                output.emit_success(crate::application::catalog::cli_ops::AGENT_ROTATE, &issued)?;
             } else {
                 print_issued(&issued);
             }

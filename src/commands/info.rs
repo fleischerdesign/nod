@@ -54,7 +54,7 @@ pub async fn execute(
     let host_infos = use_case.execute(&targets, flake_path).await?;
 
     if output.is_machine() {
-        output.emit_success("info", &host_infos)?;
+        output.emit_success(crate::application::catalog::cli_ops::INFO, &host_infos)?;
         return Ok(());
     }
 

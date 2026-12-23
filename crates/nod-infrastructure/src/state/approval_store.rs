@@ -1,27 +1,19 @@
-//! File-backed approval stores (P1 + H3).
+//! Daemon-private approval store (P1 + H3).
 //!
-//! The daemon-private store lives at `<state-dir>/private/approvals.json`
-//! (version 2, mode `0600`, daemon single writer, atomic replace). It holds
-//! both approvals and pending approval requests. On daemon start, a legacy
-//! `<state-dir>/approvals.json` (or standalone `<state-dir>/shared/approvals.json`)
-//! is imported when the private file is absent, preserving ids/used_at and
-//! keeping a private backup.
-//!
-//! [`FileApprovalStore`] is the legacy shared fallback for standalone mode
-//! (no daemon, no mandatory system policy): `<state-dir>/shared/approvals.json`
-//! with mode `0660` and an exclusive `flock` on `shared/approvals.lock`.
+//! The store lives at `<state-dir>/private/approvals.json` (version 2, mode
+//! `0600`, daemon single writer, atomic replace) and holds both approvals and
+//! pending approval requests. There is no shared-file fallback or legacy
+//! migration: approvals are daemon-mediated.
 
 use async_trait::async_trait;
-use std::fs::{self, File};
-use std::os::fd::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::state::shared::{
-    ensure_private_dir, ensure_shared_dir, ensure_state_layout, open_shared_lock, private_dir,
-    shared_dir, write_atomic_private, write_atomic_shared,
+    ensure_private_dir, ensure_state_layout, private_dir, write_atomic_private,
 };
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
@@ -32,17 +24,8 @@ use nod_domain::ports::approval_store::{
 };
 use nod_domain::time::Timestamp;
 
-/// On-disk legacy approvals document version.
-pub const APPROVALS_FORMAT_VERSION: u32 = 1;
 /// On-disk daemon-private approvals document version.
 pub const PRIVATE_APPROVALS_FORMAT_VERSION: u32 = 2;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ApprovalFile {
-    version: u32,
-    approvals: Vec<Approval>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,181 +35,6 @@ struct PrivateApprovalFile {
     approvals: Vec<Approval>,
     #[serde(default)]
     requests: Vec<ApprovalRequest>,
-}
-
-/// Stores approvals in the legacy shared state directory (standalone mode).
-#[derive(Debug, Clone)]
-pub struct FileApprovalStore {
-    base: Option<PathBuf>,
-    path: PathBuf,
-    lock_path: PathBuf,
-    legacy_path: Option<PathBuf>,
-}
-
-impl FileApprovalStore {
-    /// Builds a store rooted at `state_dir` (`shared/approvals.json`).
-    pub fn new(state_dir: impl AsRef<Path>) -> Self {
-        let state_dir = state_dir.as_ref();
-        let shared = shared_dir(state_dir);
-        Self {
-            base: Some(state_dir.to_path_buf()),
-            path: shared.join("approvals.json"),
-            lock_path: shared.join("approvals.lock"),
-            legacy_path: Some(state_dir.join("approvals.json")),
-        }
-    }
-
-    /// Builds a store at an explicit `approvals.json` path.
-    pub fn at(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let lock_path = path.with_extension("lock");
-        Self {
-            base: None,
-            path,
-            lock_path,
-            legacy_path: None,
-        }
-    }
-
-    /// The approvals document path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn ensure_parent(&self) -> Result<(), NodError> {
-        if let Some(base) = &self.base {
-            ensure_state_layout(base).map_err(|error| {
-                NodError::config(format!(
-                    "cannot create state layout {}: {error}",
-                    base.display()
-                ))
-            })?;
-        }
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        ensure_shared_dir(parent).map_err(|error| {
-            NodError::config(format!(
-                "cannot create approval state dir {}: {error}",
-                parent.display()
-            ))
-        })
-    }
-
-    fn lock(&self) -> Result<File, NodError> {
-        self.ensure_parent()?;
-        let file = open_shared_lock(&self.lock_path).map_err(|error| {
-            NodError::config(format!(
-                "cannot open approval lock {}: {error}",
-                self.lock_path.display()
-            ))
-        })?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(NodError::config(format!(
-                "cannot lock approvals {}: {error}",
-                self.lock_path.display()
-            )));
-        }
-        Ok(file)
-    }
-
-    fn parse_file(path: &Path) -> Result<Vec<Approval>, NodError> {
-        let raw = fs::read_to_string(path).map_err(|error| {
-            NodError::config(format!("cannot read approvals {}: {error}", path.display()))
-        })?;
-        let parsed: ApprovalFile = serde_json::from_str(&raw).map_err(|error| {
-            NodError::config(format!("corrupt approvals {}: {error}", path.display()))
-        })?;
-        if parsed.version != APPROVALS_FORMAT_VERSION {
-            return Err(NodError::config(format!(
-                "unsupported approvals version {} in {} (expected {})",
-                parsed.version,
-                path.display(),
-                APPROVALS_FORMAT_VERSION
-            )));
-        }
-        Ok(parsed.approvals)
-    }
-
-    fn read_unlocked(&self) -> Result<Vec<Approval>, NodError> {
-        if self.path.exists() {
-            return Self::parse_file(&self.path);
-        }
-        if let Some(legacy) = &self.legacy_path {
-            if legacy.exists() {
-                return Self::parse_file(legacy);
-            }
-        }
-        Ok(Vec::new())
-    }
-
-    fn write_unlocked(&self, approvals: Vec<Approval>) -> Result<(), NodError> {
-        self.ensure_parent()?;
-        let document = ApprovalFile {
-            version: APPROVALS_FORMAT_VERSION,
-            approvals,
-        };
-        let raw = serde_json::to_vec_pretty(&document)
-            .map_err(|error| NodError::config(format!("cannot serialize approvals: {error}")))?;
-        write_atomic_shared(&self.path, &raw).map_err(|error| {
-            NodError::config(format!(
-                "cannot write approvals {}: {error}",
-                self.path.display()
-            ))
-        })
-    }
-
-    fn create_sync(&self, approval: Approval) -> Result<(), NodError> {
-        let _lock = self.lock()?;
-        let mut approvals = self.read_unlocked()?;
-        if approvals.iter().any(|existing| existing.id == approval.id) {
-            return Err(NodError::config(format!(
-                "approval '{}' already exists",
-                approval.id
-            )));
-        }
-        approvals.push(approval);
-        self.write_unlocked(approvals)
-    }
-
-    fn consume_sync(&self, check: ApprovalCheck) -> Result<Approval, ApprovalError> {
-        let _lock = self
-            .lock()
-            .map_err(|error| ApprovalError::Io(error.to_string()))?;
-        let mut approvals = self
-            .read_unlocked()
-            .map_err(|error| ApprovalError::Io(error.to_string()))?;
-        let index = approvals
-            .iter()
-            .position(|approval| approval.id == check.approval_id)
-            .ok_or_else(|| ApprovalError::NotFound(check.approval_id.to_string()))?;
-        validate_approval(&approvals[index], &check)?;
-        approvals[index].used_at = Some(check.now);
-        let consumed = approvals[index].clone();
-        self.write_unlocked(approvals)
-            .map_err(|error| ApprovalError::Io(error.to_string()))?;
-        Ok(consumed)
-    }
-
-    fn list_sync(&self) -> Result<Vec<Approval>, NodError> {
-        let _lock = self.lock()?;
-        self.read_unlocked()
-    }
-}
-
-#[async_trait]
-impl ApprovalStorePort for FileApprovalStore {
-    async fn create(&self, approval: Approval) -> Result<(), NodError> {
-        self.create_sync(approval)
-    }
-
-    async fn consume(&self, check: ApprovalCheck) -> Result<Approval, ApprovalError> {
-        self.consume_sync(check)
-    }
-
-    async fn list(&self) -> Result<Vec<Approval>, NodError> {
-        self.list_sync()
-    }
 }
 
 /// Daemon-private approval store with pending requests (H3).
@@ -313,9 +121,7 @@ impl PrivateApprovalStore {
                 self.path.display()
             ))
         })?;
-        if parsed.version != PRIVATE_APPROVALS_FORMAT_VERSION
-            && parsed.version != APPROVALS_FORMAT_VERSION
-        {
+        if parsed.version != PRIVATE_APPROVALS_FORMAT_VERSION {
             return Err(NodError::config(format!(
                 "unsupported private approvals version {} in {} (expected {})",
                 parsed.version,
@@ -474,88 +280,6 @@ impl PrivateApprovalStore {
             })
         })
     }
-
-    /// Imports legacy approvals when the private file is absent.
-    ///
-    /// Legacy sources are `<state-dir>/approvals.json` (phase D) and
-    /// `<state-dir>/shared/approvals.json` (standalone fallback). Entries keep
-    /// their ids and `used_at`; the standalone source wins on duplicate ids.
-    /// Each source is backed up under `private/` before the legacy files are
-    /// removed.
-    pub fn migrate_legacy(&self) -> Result<bool, NodError> {
-        self.with_lock(|| {
-            if self.path.exists() {
-                return Ok(false);
-            }
-            let sources = [
-                (
-                    shared_dir(&self.base).join("approvals.json"),
-                    shared_dir(&self.base).join("approvals.lock"),
-                    private_dir(&self.base).join("approvals.legacy-shared.json.bak"),
-                ),
-                (
-                    self.base.join("approvals.json"),
-                    self.base.join("approvals.lock"),
-                    private_dir(&self.base).join("approvals.legacy.json.bak"),
-                ),
-            ];
-            let mut collected: Vec<Approval> = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            let mut migrated_sources: Vec<(PathBuf, PathBuf, PathBuf, Vec<u8>)> = Vec::new();
-            for (source, lock, backup) in sources {
-                if !source.exists() {
-                    continue;
-                }
-                let raw = fs::read(&source).map_err(|error| {
-                    NodError::config(format!(
-                        "cannot read legacy approvals {}: {error}",
-                        source.display()
-                    ))
-                })?;
-                let parsed: ApprovalFile = serde_json::from_slice(&raw).map_err(|error| {
-                    NodError::config(format!(
-                        "corrupt legacy approvals {}: {error}",
-                        source.display()
-                    ))
-                })?;
-                if parsed.version != APPROVALS_FORMAT_VERSION {
-                    return Err(NodError::config(format!(
-                        "unsupported legacy approvals version {} in {}",
-                        parsed.version,
-                        source.display()
-                    )));
-                }
-                for approval in parsed.approvals {
-                    if seen.insert(approval.id) {
-                        collected.push(approval);
-                    }
-                }
-                migrated_sources.push((source, lock, backup, raw));
-            }
-            if migrated_sources.is_empty() {
-                return Ok(false);
-            }
-            self.ensure_layout()?;
-            for (_, _, backup, raw) in &migrated_sources {
-                write_atomic_private(backup, raw).map_err(|error| {
-                    NodError::config(format!(
-                        "cannot write approval migration backup {}: {error}",
-                        backup.display()
-                    ))
-                })?;
-            }
-            self.write_unlocked(PrivateApprovalFile {
-                version: PRIVATE_APPROVALS_FORMAT_VERSION,
-                approvals: collected,
-                requests: Vec::new(),
-            })?;
-            for (source, lock, _, _) in &migrated_sources {
-                let _ = fs::remove_file(source);
-                let _ = fs::remove_file(lock);
-            }
-            Ok(true)
-        })
-    }
 }
 
 #[async_trait]
@@ -614,7 +338,7 @@ impl ApprovalAdminPort for PrivateApprovalStore {
 mod tests {
     use super::*;
     use nod_domain::time::from_unix_secs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -667,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn create_list_and_consume_round_trip() {
         let dir = tempdir().unwrap();
-        let store = FileApprovalStore::new(dir.path());
+        let store = PrivateApprovalStore::new(dir.path());
         let approval = approval("deploy_apply", Some("sha256:abc"));
         store.create(approval.clone()).await.unwrap();
 
@@ -683,27 +407,25 @@ mod tests {
 
         let raw = fs::read_to_string(store.path()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(value["version"], 1);
+        assert_eq!(value["version"], PRIVATE_APPROVALS_FORMAT_VERSION);
         let dir_meta = fs::metadata(dir.path()).unwrap();
-        let dir_mode = dir_meta.permissions().mode() & 0o7777;
-        assert_eq!(dir_mode, 0o750);
-        let shared_meta = fs::metadata(dir.path().join("shared")).unwrap();
-        assert_eq!(shared_meta.permissions().mode() & 0o777, 0o770);
+        assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o750);
         let file_meta = fs::metadata(store.path()).unwrap();
-        let mode = file_meta.permissions().mode() & 0o777;
-        assert_eq!(mode, 0o660);
-        assert_eq!(file_meta.gid(), dir_meta.gid());
-        let lock_path = dir.path().join("shared/approvals.lock");
-        let lock_meta = fs::metadata(&lock_path).unwrap();
-        let lock_mode = lock_meta.permissions().mode() & 0o777;
-        assert_eq!(lock_mode, 0o660);
-        assert_eq!(lock_meta.gid(), dir_meta.gid());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(dir.path().join("private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
     }
 
     #[tokio::test]
     async fn expiry_wrong_plan_and_self_approval_do_not_consume() {
         let dir = tempdir().unwrap();
-        let store = FileApprovalStore::new(dir.path());
+        let store = PrivateApprovalStore::new(dir.path());
         let approval = approval("deploy_apply", Some("sha256:abc"));
         store.create(approval.clone()).await.unwrap();
 
@@ -735,7 +457,7 @@ mod tests {
     #[test]
     fn concurrent_consume_only_succeeds_once() {
         let dir = tempdir().unwrap();
-        let store = std::sync::Arc::new(FileApprovalStore::new(dir.path()));
+        let store = std::sync::Arc::new(PrivateApprovalStore::new(dir.path()));
         let approval = approval("deploy_apply", Some("sha256:abc"));
         store.create_sync(approval.clone()).unwrap();
 
@@ -763,8 +485,8 @@ mod tests {
     #[tokio::test]
     async fn corrupt_or_unsupported_file_is_a_config_error() {
         let dir = tempdir().unwrap();
-        let store = FileApprovalStore::new(dir.path());
-        fs::create_dir_all(dir.path().join("shared")).unwrap();
+        let store = PrivateApprovalStore::new(dir.path());
+        fs::create_dir_all(dir.path().join("private")).unwrap();
         fs::write(store.path(), r#"{"version":9,"approvals":[]}"#).unwrap();
         let error = store.list().await.unwrap_err();
         assert!(matches!(error, NodError::Config { .. }));
@@ -890,56 +612,5 @@ mod tests {
         }
         assert_eq!(successes, 1);
         assert_eq!(used, 7);
-    }
-
-    #[tokio::test]
-    async fn private_store_migrates_legacy_approvals_with_backup() {
-        let dir = tempdir().unwrap();
-        let legacy = approval("deploy_apply", Some("sha256:abc"));
-        let mut used = approval("rollback_apply", None);
-        used.used_at = Some(from_unix_secs(1_700_000_050));
-        let document = ApprovalFile {
-            version: 1,
-            approvals: vec![legacy.clone(), used.clone()],
-        };
-        fs::write(
-            dir.path().join("approvals.json"),
-            serde_json::to_vec_pretty(&document).unwrap(),
-        )
-        .unwrap();
-
-        let store = PrivateApprovalStore::new(dir.path());
-        assert!(store.migrate_legacy().unwrap());
-        let listed = store.list().await.unwrap();
-        assert_eq!(listed, vec![legacy.clone(), used.clone()]);
-        assert_eq!(
-            listed
-                .iter()
-                .find(|item| item.id == used.id)
-                .unwrap()
-                .used_at,
-            used.used_at
-        );
-        assert!(!dir.path().join("approvals.json").exists());
-        let backup = dir.path().join("private/approvals.legacy.json.bak");
-        assert!(backup.exists());
-        assert_eq!(
-            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let private_meta = fs::metadata(store.path()).unwrap();
-        assert_eq!(private_meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(
-            fs::metadata(dir.path().join("private"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o700
-        );
-        // Private state is never group-writable.
-        assert_eq!(private_meta.permissions().mode() & 0o077, 0);
-        // Idempotent when the private file already exists.
-        assert!(!store.migrate_legacy().unwrap());
     }
 }

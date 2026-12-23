@@ -966,6 +966,7 @@ mod tests {
                     NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
                     NodeCapabilityId::parse(builtin::EXEC_ROLLBACK).unwrap(),
                 ],
+                ..Default::default()
             },
             transport: TransportConfig {
                 iroh: IrohTransportConfig {

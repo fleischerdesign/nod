@@ -132,6 +132,42 @@ fn keep_marker(line: &str, sink: &mut String) {
     }
 }
 
+/// Runs the closure's activation preview and returns a concise summary of
+/// lifecycle lines, or `None` when the closure has no preview tool.
+pub async fn preview_units(closure: &std::path::Path) -> Option<String> {
+    let binary = closure.join("bin/switch-to-configuration");
+    let output = Command::new(&binary)
+        .arg("dry-activate")
+        .output()
+        .await
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    summary_lines(&text)
+}
+
+/// Keeps the lines that name a unit or a lifecycle action.
+pub fn summary_lines(output: &str) -> Option<String> {
+    let mut lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && (line.contains("unit")
+                    || line.contains("restart")
+                    || line.contains("start")
+                    || line.contains("stop"))
+        })
+        .collect();
+    lines.dedup();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
 /// Units the activation restarted, started, reloaded or added.
 ///
 /// Deliberately *not* included: units the activation stopped, and changed units
@@ -196,6 +232,20 @@ fn strip_ansi(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_lines_keeps_lifecycle_lines_and_drops_noise() {
+        let output = "Checking switch inhibitors... done\nstopping the following units: a.service\nstarting the following units: b.service\nunrelated chatter\n";
+        let summary = summary_lines(output).unwrap();
+        assert!(summary.contains("a.service"), "got: {summary}");
+        assert!(summary.contains("b.service"), "got: {summary}");
+        assert!(!summary.contains("unrelated"), "got: {summary}");
+    }
+
+    #[test]
+    fn summary_lines_is_none_without_lifecycle_lines() {
+        assert!(summary_lines("nothing to do here\n").is_none());
+    }
 
     #[test]
     fn every_active_marker_contributes_its_units() {

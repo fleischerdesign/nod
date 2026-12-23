@@ -67,7 +67,10 @@ pub async fn execute_check(
             return Err(error
                 .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
         }
-        output.emit_success("secrets_check", &reports)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::SECRETS_CHECK,
+            &reports,
+        )?;
         return Ok(());
     }
 
@@ -172,7 +175,10 @@ pub async fn execute_rekey(
             return Err(error
                 .with_details(serde_json::to_value(&reports).unwrap_or(serde_json::Value::Null)));
         }
-        output.emit_success("secrets_rekey", &reports)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::SECRETS_REKEY,
+            &reports,
+        )?;
         return Ok(());
     }
 
@@ -221,7 +227,7 @@ mod tests {
     use crate::domain::ports::deployer::DeployerPort;
     use crate::domain::ports::evaluator::EvaluatorPort;
     use crate::domain::ports::secret::SecretPort;
-    use crate::domain::secret::{RekeyReport, SecretCheckReport, SecretProvider};
+    use crate::domain::secret::{RekeyReport, SecretBackendId, SecretCheckReport};
     use async_trait::async_trait;
     use mockall::mock;
     use std::path::PathBuf;
@@ -265,7 +271,7 @@ mod tests {
         secret.expect_check_secrets().returning(|host, _| {
             Ok(SecretCheckReport {
                 host_name: host.name.clone(),
-                provider: SecretProvider::None,
+                provider: SecretBackendId::none(),
                 secrets_count: 0,
                 valid: true,
                 details: Vec::new(),

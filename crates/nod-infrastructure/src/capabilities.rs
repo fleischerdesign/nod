@@ -1,10 +1,12 @@
 //! Local capability precondition detection for the node runtime.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use nod_domain::capability::CapabilityEnvironment;
+use nod_domain::capability::{CapabilityDescriptor, CapabilityEnvironment, NodeCapabilitySet};
+use nod_domain::errors::NodError;
 use nod_domain::node_config::NodeConfig;
+use nod_domain::provider::Manifest;
 
 /// Detects the locally available capability preconditions.
 ///
@@ -43,6 +45,14 @@ pub fn detect_runtime_environment(config: &NodeConfig) -> CapabilityEnvironment 
         transports.insert("tls".to_string());
     }
 
+    let mut features = BTreeSet::new();
+    if config.exec.command.enabled {
+        features.insert("exec.command".to_string());
+    }
+    if config.artifacts.enabled {
+        features.insert("artifacts".to_string());
+    }
+
     CapabilityEnvironment {
         nix,
         systemd,
@@ -52,8 +62,84 @@ pub fn detect_runtime_environment(config: &NodeConfig) -> CapabilityEnvironment 
         provider_binaries,
         provider_versions,
         transports,
+        features,
         policy_allowed: None,
     }
+}
+
+/// Builds the node capability registry from built-ins plus plugin descriptors
+/// declared in node config, enabled provider configs and provider manifests.
+pub fn load_capability_registry(config: &NodeConfig) -> Result<NodeCapabilitySet, NodError> {
+    let mut registry = NodeCapabilitySet::builtin();
+    register_configured_capabilities(&mut registry, config)?;
+    Ok(registry)
+}
+
+/// Registers plugin descriptors declared in `config` and its provider
+/// manifests into an existing registry. Identical descriptors already present
+/// are skipped so the loader is idempotent across composition points.
+pub fn register_configured_capabilities(
+    registry: &mut NodeCapabilitySet,
+    config: &NodeConfig,
+) -> Result<(), NodError> {
+    let mut descriptors: Vec<CapabilityDescriptor> = config.capabilities.descriptors.clone();
+    for provider in &config.providers.enabled {
+        descriptors.extend(provider.capability_descriptors.iter().cloned());
+        if let Some(command) = &provider.command {
+            if let Some(parent) = command.parent() {
+                descriptors.extend(manifest_descriptors(&parent.join("provider.json"))?);
+            }
+        }
+    }
+    if let Some(dir) = &config.providers.config_dir {
+        let mut manifests: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|error| {
+                NodError::config(format!(
+                    "cannot read provider config dir {}: {error}",
+                    dir.display()
+                ))
+            })?
+            .flatten()
+            .map(|entry| entry.path().join("provider.json"))
+            .filter(|path| path.is_file())
+            .collect();
+        manifests.sort();
+        for manifest in manifests {
+            descriptors.extend(manifest_descriptors(&manifest)?);
+        }
+    }
+    for descriptor in descriptors {
+        if let Some(existing) = registry.get(&descriptor.id) {
+            if existing == &descriptor {
+                continue;
+            }
+            return Err(NodError::config(format!(
+                "duplicate capability descriptor '{}'",
+                descriptor.id
+            )));
+        }
+        registry.register_plugin(descriptor)?;
+    }
+    Ok(())
+}
+
+fn manifest_descriptors(path: &Path) -> Result<Vec<CapabilityDescriptor>, NodError> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        NodError::config(format!(
+            "cannot read provider manifest {}: {error}",
+            path.display()
+        ))
+    })?;
+    let manifest = Manifest::parse(&raw).map_err(|error| {
+        NodError::config(format!(
+            "invalid provider manifest {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(manifest.capability_descriptors)
 }
 
 fn executable_on_path(name: &str) -> bool {
@@ -82,6 +168,43 @@ fn executable_on_path(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_descriptors_load_from_config_and_provider_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let command = bin.join("provider");
+        std::fs::write(&command, "#!/bin/sh\n").unwrap();
+        let manifest = serde_json::json!({
+            "name": "custom",
+            "version": "0.1.0",
+            "protocol": 1,
+            "ownership": "marker",
+            "capability_descriptors": [{
+                "id": "provider.run.custom",
+                "version": "1",
+                "description": "Run the custom provider.",
+                "requirements": {}
+            }]
+        });
+        std::fs::write(
+            bin.join("provider.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let config = NodeConfig::parse(&format!(
+            "[capabilities]\ndescriptors = [{{ id = \"plugin.echo\", version = \"1\", description = \"Echo plugin capability.\" }}]\n\n[[providers.enabled]]\nname = \"custom\"\ncommand = \"{}\"\n",
+            command.display()
+        ))
+        .unwrap();
+        let registry = load_capability_registry(&config).unwrap();
+        assert!(registry
+            .contains(&nod_domain::capability::NodeCapabilityId::parse("plugin.echo").unwrap()));
+        assert!(registry.contains(
+            &nod_domain::capability::NodeCapabilityId::parse("provider.run.custom").unwrap()
+        ));
+    }
 
     #[test]
     fn detection_reports_arch_and_configured_transports() {

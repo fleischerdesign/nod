@@ -476,9 +476,9 @@ fn emit_gate_evaluated(ctx: &Arc<AppContext>, run_id: &RunId, passed: bool, deta
 fn health_verdict_label(verdict: &HealthVerdict) -> String {
     match verdict {
         HealthVerdict::Healthy => "healthy".to_string(),
-        HealthVerdict::Degraded { units } => format!("degraded ({})", units.join(", ")),
-        HealthVerdict::DegradedPreExisting { units } => {
-            format!("degraded pre-existing ({})", units.join(", "))
+        HealthVerdict::Degraded { problems } => format!("degraded ({})", problems.join(", ")),
+        HealthVerdict::DegradedPreExisting { problems } => {
+            format!("degraded pre-existing ({})", problems.join(", "))
         }
         HealthVerdict::Unverified { reason } => format!("unverified ({reason})"),
         HealthVerdict::PendingReboot => "pending reboot".to_string(),
@@ -637,10 +637,10 @@ async fn run_host_inner(
 
     // Only a regression is the deployment's own damage; everything else is
     // reported, not punished (ADR-029).
-    if let HealthVerdict::Degraded { units } = &report.health {
+    if let HealthVerdict::Degraded { problems } = &report.health {
         tracing::error!(
             host = %host.name,
-            units = %units.join(", "),
+            problems = %problems.join(", "),
             "deployment degraded the host"
         );
         let mut outcome = end_host(
@@ -658,9 +658,9 @@ async fn run_host_inner(
     }
 
     match &report.health {
-        HealthVerdict::DegradedPreExisting { units } => tracing::warn!(
+        HealthVerdict::DegradedPreExisting { problems } => tracing::warn!(
             host = %host.name,
-            units = %units.join(", "),
+            problems = %problems.join(", "),
             "health problems predate this deployment; not rolling back"
         ),
         HealthVerdict::Unverified { reason } => tracing::warn!(
@@ -1083,7 +1083,7 @@ mod tests {
             .returning(|_, _, _, _| {
                 Ok(DeploymentReport {
                     health: nod_domain::health::HealthVerdict::Degraded {
-                        units: vec!["crowdsec.service".to_string()],
+                        problems: vec!["crowdsec.service".to_string()],
                     },
                 })
             });
@@ -1540,7 +1540,7 @@ mod tests {
         local.expect_rollback().times(0);
         local.expect_observe_health().times(1).returning(|_| {
             Ok(HealthVerdict::DegradedPreExisting {
-                units: vec!["old.service".to_string()],
+                problems: vec!["old.service".to_string()],
             })
         });
 

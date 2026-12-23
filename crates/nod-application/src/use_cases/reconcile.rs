@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::derive;
+use crate::catalog::CapabilityId;
 use crate::governance::{enforce_destructive, DestructiveCheck, PolicyPermit};
 use crate::provider_settings::validate_settings;
 use nod_domain::errors::NodError;
@@ -418,7 +419,7 @@ pub async fn execute_guarded_with_observer(
                 audit.preflight().await?;
             }
             enforce_destructive(DestructiveCheck {
-                capability: "provider_apply".to_string(),
+                capability: CapabilityId::ProviderApply.as_str().to_string(),
                 permit: guard.permit.clone(),
                 approvers: guard.approvers.clone(),
                 computed_plan_hash: Some(plan_hash.clone()),

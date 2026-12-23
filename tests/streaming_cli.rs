@@ -299,13 +299,15 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
     let desired_str = desired.to_str().unwrap();
     let state_str = state.to_str().unwrap();
     let flake_str = flake.to_str().unwrap();
-    let audit_path = dir.path().join("history.json");
-    let audit_str = audit_path.to_str().unwrap();
-
+    let missing_socket = dir.path().join("missing.sock");
+    let missing_socket_str = missing_socket.to_str().unwrap();
     let plan = run_nod_with_env(
         &path,
         &provider_args(provider_str, desired_str, state_str, flake_str, false),
-        &[("NOD_AUDIT_PATH", audit_str)],
+        &[
+            ("NOD_STATE_DIR", state_str),
+            ("NOD_DAEMON_SOCKET", missing_socket_str),
+        ],
     );
     assert!(
         plan.status.success(),
@@ -329,7 +331,10 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
     let apply = run_nod_with_env(
         &path,
         &provider_args(provider_str, desired_str, state_str, flake_str, true),
-        &[("NOD_AUDIT_PATH", audit_str)],
+        &[
+            ("NOD_STATE_DIR", state_str),
+            ("NOD_DAEMON_SOCKET", missing_socket_str),
+        ],
     );
     assert!(
         apply.status.success(),

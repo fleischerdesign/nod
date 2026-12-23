@@ -51,7 +51,7 @@ pub async fn execute(
 
     if output.is_machine() {
         if report.ok {
-            output.emit_success("iso", &report)?;
+            output.emit_success(crate::application::catalog::cli_ops::ISO, &report)?;
             return Ok(());
         }
         let error: ApiError = NodError::build_failure(

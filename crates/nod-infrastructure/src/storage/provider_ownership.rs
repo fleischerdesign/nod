@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::state::shared::{
-    ensure_shared_dir, migrate_legacy_shared_state, shared_dir, write_atomic_shared,
+    ensure_shared_dir, ensure_state_layout, shared_dir, write_atomic_shared,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ownership::Ownership;
@@ -17,7 +17,6 @@ use nod_domain::ownership::Ownership;
 pub struct ProviderOwnershipStore {
     base: PathBuf,
     root: PathBuf,
-    legacy_root: PathBuf,
 }
 
 impl ProviderOwnershipStore {
@@ -26,7 +25,6 @@ impl ProviderOwnershipStore {
         Self {
             base: state_dir.to_path_buf(),
             root: shared_dir(state_dir).join("providers"),
-            legacy_root: state_dir.join("providers"),
         }
     }
 
@@ -47,7 +45,7 @@ impl ProviderOwnershipStore {
     /// Records `ownership`, replacing any previous record for the provider.
     pub fn save(&self, ownership: &Ownership) -> Result<(), NodError> {
         let path = self.path(&ownership.provider)?;
-        migrate_legacy_shared_state(&self.base).map_err(|error| {
+        ensure_state_layout(&self.base).map_err(|error| {
             NodError::config(format!(
                 "cannot prepare ownership directory {}: {error}",
                 self.base.display()
@@ -75,24 +73,7 @@ impl ProviderOwnershipStore {
         let path = self.path(provider)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let legacy = self.legacy_root.join(
-                    path.file_name()
-                        .ok_or_else(|| NodError::config("invalid ownership path"))?,
-                );
-                match std::fs::read_to_string(&legacy) {
-                    Ok(raw) => raw,
-                    Err(legacy_error) if legacy_error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None)
-                    }
-                    Err(legacy_error) => {
-                        return Err(NodError::config(format!(
-                            "cannot read ownership {}: {legacy_error}",
-                            legacy.display()
-                        )))
-                    }
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(NodError::config(format!(
                     "cannot read ownership {}: {error}",
@@ -109,22 +90,14 @@ impl ProviderOwnershipStore {
     /// Removes the record for `provider`.
     pub fn clear(&self, provider: &str) -> Result<(), NodError> {
         let path = self.path(provider)?;
-        let legacy = self
-            .legacy_root
-            .join(path.file_name().unwrap_or_else(|| path.as_os_str()));
-        for candidate in [path, legacy] {
-            match std::fs::remove_file(&candidate) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(NodError::config(format!(
-                        "cannot remove ownership {}: {error}",
-                        candidate.display()
-                    )))
-                }
-            }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(NodError::config(format!(
+                "cannot remove ownership {}: {error}",
+                path.display()
+            ))),
         }
-        Ok(())
     }
 }
 

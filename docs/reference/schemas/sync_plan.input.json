@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "RolloutStrategy": {
+      "description": "Fleet rollout strategy (ADR-005): the ordering spine for concurrency.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Every host at once, bounded by the concurrency budget.",
+          "type": "string"
+        },
+        {
+          "const": "canary",
+          "description": "Warm one host first, observe it, then run the remainder.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Fixed-size waves (`batch_size` from the options).",
+          "type": "string"
+        }
+      ]
+    },
     "TargetScope": {
       "additionalProperties": false,
       "description": "Host scope selector shared by fleet operations.\n\nSame semantics as the CLI target selector: a name or glob (`target`),\n`all`, or tag/role filters composed by boolean AND. `all` explicitly\nselects every discovered host.",
@@ -194,12 +214,16 @@
       "description": "Host scope to reconcile."
     },
     "strategy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutStrategy"
+        },
+        {
+          "type": "null"
+        }
+      ],
       "default": null,
-      "description": "Rollout strategy: `all`, `canary` or `batch`.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "Rollout strategy: `all`, `canary` or `batch`."
     }
   },
   "required": [

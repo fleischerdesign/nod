@@ -18,7 +18,7 @@ pub async fn execute(
     let meta = use_case.execute(flake_path).await?;
 
     if output.is_machine() {
-        output.emit_success("metadata", &meta)?;
+        output.emit_success(crate::application::catalog::cli_ops::METADATA, &meta)?;
         return Ok(());
     }
 

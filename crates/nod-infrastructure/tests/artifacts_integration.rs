@@ -238,7 +238,7 @@ async fn real_nix_store_export_transfer_import_over_iroh_blobs() {
     let ticket = source_transport.ticket().unwrap().encode().unwrap();
     let report = target_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::iroh(ticket),
+            source: ArtifactSource::new("iroh", ticket).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: Some("pull-fixture".into()),
@@ -271,7 +271,11 @@ async fn real_nix_store_export_transfer_import_over_iroh_blobs() {
     // Idempotent replay returns the recorded report without a new transfer.
     let replay = target_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::iroh(source_transport.ticket().unwrap().encode().unwrap()),
+            source: ArtifactSource::new(
+                "iroh",
+                source_transport.ticket().unwrap().encode().unwrap(),
+            )
+            .unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: Some("pull-fixture".into()),
@@ -375,7 +379,7 @@ async fn iroh_serve_default_deny_and_partial_resume() {
     let ticket = source_transport.ticket().unwrap().encode().unwrap();
     let failed = target_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::iroh(ticket.clone()),
+            source: ArtifactSource::new("iroh", ticket.clone()).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: None,
@@ -401,7 +405,7 @@ async fn iroh_serve_default_deny_and_partial_resume() {
         .unwrap();
     let report = target_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::iroh(ticket.clone()),
+            source: ArtifactSource::new("iroh", ticket.clone()).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: None,
@@ -446,7 +450,7 @@ async fn iroh_serve_default_deny_and_partial_resume() {
     });
     let denied = untrusted_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::iroh(ticket),
+            source: ArtifactSource::new("iroh", ticket).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: None,
@@ -612,7 +616,7 @@ async fn http_cache_adapter_and_pull_with_real_nix_store() {
             });
     let report = target_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::http(base_url.clone()),
+            source: ArtifactSource::new("http", base_url.clone()).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: None,
@@ -659,7 +663,7 @@ async fn http_cache_adapter_and_pull_with_real_nix_store() {
         });
     let corrupted = bad_service
         .pull(ArtifactPullRequest {
-            source: ArtifactSource::http(base_url),
+            source: ArtifactSource::new("http", base_url).unwrap(),
             manifest: None,
             manifest_hash: Some(served.manifest_hash),
             idempotency_key: None,

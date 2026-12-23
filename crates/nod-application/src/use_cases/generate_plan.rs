@@ -59,7 +59,7 @@ impl GeneratePlanUseCase {
                     .build_toplevel_for(&host, &flake, host.closure_attr.clone(), None, verbose)
                     .await?;
                 let current = if host.is_self {
-                    Some(PathBuf::from("/run/current-system"))
+                    ctx.deployer_for(&host).current_closure(&host).await?
                 } else {
                     None
                 };

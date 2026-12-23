@@ -28,6 +28,20 @@ fn stdout_json(output: &std::process::Output) -> Value {
     serde_json::from_str(lines[0]).expect("stdout is one JSON document")
 }
 
+fn seed_audit(state_dir: &std::path::Path, entries: Vec<nod::domain::audit::AuditEntry>) {
+    let store = nod::infrastructure::state::PrivateAuditStore::open(state_dir).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use nod::domain::ports::audit_store::AuditStorePort;
+        for entry in entries {
+            store.record(entry).await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn capabilities_json_is_one_valid_envelope() {
     let output = run(&["--json", "capabilities"]);
@@ -149,29 +163,24 @@ fn logs_go_to_stderr_and_never_pollute_stdout() {
 #[test]
 fn audit_json_reads_the_versioned_store() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("history.json");
-    std::fs::write(
-        &path,
-        r#"{
-            "version": 2,
-            "entries": [
-                {
-                    "at": "2023-11-14T22:13:20Z",
-                    "host": "atlas",
-                    "operation": "deploy",
-                    "outcome": "completed",
-                    "revision": "abc123",
-                    "duration_ms": 120,
-                    "detail": null
-                }
-            ]
-        }"#,
-    )
-    .unwrap();
-
+    let state_dir = dir.path().join("state");
+    seed_audit(
+        &state_dir,
+        vec![nod::domain::audit::AuditEntry::at(
+            nod::domain::time::from_unix_secs(1_700_000_000),
+            "atlas",
+            nod::domain::audit::AuditOperation::deploy(),
+            "completed",
+        )
+        .with_revision("abc123")
+        .with_duration_ms(120)],
+    );
+    let missing_socket = dir.path().join("missing.sock");
     let output = nod()
         .args(["--json", "audit", "--flake", dir.path().to_str().unwrap()])
-        .env("NOD_AUDIT_PATH", &path)
+        .env("NOD_STATE_DIR", &state_dir)
+        .env("NOD_DAEMON_SOCKET", &missing_socket)
+        .env_remove("NOD_POLICY")
         .output()
         .unwrap();
     assert!(
@@ -260,6 +269,7 @@ require_plan = true
     )
     .unwrap();
     let state_dir = dir.path().join("state");
+    let missing_socket = dir.path().join("missing.sock");
     let output = nod()
         .args([
             "--json",
@@ -275,6 +285,7 @@ require_plan = true
             "--state-dir",
             state_dir.to_str().unwrap(),
         ])
+        .env("NOD_DAEMON_SOCKET", &missing_socket)
         .output()
         .unwrap();
     assert!(
@@ -297,6 +308,7 @@ require_plan = true
             "--state-dir",
             state_dir.to_str().unwrap(),
         ])
+        .env("NOD_DAEMON_SOCKET", &missing_socket)
         .output()
         .unwrap();
     assert!(
@@ -474,30 +486,30 @@ fn audit_verify_requires_daemon() {
 #[test]
 fn audit_human_output_shows_actor_and_run_id() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("history.json");
-    std::fs::write(
-        &path,
-        r#"{
-            "version": 3,
-            "entries": [
-                {
-                    "at": "2023-11-14T22:13:20Z",
-                    "host": "atlas",
-                    "operation": "deploy",
-                    "outcome": "completed",
-                    "revision": "abc123",
-                    "duration_ms": 120,
-                    "detail": null,
-                    "actor": {"uid": 1000, "user": "alice", "groups": ["ops"]},
-                    "run_id": "run-123"
-                }
-            ]
-        }"#,
-    )
-    .unwrap();
+    let state_dir = dir.path().join("state");
+    seed_audit(
+        &state_dir,
+        vec![nod::domain::audit::AuditEntry::at(
+            nod::domain::time::from_unix_secs(1_700_000_000),
+            "atlas",
+            nod::domain::audit::AuditOperation::deploy(),
+            "completed",
+        )
+        .with_revision("abc123")
+        .with_duration_ms(120)
+        .with_actor(Some(nod::domain::actor::Actor {
+            uid: 1000,
+            user: "alice".to_string(),
+            groups: vec!["ops".to_string()],
+            agent: None,
+        }))
+        .with_run_id(Some(nod::domain::event::RunId("run-123".to_string())))],
+    );
+    let missing_socket = dir.path().join("missing.sock");
     let output = nod()
         .args(["audit", "--flake", dir.path().to_str().unwrap()])
-        .env("NOD_AUDIT_PATH", &path)
+        .env("NOD_STATE_DIR", &state_dir)
+        .env("NOD_DAEMON_SOCKET", &missing_socket)
         .env_remove("NOD_POLICY")
         .output()
         .unwrap();

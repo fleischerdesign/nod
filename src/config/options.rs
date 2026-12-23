@@ -829,7 +829,7 @@ pub enum Commands {
         /// Destination directory (default: current directory)
         dir: Option<String>,
 
-        /// Template style: 'minimal', 'fleet', or 'server'
+        /// Template id or path: built-in 'minimal', 'fleet', 'server' or a template directory
         #[arg(long, default_value = "minimal")]
         template: String,
 

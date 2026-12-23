@@ -17,47 +17,109 @@ pub const AUDIT_ENTRY_VERSION: u32 = 4;
 pub const AUDIT_GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// What kind of operation produced an audit entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AuditOperation {
-    /// A fleet deployment (switch/test/boot or reboot).
-    Deploy,
-    /// A single-host rollback.
-    Rollback,
-    /// A reconciliation cycle.
-    Sync,
-    /// A provider-specific operation.
-    Provider,
-    /// A provider reconcile run.
-    Reconcile,
-    /// Agent credential administration.
-    Agent,
-    /// Approval creation, request or consumption.
-    Approval,
-    /// Artifact/store transfer, export, import or cache serving.
-    Store,
-    /// CLI-only utility command.
-    Cli,
-    /// Optional argv-only `exec.command` invocation.
-    Command,
-}
+/// Open operation id/category recorded in an audit entry.
+///
+/// Core operations use the associated constructors below; plugins and CLI
+/// capabilities may record any validated operation id (trimmed, non-empty,
+/// bounded, no whitespace or control characters).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct AuditOperation(String);
 
 impl AuditOperation {
-    /// Stable snake_case label.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AuditOperation::Deploy => "deploy",
-            AuditOperation::Rollback => "rollback",
-            AuditOperation::Sync => "sync",
-            AuditOperation::Provider => "provider",
-            AuditOperation::Reconcile => "reconcile",
-            AuditOperation::Agent => "agent",
-            AuditOperation::Approval => "approval",
-            AuditOperation::Store => "store",
-            AuditOperation::Cli => "cli",
-            AuditOperation::Command => "command",
+    /// A fleet deployment (switch/test/boot or reboot).
+    pub fn deploy() -> Self {
+        Self("deploy".into())
+    }
+    /// A single-host rollback.
+    pub fn rollback() -> Self {
+        Self("rollback".into())
+    }
+    /// A reconciliation cycle.
+    pub fn sync() -> Self {
+        Self("sync".into())
+    }
+    /// A provider-specific operation.
+    pub fn provider() -> Self {
+        Self("provider".into())
+    }
+    /// A provider reconcile run.
+    pub fn reconcile() -> Self {
+        Self("reconcile".into())
+    }
+    /// Agent credential administration.
+    pub fn agent() -> Self {
+        Self("agent".into())
+    }
+    /// Approval creation, request or consumption.
+    pub fn approval() -> Self {
+        Self("approval".into())
+    }
+    /// Artifact/store transfer, export, import or cache serving.
+    pub fn store() -> Self {
+        Self("store".into())
+    }
+    /// CLI-only utility command.
+    pub fn cli() -> Self {
+        Self("cli".into())
+    }
+    /// Optional argv-only `exec.command` invocation.
+    pub fn command() -> Self {
+        Self("command".into())
+    }
+
+    /// Parses and validates an open operation id.
+    pub fn parse(value: impl AsRef<str>) -> Result<Self, crate::errors::NodError> {
+        let value = value.as_ref();
+        if value.is_empty() {
+            return Err(crate::errors::NodError::config(
+                "audit operation must not be empty",
+            ));
         }
+        if value.trim() != value {
+            return Err(crate::errors::NodError::config(format!(
+                "audit operation `{value}` must not have leading or trailing whitespace"
+            )));
+        }
+        if value.len() > 128 {
+            return Err(crate::errors::NodError::config(format!(
+                "audit operation `{value}` exceeds 128 characters"
+            )));
+        }
+        if value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(crate::errors::NodError::config(format!(
+                "audit operation `{value}` must not contain whitespace or control characters"
+            )));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    /// Stable label.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for AuditOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for AuditOperation {
+    type Error = crate::errors::NodError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<AuditOperation> for String {
+    fn from(value: AuditOperation) -> Self {
+        value.0
     }
 }
 
@@ -205,7 +267,7 @@ mod tests {
         let entry = AuditEntry::at(
             from_unix_secs(1_700_000_000),
             "atlas",
-            AuditOperation::Deploy,
+            AuditOperation::deploy(),
             "completed",
         )
         .with_revision("abc123")
@@ -234,7 +296,7 @@ mod tests {
         let entry = AuditEntry::at(
             from_unix_secs(1_700_000_000),
             "atlas",
-            AuditOperation::Deploy,
+            AuditOperation::deploy(),
             "completed",
         )
         .with_actor(Some(Actor {
@@ -255,14 +317,14 @@ mod tests {
     #[test]
     fn operation_labels_are_snake_case() {
         for (operation, expected) in [
-            (AuditOperation::Deploy, "deploy"),
-            (AuditOperation::Rollback, "rollback"),
-            (AuditOperation::Sync, "sync"),
-            (AuditOperation::Provider, "provider"),
-            (AuditOperation::Reconcile, "reconcile"),
-            (AuditOperation::Agent, "agent"),
-            (AuditOperation::Approval, "approval"),
-            (AuditOperation::Cli, "cli"),
+            (AuditOperation::deploy(), "deploy"),
+            (AuditOperation::rollback(), "rollback"),
+            (AuditOperation::sync(), "sync"),
+            (AuditOperation::provider(), "provider"),
+            (AuditOperation::reconcile(), "reconcile"),
+            (AuditOperation::agent(), "agent"),
+            (AuditOperation::approval(), "approval"),
+            (AuditOperation::cli(), "cli"),
         ] {
             assert_eq!(operation.as_str(), expected);
             assert_eq!(

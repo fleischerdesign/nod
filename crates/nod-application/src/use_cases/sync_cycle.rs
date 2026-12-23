@@ -213,7 +213,7 @@ pub async fn record_sync_audit(
             SyncHostResult::Unreachable => "unreachable",
             SyncHostResult::Skipped => "skipped",
         };
-        let mut entry = AuditEntry::new(&host.host, AuditOperation::Sync, outcome)
+        let mut entry = AuditEntry::new(&host.host, AuditOperation::sync(), outcome)
             .with_revision(report.revision.clone())
             .with_actor(app.actor())
             .with_run_id(Some(run_id.clone()));

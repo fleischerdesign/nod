@@ -1,21 +1,36 @@
 {
   "$defs": {
-    "FleetAction": {
-      "description": "Deployment action accepted by `fleet_plan` and `deploy_apply`.",
+    "DeploymentAction": {
+      "description": "What an individual target plan asks the pipeline to do.",
       "oneOf": [
         {
           "const": "switch",
-          "description": "Rebuild and activate the configuration.",
-          "type": "string"
-        },
-        {
-          "const": "test",
-          "description": "Run `switch-to-configuration test`.",
+          "description": "Rebuild and activate the NixOS configuration.",
           "type": "string"
         },
         {
           "const": "boot",
-          "description": "Run `switch-to-configuration boot`.",
+          "description": "Boot/toggle a host subsystem (forward-looking hook).",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run post-activation verification only.",
+          "type": "string"
+        },
+        {
+          "const": "dry_run",
+          "description": "Build & deploy the new closure without activating it.",
+          "type": "string"
+        },
+        {
+          "const": "build",
+          "description": "Build closures and create out-links without transferring or activating.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back a host to its previous generation (internal/event only).",
           "type": "string"
         }
       ]
@@ -64,7 +79,7 @@
     "action": {
       "anyOf": [
         {
-          "$ref": "#/$defs/FleetAction"
+          "$ref": "#/$defs/DeploymentAction"
         },
         {
           "type": "null"

@@ -14,7 +14,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -125,7 +125,7 @@ fn canonical_bytes(
         key_id,
         at: entry.at,
         host: &entry.host,
-        operation: entry.operation,
+        operation: entry.operation.clone(),
         outcome: &entry.outcome,
         revision: entry.revision.as_deref(),
         duration_ms: entry.duration_ms,
@@ -689,6 +689,70 @@ impl PrivateAuditStore {
     }
 }
 
+/// Lazily-opened private audit store for embedded CLI mode.
+///
+/// Uses the same `<state-dir>/private/audit.jsonl` layout and signing key as
+/// the daemon, but opens it only when an operation actually records or reads
+/// audit entries. Read-only commands therefore never create state.
+pub struct LocalAuditStore {
+    base: PathBuf,
+    inner: Mutex<Option<Arc<PrivateAuditStore>>>,
+}
+
+impl LocalAuditStore {
+    /// Builds a lazy store rooted at `state_dir`.
+    pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            base: state_dir.as_ref().to_path_buf(),
+            inner: Mutex::new(None),
+        }
+    }
+
+    /// The signed audit log path.
+    pub fn path(&self) -> PathBuf {
+        private_dir(&self.base).join("audit.jsonl")
+    }
+
+    fn open(&self) -> Result<Arc<PrivateAuditStore>, NodError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(store) = guard.as_ref() {
+            return Ok(store.clone());
+        }
+        let store = Arc::new(PrivateAuditStore::open(&self.base)?);
+        *guard = Some(store.clone());
+        Ok(store)
+    }
+}
+
+#[async_trait]
+impl AuditStorePort for LocalAuditStore {
+    async fn record(&self, entry: AuditEntry) -> Result<(), NodError> {
+        self.open()?.record(entry).await
+    }
+
+    async fn entries(
+        &self,
+        host: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AuditEntry>, NodError> {
+        if !self.path().exists() {
+            return Ok(Vec::new());
+        }
+        self.open()?.entries(host, limit).await
+    }
+
+    async fn preflight(&self) -> Result<(), NodError> {
+        self.open().map(|_| ())
+    }
+
+    fn location(&self) -> Option<PathBuf> {
+        Some(self.path())
+    }
+}
+
 #[async_trait]
 impl AuditStorePort for PrivateAuditStore {
     async fn record(&self, entry: AuditEntry) -> Result<(), NodError> {
@@ -751,7 +815,7 @@ mod tests {
         AuditEntry::at(
             from_unix_secs(secs),
             host,
-            AuditOperation::Deploy,
+            AuditOperation::deploy(),
             "completed",
         )
         .with_actor(Some(Actor {

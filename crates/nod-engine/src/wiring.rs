@@ -14,7 +14,6 @@ use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
 use nod_application::operations::OperationsContext;
 use nod_domain::actor::Actor;
-use nod_domain::capability::NodeCapabilitySet;
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
@@ -45,11 +44,13 @@ use nod_infrastructure::process_runner::OsProcessRunner;
 use nod_infrastructure::provider::process::ProcessProviderFactory;
 use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
-use nod_infrastructure::state::{DaemonApprovalStore, DaemonAuditStore, FileApprovalStore};
+use nod_infrastructure::state::{
+    DaemonApprovalStore, DaemonAuditStore, LocalAuditStore, PrivateApprovalStore,
+};
 use nod_infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
-use nod_infrastructure::storage::json_audit_store::JsonAuditStore;
 use nod_infrastructure::storage::provider_state::FileProviderState;
 use nod_infrastructure::system::OsSystemPort;
+use nod_infrastructure::topology_render::TopologyRendererRegistry;
 
 /// Loads the node configuration for embedded/CLI execution: explicit
 /// `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when present, else defaults.
@@ -83,10 +84,17 @@ fn production_with_governance(
     let local_deployer: Arc<dyn DeployerPort> = local.clone();
     let local_store: Arc<dyn StorePort> = local.clone();
     let config_store = Arc::new(TomlConfigStore::new(flake_path)?);
-    let audit_store = Arc::new(JsonAuditStore::from_env());
+    let state_dir = governance
+        .map(|governance| governance.state_dir.clone())
+        .unwrap_or_else(default_state_dir);
+    let audit_store = default_audit_store(
+        governance.and_then(|governance| governance.policy.as_ref()),
+        &state_dir,
+    );
     let flake_port = Arc::new(NixCliFlakeStore::new());
     let secret_port = Arc::new(PluggableSecretStore::new());
     let iso_builder = Arc::new(LocalIsoBuilder::new());
+    let topology_renderer = Arc::new(TopologyRendererRegistry::new());
     let closure_diff = Arc::new(CliClosureDiff::new());
     let sync_lock = Arc::new(FileSyncLock::new());
     let provider_declarations = Arc::new(FleetProviderDeclarations::new());
@@ -95,10 +103,6 @@ fn production_with_governance(
     let process_runner = Arc::new(OsProcessRunner);
     let input_files = Arc::new(LocalInputFiles);
     let system = Arc::new(OsSystemPort);
-    let state_dir = governance
-        .map(|governance| governance.state_dir.clone())
-        .unwrap_or_else(default_state_dir);
-
     let mut inner = AppContext::new(
         evaluator.clone(),
         local_deployer.clone(),
@@ -110,6 +114,7 @@ fn production_with_governance(
     .with_flake_port(flake_port.clone())
     .with_secret_port(secret_port.clone())
     .with_iso_builder(iso_builder.clone())
+    .with_topology_renderer(topology_renderer.clone())
     .with_stores(local_store.clone(), local_store.clone())
     .with_closure_diff(closure_diff.clone())
     .with_sync_lock(sync_lock.clone())
@@ -125,6 +130,8 @@ fn production_with_governance(
     }
 
     let node_config = load_embedded_node_config(node_config_path)?;
+    let capability_registry =
+        nod_infrastructure::capabilities::load_capability_registry(&node_config)?;
     let keypair = Arc::new(
         nod_infrastructure::identity_store::load_or_generate_node_identity(&node_config)?
             .unwrap_or(generate_node_keypair()?),
@@ -133,7 +140,7 @@ fn production_with_governance(
     let mut descriptor = node_config.descriptor(
         env!("CARGO_PKG_VERSION"),
         vec!["nod-node/1".to_string()],
-        &NodeCapabilitySet::builtin(),
+        &capability_registry,
         &environment,
     );
     descriptor.node_id = keypair.node_id().to_hex();
@@ -161,6 +168,7 @@ fn production_with_governance(
         .with_flake_port(flake_port)
         .with_secret_port(secret_port)
         .with_iso_builder(iso_builder)
+        .with_topology_renderer(topology_renderer)
         .with_stores(local_store, remote_store)
         .with_closure_diff(closure_diff)
         .with_sync_lock(sync_lock)
@@ -188,7 +196,7 @@ pub struct Governance {
     pub policy: Option<Arc<PolicySet>>,
     /// Approval store in the shared state directory.
     pub approvals: Option<Arc<dyn ApprovalStorePort>>,
-    /// Daemon-first signed audit store with standalone legacy fallback.
+    /// Daemon-first signed audit store with local private-store fallback.
     pub audit_store: Option<Arc<dyn AuditStorePort>>,
     /// Shared state directory for approvals and reconciler state.
     pub state_dir: std::path::PathBuf,
@@ -299,8 +307,9 @@ impl Governance {
     }
 }
 
-/// Builds the approval backend for a governance policy: daemon-first, with
-/// the legacy shared file store only when no mandatory system policy exists.
+/// Builds the daemon-first approval backend. Embedded CLI fallback uses the
+/// current private-store layout and only applies without a mandatory system
+/// policy; legacy shared-file stores are never used.
 fn default_approval_store(
     policy: Option<&Arc<PolicySet>>,
     state_dir: &Path,
@@ -309,7 +318,7 @@ fn default_approval_store(
     let fallback: Option<Arc<dyn ApprovalStorePort>> = if has_system {
         None
     } else {
-        Some(Arc::new(FileApprovalStore::new(state_dir)))
+        Some(Arc::new(PrivateApprovalStore::new(state_dir)))
     };
     let client: Arc<dyn DaemonControlPort> = Arc::new(DaemonClient::from_env());
     Arc::new(DaemonApprovalStore::new(
@@ -321,8 +330,9 @@ fn default_approval_store(
     ))
 }
 
-/// Builds the audit backend for a governance policy: daemon-first, with the
-/// legacy per-user JSON store only when no mandatory system policy exists.
+/// Builds the daemon-first signed audit backend. Embedded CLI fallback uses
+/// the current private signed-log layout and only applies without a mandatory
+/// system policy; legacy per-user JSON stores are never used.
 fn default_audit_store(
     policy: Option<&Arc<PolicySet>>,
     state_dir: &Path,
@@ -331,7 +341,7 @@ fn default_audit_store(
     let fallback: Option<Arc<dyn AuditStorePort>> = if has_system {
         None
     } else {
-        Some(Arc::new(JsonAuditStore::from_env()))
+        Some(Arc::new(LocalAuditStore::new(state_dir)))
     };
     let client: Arc<dyn DaemonControlPort> = Arc::new(DaemonClient::from_env());
     Arc::new(DaemonAuditStore::new(

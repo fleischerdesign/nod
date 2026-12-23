@@ -28,4 +28,5 @@ pub mod store;
 pub mod sync_lock;
 pub mod sync_state;
 pub mod system;
+pub mod topology_renderer;
 pub mod transport;

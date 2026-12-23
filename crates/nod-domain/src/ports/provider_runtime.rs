@@ -10,8 +10,8 @@ use crate::ownership::Ownership;
 use crate::policy::Policy;
 use crate::ports::sync_lock::LockGuard;
 use crate::provider::{
-    AdoptResponse, ApplyResponse, Change, DesiredResource, Handshake, ObserveResponse,
-    ObservedResource, PlanResponse, ProviderOrder, RollbackPlan,
+    ApplyResponse, Change, DesiredResource, Handshake, ObserveResponse, ObservedResource,
+    PlanResponse, ProviderOrder, RollbackPlan,
 };
 
 /// One provider resolved from the fleet declaration.
@@ -113,12 +113,16 @@ pub trait ProviderSessionPort: Send {
         changes: &[Change],
     ) -> Result<ApplyResponse, NodError>;
 
-    /// Stamps the provider's ownership marker on existing resources.
-    async fn adopt(
+    /// Invokes any optional operation advertised in the handshake.
+    ///
+    /// `arguments` is a JSON object merged into the request frame alongside
+    /// `op` and `config`; the provider decides the operation's argument shape.
+    async fn invoke_operation(
         &mut self,
+        operation: &str,
         settings: &serde_json::Value,
-        resources: &[ObservedResource],
-    ) -> Result<AdoptResponse, NodError>;
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, NodError>;
 }
 
 /// Opens provider sessions for reconcile/adopt/rollback use cases.

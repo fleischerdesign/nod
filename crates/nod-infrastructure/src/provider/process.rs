@@ -16,9 +16,8 @@ use async_trait::async_trait;
 use nod_domain::errors::NodError;
 use nod_domain::ports::provider_runtime::{ProviderFactoryPort, ProviderSessionPort};
 use nod_domain::provider::{
-    AdoptRequest, AdoptResponse, ApplyRequest, ApplyResponse, Change, DesiredResource, Handshake,
-    HandshakeRequest, ObserveRequest, ObserveResponse, ObservedResource, PlanRequest, PlanResponse,
-    PROTOCOL_VERSION,
+    ApplyRequest, ApplyResponse, Change, DesiredResource, Handshake, HandshakeRequest,
+    ObserveRequest, ObserveResponse, ObservedResource, PlanRequest, PlanResponse, PROTOCOL_VERSION,
 };
 
 /// Time the handshake may take before the provider counts as broken.
@@ -192,24 +191,40 @@ impl ProcessProvider {
         .await
     }
 
-    /// Stamps the provider's ownership marker on existing resources.
+    /// Invokes one optional provider operation advertised in the handshake.
     ///
-    /// Only providers that declare the `adopt` operation implement it; the
-    /// core checks that before calling.
-    pub async fn adopt(
+    /// The caller supplies the operation name and a JSON object of arguments;
+    /// the object is merged into the request frame alongside `op` and
+    /// `config`, so optional operations stay extensible without a core-side
+    /// operation registry.
+    pub async fn invoke_operation(
         &mut self,
+        operation: &str,
         config: &serde_json::Value,
-        resources: &[ObservedResource],
-    ) -> Result<AdoptResponse, NodError> {
-        self.exchange(
-            &AdoptRequest {
-                op: "adopt",
-                config,
-                resources,
-            },
-            self.timeout,
-        )
-        .await
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, NodError> {
+        if operation.trim().is_empty() {
+            return Err(NodError::config("provider operation must not be empty"));
+        }
+        let mut request = serde_json::Map::new();
+        request.insert(
+            "op".to_string(),
+            serde_json::Value::String(operation.to_string()),
+        );
+        request.insert("config".to_string(), config.clone());
+        match arguments {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    request.insert(key, value);
+                }
+            }
+            other => {
+                request.insert("arguments".to_string(), other);
+            }
+        }
+        self.exchange(&serde_json::Value::Object(request), self.timeout)
+            .await
     }
 
     /// Writes one request line and reads one response line.
@@ -391,12 +406,13 @@ impl ProviderSessionPort for ProcessProvider {
         ProcessProvider::apply(self, settings, changes).await
     }
 
-    async fn adopt(
+    async fn invoke_operation(
         &mut self,
+        operation: &str,
         settings: &serde_json::Value,
-        resources: &[ObservedResource],
-    ) -> Result<AdoptResponse, NodError> {
-        ProcessProvider::adopt(self, settings, resources).await
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, NodError> {
+        ProcessProvider::invoke_operation(self, operation, settings, arguments).await
     }
 }
 

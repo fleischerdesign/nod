@@ -10,10 +10,9 @@
 //! The granular option structs (`BuildConfig`, `RolloutConfig`,
 //! `HealthCheckConfig`, `HooksConfig`, `NodConfig`) mirror the `options.nod`
 //! surface of the NixOS module exactly, so the same merged values round-trip
-//! through `config.nod` (Nix style, camelCase) and `.nod.toml` (snake_case /
-//! kebab-case). `rename_all = "camelCase"` reads the Nix spelling; per-field
-//! `#[serde(alias = "...")]` accepts the snake_case TOML spelling onto the
-//! same field.
+//! through `config.nod` (Nix style, camelCase). `rename_all = "camelCase"`
+//! reads the Nix spelling; `.nod.toml` is parsed by its own snake_case adapter
+//! (`TomlConfigStore`) so no field aliases are accepted on `NodConfig`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -25,14 +24,10 @@ use crate::identity::NodeId;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildConfig {
-    #[serde(alias = "build_host")]
     pub build_host: Option<String>,
     pub substituters: Option<Vec<String>>,
-    #[serde(alias = "trusted_public_keys")]
     pub trusted_public_keys: Option<Vec<String>>,
-    #[serde(alias = "eval_flags")]
     pub eval_flags: Option<Vec<String>>,
-    #[serde(alias = "show_trace")]
     pub show_trace: Option<bool>,
     pub impure: Option<bool>,
 }
@@ -43,14 +38,11 @@ pub struct BuildConfig {
 pub struct RolloutConfig {
     pub priority: Option<u32>,
     pub action: Option<String>,
-    #[serde(alias = "auto_rollback")]
     pub auto_rollback: Option<bool>,
     pub reboot: Option<bool>,
-    #[serde(alias = "magic_rollback")]
     pub magic_rollback: Option<bool>,
-    #[serde(alias = "magic_rollback_timeout_secs")]
     pub magic_rollback_timeout_secs: Option<u32>,
-    #[serde(alias = "depends_on", default)]
+    #[serde(default)]
     pub depends_on: Vec<String>,
 }
 
@@ -58,21 +50,16 @@ pub struct RolloutConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemdHealthConfig {
-    #[serde(alias = "check_running")]
     pub check_running: Option<bool>,
-    #[serde(alias = "check_failed_units")]
     pub check_failed_units: Option<bool>,
     /// Whether units in systemd's automatic restart cycle make the host
     /// unhealthy (ADR-029). Defaults to true where it is read.
     pub check_restart_loops: Option<bool>,
     /// Whether the units the activation touched must be running afterwards
     /// (ADR-029). Defaults to true where it is read.
-    #[serde(alias = "check_changed_units")]
     pub check_changed_units: Option<bool>,
-    #[serde(alias = "required_units")]
     pub required_units: Option<Vec<String>>,
     /// Allowed automatic-restart increases after activation (ADR-029).
-    #[serde(alias = "max_restarts")]
     pub max_restarts: Option<u32>,
 }
 
@@ -81,9 +68,7 @@ pub struct SystemdHealthConfig {
 #[serde(rename_all = "camelCase")]
 pub struct HttpProbeConfig {
     pub url: Option<String>,
-    #[serde(alias = "expected_status")]
     pub expected_status: Option<u16>,
-    #[serde(alias = "timeout_secs")]
     pub timeout_secs: Option<u32>,
 }
 
@@ -93,7 +78,6 @@ pub struct HttpProbeConfig {
 pub struct CustomProbeConfig {
     pub name: Option<String>,
     pub command: Option<String>,
-    #[serde(alias = "timeout_secs")]
     pub timeout_secs: Option<u32>,
 }
 
@@ -102,15 +86,10 @@ pub struct CustomProbeConfig {
 #[serde(rename_all = "camelCase")]
 pub struct HealthCheckConfig {
     pub enable: Option<bool>,
-    #[serde(alias = "timeout_secs")]
     pub timeout_secs: Option<u32>,
-    #[serde(alias = "systemd")]
     pub systemd: SystemdHealthConfig,
-    #[serde(alias = "tcp_ports")]
     pub tcp_ports: Option<Vec<u16>>,
-    #[serde(alias = "http_probes")]
     pub http_probes: Option<Vec<HttpProbeConfig>>,
-    #[serde(alias = "custom_probes")]
     pub custom_probes: Option<Vec<CustomProbeConfig>>,
 }
 
@@ -118,9 +97,7 @@ pub struct HealthCheckConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HooksConfig {
-    #[serde(alias = "pre_switch_hook")]
     pub pre_switch_hook: Option<String>,
-    #[serde(alias = "post_switch_hook")]
     pub post_switch_hook: Option<String>,
 }
 
@@ -180,28 +157,25 @@ impl Default for DaemonEndpointConfig {
 }
 
 /// The full flake `config.nod` surface (ADR-004 tier 3). Deserializes from
-/// Nix-evaluated JSON (camelCase) and `.nod.toml` (snake_case via aliases).
+/// Nix-evaluated JSON (camelCase).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodConfig {
     pub enable: Option<bool>,
-    #[serde(alias = "peer_endpoint")]
     pub peer_endpoint: Option<String>,
-    #[serde(alias = "node_id")]
     pub node_id: Option<NodeId>,
-    #[serde(alias = "expected_capabilities", default)]
+    #[serde(default)]
     pub expected_capabilities: Vec<NodeCapabilityId>,
     /// Open role labels for the host (metadata/selectors only).
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(alias = "depends_on", default)]
+    #[serde(default)]
     pub depends_on: Vec<String>,
     pub description: Option<String>,
     pub build: BuildConfig,
     pub rollout: RolloutConfig,
-    #[serde(alias = "health_checks")]
     pub health_checks: HealthCheckConfig,
     pub hooks: HooksConfig,
     #[serde(default)]

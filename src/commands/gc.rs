@@ -81,7 +81,7 @@ pub async fn execute(
     }
 
     if output.is_machine() {
-        output.emit_success("gc", &reports)?;
+        output.emit_success(crate::application::catalog::cli_ops::GC, &reports)?;
         return Ok(());
     }
 

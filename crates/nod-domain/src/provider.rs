@@ -119,6 +119,12 @@ pub struct Manifest {
     /// which resources express that.
     #[serde(default)]
     pub sandbox: Option<Sandbox>,
+    /// Optional secrets backend descriptors shipped with the provider.
+    #[serde(default)]
+    pub secret_backends: Vec<crate::secret::SecretBackendDescriptor>,
+    /// Optional node capability descriptors shipped with the provider plugin.
+    #[serde(default)]
+    pub capability_descriptors: Vec<crate::capability::CapabilityDescriptor>,
 }
 
 /// What the write conformance creates and removes.
@@ -474,22 +480,6 @@ pub struct ApplyResponse {
     /// Conditions reported by the provider.
     #[serde(default)]
     pub conditions: Vec<Condition>,
-}
-
-/// `adopt` request: stamp the provider's ownership marker on existing
-/// resources that already belong to the declaration.
-///
-/// Attributes are the **observed** ones, so a provider can address the record
-/// it must stamp. The core decides which resources are eligible; the provider
-/// only writes its own marker and changes nothing else.
-#[derive(Debug, Clone, Serialize)]
-pub struct AdoptRequest<'a> {
-    /// Operation name.
-    pub op: &'static str,
-    /// Provider settings, opaque to the core.
-    pub config: &'a serde_json::Value,
-    /// Resources to mark as owned.
-    pub resources: &'a [ObservedResource],
 }
 
 /// `adopt` response.

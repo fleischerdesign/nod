@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::state::shared::{
-    ensure_shared_dir, migrate_legacy_shared_state, open_shared_append, shared_dir,
+    ensure_shared_dir, ensure_state_layout, open_shared_append, shared_dir,
 };
 use nod_domain::errors::NodError;
 use nod_domain::event::{EventCursor, EventRecord, EventsPage};
@@ -229,7 +229,7 @@ impl JsonlEventLog {
 impl EventLogPort for JsonlEventLog {
     fn append(&self, record: EventRecord) -> Result<(), NodError> {
         let _guard = self.lock.lock().unwrap();
-        migrate_legacy_shared_state(&self.base_dir).map_err(|error| {
+        ensure_state_layout(&self.base_dir).map_err(|error| {
             NodError::config(format!(
                 "cannot prepare event journal dir {}: {error}",
                 self.shared_dir.display()

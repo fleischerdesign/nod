@@ -194,7 +194,7 @@ impl ArtifactService {
             }
             let mut manifest = manifest_from_chunks(
                 artifact_id.clone(),
-                ArtifactKind::NixStoreClosure,
+                ArtifactKind::nix_store_closure(),
                 chunking.content_hash,
                 chunking.size_bytes,
                 chunking.chunks,
@@ -425,20 +425,20 @@ impl ArtifactService {
             // Cancellation is only honored before the import critical section;
             // once Nix import starts it runs to completion and reports final state.
             request.cancellation.check()?;
-            let import = if manifest.nix.is_some() || manifest.kind == ArtifactKind::NixStoreClosure
-            {
-                self.nix
-                    .import_closure(
-                        &temp,
-                        &manifest,
-                        &self.trust,
-                        &self.limits,
-                        request.progress.clone(),
-                    )
-                    .await?
-            } else {
-                nod_domain::artifact::ArtifactImportReport::default()
-            };
+            let import =
+                if manifest.nix.is_some() || manifest.kind == ArtifactKind::nix_store_closure() {
+                    self.nix
+                        .import_closure(
+                            &temp,
+                            &manifest,
+                            &self.trust,
+                            &self.limits,
+                            request.progress.clone(),
+                        )
+                        .await?
+                } else {
+                    nod_domain::artifact::ArtifactImportReport::default()
+                };
             self.cache
                 .put_bytes(&manifest_hash, &manifest_bytes)
                 .await?;
@@ -1171,7 +1171,7 @@ pub(crate) mod test_support {
 
     fn request(fixture: &Fixture, key: Option<&str>) -> ArtifactPullRequest {
         ArtifactPullRequest {
-            source: ArtifactSource::iroh("nod-iroh:v1:test"),
+            source: ArtifactSource::new("iroh", "nod-iroh:v1:test").unwrap(),
             manifest: None,
             manifest_hash: Some(fixture.served.manifest_hash),
             idempotency_key: key.map(ToOwned::to_owned),

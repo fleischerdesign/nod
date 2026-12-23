@@ -178,23 +178,36 @@ pub async fn test(
     )?;
     println!("capabilities ok  stays inside the declaration");
 
-    // An optional operation that is declared must exist: an empty call proves
-    // the provider answers and writes nothing.
-    if handshake
-        .operations
-        .iter()
-        .any(|operation| operation == "adopt")
-    {
-        let adopted = provider.adopt(&settings, &[]).await?;
-        assert_no_secret(&adopted, env)?;
-        if !adopted.adopted.is_empty() {
-            return Err(NodError::provider(
-                "a provider adopted resources when asked to adopt none",
-            ));
+    // Every optional operation advertised in the handshake is invoked
+    // generically; an empty call proves the provider answers without relying
+    // on a core-side operation registry.
+    for operation in &handshake.operations {
+        let arguments = if operation == "adopt" {
+            serde_json::json!({ "resources": [] })
+        } else {
+            serde_json::json!({})
+        };
+        let result = provider
+            .invoke_operation(operation, &settings, arguments)
+            .await?;
+        assert_no_secret(&result, env)?;
+        if operation == "adopt" {
+            let adopted: crate::domain::provider::AdoptResponse = serde_json::from_value(result)
+                .map_err(|error| {
+                    NodError::provider(format!("provider sent an invalid adopt response: {error}"))
+                })?;
+            if !adopted.adopted.is_empty() {
+                return Err(NodError::provider(
+                    "a provider adopted resources when asked to adopt none",
+                ));
+            }
+            println!("{operation:<11} ok   answers an empty request");
+        } else {
+            println!("{operation:<11} ok   answers an empty request");
         }
-        println!("adopt       ok   answers an empty request");
-    } else {
-        println!("adopt       --   not offered");
+    }
+    if handshake.operations.is_empty() {
+        println!("optional    --   no optional operations offered");
     }
 
     if let Some(change) = plan

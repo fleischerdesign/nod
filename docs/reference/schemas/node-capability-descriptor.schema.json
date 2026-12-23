@@ -59,6 +59,14 @@
           },
           "type": "array"
         },
+        "features": {
+          "default": [],
+          "description": "Required runtime feature labels (open extension point for adapters and\nplugins, for example `artifacts` or `exec.command`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "network": {
           "default": false,
           "description": "Requires network access.",
@@ -195,6 +203,7 @@
       "$ref": "#/$defs/CapabilityRequirements",
       "default": {
         "architectures": [],
+        "features": [],
         "network": false,
         "nix": false,
         "provider_binary": null,

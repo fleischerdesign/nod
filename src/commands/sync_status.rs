@@ -137,13 +137,13 @@ fn render(status: &SyncStatus) {
 
     for host in &status.hosts {
         let label = match &host.health {
-            Some(crate::domain::health::HealthVerdict::Degraded { units }) => {
-                format!("degraded: {}", units.join(", "))
+            Some(crate::domain::health::HealthVerdict::Degraded { problems }) => {
+                format!("degraded: {}", problems.join(", "))
                     .yellow()
                     .to_string()
             }
-            Some(crate::domain::health::HealthVerdict::DegradedPreExisting { units }) => {
-                format!("degraded before the deploy: {}", units.join(", "))
+            Some(crate::domain::health::HealthVerdict::DegradedPreExisting { problems }) => {
+                format!("degraded before the deploy: {}", problems.join(", "))
                     .dimmed()
                     .to_string()
             }

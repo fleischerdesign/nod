@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{descriptors, CapabilityDescriptor};
+use crate::catalog::{descriptors, CapabilityDescriptor, CapabilityId};
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use nod_domain::time::now;
@@ -25,7 +25,7 @@ pub async fn capabilities_list(
     ctx: &OperationsContext,
     _input: CapabilitiesListInput,
 ) -> Result<CapabilitiesListOutput, ApiError> {
-    ctx.authorize("capabilities_list", &[], now())?;
+    ctx.authorize(CapabilityId::CapabilitiesList.as_str(), &[], now())?;
     Ok(CapabilitiesListOutput {
         operations: descriptors(),
     })

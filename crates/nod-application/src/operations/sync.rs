@@ -5,6 +5,7 @@ use std::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::CapabilityId;
 use crate::catalog::ScopeRequirement;
 use crate::contract::ApiError;
 use crate::governance::policy_hosts;
@@ -53,10 +54,14 @@ pub async fn sync_status(
         let hosts = discover_hosts(ctx).await?;
         let hostname = ctx.local_hostname();
         let selected = select_hosts(hosts, &options, &hostname).map_err(map_selection_error)?;
-        ctx.authorize("sync_status", &policy_hosts(&selected), now())?;
+        ctx.authorize(
+            CapabilityId::SyncStatus.as_str(),
+            &policy_hosts(&selected),
+            now(),
+        )?;
         Some(selected)
     } else {
-        ctx.authorize("sync_status", &[], now())?;
+        ctx.authorize(CapabilityId::SyncStatus.as_str(), &[], now())?;
         None
     };
 
@@ -555,7 +560,7 @@ mod operation_tests {
         let entries = audit.entries.lock().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].host, "atlas");
-        assert_eq!(entries[0].operation, AuditOperation::Sync);
+        assert_eq!(entries[0].operation, AuditOperation::sync());
         assert_eq!(entries[0].outcome, "deployed");
         assert_eq!(entries[0].revision.as_deref(), Some("abc"));
         assert_eq!(entries[0].duration_ms, Some(42));

@@ -1,8 +1,9 @@
 //! Client-side approval store backed by the daemon control socket (H3).
 //!
-//! Operations always ask the daemon first; when the daemon is unreachable the
-//! legacy shared file store is used only if no mandatory system policy is
-//! loaded. With a system policy the operation fails closed.
+//! Approvals are daemon-first. Without a mandatory system policy the embedded
+//! CLI may fall back to the local private approval store (same
+//! `<state>/private` layout as the daemon); otherwise an unreachable daemon
+//! fails closed.
 
 use std::sync::Arc;
 
@@ -15,7 +16,8 @@ use nod_domain::ports::approval_store::{
 };
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 
-/// Approval store that consumes via daemon control and optionally falls back.
+/// Approval store that consumes via daemon control with an optional local
+/// private-store fallback.
 pub struct DaemonApprovalStore {
     client: Arc<dyn DaemonControlPort>,
     target: ResolvedDaemonTarget,
@@ -107,13 +109,11 @@ impl ApprovalStorePort for DaemonApprovalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::FileApprovalStore;
     use nod_domain::actor::Actor;
     use nod_domain::control::{EventSubscription, RuntimeSnapshot, TriggerOutcome};
     use nod_domain::event::{EventCursor, EventsPage};
     use nod_domain::ports::approval_store::{ApprovalRequest, ApprovalSnapshot, ApprovalStorePort};
     use nod_domain::time::from_unix_secs;
-    use tempfile::tempdir;
     use uuid::Uuid;
 
     #[derive(Debug, Clone)]
@@ -288,41 +288,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_unavailable_falls_back_only_when_configured() {
-        let dir = tempdir().unwrap();
-        let fallback = Arc::new(FileApprovalStore::new(dir.path()));
-        let approval = approval();
-        fallback.create(approval.clone()).await.unwrap();
+    async fn daemon_unavailable_fails_closed() {
         let client: Arc<dyn DaemonControlPort> = Arc::new(FailingDaemon {
             error: DaemonControlError::Unavailable("down".into()),
         });
-        let store = DaemonApprovalStore::new(client.clone(), target(), Some(fallback));
-        let consumed = store.consume(check(&approval)).await.unwrap();
-        assert_eq!(consumed.used_at, Some(from_unix_secs(1_700_000_100)));
-        assert_eq!(store.list().await.unwrap().len(), 1);
-
-        let strict = DaemonApprovalStore::new(client, target(), None);
+        let store = DaemonApprovalStore::new(client, target(), None);
+        let approval = approval();
         assert!(matches!(
-            strict.consume(check(&approval)).await.unwrap_err(),
+            store.consume(check(&approval)).await.unwrap_err(),
             ApprovalError::Unavailable(_)
         ));
         assert!(matches!(
-            strict.list().await.unwrap_err(),
+            store.list().await.unwrap_err(),
             NodError::Unavailable { .. }
         ));
     }
 
     #[tokio::test]
+    async fn unavailable_daemon_falls_back_to_local_private_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let client: Arc<dyn DaemonControlPort> = Arc::new(FailingDaemon {
+            error: DaemonControlError::Unavailable("down".into()),
+        });
+        let fallback = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let store = DaemonApprovalStore::new(client, target(), Some(fallback));
+        let approval = approval();
+        store.create(approval.clone()).await.unwrap();
+        assert_eq!(store.list().await.unwrap(), vec![approval.clone()]);
+        let consumed = store.consume(check(&approval)).await.unwrap();
+        assert_eq!(consumed.id, approval.id);
+    }
+
+    #[tokio::test]
     async fn daemon_rejection_maps_to_remote_reason_without_fallback() {
-        let dir = tempdir().unwrap();
-        let fallback = Arc::new(FileApprovalStore::new(dir.path()));
         let client: Arc<dyn DaemonControlPort> = Arc::new(FailingDaemon {
             error: DaemonControlError::ApprovalInvalid {
                 detail: "already used".into(),
                 reason: "used".into(),
             },
         });
-        let store = DaemonApprovalStore::new(client, target(), Some(fallback));
+        let store = DaemonApprovalStore::new(client, target(), None);
         let approval = approval();
         let error = store.consume(check(&approval)).await.unwrap_err();
         assert_eq!(error.reason(), "used");

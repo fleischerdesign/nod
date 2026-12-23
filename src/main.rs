@@ -8,8 +8,8 @@ use nod::application::operations::TargetScope;
 use nod::commands::output::{resolve_color, OutputOptions};
 use nod::commands::wiring::Governance;
 use nod::config::options::{
-    AgentCommands, Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands,
-    StoreCommands, SyncArgs, SyncCommand, TargetArgs,
+    Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
+    SyncArgs, SyncCommand, TargetArgs,
 };
 use nod::domain::watch::SyncOptions;
 use nod::infrastructure::config::toml_config::effective_flake;
@@ -17,7 +17,7 @@ use nod::infrastructure::config::toml_config::effective_flake;
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    let operation = operation_id(&cli.command);
+    let operation = nod::commands::cli_policy::operation_id(&cli.command);
 
     let color_enabled = resolve_color(cli.color);
     colored::control::set_override(color_enabled);
@@ -189,107 +189,6 @@ fn command_supports_machine(command: &Commands) -> bool {
             ProviderCommands::Status { .. } | ProviderCommands::Adopt { .. }
         ),
         _ => true,
-    }
-}
-
-fn operation_id(command: &Commands) -> &'static str {
-    match command {
-        Commands::Capabilities => CapabilityId::CapabilitiesList.as_str(),
-        Commands::Approve { .. } => "approve",
-        Commands::Approvals { .. } => "approvals",
-        Commands::Agent { command } => match command {
-            AgentCommands::Add { .. } => "agent_add",
-            AgentCommands::List { .. } => "agent_list",
-            AgentCommands::Revoke { .. } => "agent_revoke",
-            AgentCommands::Rotate { .. } => "agent_rotate",
-        },
-        Commands::Mcp { .. } => "mcp",
-        Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
-            CapabilityId::DeployApply.as_str()
-        }
-        Commands::Status { .. } => CapabilityId::FleetStatus.as_str(),
-        Commands::Diff { .. } => CapabilityId::FleetDiff.as_str(),
-        Commands::Plan { .. } => CapabilityId::FleetPlan.as_str(),
-        Commands::Drift { .. } => CapabilityId::FleetDrift.as_str(),
-        Commands::Rollback { .. } => CapabilityId::RollbackApply.as_str(),
-        Commands::Audit { verify: true, .. } => "audit_verify",
-        Commands::Audit { verify: false, .. } => CapabilityId::AuditList.as_str(),
-        Commands::Sync { sync, command, .. } => match command {
-            Some(SyncCommand::Status { .. }) => CapabilityId::SyncStatus.as_str(),
-            None => {
-                if sync.dry_run || sync.plan {
-                    CapabilityId::SyncPlan.as_str()
-                } else {
-                    CapabilityId::SyncApply.as_str()
-                }
-            }
-        },
-        Commands::Provider { command } => match command {
-            ProviderCommands::Status { .. } => CapabilityId::ProviderStatus.as_str(),
-            ProviderCommands::Adopt { .. } => "provider_adopt",
-            ProviderCommands::List { .. } => "provider_list",
-            ProviderCommands::Inspect { .. } => "provider_inspect",
-            ProviderCommands::Schema { .. } => "provider_schema",
-            ProviderCommands::Test { .. } => "provider_test",
-        },
-        Commands::Reconcile {
-            apply, rollback, ..
-        } => {
-            if *rollback {
-                CapabilityId::ProviderRollback.as_str()
-            } else if *apply {
-                CapabilityId::ProviderApply.as_str()
-            } else {
-                CapabilityId::ProviderPlan.as_str()
-            }
-        }
-        Commands::Exec { .. } => "exec",
-        Commands::Build { .. } => "build",
-        Commands::Check { .. } => "check",
-        Commands::Dashboard { .. } => "dashboard",
-        Commands::Inputs { .. } => "inputs",
-        Commands::Metadata { .. } => "metadata",
-        Commands::Update { .. } => "update",
-        Commands::Generations { .. } => "generations",
-        Commands::Gc { .. } => "gc",
-        Commands::Copy { .. } => "copy",
-        Commands::Eval { .. } => "eval",
-        Commands::Info { .. } => "info",
-        Commands::Reboot { .. } => "reboot",
-        Commands::Config { .. } => "config",
-        Commands::Secrets { command } => match command {
-            SecretCommands::Check { .. } => "secrets_check",
-            SecretCommands::Rekey { .. } => "secrets_rekey",
-        },
-        Commands::Store { command } => match command {
-            StoreCommands::Optimize { .. } => "store_optimize",
-            StoreCommands::Pull { .. } => CapabilityId::StorePull.as_str(),
-            StoreCommands::Serve { .. } => CapabilityId::StoreServe.as_str(),
-        },
-        Commands::Cache { command } => match command {
-            nod::config::options::CacheCommands::Push { .. } => "cache_push",
-            nod::config::options::CacheCommands::Serve { .. } => CapabilityId::CacheServe.as_str(),
-        },
-        Commands::Graph { .. } => "graph",
-        Commands::Export { .. } => "export",
-        Commands::Init { .. } => "init",
-        Commands::Iso { .. } => "iso",
-        Commands::Watch { .. } => "watch",
-        Commands::Daemon { command, .. } => match command {
-            None => "daemon",
-            Some(DaemonCommands::Status { all: true, .. }) => {
-                CapabilityId::DaemonFleetStatus.as_str()
-            }
-            Some(DaemonCommands::Status { .. }) => CapabilityId::DaemonStatus.as_str(),
-            Some(DaemonCommands::Metrics { .. }) => CapabilityId::DaemonMetrics.as_str(),
-            Some(DaemonCommands::Ownership { .. }) => CapabilityId::DaemonOwnership.as_str(),
-            Some(DaemonCommands::Events { .. }) => CapabilityId::DaemonEvents.as_str(),
-            Some(DaemonCommands::Trigger { .. }) => CapabilityId::DaemonTrigger.as_str(),
-            Some(DaemonCommands::Pause { .. }) => CapabilityId::DaemonPause.as_str(),
-            Some(DaemonCommands::Resume { .. }) => CapabilityId::DaemonResume.as_str(),
-            Some(DaemonCommands::Reload { .. }) => CapabilityId::DaemonReload.as_str(),
-            Some(DaemonCommands::Drain { .. }) => CapabilityId::DaemonDrain.as_str(),
-        },
     }
 }
 
@@ -796,6 +695,13 @@ async fn run(
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path)?;
+            let strategy =
+                nod::domain::plan::RolloutStrategy::parse(&strategy).ok_or_else(|| {
+                    ApiError::invalid_input(format!(
+                        "unknown rollout strategy '{}' (expected all, canary or batch)",
+                        strategy
+                    ))
+                })?;
             let options = nod::application::use_cases::reboot_fleet::RebootOptions {
                 strategy,
                 batch_size,
@@ -1055,17 +961,13 @@ async fn run(
         Commands::Graph { format, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path)?;
-            let parsed_format = format
-                .parse::<nod::domain::topology::GraphFormat>()
-                .map_err(nod::domain::errors::NodError::config)?;
+            let parsed_format = format.parse::<nod::domain::topology::FormatId>()?;
             nod::commands::graph::execute(ctx, &flake_path, parsed_format, verbose).await?;
         }
         Commands::Export { format, flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
             let ctx = governance.production(&flake_path)?;
-            let parsed_format = format
-                .parse::<nod::domain::topology::ExportFormat>()
-                .map_err(nod::domain::errors::NodError::config)?;
+            let parsed_format = format.parse::<nod::domain::topology::FormatId>()?;
             nod::commands::export::execute(ctx, &flake_path, parsed_format, verbose).await?;
         }
         Commands::Init {
@@ -1073,11 +975,8 @@ async fn run(
             template,
             name,
         } => {
-            let parsed_template = template
-                .parse::<nod::domain::provision::InitTemplate>()
-                .map_err(nod::domain::errors::NodError::config)?;
             let path_buf = dir.map(std::path::PathBuf::from);
-            nod::commands::init::execute(path_buf, parsed_template, name)?;
+            nod::commands::init::execute(path_buf, template, name)?;
         }
         Commands::Iso {
             target,
@@ -1166,7 +1065,7 @@ async fn run(
                     .await?;
                 }
                 None => {
-                    let mut options = sync_options(sync, once);
+                    let mut options = sync_options(sync, once)?;
                     options.verbose = verbose;
                     let ctx = governance.production(&flake_path)?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
@@ -1204,7 +1103,7 @@ async fn run(
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx =
                     governance.production_with_node_config(&flake_path, node_config.as_deref())?;
-                let mut options = sync_options(sync, false);
+                let mut options = sync_options(sync, false)?;
                 options.verbose = verbose;
                 nod::commands::daemon::execute(
                     ctx,
@@ -1227,8 +1126,14 @@ async fn run(
 }
 
 /// Builds the reconciler options from the CLI surface.
-fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
-    SyncOptions {
+fn sync_options(args: SyncArgs, once: bool) -> Result<SyncOptions, ApiError> {
+    let strategy = nod::domain::plan::RolloutStrategy::parse(&args.strategy).ok_or_else(|| {
+        ApiError::invalid_input(format!(
+            "unknown rollout strategy '{}' (expected all, canary or batch)",
+            args.strategy
+        ))
+    })?;
+    Ok(SyncOptions {
         remote: args.remote,
         branch: args.branch,
         interval_secs: args.interval,
@@ -1242,7 +1147,7 @@ fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
         tag: args.tag,
         role: args.role,
         state_dir: args.state_dir,
-        strategy: args.strategy,
+        strategy,
         batch_size: args.batch_size,
         concurrency: args.concurrency,
         fail_fast: args.fail_fast,
@@ -1258,7 +1163,7 @@ fn sync_options(args: SyncArgs, once: bool) -> SyncOptions {
         dry_run: args.dry_run || args.plan,
         plan: args.plan,
         once,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1279,7 +1184,7 @@ mod tests {
         let Commands::Sync { sync, .. } = cli.command else {
             panic!("expected sync");
         };
-        let options = sync_options(sync, true);
+        let options = sync_options(sync, true).unwrap();
         assert_eq!(options.canary_hold_secs, 12);
         assert!(options.require_canary_healthy);
         assert!(options.once);

@@ -11,14 +11,62 @@ use crate::actor::Actor;
 use crate::errors::NodError;
 use crate::time::Timestamp;
 
-/// Destructive capabilities that accept an approval.
-pub const APPROVAL_CAPABILITIES: &[&str] = &[
-    "deploy_apply",
-    "rollback_apply",
-    "sync_apply",
-    "provider_apply",
-    "provider_rollback",
-];
+/// Whether an approval target accepts a plan hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPlanPolicy {
+    /// A non-empty plan hash is required.
+    Required,
+    /// A plan hash is rejected.
+    Forbidden,
+    /// A plan hash is optional (open operation ids and non-plan operations).
+    Optional,
+}
+
+/// Metadata describing whether an operation accepts approvals and how its
+/// approval binds to a plan hash. The application catalog derives this from
+/// capability descriptors; open/plugin operation ids default to optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalTargetPolicy {
+    /// Whether the operation accepts approvals at all.
+    pub accepted: bool,
+    /// Plan-hash binding rule.
+    pub plan: ApprovalPlanPolicy,
+}
+
+impl ApprovalTargetPolicy {
+    /// Operation does not accept approvals.
+    pub const fn unsupported() -> Self {
+        Self {
+            accepted: false,
+            plan: ApprovalPlanPolicy::Optional,
+        }
+    }
+
+    /// Operation accepts approvals bound to a required plan hash.
+    pub const fn plan_required() -> Self {
+        Self {
+            accepted: true,
+            plan: ApprovalPlanPolicy::Required,
+        }
+    }
+
+    /// Operation accepts approvals and rejects a plan hash.
+    pub const fn plan_forbidden() -> Self {
+        Self {
+            accepted: true,
+            plan: ApprovalPlanPolicy::Forbidden,
+        }
+    }
+
+    /// Open operation id: accepted with an optional plan hash.
+    pub const fn open() -> Self {
+        Self {
+            accepted: true,
+            plan: ApprovalPlanPolicy::Optional,
+        }
+    }
+}
 
 /// Default approval/request lifetime in seconds (15 minutes).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 15 * 60;
@@ -291,21 +339,45 @@ pub fn validate_approval(approval: &Approval, check: &ApprovalCheck) -> Result<(
     Ok(())
 }
 
-/// Validates capability and plan-hash rules for an approval or request.
+/// Validates capability and plan-hash rules for an approval or request using
+/// the operation metadata supplied by the caller.
 pub fn validate_approval_target(
     capability: &str,
     plan_hash: Option<&str>,
+    policy: ApprovalTargetPolicy,
 ) -> Result<(), ApprovalError> {
-    if !APPROVAL_CAPABILITIES.contains(&capability) {
+    let capability = capability.trim();
+    if capability.is_empty() || capability.len() > 128 {
+        return Err(ApprovalError::InvalidInput(
+            "capability id must be 1..=128 characters".to_string(),
+        ));
+    }
+    if capability.chars().any(|character| character.is_control()) {
+        return Err(ApprovalError::InvalidInput(
+            "capability id must not contain control characters".to_string(),
+        ));
+    }
+    if !policy.accepted {
         return Err(ApprovalError::UnsupportedCapability(capability.to_string()));
     }
-    let forbids_plan = matches!(capability, "rollback_apply" | "provider_rollback");
-    if forbids_plan {
-        if plan_hash.is_some() {
-            return Err(ApprovalError::PlanNotAllowed(capability.to_string()));
+    match policy.plan {
+        ApprovalPlanPolicy::Forbidden => {
+            if plan_hash.is_some() {
+                return Err(ApprovalError::PlanNotAllowed(capability.to_string()));
+            }
         }
-    } else if plan_hash.map(str::trim).unwrap_or("").is_empty() {
-        return Err(ApprovalError::PlanRequired(capability.to_string()));
+        ApprovalPlanPolicy::Required => {
+            if plan_hash.map(str::trim).unwrap_or("").is_empty() {
+                return Err(ApprovalError::PlanRequired(capability.to_string()));
+            }
+        }
+        ApprovalPlanPolicy::Optional => {
+            if plan_hash.is_some_and(|hash| hash.trim().is_empty()) {
+                return Err(ApprovalError::InvalidInput(
+                    "plan hash must not be empty".to_string(),
+                ));
+            }
+        }
     }
     Ok(())
 }

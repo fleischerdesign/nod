@@ -40,7 +40,7 @@ pub async fn execute(
     )?;
 
     if output.is_machine() {
-        output.emit_success("config", &runtime)?;
+        output.emit_success(crate::application::catalog::cli_ops::CONFIG, &runtime)?;
     } else {
         print_table(&runtime);
     }

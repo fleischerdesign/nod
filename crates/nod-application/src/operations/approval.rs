@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use nod_domain::control::ResolvedDaemonTarget;
@@ -30,7 +31,7 @@ pub async fn approval_request(
     ctx: &OperationsContext,
     input: ApprovalRequestInput,
 ) -> Result<ApprovalRequest, ApiError> {
-    ctx.authorize("approval_request", &[], now())?;
+    ctx.authorize(CapabilityId::ApprovalRequest.as_str(), &[], now())?;
     let target = ResolvedDaemonTarget::Local {
         socket: ctx.local_daemon_socket(),
     };

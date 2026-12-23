@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::identity_store::FileOperationJournalStore;
 use crate::source::{import_source, sync_source};
+use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::{ApiError, ErrorKind};
 use nod_application::governance::{enforce_destructive, DestructiveCheck};
@@ -116,18 +117,18 @@ impl LocalCapabilityHandler {
 
     fn policy_capability(capability: &str) -> &'static str {
         match capability {
-            builtin::EXEC_EVAL | builtin::EXEC_BUILD => "fleet_plan",
-            builtin::EXEC_ACTIVATE => "deploy_apply",
-            builtin::EXEC_ROLLBACK => "rollback_apply",
+            builtin::EXEC_EVAL | builtin::EXEC_BUILD => CapabilityId::FleetPlan.as_str(),
+            builtin::EXEC_ACTIVATE => CapabilityId::DeployApply.as_str(),
+            builtin::EXEC_ROLLBACK => CapabilityId::RollbackApply.as_str(),
             builtin::EXEC_HEALTH
             | builtin::EXEC_PROBE
             | builtin::EXEC_STATUS
             | builtin::EXEC_GENERATIONS
-            | builtin::EXEC_EVENTS => "fleet_status",
-            builtin::EXEC_STORE => "store_serve",
-            builtin::GIT_SYNC | builtin::SOURCE_IMPORT => "sync_apply",
-            builtin::EXEC_COMMAND => "exec.command",
-            _ => "fleet_status",
+            | builtin::EXEC_EVENTS => CapabilityId::FleetStatus.as_str(),
+            builtin::EXEC_STORE => CapabilityId::StoreServe.as_str(),
+            builtin::GIT_SYNC | builtin::SOURCE_IMPORT => CapabilityId::SyncApply.as_str(),
+            builtin::EXEC_COMMAND => builtin::EXEC_COMMAND,
+            _ => CapabilityId::FleetStatus.as_str(),
         }
     }
 
@@ -688,14 +689,14 @@ impl LocalCapabilityHandler {
         let now_ts = now();
         let ops = self.operations_context();
         let permit = ops
-            .authorize("exec.command", &[], now_ts)
+            .authorize(builtin::EXEC_COMMAND, &[], now_ts)
             .map_err(api_to_nod_error)?;
         let approval_id = args
             .get("approval_id")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         enforce_destructive(DestructiveCheck {
-            capability: "exec.command".to_string(),
+            capability: builtin::EXEC_COMMAND.to_string(),
             permit,
             approvers: ops.approvers(),
             computed_plan_hash: None,
@@ -743,7 +744,7 @@ impl LocalCapabilityHandler {
         let audit_host = if target.is_empty() { "local" } else { target };
         let audit = AuditEntry::new(
             audit_host,
-            AuditOperation::Command,
+            AuditOperation::command(),
             if success { "completed" } else { "failed" },
         )
         .with_duration_ms(duration_ms)
@@ -1000,6 +1001,7 @@ mod tests {
                     .iter()
                     .map(|id| NodeCapabilityId::parse(id).unwrap())
                     .collect(),
+                ..Default::default()
             },
             exec: nod_domain::node_config::ExecConfig {
                 command: nod_domain::node_config::ExecCommandConfig {
@@ -1018,6 +1020,12 @@ mod tests {
             ..Default::default()
         };
         env.transports.insert("uds".into());
+        if config.exec.command.enabled {
+            env.features.insert("exec.command".into());
+        }
+        if config.artifacts.enabled {
+            env.features.insert("artifacts".into());
+        }
         config.descriptor(
             "3.0.0",
             vec!["nod-node/1".into()],

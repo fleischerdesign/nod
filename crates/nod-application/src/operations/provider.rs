@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::observability::OperationEvents;
 use crate::operations::OperationsContext;
@@ -141,7 +142,7 @@ pub async fn provider_status_with(
     ctx: &OperationsContext,
     request: ProviderStatusRequest,
 ) -> Result<ProviderStatusOutput, ApiError> {
-    ctx.authorize("provider_status", &[], now())?;
+    ctx.authorize(CapabilityId::ProviderStatus.as_str(), &[], now())?;
     let app = ctx.app()?;
     let declarations_port = app.provider_declarations()?;
     let state_port = app.provider_state()?;
@@ -524,9 +525,9 @@ pub async fn reconcile_provider(
     let operation = if request.rollback {
         None
     } else if request.apply {
-        Some("provider_apply")
+        Some(CapabilityId::ProviderApply.as_str())
     } else {
-        Some("provider_plan")
+        Some(CapabilityId::ProviderPlan.as_str())
     };
     let events = match (operation, ctx.app_opt()) {
         (Some(operation), Some(app)) => Some(OperationEvents::start_with_run_id(
@@ -554,11 +555,11 @@ async fn reconcile_provider_inner(
     events: Option<&OperationEvents>,
 ) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
     let capability = if request.rollback {
-        "provider_rollback"
+        CapabilityId::ProviderRollback.as_str()
     } else if request.apply {
-        "provider_apply"
+        CapabilityId::ProviderApply.as_str()
     } else {
-        "provider_plan"
+        CapabilityId::ProviderPlan.as_str()
     };
     let now = now();
     let permit = ctx.authorize(capability, &[], now)?;
@@ -636,7 +637,7 @@ async fn reconcile_provider_inner(
         }
         ctx.preflight_audit().await?;
         crate::governance::enforce_destructive(crate::governance::DestructiveCheck {
-            capability: "provider_rollback".to_string(),
+            capability: CapabilityId::ProviderRollback.as_str().to_string(),
             permit,
             approvers: ctx.approvers(),
             computed_plan_hash: None,
@@ -687,7 +688,7 @@ async fn reconcile_provider_inner(
         } else {
             None
         };
-        let mut entry = AuditEntry::new(&report.provider, AuditOperation::Reconcile, outcome)
+        let mut entry = AuditEntry::new(&report.provider, AuditOperation::reconcile(), outcome)
             .with_duration_ms(duration_ms)
             .with_actor(Some(ctx.actor()))
             .with_run_id(Some(run_id.clone()));
@@ -804,7 +805,7 @@ async fn reconcile_provider_inner(
     } else {
         None
     };
-    let mut entry = AuditEntry::new(&report.provider, AuditOperation::Reconcile, outcome)
+    let mut entry = AuditEntry::new(&report.provider, AuditOperation::reconcile(), outcome)
         .with_duration_ms(duration_ms)
         .with_actor(Some(ctx.actor()))
         .with_run_id(Some(run_id.clone()));

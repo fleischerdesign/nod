@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::context::AppContext;
 use nod_domain::errors::NodError;
-use nod_domain::topology::{FleetNode, FleetTopology, GraphFormat};
+use nod_domain::topology::{FleetNode, FleetTopology, FormatId};
 
 /// Use case that generates a graph representation of the fleet topology.
 pub struct RenderGraphUseCase {
@@ -20,7 +20,7 @@ impl RenderGraphUseCase {
     pub async fn execute(
         &self,
         flake_path: &Path,
-        format: GraphFormat,
+        format: FormatId,
         verbose: bool,
     ) -> Result<String, NodError> {
         let evaluator = self.ctx.evaluator();
@@ -45,11 +45,7 @@ impl RenderGraphUseCase {
             flake_uri: flake_path.display().to_string(),
         };
 
-        match format {
-            GraphFormat::Mermaid => Ok(topology.to_mermaid()),
-            GraphFormat::Dot => Ok(topology.to_dot()),
-            GraphFormat::Json => Ok(serde_json::to_string_pretty(&topology).unwrap()),
-        }
+        self.ctx.topology_renderer()?.render(&format, &topology)
     }
 }
 
@@ -63,6 +59,44 @@ mod tests {
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use std::path::PathBuf;
+
+    struct FakeRenderer;
+
+    impl nod_domain::ports::topology_renderer::TopologyRendererPort for FakeRenderer {
+        fn render(
+            &self,
+            format: &nod_domain::topology::FormatId,
+            topology: &nod_domain::topology::FleetTopology,
+        ) -> Result<String, NodError> {
+            Ok(match format.as_str() {
+                "mermaid" => format!(
+                    "graph TD\n{}",
+                    topology
+                        .nodes
+                        .iter()
+                        .map(|node| node.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "ansible" => topology
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        format!(
+                            "{}:\n      ansible_host: \"{}\"",
+                            node.name, node.target_host
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => format!("{other}:{}", topology.nodes.len()),
+            })
+        }
+
+        fn formats(&self) -> Vec<String> {
+            vec!["mermaid".into(), "ansible".into()]
+        }
+    }
 
     mock! {
         FakeEvaluator {}
@@ -91,15 +125,18 @@ mod tests {
             .expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("yorke", "127.0.0.1", true)]));
 
-        let ctx = Arc::new(AppContext::new(
-            Arc::new(eval_mock),
-            Arc::new(MockFakeDeployer::new()),
-            Arc::new(MockFakeDeployer::new()),
-        ));
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(eval_mock),
+                Arc::new(MockFakeDeployer::new()),
+                Arc::new(MockFakeDeployer::new()),
+            )
+            .with_topology_renderer(Arc::new(FakeRenderer)),
+        );
 
         let use_case = RenderGraphUseCase::new(ctx);
         let out = use_case
-            .execute(Path::new("."), GraphFormat::Mermaid, false)
+            .execute(Path::new("."), FormatId::parse("mermaid").unwrap(), false)
             .await
             .unwrap();
         assert!(out.contains("graph TD"));
