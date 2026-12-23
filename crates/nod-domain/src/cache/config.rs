@@ -1,0 +1,733 @@
+//! Strict `[cache]` section of the node configuration (`node.toml` / NixOS
+//! module). Defaults are safe: the cache is disabled and the HTTP listener is
+//! off by default.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::artifact::parse_nix_public_key;
+use crate::cache::model::{
+    CacheCompression, CacheLimits, CacheNamespace, CacheNamespaceRecord, CacheQuota,
+    CacheTrustPolicy, ChunkPoolMode, ChunkingSpec, ConflictPolicy, ProofOfPossessionPolicy,
+    DEFAULT_MAX_CACHE_CHUNKS, DEFAULT_MAX_CACHE_CHUNK_BYTES, DEFAULT_MAX_CACHE_CLOSURE_PATHS,
+    DEFAULT_MAX_CACHE_MANIFEST_BYTES, DEFAULT_MAX_NARINFO_BYTES, DEFAULT_MAX_NAR_BYTES,
+};
+use crate::errors::NodError;
+use crate::identity::NodeId;
+use crate::node_config::{HttpCacheConfig, StateConfig};
+use crate::time::Timestamp;
+
+/// Default upload transaction TTL (1 hour).
+pub const DEFAULT_CACHE_UPLOAD_TXN_TTL_SECS: u64 = 3600;
+/// Default GC grace period (24 hours).
+pub const DEFAULT_CACHE_GC_GRACE_SECS: u64 = 24 * 60 * 60;
+/// Default quota bytes (10 GiB).
+pub const DEFAULT_CACHE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Strict `[cache]` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Whether the cache engine and its capabilities are enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Namespace served/used by default.
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    /// Cache storage root (defaults to `<state.shared>/cache`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Chunk pool isolation (`isolated` default, `shared` opt-in).
+    #[serde(default)]
+    pub chunk_pool: ChunkPoolMode,
+    /// At-rest chunk compression (`zstd` default, `none`).
+    #[serde(default)]
+    pub compression: CacheCompression,
+    /// Zstd level for chunks (1..=22; default 3).
+    #[serde(default = "default_compression_level")]
+    pub compression_level: Option<i32>,
+    /// Default HTTP NAR variant compression (`zstd` default, `none`).
+    #[serde(default)]
+    pub default_compression: CacheCompression,
+    /// Pending upload transaction TTL in seconds.
+    #[serde(default = "default_upload_ttl")]
+    pub upload_txn_ttl_secs: u64,
+    /// GC grace period in seconds.
+    #[serde(default = "default_gc_grace")]
+    pub gc_grace_secs: u64,
+    /// Active Nix signing key file paths (mode 0600; required for server-side
+    /// signing).
+    #[serde(default)]
+    pub signing_key_paths: Vec<PathBuf>,
+    /// Optional upstream HTTP binary cache base URLs (parse-only in I10a).
+    #[serde(default)]
+    pub upstream_http_caches: Vec<HttpCacheConfig>,
+    /// FastCDC chunking parameters.
+    #[serde(default)]
+    pub chunking: CacheChunkingConfig,
+    /// Namespace quota.
+    #[serde(default)]
+    pub quota: CacheQuotaConfig,
+    /// Validation/storage bounds.
+    #[serde(default)]
+    pub limits: CacheLimitsConfig,
+    /// Namespace trust/conflict/proof-of-possession policy.
+    #[serde(default)]
+    pub trust: CacheTrustConfig,
+    /// Opt-in HTTP binary-cache listener.
+    #[serde(default)]
+    pub http: CacheHttpConfig,
+}
+
+fn default_namespace() -> String {
+    crate::cache::model::DEFAULT_CACHE_NAMESPACE.to_string()
+}
+
+fn default_compression_level() -> Option<i32> {
+    Some(3)
+}
+
+fn default_upload_ttl() -> u64 {
+    DEFAULT_CACHE_UPLOAD_TXN_TTL_SECS
+}
+
+fn default_gc_grace() -> u64 {
+    DEFAULT_CACHE_GC_GRACE_SECS
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            namespace: default_namespace(),
+            cache_dir: None,
+            chunk_pool: ChunkPoolMode::Isolated,
+            compression: CacheCompression::Zstd,
+            compression_level: default_compression_level(),
+            default_compression: CacheCompression::Zstd,
+            upload_txn_ttl_secs: DEFAULT_CACHE_UPLOAD_TXN_TTL_SECS,
+            gc_grace_secs: DEFAULT_CACHE_GC_GRACE_SECS,
+            signing_key_paths: Vec::new(),
+            upstream_http_caches: Vec::new(),
+            chunking: CacheChunkingConfig::default(),
+            quota: CacheQuotaConfig::default(),
+            limits: CacheLimitsConfig::default(),
+            trust: CacheTrustConfig::default(),
+            http: CacheHttpConfig::default(),
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Validates every field and cross-field constraint.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let _ = self.parsed_namespace()?;
+        if let Some(path) = &self.cache_dir {
+            validate_absolute_path("cache.cache_dir", path)?;
+        }
+        if let Some(level) = self.compression_level {
+            if !(1..=22).contains(&level) {
+                return Err(NodError::config("cache.compression_level must be 1..=22"));
+            }
+        }
+        if self.compression == CacheCompression::None && self.compression_level.is_some() {
+            return Err(NodError::config(
+                "cache.compression_level must be unset when cache.compression = \"none\"",
+            ));
+        }
+        if self.upload_txn_ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.upload_txn_ttl_secs must be greater than zero",
+            ));
+        }
+        let mut key_paths = BTreeSet::new();
+        for path in &self.signing_key_paths {
+            validate_absolute_path("cache.signing_key_paths", path)?;
+            if !key_paths.insert(path.as_path()) {
+                return Err(NodError::config(
+                    "cache.signing_key_paths contains duplicate paths",
+                ));
+            }
+        }
+        let mut upstream_urls = BTreeSet::new();
+        for cache in &self.upstream_http_caches {
+            cache.validate()?;
+            if !upstream_urls.insert(cache.base_url.as_str()) {
+                return Err(NodError::config(
+                    "cache.upstream_http_caches contains duplicate base_url",
+                ));
+            }
+        }
+        let chunking = self.chunking_spec()?;
+        let limits = self.limits()?;
+        if chunking.max as u64 > limits.max_chunk_bytes {
+            return Err(NodError::config(
+                "cache.chunking.max must not exceed cache.limits.max_chunk_bytes",
+            ));
+        }
+        self.quota()?;
+        self.trust_policy()?;
+        self.http.validate()?;
+        Ok(())
+    }
+
+    /// Parsed namespace identifier.
+    pub fn parsed_namespace(&self) -> Result<CacheNamespace, NodError> {
+        CacheNamespace::parse(&self.namespace)
+            .map_err(|error| NodError::config(format!("cache.namespace: {error}")))
+    }
+
+    /// Effective chunking parameters.
+    pub fn chunking_spec(&self) -> Result<ChunkingSpec, NodError> {
+        let spec = ChunkingSpec {
+            min: self.chunking.min,
+            avg: self.chunking.avg,
+            max: self.chunking.max,
+        };
+        spec.validate()
+            .map_err(|error| NodError::config(format!("cache.chunking: {error}")))?;
+        Ok(spec)
+    }
+
+    /// Effective storage/validation limits.
+    pub fn limits(&self) -> Result<CacheLimits, NodError> {
+        let limits = CacheLimits {
+            max_nar_bytes: self.limits.max_nar_bytes,
+            max_chunk_bytes: self.limits.max_chunk_bytes,
+            max_chunks: self.limits.max_chunks as usize,
+            max_manifest_bytes: self.limits.max_manifest_bytes as usize,
+            max_narinfo_bytes: self.limits.max_narinfo_bytes as usize,
+            max_closure_paths: self.limits.max_closure_paths as usize,
+        };
+        limits
+            .validate()
+            .map_err(|error| NodError::config(format!("cache.limits: {error}")))?;
+        Ok(limits)
+    }
+
+    /// Effective namespace quota.
+    pub fn quota(&self) -> Result<CacheQuota, NodError> {
+        let quota = CacheQuota {
+            max_bytes: self.quota.max_bytes,
+            max_manifests: self.quota.max_manifests,
+            max_chunks: self.quota.max_chunks,
+            max_pins: self.quota.max_pins,
+        };
+        quota
+            .validate()
+            .map_err(|error| NodError::config(format!("cache.quota: {error}")))?;
+        Ok(quota)
+    }
+
+    /// Effective namespace trust policy.
+    pub fn trust_policy(&self) -> Result<CacheTrustPolicy, NodError> {
+        let mut key_names = BTreeSet::new();
+        for key in &self.trust.trusted_nix_keys {
+            let (name, _) = parse_nix_public_key(key).map_err(|error| {
+                NodError::config(format!("cache.trust.trusted_nix_keys: {error}"))
+            })?;
+            if !key_names.insert(name.clone()) {
+                return Err(NodError::config(format!(
+                    "cache.trust.trusted_nix_keys contains duplicate key `{name}`"
+                )));
+            }
+        }
+        let mut builders = Vec::new();
+        for builder in &self.trust.trusted_builders {
+            let node_id = NodeId::parse_hex(builder).map_err(|error| {
+                NodError::config(format!("cache.trust.trusted_builders: {error}"))
+            })?;
+            if builders.contains(&node_id) {
+                return Err(NodError::config(
+                    "cache.trust.trusted_builders contains duplicates",
+                ));
+            }
+            builders.push(node_id);
+        }
+        let policy = CacheTrustPolicy {
+            trusted_nix_keys: self.trust.trusted_nix_keys.clone(),
+            trusted_builders: builders,
+            require_manifest_signature: self.trust.require_manifest_signature,
+            require_nix_signatures: self.trust.require_nix_signatures,
+            allow_unsigned: self.trust.allow_unsigned,
+            conflict_policy: self.trust.conflict_policy,
+            proof_of_possession: self.trust.proof_of_possession,
+            require_closure_complete: self.trust.require_closure_complete,
+        };
+        policy
+            .validate()
+            .map_err(|error| NodError::config(format!("cache.trust: {error}")))?;
+        Ok(policy)
+    }
+
+    /// Builds the namespace record persisted in the index.
+    pub fn namespace_record(&self, now: Timestamp) -> Result<CacheNamespaceRecord, NodError> {
+        let record = CacheNamespaceRecord {
+            namespace: self.parsed_namespace()?,
+            chunk_pool: self.chunk_pool,
+            quota: self.quota()?,
+            trust: self.trust_policy()?,
+            default_compression: self.default_compression,
+            compression_level: self.compression_level,
+            created_at: now,
+        };
+        record
+            .validate()
+            .map_err(|error| NodError::config(format!("cache namespace: {error}")))?;
+        Ok(record)
+    }
+
+    /// Resolved cache directory for a state configuration.
+    pub fn resolved_cache_dir(&self, state: &StateConfig) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(|| {
+            state
+                .shared_dir
+                .clone()
+                .unwrap_or_else(|| state.root.join("shared"))
+                .join("cache")
+        })
+    }
+}
+
+/// `[cache.chunking]` parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheChunkingConfig {
+    /// Minimum chunk size.
+    #[serde(default = "default_chunk_min")]
+    pub min: u32,
+    /// Average chunk size (power of two).
+    #[serde(default = "default_chunk_avg")]
+    pub avg: u32,
+    /// Maximum chunk size.
+    #[serde(default = "default_chunk_max")]
+    pub max: u32,
+}
+
+fn default_chunk_min() -> u32 {
+    64 * 1024
+}
+
+fn default_chunk_avg() -> u32 {
+    256 * 1024
+}
+
+fn default_chunk_max() -> u32 {
+    1024 * 1024
+}
+
+impl Default for CacheChunkingConfig {
+    fn default() -> Self {
+        Self {
+            min: default_chunk_min(),
+            avg: default_chunk_avg(),
+            max: default_chunk_max(),
+        }
+    }
+}
+
+/// `[cache.quota]` hard limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheQuotaConfig {
+    /// Maximum stored bytes.
+    #[serde(default = "default_quota_bytes")]
+    pub max_bytes: u64,
+    /// Maximum active manifests.
+    #[serde(default = "default_quota_manifests")]
+    pub max_manifests: u64,
+    /// Maximum distinct chunks.
+    #[serde(default = "default_quota_chunks")]
+    pub max_chunks: u64,
+    /// Maximum pins.
+    #[serde(default = "default_quota_pins")]
+    pub max_pins: u64,
+}
+
+fn default_quota_bytes() -> u64 {
+    DEFAULT_CACHE_QUOTA_BYTES
+}
+
+fn default_quota_manifests() -> u64 {
+    100_000
+}
+
+fn default_quota_chunks() -> u64 {
+    1_000_000
+}
+
+fn default_quota_pins() -> u64 {
+    10_000
+}
+
+impl Default for CacheQuotaConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_quota_bytes(),
+            max_manifests: default_quota_manifests(),
+            max_chunks: default_quota_chunks(),
+            max_pins: default_quota_pins(),
+        }
+    }
+}
+
+/// `[cache.limits]` bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheLimitsConfig {
+    /// Maximum raw NAR size.
+    #[serde(default = "default_max_nar")]
+    pub max_nar_bytes: u64,
+    /// Maximum chunk size.
+    #[serde(default = "default_max_chunk")]
+    pub max_chunk_bytes: u64,
+    /// Maximum chunks per manifest.
+    #[serde(default = "default_max_chunks")]
+    pub max_chunks: u32,
+    /// Maximum canonical manifest size.
+    #[serde(default = "default_max_manifest")]
+    pub max_manifest_bytes: u32,
+    /// Maximum narinfo document size.
+    #[serde(default = "default_max_narinfo")]
+    pub max_narinfo_bytes: u32,
+    /// Maximum closure references.
+    #[serde(default = "default_max_closure")]
+    pub max_closure_paths: u32,
+}
+
+fn default_max_nar() -> u64 {
+    DEFAULT_MAX_NAR_BYTES
+}
+
+fn default_max_chunk() -> u64 {
+    DEFAULT_MAX_CACHE_CHUNK_BYTES
+}
+
+fn default_max_chunks() -> u32 {
+    DEFAULT_MAX_CACHE_CHUNKS as u32
+}
+
+fn default_max_manifest() -> u32 {
+    DEFAULT_MAX_CACHE_MANIFEST_BYTES as u32
+}
+
+fn default_max_narinfo() -> u32 {
+    DEFAULT_MAX_NARINFO_BYTES as u32
+}
+
+fn default_max_closure() -> u32 {
+    DEFAULT_MAX_CACHE_CLOSURE_PATHS as u32
+}
+
+impl Default for CacheLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_nar_bytes: default_max_nar(),
+            max_chunk_bytes: default_max_chunk(),
+            max_chunks: default_max_chunks(),
+            max_manifest_bytes: default_max_manifest(),
+            max_narinfo_bytes: default_max_narinfo(),
+            max_closure_paths: default_max_closure(),
+        }
+    }
+}
+
+/// `[cache.trust]` policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTrustConfig {
+    /// Trusted Nix public keys (`<name>:<base64>`).
+    #[serde(default)]
+    pub trusted_nix_keys: Vec<String>,
+    /// Trusted builder node ids (64 lowercase hex).
+    #[serde(default)]
+    pub trusted_builders: Vec<String>,
+    /// Require a valid node/manifest signature.
+    #[serde(default = "default_true")]
+    pub require_manifest_signature: bool,
+    /// Require a trusted Nix signature on non-CA paths.
+    #[serde(default = "default_true")]
+    pub require_nix_signatures: bool,
+    /// Explicit development-mode bypass for unsigned content.
+    #[serde(default)]
+    pub allow_unsigned: bool,
+    /// Same-path different-NAR conflict policy.
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
+    /// Proof-of-possession policy.
+    #[serde(default)]
+    pub proof_of_possession: ProofOfPossessionPolicy,
+    /// Require references to already exist in the namespace.
+    #[serde(default = "default_true")]
+    pub require_closure_complete: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CacheTrustConfig {
+    fn default() -> Self {
+        let policy = CacheTrustPolicy::default();
+        Self {
+            trusted_nix_keys: Vec::new(),
+            trusted_builders: Vec::new(),
+            require_manifest_signature: policy.require_manifest_signature,
+            require_nix_signatures: policy.require_nix_signatures,
+            allow_unsigned: policy.allow_unsigned,
+            conflict_policy: policy.conflict_policy,
+            proof_of_possession: policy.proof_of_possession,
+            require_closure_complete: policy.require_closure_complete,
+        }
+    }
+}
+
+/// `[cache.http]` opt-in HTTP binary-cache listener configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheHttpConfig {
+    /// Enable the HTTP binary-cache listener (off by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Explicit listen address (`IP:port`, e.g. `127.0.0.1:8080`); required
+    /// when enabled.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Read authentication policy (`public` or `authenticated`; writes are
+    /// always authenticated).
+    #[serde(default)]
+    pub read_policy: CacheHttpReadPolicy,
+    /// Optional auth file (JSON, mode 0600) with hashed basic/bearer secrets.
+    #[serde(default)]
+    pub auth_file: Option<PathBuf>,
+    /// Allow daemon-issued agent credentials as bearer tokens.
+    #[serde(default = "default_true")]
+    pub allow_agent_tokens: bool,
+    /// Maximum request body size in bytes.
+    #[serde(default = "default_max_body")]
+    pub max_body_bytes: u64,
+    /// Global requests-per-second limit (0 disables).
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit_per_sec: u32,
+    /// Maximum in-flight HTTP requests.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_requests: u32,
+    /// Staging file TTL in seconds.
+    #[serde(default = "default_staging_ttl")]
+    pub staging_ttl_secs: u64,
+    /// `nix-cache-info` Priority value.
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+}
+
+fn default_max_body() -> u64 {
+    8 * 1024 * 1024 * 1024
+}
+
+fn default_rate_limit() -> u32 {
+    1000
+}
+
+fn default_max_concurrent() -> u32 {
+    64
+}
+
+fn default_staging_ttl() -> u64 {
+    3600
+}
+
+fn default_priority() -> i32 {
+    crate::cache::DEFAULT_CACHE_PRIORITY
+}
+
+impl Default for CacheHttpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: None,
+            read_policy: CacheHttpReadPolicy::Authenticated,
+            auth_file: None,
+            allow_agent_tokens: true,
+            max_body_bytes: default_max_body(),
+            rate_limit_per_sec: default_rate_limit(),
+            max_concurrent_requests: default_max_concurrent(),
+            staging_ttl_secs: default_staging_ttl(),
+            priority: default_priority(),
+        }
+    }
+}
+
+impl CacheHttpConfig {
+    /// Validates listener/auth/limit configuration.
+    pub fn validate(&self) -> Result<(), NodError> {
+        match &self.listen {
+            Some(listen) => {
+                listen.parse::<SocketAddr>().map_err(|error| {
+                    NodError::config(format!(
+                        "cache.http.listen must be an explicit IP:port address: {error}"
+                    ))
+                })?;
+            }
+            None if self.enabled => {
+                return Err(NodError::config(
+                    "cache.http.listen is required when cache.http.enabled = true",
+                ));
+            }
+            None => {}
+        }
+        if let Some(path) = &self.auth_file {
+            validate_absolute_path("cache.http.auth_file", path)?;
+        }
+        if self.max_body_bytes == 0 {
+            return Err(NodError::config(
+                "cache.http.max_body_bytes must be greater than zero",
+            ));
+        }
+        if self.max_concurrent_requests == 0 || self.max_concurrent_requests > 1024 {
+            return Err(NodError::config(
+                "cache.http.max_concurrent_requests must be 1..=1024",
+            ));
+        }
+        if self.staging_ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.http.staging_ttl_secs must be greater than zero",
+            ));
+        }
+        if !(-32768..=32767).contains(&self.priority) {
+            return Err(NodError::config(
+                "cache.http.priority must fit a 16-bit integer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parsed listen socket address, when configured.
+    pub fn socket_addr(&self) -> Result<Option<SocketAddr>, NodError> {
+        self.listen
+            .as_deref()
+            .map(|value| {
+                value.parse::<SocketAddr>().map_err(|error| {
+                    NodError::config(format!("cache.http.listen is invalid: {error}"))
+                })
+            })
+            .transpose()
+    }
+}
+
+/// HTTP read authentication policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheHttpReadPolicy {
+    /// Reads (`nix-cache-info`, narinfo, NAR) are unauthenticated.
+    Public,
+    /// Reads require authentication like writes.
+    #[default]
+    Authenticated,
+}
+
+fn validate_absolute_path(field: &str, path: &Path) -> Result<(), NodError> {
+    if !path.is_absolute() {
+        return Err(NodError::config(format!(
+            "{field} must be an absolute path"
+        )));
+    }
+    if path.as_os_str().to_string_lossy().contains('\0') {
+        return Err(NodError::config(format!("{field} must not contain NUL")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_config::NodeConfig;
+
+    #[test]
+    fn defaults_are_safe_and_validate() {
+        let config = CacheConfig::default();
+        assert!(!config.enabled);
+        assert!(!config.http.enabled);
+        assert!(config.http.listen.is_none());
+        assert_eq!(config.chunk_pool, ChunkPoolMode::Isolated);
+        assert_eq!(config.default_compression, CacheCompression::Zstd);
+        assert!(config.trust.require_nix_signatures);
+        config.validate().unwrap();
+        let parsed = NodeConfig::parse("[cache]\nenabled = true\n").unwrap();
+        assert!(parsed.cache.enabled);
+    }
+
+    #[test]
+    fn http_listener_requires_explicit_listen_and_valid_address() {
+        let mut config = CacheConfig::default();
+        config.http.enabled = true;
+        assert!(config.validate().is_err());
+        config.http.listen = Some("not-an-address".into());
+        assert!(config.validate().is_err());
+        config.http.listen = Some("127.0.0.1:8080".into());
+        config.validate().unwrap();
+        assert_eq!(config.http.socket_addr().unwrap().unwrap().port(), 8080);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn invalid_bounds_trust_and_paths_are_rejected() {
+        let mut config = CacheConfig::default();
+        config.chunking = CacheChunkingConfig {
+            min: 4096,
+            avg: 1024,
+            max: 2048,
+        };
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.chunking.max = (DEFAULT_MAX_CACHE_CHUNK_BYTES + 1) as u32;
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.trust.trusted_nix_keys = vec!["missing-colon".into()];
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.trust.trusted_builders = vec!["not-a-node-id".into()];
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.cache_dir = Some(PathBuf::from("relative"));
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.signing_key_paths = vec![PathBuf::from("relative.key")];
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.compression = CacheCompression::None;
+        config.compression_level = Some(3);
+        assert!(config.validate().is_err());
+        let mut config = CacheConfig::default();
+        config.quota.max_bytes = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn namespace_record_mirrors_config() {
+        let config = CacheConfig {
+            enabled: true,
+            chunk_pool: ChunkPoolMode::Shared,
+            trust: CacheTrustConfig {
+                allow_unsigned: true,
+                conflict_policy: ConflictPolicy::Quarantine,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let record = config
+            .namespace_record(crate::time::from_unix_secs(100))
+            .unwrap();
+        assert_eq!(record.namespace.as_str(), "default");
+        assert_eq!(record.chunk_pool, ChunkPoolMode::Shared);
+        assert!(record.trust.allow_unsigned);
+        assert_eq!(record.trust.conflict_policy, ConflictPolicy::Quarantine);
+        assert_eq!(
+            config.resolved_cache_dir(&StateConfig::default()),
+            PathBuf::from("/var/lib/nod/shared/cache")
+        );
+    }
+}

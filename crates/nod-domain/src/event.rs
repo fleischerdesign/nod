@@ -244,6 +244,63 @@ pub enum Event {
         /// Optional detail.
         detail: Option<String>,
     },
+    /// Cache upload committed (ids only; no paths or secrets).
+    CacheUploadCommitted {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// NAR SHA-256 (narinfo form).
+        nar_hash: String,
+        /// Stored bytes.
+        bytes_stored: u64,
+    },
+    /// Conflicting cache upload rejected or quarantined.
+    CacheConflictRejected {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Existing NAR hash.
+        existing_nar_hash: String,
+        /// Incoming NAR hash.
+        incoming_nar_hash: String,
+    },
+    /// Cache GC run finished.
+    CacheGcFinished {
+        /// Namespace.
+        namespace: String,
+        /// Whether this was a dry-run.
+        dry_run: bool,
+        /// Manifests removed.
+        manifests_removed: u64,
+        /// Chunks removed.
+        chunks_removed: u64,
+        /// Bytes reclaimed.
+        bytes_reclaimed: u64,
+    },
+    /// Cache pin or unpin occurred.
+    CachePinChanged {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Whether the path is now pinned.
+        pinned: bool,
+    },
+    /// Cache path/namespace data was deleted.
+    CacheDataDeleted {
+        /// Namespace.
+        namespace: String,
+        /// Whether the whole namespace was deleted.
+        namespace_deleted: bool,
+        /// Manifests removed.
+        manifests_removed: u64,
+        /// Chunks removed.
+        chunks_removed: u64,
+        /// Bytes reclaimed.
+        bytes_reclaimed: u64,
+    },
 }
 
 impl Event {
@@ -270,6 +327,11 @@ impl Event {
             Event::DeploymentFinished { .. } => "deployment_finished",
             Event::ProviderStarted { .. } => "provider_started",
             Event::ProviderFinished { .. } => "provider_finished",
+            Event::CacheUploadCommitted { .. } => "cache_upload_committed",
+            Event::CacheConflictRejected { .. } => "cache_conflict_rejected",
+            Event::CacheGcFinished { .. } => "cache_gc_finished",
+            Event::CachePinChanged { .. } => "cache_pin_changed",
+            Event::CacheDataDeleted { .. } => "cache_data_deleted",
         }
     }
 }

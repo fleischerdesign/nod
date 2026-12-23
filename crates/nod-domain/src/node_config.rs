@@ -18,6 +18,7 @@ use crate::artifact::{
     DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS, DEFAULT_MAX_CLOSURE_PATHS,
     DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
 };
+use crate::cache::CacheConfig;
 use crate::capability::{
     CapabilityDescriptor, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
     NodeDescriptor, NodeLimits,
@@ -84,6 +85,9 @@ pub struct NodeConfig {
     /// Artifact/store transfer, cache and Nix import configuration.
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
+    /// Namespace-scoped cache engine and opt-in HTTP binary-cache listener.
+    #[serde(default)]
+    pub cache: CacheConfig,
     /// Audit forwarding configuration.
     #[serde(default)]
     pub audit: AuditConfig,
@@ -134,6 +138,7 @@ impl NodeConfig {
         }
         self.exec.validate()?;
         self.artifacts.validate()?;
+        self.cache.validate()?;
         self.audit.validate(&self.peers)?;
 
         Ok(())
@@ -1633,6 +1638,9 @@ timeout_secs = 30
             "[exec.command]\nbogus = 1",
             "[artifacts]\nbogus = 1",
             "[artifacts.http_cache]\nbogus = 1",
+            "[cache]\nbogus = 1",
+            "[cache.http]\nbogus = 1",
+            "[cache.trust]\nbogus = 1",
             "[capabilities]\nenabled = [\"exec.eval\"]\nbogus = 1",
         ] {
             assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
@@ -1905,6 +1913,7 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
         .unwrap();
         let mut environment = env();
         environment.features.insert("artifacts".to_string());
+        environment.features.insert("cache".to_string());
         let descriptor = config.descriptor(
             "3.0.0",
             vec!["nod-node/1".to_string()],
@@ -1915,6 +1924,7 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
             assert!(descriptor.has_capability(&NodeCapabilityId::parse(id).unwrap()));
         }
         environment.features.remove("artifacts");
+        environment.features.remove("cache");
         let descriptor = config.descriptor(
             "3.0.0",
             vec!["nod-node/1".to_string()],

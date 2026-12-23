@@ -1,7 +1,26 @@
-//! Domain entities for store optimization and binary cache integration (ADR-019).
+//! Domain entities for store optimization, binary cache integration (ADR-019)
+//! and the namespace-scoped `nod cache` engine (I10).
+//!
+//! The legacy optimization/push report value objects stay here; the I10 cache
+//! model lives in [`model`] and Nix binary-cache protocol primitives in
+//! [`nix`].
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub mod config;
+pub mod model;
+pub mod nix;
+
+pub use config::*;
+pub use model::*;
+pub use nix::{
+    blake3_content_hash, current_timestamp, nix_base32_decode, parse_nix_signing_key,
+    reference_basename, store_path_fingerprint, store_path_hash, validate_ca_field,
+    validate_reference_basename, validate_relative_nar_url, verify_nix_fingerprint, NarInfo,
+    NixCacheInfo, NixSha256, NixSigningKey, DEFAULT_CACHE_PRIORITY, MAX_NARINFO_BYTES,
+    NIX_STORE_DIR,
+};
 
 /// Outcome of hardlink store deduplication (`nix-store --optimise`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +56,8 @@ impl Default for CachePushOptions {
     }
 }
 
-/// Outcome of pushing a system closure to a binary cache.
+/// Outcome of pushing a system closure to a binary cache (host-scoped
+/// `store.push` flow).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePushReport {
     /// Target host name.

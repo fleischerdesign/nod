@@ -60,6 +60,10 @@ impl AuditOperation {
     pub fn store() -> Self {
         Self("store".into())
     }
+    /// Cache engine upload, verification, GC, pin or admin operation.
+    pub fn cache() -> Self {
+        Self("cache".into())
+    }
     /// CLI-only utility command.
     pub fn cli() -> Self {
         Self("cli".into())

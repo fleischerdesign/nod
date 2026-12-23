@@ -79,6 +79,24 @@ pub mod builtin {
     pub const DESIRED_GITOPS: &str = "desired.gitops";
     /// Serve a local artifact cache.
     pub const CACHE_SERVE: &str = "cache.serve";
+    /// Report cache namespace status.
+    pub const CACHE_STATUS: &str = "cache.status";
+    /// Push Nix store closures into the cache.
+    pub const CACHE_PUSH: &str = "cache.push";
+    /// Verify cache manifests/chunks/variants.
+    pub const CACHE_VERIFY: &str = "cache.verify";
+    /// Plan/run closure-aware cache garbage collection.
+    pub const CACHE_GC: &str = "cache.gc";
+    /// Create cache pins/leases.
+    pub const CACHE_PIN: &str = "cache.pin";
+    /// Remove cache pins/leases.
+    pub const CACHE_UNPIN: &str = "cache.unpin";
+    /// Export namespace cache metadata/objects.
+    pub const CACHE_EXPORT: &str = "cache.export";
+    /// Delete cache paths or an entire namespace.
+    pub const CACHE_DELETE: &str = "cache.delete";
+    /// Rebuild the embedded cache metadata index from storage.
+    pub const CACHE_REBUILD: &str = "cache.rebuild";
 }
 
 /// A validated, namespaced node capability identifier (`exec.build`,
@@ -1216,12 +1234,11 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
         descriptor(
             builtin::CACHE_SERVE,
             "1",
-            "Serve a local content-addressed artifact cache.",
+            "Serve a local content-addressed cache (opt-in HTTP binary cache and peer allowlists).",
             CapabilityRequirements {
                 nix: true,
                 network: true,
-                transports: vec!["iroh".to_string()],
-                features: vec!["artifacts".to_string()],
+                features: vec!["cache".to_string()],
                 ..Default::default()
             },
             limits(Some(8), Some(8 * 1024 * 1024 * 1024), None, None),
@@ -1229,6 +1246,133 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &[],
             "cache-serve.schema.json",
             "cache-serve-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_STATUS,
+            "1",
+            "Report namespace cache status, quotas and usage metrics.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(8), None, Some(30), None),
+            &[],
+            &[],
+            "cache-status.schema.json",
+            "cache-status-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_PUSH,
+            "1",
+            "Push and sign Nix closures into the local cache engine.",
+            CapabilityRequirements {
+                nix: true,
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
+            &[],
+            &[],
+            "cache-push.schema.json",
+            "cache-push-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_VERIFY,
+            "1",
+            "Verify cache manifests, chunks and HTTP variants.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(2), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-verify.schema.json",
+            "cache-verify-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_GC,
+            "1",
+            "Plan and execute closure-aware cache garbage collection.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(2), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-gc.schema.json",
+            "cache-gc-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_PIN,
+            "1",
+            "Create cache retention pins/leases.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(8), None, Some(30), None),
+            &[],
+            &[],
+            "cache-pin.schema.json",
+            "cache-pin-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_UNPIN,
+            "1",
+            "Remove cache retention pins/leases.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(8), None, Some(30), None),
+            &[],
+            &[],
+            "cache-unpin.schema.json",
+            "cache-unpin-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_EXPORT,
+            "1",
+            "Export namespace cache metadata and objects.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(2), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-export.schema.json",
+            "cache-export-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_DELETE,
+            "1",
+            "Delete cache paths or namespaces with tombstones.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(2), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-delete.schema.json",
+            "cache-delete-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_REBUILD,
+            "1",
+            "Rebuild the embedded cache metadata index from storage.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(1), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-rebuild.schema.json",
+            "cache-rebuild-result.schema.json",
         ),
     ];
     descriptors.sort_by(|left, right| left.id.cmp(&right.id));

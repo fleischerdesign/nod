@@ -8,6 +8,7 @@ pub mod approval_store;
 pub mod artifact;
 pub mod audit_store;
 pub mod authority;
+pub mod cache;
 pub mod capability_executor;
 pub mod closure_diff;
 pub mod config_store;
