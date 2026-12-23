@@ -30,6 +30,7 @@ use nod_application::operations::store::{
 use nod_application::operations::OperationsContext;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{builtin, NodeDescriptor};
+use nod_domain::closure::ClosureRequest;
 use nod_domain::errors::NodError;
 use nod_domain::event::EventCursor;
 use nod_domain::governance::PolicySet;
@@ -442,14 +443,6 @@ impl LocalCapabilityHandler {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_else(|| self.flake_path.clone());
-        let host_name = args
-            .get("host_name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| NodError::config("exec.build requires `host_name`"))?;
-        let closure_attr = args
-            .get("closure_attr")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
         let verbose = args
             .get("verbose")
             .and_then(Value::as_bool)
@@ -459,6 +452,46 @@ impl LocalCapabilityHandler {
             .and_then(Value::as_u64)
             .unwrap_or(3600)
             .max(1);
+        if let Some(raw_requests) = args.get("requests") {
+            let requests: Vec<ClosureRequest> = serde_json::from_value(raw_requests.clone())
+                .map_err(|error| {
+                    NodError::config(format!("invalid exec.build requests: {error}"))
+                })?;
+            let results = tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                self.ctx
+                    .evaluator()
+                    .realize_closures(&flake_path, &requests, None, verbose),
+            )
+            .await
+            .map_err(|_| {
+                NodError::timeout(format!("exec.build batch exceeded {timeout_secs}s"))
+            })??;
+            let output = results
+                .into_iter()
+                .map(|result| match result.result {
+                    Ok(realized) => json!({
+                        "target": result.target,
+                        "ok": true,
+                        "closure": realized.path.display().to_string(),
+                    }),
+                    Err(error) => json!({
+                        "target": result.target,
+                        "ok": false,
+                        "error": error.to_string(),
+                    }),
+                })
+                .collect::<Vec<_>>();
+            return Ok(json!({ "results": output }));
+        }
+        let host_name = args
+            .get("host_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NodError::config("exec.build requires `host_name`"))?;
+        let closure_attr = args
+            .get("closure_attr")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let closure = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
             self.ctx.evaluator().build_toplevel(

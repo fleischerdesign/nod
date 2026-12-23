@@ -6,17 +6,24 @@
 //!
 //! ```text
 //! preflight (lock, dirty) → ls-remote gate → fetch → signature → ancestry
-//!   → fast-forward → per-host drift → deploy (waves, health, rollback)
+//!   → fast-forward → per-host probe + resolve → drift
+//!   → realize the drift set → deploy (waves, health, rollback)
 //!   → report → state → notify
 //! ```
+//!
+//! Inspection resolves what each host declares; it never builds (ADR-071).
+//! Only the closures that actually drifted are realized, once per builder
+//! group, before the first activation wave.
 //!
 //! The applied state is derived from closures; [`SyncState`] only remembers
 //! what was attempted, which drives the backoff and crash recovery.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::build_placement::{assign_builders, BuilderOverride};
 use crate::catalog::CapabilityId;
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
@@ -24,17 +31,19 @@ use crate::governance::{
     enforce_destructive, evaluate_policy, policy_hosts, DestructiveCheck, PolicyPermit,
 };
 use crate::pipeline::state_machine::DeploymentState;
+use crate::selection::HostSelection;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
 use crate::use_cases::sync_cycle::SyncAuthorization;
 use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::use_cases::verify_fleet::VerifyFleetUseCase;
+use nod_domain::closure::{ClosureRequest, Declared, DeclaredClosure};
 use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::event::{CycleId, Event, RunId};
 use nod_domain::governance::{plan_hash, PlanHostDigest, PolicyConstraints, SyncPlanDigest};
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
-use nod_domain::plan::{DeploymentAction, DeploymentOptions, RolloutStrategy};
+use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
 use nod_domain::sync::{
     now_secs, HostCondition, HostMemory, RetryPolicy, SyncHostReport, SyncHostResult,
     SyncPlanEntry, SyncReport, SyncState,
@@ -68,7 +77,7 @@ impl SyncReconcilerUseCase {
     /// `select_hosts` is invoked only after the cycle decided to act, so a
     /// polling cycle that finds no new revision never pays for host discovery
     /// or flake evaluation.
-    pub async fn reconcile_once<F, Fut>(
+    pub async fn reconcile_once<F, Fut, S>(
         &self,
         flake_path: &Path,
         options: &SyncOptions,
@@ -76,7 +85,8 @@ impl SyncReconcilerUseCase {
     ) -> Result<SyncReport, NodError>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
+        Fut: std::future::Future<Output = Result<S, NodError>>,
+        S: Into<HostSelection>,
     {
         self.reconcile_once_with_trigger(
             flake_path,
@@ -93,7 +103,7 @@ impl SyncReconcilerUseCase {
     /// Every started cycle emits exactly one `cycle_finished`, including on
     /// error paths (a synthesized failed report is used when the cycle errors
     /// before producing a report).
-    pub async fn reconcile_once_with_trigger<F, Fut>(
+    pub async fn reconcile_once_with_trigger<F, Fut, S>(
         &self,
         flake_path: &Path,
         options: &SyncOptions,
@@ -103,7 +113,8 @@ impl SyncReconcilerUseCase {
     ) -> Result<SyncReport, NodError>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
+        Fut: std::future::Future<Output = Result<S, NodError>>,
+        S: Into<HostSelection>,
     {
         let cycle_id = cycle_id.unwrap_or_else(CycleId::generate);
         let cycle_started = Instant::now();
@@ -142,7 +153,7 @@ impl SyncReconcilerUseCase {
         }
     }
 
-    async fn reconcile_inner<F, Fut>(
+    async fn reconcile_inner<F, Fut, S>(
         &self,
         flake_path: &Path,
         options: &SyncOptions,
@@ -152,7 +163,8 @@ impl SyncReconcilerUseCase {
     ) -> Result<SyncReport, NodError>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<HostEntity>, NodError>>,
+        Fut: std::future::Future<Output = Result<S, NodError>>,
+        S: Into<HostSelection>,
     {
         let git = self.ctx.git_port()?;
         let state_store = self.ctx.sync_state()?;
@@ -170,10 +182,10 @@ impl SyncReconcilerUseCase {
             ),
         };
 
-        let mut selected: Option<Vec<HostEntity>> = None;
+        let mut selected: Option<HostSelection> = None;
         let mut evaluated: Option<(PolicyPermit, nod_domain::time::Timestamp)> = None;
         if self.authorization.is_some() && authorization.policy.is_some() {
-            let hosts = select_hosts().await?;
+            let selection: HostSelection = select_hosts().await?.into();
             let capability = if options.dry_run {
                 CapabilityId::SyncPlan.as_str()
             } else {
@@ -184,11 +196,11 @@ impl SyncReconcilerUseCase {
                 &authorization.actor,
                 authorization.policy.as_deref(),
                 capability,
-                &policy_hosts(&hosts),
+                &policy_hosts(&selection.targets),
                 policy_now,
             )
             .map_err(NodError::from)?;
-            selected = Some(hosts);
+            selected = Some(selection);
             evaluated = Some((permit, policy_now));
         }
 
@@ -254,8 +266,8 @@ impl SyncReconcilerUseCase {
                 // never create it.
                 if !options.dry_run && state.verification_is_due(now) {
                     let hosts = match selected.take() {
-                        Some(hosts) => hosts,
-                        None => select_hosts().await?,
+                        Some(selection) => selection.targets,
+                        None => select_hosts().await?.into().targets,
                     };
                     if evaluated.is_none() {
                         evaluate_policy(
@@ -332,10 +344,11 @@ impl SyncReconcilerUseCase {
 
             // Retry only the hosts whose retry is due. A host that is simply
             // off costs one probe per backoff step, not one per cycle.
-            let hosts = match selected.take() {
-                Some(hosts) => hosts,
-                None => select_hosts().await?,
+            let selection = match selected.take() {
+                Some(selection) => selection,
+                None => select_hosts().await?.into(),
             };
+            let hosts = selection.targets.clone();
             if evaluated.is_none() {
                 let policy_now = nod_domain::time::now();
                 let permit = evaluate_policy(
@@ -419,15 +432,16 @@ impl SyncReconcilerUseCase {
 
             // A host answered again: fall through to a full check with the
             // host list already in hand.
-            selected = Some(hosts);
+            selected = Some(selection);
         }
 
         let mut resolved_hosts = selected;
         if !revision_unchanged {
-            let hosts = match resolved_hosts.take() {
-                Some(hosts) => hosts,
-                None => select_hosts().await?,
+            let selection = match resolved_hosts.take() {
+                Some(selection) => selection,
+                None => select_hosts().await?.into(),
             };
+            let hosts = selection.targets.clone();
             if hosts.is_empty() {
                 return Err(NodError::config(
                     "no hosts selected; pass --target/--all or set [sync].targets",
@@ -462,7 +476,7 @@ impl SyncReconcilerUseCase {
                 report.total_ms = Some(elapsed_ms(cycle_started));
                 return Ok(report);
             }
-            resolved_hosts = Some(hosts);
+            resolved_hosts = Some(selection);
             if let Err(error) = git
                 .fetch(flake_path, &options.remote, &options.branch)
                 .await
@@ -512,10 +526,14 @@ impl SyncReconcilerUseCase {
         };
         fetch_ms = Some(elapsed_ms(fetch_started));
 
-        let hosts = match resolved_hosts {
-            Some(hosts) => hosts,
-            None => select_hosts().await?,
+        let selection = match resolved_hosts {
+            Some(selection) => selection,
+            None => select_hosts().await?.into(),
         };
+        let HostSelection {
+            targets: hosts,
+            inventory,
+        } = selection;
         if hosts.is_empty() {
             return Err(NodError::config(
                 "no hosts selected; pass --target/--all or set [sync].targets",
@@ -562,7 +580,7 @@ impl SyncReconcilerUseCase {
         .await?;
         let evaluate_ms = Some(elapsed_ms(evaluate_started));
 
-        let mut changed = Vec::new();
+        let mut changed = Vec::<(HostEntity, DeclaredClosure)>::new();
         let mut reports = Vec::new();
         let mut plan = Vec::new();
         let mut plan_hosts = Vec::new();
@@ -612,40 +630,71 @@ impl SyncReconcilerUseCase {
                     if !options.dry_run {
                         state.observe_reachable(&inspection.host.name, now);
                     }
-                    if inspection.drifted() {
-                        plan_hosts.push(PlanHostDigest {
-                            host: inspection.host.name.clone(),
-                            current_closure: inspection
-                                .current
-                                .as_ref()
-                                .map(|path| path.display().to_string()),
-                            target_closure: inspection
-                                .target
-                                .as_ref()
-                                .map(|path| path.display().to_string()),
-                        });
-                        if options.plan || options.dry_run {
-                            plan.push(SyncPlanEntry {
-                                host: inspection.host.name.clone(),
-                                current: inspection.current.clone(),
-                                target: inspection.target.clone().unwrap_or_default(),
-                                units: None,
-                            });
+                    match &inspection.declared {
+                        Declared::Closure(declared) => {
+                            if inspection.drifted() {
+                                plan_hosts.push(PlanHostDigest {
+                                    host: inspection.host.name.clone(),
+                                    current_closure: inspection
+                                        .current
+                                        .as_ref()
+                                        .map(|path| path.display().to_string()),
+                                    target_closure: Some(declared.out_path.display().to_string()),
+                                });
+                                if options.plan || options.dry_run {
+                                    plan.push(SyncPlanEntry {
+                                        host: inspection.host.name.clone(),
+                                        current: inspection.current.clone(),
+                                        target: declared.out_path.clone(),
+                                        units: None,
+                                    });
+                                }
+                                changed.push((inspection.host, declared.clone()));
+                            } else {
+                                reports.push(
+                                    SyncHostReport::new(
+                                        inspection.host.name.clone(),
+                                        SyncHostResult::Unchanged,
+                                    )
+                                    .with_duration_ms(inspection.duration_ms),
+                                );
+                            }
                         }
-                        changed.push(inspection.host);
-                    } else {
-                        reports.push(
-                            SyncHostReport::new(
-                                inspection.host.name.clone(),
-                                SyncHostResult::Unchanged,
-                            )
-                            .with_duration_ms(inspection.duration_ms),
-                        );
+                        Declared::Failed(error) => {
+                            reports.push(
+                                SyncHostReport::new(
+                                    inspection.host.name.clone(),
+                                    SyncHostResult::Failed,
+                                )
+                                .with_detail(error.to_string())
+                                .with_duration_ms(inspection.duration_ms),
+                            );
+                        }
+                        Declared::Unknown => {
+                            // Reachable, but declares nothing to build: it is
+                            // not a drift subject, not a failed host.
+                            reports.push(
+                                SyncHostReport::new(
+                                    inspection.host.name.clone(),
+                                    SyncHostResult::Unchanged,
+                                )
+                                .with_duration_ms(inspection.duration_ms),
+                            );
+                        }
                     }
                 }
             }
         }
-        changed = Self::order_last(changed, &options.last_hosts);
+        let pre_deploy_failed = reports.iter().any(|host| host.result.is_failure());
+        let closures = changed
+            .iter()
+            .map(|(host, declared)| (host.name.clone(), declared.clone()))
+            .collect::<HashMap<_, _>>();
+        let mut changed_hosts = changed
+            .into_iter()
+            .map(|(host, _)| host)
+            .collect::<Vec<_>>();
+        changed_hosts = Self::order_last(changed_hosts, &options.last_hosts);
 
         // Under `canary` the first host of the first wave is the probe host
         // (ADR-005). No election is needed, and none is written: only hosts
@@ -656,7 +705,7 @@ impl SyncReconcilerUseCase {
             Some(options.strategy.clone()),
             Some(RolloutStrategy::Canary)
         ) {
-            if let Some(first) = changed.first() {
+            if let Some(first) = changed_hosts.first() {
                 tracing::info!(
                     canary = %first.name,
                     "canary selected from the hosts that must change"
@@ -665,25 +714,65 @@ impl SyncReconcilerUseCase {
         }
 
         if options.dry_run {
-            for host in &changed {
+            for host in &changed_hosts {
                 reports.push(SyncHostReport::new(
                     host.name.clone(),
                     SyncHostResult::Skipped,
                 ));
             }
             if options.plan {
-                // Activation preview is only honest for a closure that exists
-                // on this host; the deployer adapter owns the host-specific
-                // preview implementation.
+                // Unit detail needs a closure that exists on this host:
+                // `dry-activate` is a local operation. Only the executing host
+                // is realized, so a preview stays a preview for the fleet
+                // while still showing what the local switch would do.
                 if let Some(self_host) = self_host.as_deref() {
-                    for entry in plan.iter_mut().filter(|entry| entry.host == self_host) {
-                        if let Some(host) = hosts.iter().find(|host| host.name == entry.host) {
-                            let deployer = self.ctx.deployer_for(host);
-                            entry.units = deployer
-                                .activation_preview(host, &entry.target)
-                                .await
-                                .ok()
-                                .flatten();
+                    if let Some(host) = changed_hosts.iter().find(|host| host.name == self_host) {
+                        if let Some(declared) = closures.get(self_host).cloned() {
+                            let placements = assign_builders(
+                                &self.ctx,
+                                std::slice::from_ref(host),
+                                &inventory,
+                                BuilderOverride::None,
+                            )
+                            .await?;
+                            if let Some(placement) = placements
+                                .into_iter()
+                                .next()
+                                .filter(|placement| placement.failure().is_none())
+                            {
+                                let request = ClosureRequest::with_declared(
+                                    host.name.clone(),
+                                    host.closure_attr.clone(),
+                                    declared,
+                                );
+                                if let Ok(results) = self
+                                    .ctx
+                                    .realize_closures(
+                                        flake_path,
+                                        &[request],
+                                        placement.builder(),
+                                        options.verbose,
+                                    )
+                                    .await
+                                {
+                                    if let Some(realized) = results
+                                        .into_iter()
+                                        .next()
+                                        .and_then(|result| result.result.ok())
+                                    {
+                                        let deployer = self.ctx.deployer_for(host);
+                                        for entry in
+                                            plan.iter_mut().filter(|entry| entry.host == self_host)
+                                        {
+                                            entry.units = deployer
+                                                .activation_preview(host, &realized.path)
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -749,7 +838,25 @@ impl SyncReconcilerUseCase {
         .await
         .map_err(NodError::from)?;
 
-        if changed.is_empty() {
+        if changed_hosts.is_empty() {
+            if pre_deploy_failed {
+                // A declaration that cannot be evaluated is a failed cycle:
+                // the revision was not applied to every host that answered,
+                // and nothing was activated. Back off instead of claiming a
+                // fleet that was never reconciled.
+                let report = Self::pre_deployment_failure(
+                    &mut state,
+                    reports,
+                    head,
+                    Some(local_before),
+                    Some(computed_plan_hash),
+                    fetch_ms,
+                    evaluate_ms,
+                );
+                state_store.save(&state).await?;
+                self.notify(&report, options).await;
+                return Ok(report);
+            }
             let settled = reports.iter().all(|host| host.result.is_settled());
 
             // Discovery already happened, so refreshing stale verdicts costs a
@@ -796,22 +903,60 @@ impl SyncReconcilerUseCase {
             return Ok(report);
         }
 
+        if options.fail_fast && pre_deploy_failed {
+            // A pre-deployment failure is still a failure: under fail-fast no
+            // host is activated, and the hosts that would have changed are
+            // reported as skipped rather than silently omitted.
+            for host in &changed_hosts {
+                reports.push(
+                    SyncHostReport::new(host.name.clone(), SyncHostResult::Skipped)
+                        .with_detail("not activated: --fail-fast after a pre-deployment failure"),
+                );
+            }
+            let report = Self::pre_deployment_failure(
+                &mut state,
+                reports,
+                head,
+                Some(local_before),
+                Some(computed_plan_hash),
+                fetch_ms,
+                evaluate_ms,
+            );
+            state_store.save(&state).await?;
+            self.notify(&report, options).await;
+            return Ok(report);
+        }
+
         state.begin_progress(
             head.clone(),
-            changed.iter().map(|h| h.name.clone()).collect(),
+            changed_hosts.iter().map(|host| host.name.clone()).collect(),
             now,
         );
         state_store.save(&state).await?;
 
         let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
-        let changed_hosts: Vec<String> = changed.iter().map(|host| host.name.clone()).collect();
+        let changed_names: Vec<String> =
+            changed_hosts.iter().map(|host| host.name.clone()).collect();
+        let placements =
+            assign_builders(&self.ctx, &changed_hosts, &inventory, BuilderOverride::None).await?;
+        let targets = changed_hosts
+            .into_iter()
+            .zip(placements)
+            .map(|(host, placement)| {
+                let declared = closures
+                    .get(&host.name)
+                    .cloned()
+                    .expect("a changed host has a declared closure");
+                DeploymentTarget::new(host, Some(declared), placement)
+            })
+            .collect();
         let deploy_started = Instant::now();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
-            .execute(changed, deployment, flake_path)
+            .execute_targets(targets, deployment, flake_path)
             .await?;
         let deploy_ms = Some(elapsed_ms(deploy_started));
 
-        let mut failed = false;
+        let mut failed = pre_deploy_failed;
         let mut gate_failure: Option<String> = None;
         for outcome in &summary.outcomes {
             let mapped = Self::map_outcome(outcome);
@@ -826,7 +971,7 @@ impl SyncReconcilerUseCase {
         if let Some(reason) = &summary.abort_reason {
             failed = true;
             gate_failure = Some(reason.clone());
-            for host in &changed_hosts {
+            for host in &changed_names {
                 if !summary
                     .outcomes
                     .iter()
@@ -930,20 +1075,50 @@ impl SyncReconcilerUseCase {
             action: DeploymentAction::Switch,
             verbose: options.verbose,
             out_link: None,
-            builder: None,
             run_id: Some(RunId(cycle_id.as_str().to_string())),
             canary_hold_secs,
             require_canary_healthy,
         })
     }
 
-    /// Builds every host's toplevel and compares it with the live closure.
+    /// Records a cycle that failed before any host was deployed.
     ///
-    /// Health probing, evaluation and closure comparison of independent hosts
-    /// run concurrently under the same `--concurrency` budget the rollout uses;
-    /// reports are sorted by host name so the output order does not depend on
-    /// completion order. A build failure aborts the cycle: partial drift
-    /// information would make the report lie about what the fleet runs.
+    /// The revision is attempted, not applied: the state takes a failure and
+    /// its backoff, and the report says how many hosts failed while keeping
+    /// the observations of the others.
+    fn pre_deployment_failure(
+        state: &mut SyncState,
+        reports: Vec<SyncHostReport>,
+        head: String,
+        previous_revision: Option<String>,
+        plan_hash: Option<String>,
+        fetch_ms: Option<u64>,
+        evaluate_ms: Option<u64>,
+    ) -> SyncReport {
+        let failed_hosts = reports
+            .iter()
+            .filter(|host| host.result.is_failure())
+            .count();
+        let backoff = state.record_failure(now_secs(), head.clone());
+        state.last_attempt_rev = Some(head.clone());
+        SyncReport {
+            revision: head,
+            previous_revision,
+            applied: false,
+            verified: false,
+            hosts: reports,
+            refused: None,
+            error: Some(format!("{failed_hosts} host(s) failed before deployment")),
+            backoff_secs: backoff,
+            plan: Vec::new(),
+            plan_hash,
+            fetch_ms,
+            evaluate_ms,
+            deploy_ms: None,
+            total_ms: None,
+        }
+    }
+
     /// Orders hosts so infrastructure the reconciler needs is deployed last.
     /// Hosts in `last_hosts` and the executing host declare a dependency on
     /// every other target, which the existing DAG planner turns into a final
@@ -1090,6 +1265,7 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::actor::Actor;
+    use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
     use nod_domain::governance::PolicyDocument;
     use nod_domain::health::DeploymentReport;
     use nod_domain::host::BuilderHost;
@@ -1139,7 +1315,36 @@ mod tests {
         impl EvaluatorPort for Evaluator {
             async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
             async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, closure_attr: Option<String>, builder: Option<&'a BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
+            async fn resolve_closures(&self, flake_path: &Path, requests: &[ClosureRequest], verbose: bool) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError>;
+            async fn realize_closures<'a>(&self, flake_path: &Path, requests: &[ClosureRequest], builder: Option<&'a BuilderHost>, verbose: bool) -> Result<Vec<TargetResult<RealizedClosure>>, NodError>;
         }
+    }
+
+    fn resolved(requests: &[ClosureRequest], out: &str) -> Vec<TargetResult<DeclaredClosure>> {
+        requests
+            .iter()
+            .map(|request| TargetResult {
+                target: request.target.clone(),
+                result: Ok(DeclaredClosure {
+                    target: request.target.clone(),
+                    drv_path: PathBuf::from("/nix/store/resolved.drv"),
+                    out_path: PathBuf::from(out),
+                }),
+            })
+            .collect()
+    }
+
+    fn realized(requests: &[ClosureRequest], path: &str) -> Vec<TargetResult<RealizedClosure>> {
+        requests
+            .iter()
+            .map(|request| TargetResult {
+                target: request.target.clone(),
+                result: Ok(RealizedClosure {
+                    target: request.target.clone(),
+                    path: PathBuf::from(path),
+                }),
+            })
+            .collect()
     }
 
     #[test]
@@ -1367,8 +1572,15 @@ mod tests {
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| requests.len() == 1 && requests[0].declared.is_some())
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
 
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
@@ -1390,6 +1602,271 @@ mod tests {
 
         assert!(report.applied, "report: {report:?}");
         assert_eq!(report.deployed().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_drifted_hosts_are_realized() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| TargetResult {
+                        target: request.target.clone(),
+                        result: Ok(DeclaredClosure {
+                            target: request.target.clone(),
+                            drv_path: PathBuf::from("/nix/store/resolved.drv"),
+                            out_path: PathBuf::from(if request.target == "atlas" {
+                                "/nix/store/new"
+                            } else {
+                                "/nix/store/current"
+                            }),
+                        }),
+                    })
+                    .collect())
+            });
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| requests.len() == 1 && requests[0].target == "atlas")
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
+
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer.expect_current_closure().returning(|host| {
+            Ok(Some(PathBuf::from(if host.name == "atlas" {
+                "/nix/store/old"
+            } else {
+                "/nix/store/current"
+            })))
+        });
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, _, _, _| host.name == "atlas")
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let ctx = context(git, store, evaluator, deployer);
+        let options = SyncOptions {
+            targets: vec!["atlas".to_string(), "juno".to_string()],
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![
+                    HostEntity::new("atlas", "atlas", true),
+                    HostEntity::new("juno", "juno", true),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(report.applied, "report: {report:?}");
+        assert_eq!(report.deployed().len(), 1);
+        let juno = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "juno")
+            .unwrap();
+        assert_eq!(juno.result, SyncHostResult::Unchanged);
+    }
+
+    #[tokio::test]
+    async fn fail_fast_does_not_activate_when_a_resolution_failed() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| {
+                        let result = if request.target == "atlas" {
+                            Err(NodError::evaluation("broken declaration"))
+                        } else {
+                            Ok(DeclaredClosure {
+                                target: request.target.clone(),
+                                drv_path: PathBuf::from("/nix/store/new.drv"),
+                                out_path: PathBuf::from("/nix/store/new"),
+                            })
+                        };
+                        TargetResult {
+                            target: request.target.clone(),
+                            result,
+                        }
+                    })
+                    .collect())
+            });
+        evaluator.expect_realize_closures().times(0);
+        evaluator.expect_build_toplevel().times(0);
+
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        deployer.expect_deploy_and_activate().times(0);
+
+        let ctx = context(git, store, evaluator, deployer);
+        let mut options = SyncOptions {
+            targets: vec!["atlas".to_string(), "juno".to_string()],
+            ..Default::default()
+        };
+        options.fail_fast = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![
+                    HostEntity::new("atlas", "atlas", true),
+                    HostEntity::new("juno", "juno", true),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied);
+        assert!(report.error.is_some());
+        assert!(report.backoff_secs > 0);
+        assert!(report
+            .hosts
+            .iter()
+            .any(|host| host.result == SyncHostResult::Failed));
+        assert!(report
+            .hosts
+            .iter()
+            .any(|host| host.result == SyncHostResult::Skipped));
+    }
+
+    #[tokio::test]
+    async fn a_resolution_failure_does_not_block_healthy_hosts_without_fail_fast() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| {
+                        let result = if request.target == "atlas" {
+                            Err(NodError::evaluation("broken declaration"))
+                        } else {
+                            Ok(DeclaredClosure {
+                                target: request.target.clone(),
+                                drv_path: PathBuf::from("/nix/store/new.drv"),
+                                out_path: PathBuf::from("/nix/store/new"),
+                            })
+                        };
+                        TargetResult {
+                            target: request.target.clone(),
+                            result,
+                        }
+                    })
+                    .collect())
+            });
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| requests.len() == 1 && requests[0].target == "juno")
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
+
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, _, _, _| host.name == "juno")
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let ctx = context(git, store, evaluator, deployer);
+        let options = SyncOptions {
+            targets: vec!["atlas".to_string(), "juno".to_string()],
+            fail_fast: false,
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![
+                    HostEntity::new("atlas", "atlas", true),
+                    HostEntity::new("juno", "juno", true),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied);
+        assert!(report.error.is_some());
+        let atlas = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "atlas")
+            .unwrap();
+        assert_eq!(atlas.result, SyncHostResult::Failed);
+        let juno = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "juno")
+            .unwrap();
+        assert_eq!(juno.result, SyncHostResult::Deployed);
     }
 
     #[tokio::test]
@@ -1468,8 +1945,11 @@ mod tests {
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
+        evaluator.expect_realize_closures().times(0);
 
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
@@ -1709,9 +2189,10 @@ mod tests {
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
+            .expect_resolve_closures()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/current")));
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/current")));
+        evaluator.expect_build_toplevel().times(0);
 
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
@@ -1894,8 +2375,15 @@ mod tests {
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| requests.len() == 1 && requests[0].declared.is_some())
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
 
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
@@ -2031,8 +2519,10 @@ effect = "deny"
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
@@ -2168,8 +2658,14 @@ effect = "deny"
 
         let mut evaluator = MockEvaluator::new();
         evaluator
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/new")));
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
 
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));

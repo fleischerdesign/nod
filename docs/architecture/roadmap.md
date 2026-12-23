@@ -11,7 +11,10 @@
   `nod drift`, `nod rollback`, `nod status`: target selection
   `[TARGET/GLOB] [--tag] [--role] [--all]`, rollout strategies
   (all/canary/batch), DAG dependency waves, canary gates and maintenance
-  windows, milestones serialized by `/run/nod/deploy.lock`.
+  windows, milestones serialized by `/run/nod/deploy.lock`. One build-placement
+  policy is shared by every build path, inspection resolves declared closures
+  without building, and deployments realize only the drift set per builder
+  group before activation.
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,

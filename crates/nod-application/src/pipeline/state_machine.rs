@@ -1,9 +1,12 @@
-//! Deployment state machine (ADR-003).
+//! Deployment state machine (ADR-003, amended by ADR-071).
 //!
 //! Each host drives a single explicit lifecycle: `Prepared` -> ... ->
-//! `Completed`, or into `RollbackTriggered` -> `RolledBack` / `Failed` on the
-//! first failing stage. Every transition is guarded: only the legal successor
-//! event mutates the machine; anything else raises `NodError::invariant`.
+//! `Completed`. A failure *before* activation (evaluation, build, transfer)
+//! is terminal `Failed` and never rolls back, because nothing on the host was
+//! changed. A failure during activation or verification enters
+//! `RollbackTriggered` -> `RolledBack` / `Failed`. Every transition is
+//! guarded: only the legal successor event mutates the machine; anything else
+//! raises `NodError::invariant`.
 
 use nod_domain::errors::NodError;
 
@@ -153,11 +156,9 @@ impl DeploymentStateMachine {
                     None
                 }
             }
-            DeploymentEvent::EvalFail => Self::rollback_from(state, DeploymentState::Evaluating),
-            DeploymentEvent::BuildFail => Self::rollback_from(state, DeploymentState::Building),
-            DeploymentEvent::TransferFail => {
-                Self::rollback_from(state, DeploymentState::Transferring)
-            }
+            DeploymentEvent::EvalFail => Self::fail_from(state, DeploymentState::Evaluating),
+            DeploymentEvent::BuildFail => Self::fail_from(state, DeploymentState::Building),
+            DeploymentEvent::TransferFail => Self::fail_from(state, DeploymentState::Transferring),
             DeploymentEvent::SwitchFail => Self::rollback_from(state, DeploymentState::Switching),
             DeploymentEvent::VerifyFail => Self::rollback_from(state, DeploymentState::Verifying),
             DeploymentEvent::RollbackOk => {
@@ -181,6 +182,15 @@ impl DeploymentStateMachine {
     fn rollback_from(state: DeploymentState, stage: DeploymentState) -> Option<DeploymentState> {
         if state == stage {
             Some(DeploymentState::RollbackTriggered)
+        } else {
+            None
+        }
+    }
+
+    /// `state -> Failed` when a pre-activation stage failed.
+    fn fail_from(state: DeploymentState, stage: DeploymentState) -> Option<DeploymentState> {
+        if state == stage {
+            Some(DeploymentState::Failed)
         } else {
             None
         }
@@ -265,11 +275,26 @@ mod tests {
     }
 
     #[test]
-    fn active_stage_failures_enter_recovery() {
+    fn pre_activation_failures_end_failed_without_recovery() {
         for (stage, event) in [
             (DeploymentState::Evaluating, DeploymentEvent::EvalFail),
             (DeploymentState::Building, DeploymentEvent::BuildFail),
             (DeploymentState::Transferring, DeploymentEvent::TransferFail),
+        ] {
+            let mut machine = DeploymentStateMachine::prepared();
+            step_assert(&mut machine, stage);
+            let state = assert_state(&mut machine, event);
+            assert_eq!(
+                state,
+                DeploymentState::Failed,
+                "a pre-activation failure must not enter rollback"
+            );
+        }
+    }
+
+    #[test]
+    fn activation_stage_failures_enter_recovery() {
+        for (stage, event) in [
             (DeploymentState::Switching, DeploymentEvent::SwitchFail),
             (DeploymentState::Verifying, DeploymentEvent::VerifyFail),
         ] {

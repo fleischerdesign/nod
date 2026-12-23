@@ -692,7 +692,7 @@ pub struct SyncPlanEntry {
 pub struct SyncHostStatus {
     /// Host name.
     pub host: String,
-    /// Whether the built closure differs from the live one.
+    /// Whether the declared closure differs from the live one.
     pub drifted: bool,
     /// Whether the host did not answer.
     pub unreachable: bool,
@@ -700,6 +700,9 @@ pub struct SyncHostStatus {
     pub current: Option<String>,
     /// Declared closure, when the host answered.
     pub target: Option<String>,
+    /// Why the declared closure could not be evaluated, when it could not.
+    #[serde(default)]
+    pub error: Option<String>,
     /// What the last deployment concluded about this host's health.
     #[serde(default)]
     pub health: Option<crate::health::HealthVerdict>,

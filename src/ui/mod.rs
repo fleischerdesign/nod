@@ -18,6 +18,7 @@ use crossterm::terminal::{
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 
+use crate::application::build_placement::BuilderOverride;
 use crate::application::context::AppContext;
 use crate::application::use_cases::deploy_fleet::DeployFleetUseCase;
 use crate::application::use_cases::detect_drift::DetectDriftUseCase;
@@ -192,13 +193,16 @@ fn spawn_action(
         app.append_log("warning: no host selected; action skipped");
         return;
     };
+    let inventory = app.hosts.clone();
 
     let flake_path = flake_path.to_path_buf();
     tokio::spawn(async move {
         let outcome = match action {
             DashboardAction::Switch => DeployFleetUseCase::new(ctx)
-                .execute(
+                .execute_placed(
                     vec![host.clone()],
+                    &inventory,
+                    BuilderOverride::None,
                     DeploymentOptions::default_for(DeploymentAction::Switch),
                     &flake_path,
                 )

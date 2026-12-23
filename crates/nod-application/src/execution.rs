@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use nod_domain::capability::{builtin, NodeCapabilityId};
+use nod_domain::closure::{ClosureRequest, RealizedClosure, TargetResult};
 use nod_domain::errors::NodError;
 use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
 use nod_domain::health::{DeploymentReport, HealthVerdict};
@@ -125,14 +126,7 @@ impl ExecutionRouter {
     ) -> Result<PathBuf, NodError> {
         if let Some(builder) = builder {
             if builder.name != host.name {
-                let builder_host = HostEntity {
-                    name: builder.name.clone(),
-                    peer_endpoint: builder.peer_endpoint.clone().unwrap_or_default(),
-                    node_id: builder.node_id,
-                    expected_capabilities: vec![NodeCapabilityId::parse(builtin::EXEC_BUILD)
-                        .expect("builtin capability id")],
-                    ..host.clone()
-                };
+                let builder_host = builder_entity(builder);
                 let result = self
                     .execute_for_host(
                         &builder_host,
@@ -271,6 +265,117 @@ impl ExecutionRouter {
         Ok(())
     }
 
+    /// Whether `host`'s advertised descriptor offers `capability`.
+    pub async fn host_supports_capability(
+        &self,
+        host: &HostEntity,
+        capability: &str,
+    ) -> Result<bool, NodError> {
+        let capability = NodeCapabilityId::parse(capability)
+            .map_err(|error| NodError::config(error.to_string()))?;
+        if host.is_self {
+            return Ok(self.local.descriptor().has_capability(&capability));
+        }
+        let peer = host.peer();
+        if peer.endpoint.is_none() && peer.node_id.is_none() {
+            return Ok(false);
+        }
+        let descriptor = self.remote.descriptor(&peer).await?;
+        Ok(descriptor.has_capability(&capability))
+    }
+
+    /// Realizes a batch of closures through a remote builder node's
+    /// `exec.build` capability. One capability call is made for the whole
+    /// builder group (ADR-071).
+    pub async fn realize_closures_on_builder(
+        &self,
+        builder: &BuilderHost,
+        flake_path: &Path,
+        requests: &[ClosureRequest],
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+        let builder_host = builder_entity(builder);
+        let build_cap =
+            NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id");
+        let arguments = json!({
+            "flake_path": flake_path.display().to_string(),
+            "requests": requests,
+            "verbose": verbose,
+        });
+        let result = match self
+            .execute_for_host(&builder_host, build_cap, arguments, None)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return Ok(requests
+                    .iter()
+                    .map(|request| TargetResult {
+                        target: request.target.clone(),
+                        result: Err(error.clone()),
+                    })
+                    .collect())
+            }
+        };
+        let entries = match result.get("results").and_then(Value::as_array) {
+            Some(entries) => entries,
+            None => {
+                let error = NodError::capability(
+                    "capability.precondition",
+                    "exec.build batch result did not contain `results`",
+                );
+                return Ok(requests
+                    .iter()
+                    .map(|request| TargetResult {
+                        target: request.target.clone(),
+                        result: Err(error.clone()),
+                    })
+                    .collect());
+            }
+        };
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.get("target").and_then(Value::as_str) == Some(&request.target));
+            let result = match entry {
+                Some(entry) if entry.get("ok").and_then(Value::as_bool) == Some(true) => entry
+                    .get("closure")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .map(|path| RealizedClosure {
+                        target: request.target.clone(),
+                        path,
+                    })
+                    .ok_or_else(|| {
+                        NodError::capability(
+                            "capability.precondition",
+                            format!(
+                                "exec.build batch result for '{}' contained no closure path",
+                                request.target
+                            ),
+                        )
+                    }),
+                Some(entry) => Err(NodError::build_failure(
+                    &request.target,
+                    entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("builder reported a failed realization"),
+                )),
+                None => Err(NodError::internal(format!(
+                    "exec.build batch result omitted target '{}'",
+                    request.target
+                ))),
+            };
+            results.push(TargetResult {
+                target: request.target.clone(),
+                result,
+            });
+        }
+        Ok(results)
+    }
+
     async fn execute_json(
         &self,
         host: &HostEntity,
@@ -297,6 +402,18 @@ fn build_arguments(
         "closure_attr": closure_attr.or_else(|| host.closure_attr.clone()),
         "verbose": verbose,
     })
+}
+
+fn builder_entity(builder: &BuilderHost) -> HostEntity {
+    let mut host = HostEntity::new(
+        builder.name.clone(),
+        builder.peer_endpoint.clone().unwrap_or_default(),
+        false,
+    );
+    host.node_id = builder.node_id;
+    host.expected_capabilities =
+        vec![NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id")];
+    host
 }
 
 fn parse_closure(value: &Value) -> Result<PathBuf, NodError> {

@@ -1,26 +1,36 @@
 //! `DeployFleetUseCase`: rollout the fleet under the ADR-005 concurrency
-//! policy, one ADR-003 state machine per host (ADR-003).
+//! policy, one ADR-003 state machine per host (ADR-003, ADR-071).
 //!
 //! Each host acquires a semaphore permit (bounding in-flight hosts to
 //! `--concurrency N`), drives its lifecycle, and reports a `HostOutcome`.
 //! Rollout strategy and error mode are pure decisions in `domain/plan.rs` +
 //! this module; the port calls remain mockable for tests.
+//!
+//! The build phase runs before the first activation wave: inspection has
+//! already evaluated the drift set, so this phase only realizes closures, one
+//! Nix/capability invocation per builder group. An evaluation, placement or
+//! build failure therefore fails its host before any machine is touched.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::build_placement::{assign_builders, BuilderOverride};
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
 use crate::pipeline::state_machine::{DeploymentEvent, DeploymentState, DeploymentStateMachine};
+use nod_domain::closure::{BuildPlacement, ClosureRequest, RealizedClosure};
 use nod_domain::deployment::HostOutcomeDto;
 use nod_domain::errors::NodError;
 use nod_domain::event::{Event, RunId};
 use nod_domain::health::HealthVerdict;
-use nod_domain::host::HostEntity;
-use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
+use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::plan::{
+    DeploymentAction, DeploymentOptions, DeploymentPlan, DeploymentTarget, RolloutStrategy,
+};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -127,6 +137,12 @@ impl FleetSummary {
     }
 }
 
+/// One builder group: every closure realized by one invocation.
+struct BuildGroup {
+    builder: Option<BuilderHost>,
+    requests: Vec<ClosureRequest>,
+}
+
 /// Fleet deployment policy executor (ADR-005).
 pub struct DeployFleetUseCase {
     ctx: Arc<AppContext>,
@@ -138,26 +154,79 @@ impl DeployFleetUseCase {
         Self { ctx }
     }
 
-    /// Runs `options` over `hosts`, respecting concurrency and rollout.
+    /// Runs `options` over `hosts`, resolving each target's build placement
+    /// from the shared policy (ADR-071).
     pub async fn execute(
         &self,
         hosts: Vec<HostEntity>,
         options: DeploymentOptions,
         flake_path: &Path,
     ) -> Result<FleetSummary, NodError> {
+        let inventory = hosts.clone();
+        self.execute_placed(
+            hosts,
+            &inventory,
+            BuilderOverride::None,
+            options,
+            flake_path,
+        )
+        .await
+    }
+
+    /// Runs `options` over `hosts` with an explicit placement policy.
+    ///
+    /// `inventory` is the whole discovered fleet: a target's configured build
+    /// host need not be one of the deployment targets. `over` is a command
+    /// line override, or [`BuilderOverride::None`] for the per-target cascade.
+    pub async fn execute_placed(
+        &self,
+        hosts: Vec<HostEntity>,
+        inventory: &[HostEntity],
+        over: BuilderOverride,
+        options: DeploymentOptions,
+        flake_path: &Path,
+    ) -> Result<FleetSummary, NodError> {
         if hosts.is_empty() {
             return Err(NodError::config("no hosts targeted for deployment"));
         }
-        let started = Instant::now();
+        // A preview never builds, so it does not need a builder at all.
+        if options.is_dry_run() {
+            let targets = hosts
+                .into_iter()
+                .map(DeploymentTarget::local)
+                .collect::<Vec<_>>();
+            return self.execute_targets(targets, options, flake_path).await;
+        }
 
+        let placements = assign_builders(&self.ctx, &hosts, inventory, over).await?;
+        let targets = hosts
+            .into_iter()
+            .zip(placements)
+            .map(|(host, placement)| DeploymentTarget::new(host, None, placement))
+            .collect();
+        self.execute_targets(targets, options, flake_path).await
+    }
+
+    /// Runs `options` over runtime targets that already carry an optional
+    /// inspected closure and a resolved build placement.
+    pub async fn execute_targets(
+        &self,
+        targets: Vec<DeploymentTarget>,
+        options: DeploymentOptions,
+        flake_path: &Path,
+    ) -> Result<FleetSummary, NodError> {
+        if targets.is_empty() {
+            return Err(NodError::config("no hosts targeted for deployment"));
+        }
+        let started = Instant::now();
         let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
         let mut options = options;
         options.run_id = Some(run_id.clone());
-        let host_names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+        let host_names: Vec<String> = targets.iter().map(|t| t.host.name.clone()).collect();
 
         if options.is_dry_run() {
             emit_started(&self.ctx, &run_id, &options, &host_names);
-            let summary = self.stage_preview(hosts, options, run_id.clone()).await;
+            let summary = self.stage_preview(targets, options).await;
             for outcome in &summary.outcomes {
                 emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
             }
@@ -169,11 +238,23 @@ impl DeployFleetUseCase {
             return Err(NodError::config("--concurrency must be at least 1"));
         }
 
+        // The wave plan is validated before any build for an activation: a
+        // dependency cycle is a property of the plan, and must be reported
+        // without touching the store or a host. A build-only run has no waves,
+        // so its dependency graph is irrelevant.
+        let wave_indices = if options.action == DeploymentAction::Build {
+            Vec::new()
+        } else {
+            let hosts = targets.iter().map(|target| target.host.clone()).collect();
+            let plan = self.plan_for(hosts, options.clone());
+            plan.wave_indices()?
+        };
+
+        emit_started(&self.ctx, &run_id, &options, &host_names);
+        let realized = self.build_targets(&targets, &options, flake_path).await?;
+
         if options.action == DeploymentAction::Build {
-            emit_started(&self.ctx, &run_id, &options, &host_names);
-            let summary = self
-                .build_only(hosts, options, flake_path, run_id.clone())
-                .await;
+            let summary = self.build_outcomes(&targets, &realized, &options, run_id.clone());
             for outcome in &summary.outcomes {
                 emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
             }
@@ -181,10 +262,30 @@ impl DeployFleetUseCase {
             return Ok(summary);
         }
 
-        let plan = self.plan_for(hosts.clone(), options.clone());
-        let wave_indices = plan.wave_indices()?;
+        if options.fail_fast && realized.values().any(|result| result.is_err()) {
+            let mut outcomes = Vec::with_capacity(targets.len());
+            for target in &targets {
+                let outcome = match realized.get(&target.host.name) {
+                    Some(Err(error)) => failed_outcome(&target.host.name, error),
+                    _ => aborted_outcome(
+                        &target.host.name,
+                        "not activated: --fail-fast after a build failure",
+                    ),
+                };
+                emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
+                outcomes.push(outcome);
+            }
+            let summary = FleetSummary {
+                run_id: run_id.clone(),
+                outcomes,
+                aborted: true,
+                abort_reason: Some("pre-deployment build failure".to_string()),
+            };
+            emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
+            return Ok(summary);
+        }
 
-        emit_started(&self.ctx, &run_id, &options, &host_names);
+        let hosts: Vec<HostEntity> = targets.iter().map(|target| target.host.clone()).collect();
         let mut summary = FleetSummary {
             run_id: run_id.clone(),
             outcomes: Vec::new(),
@@ -197,7 +298,7 @@ impl DeployFleetUseCase {
         // policy approvals/windows. No separate environment registry is needed.
         for (wave_index, wave) in wave_indices.iter().enumerate() {
             let wave_outcomes = self
-                .run_wave(&hosts, wave, options.clone(), flake_path, run_id.clone())
+                .run_wave(&targets, &realized, wave, options.clone(), run_id.clone())
                 .await;
             let mut failed = false;
             for outcome in wave_outcomes {
@@ -304,82 +405,163 @@ impl DeployFleetUseCase {
     /// with in-flight concurrency bounded by the semaphore.
     async fn run_wave(
         &self,
-        hosts: &[HostEntity],
+        targets: &[DeploymentTarget],
+        realized: &HashMap<String, Result<RealizedClosure, NodError>>,
         wave: &[usize],
         options: DeploymentOptions,
-        flake_path: &Path,
         run_id: RunId,
     ) -> Vec<HostOutcome> {
-        let flake = flake_path.display().to_string();
         let mut tasks: Vec<Pin<Box<dyn Future<Output = HostOutcome> + Send>>> = Vec::new();
         for idx in wave.iter() {
-            let host_c = hosts[*idx].clone();
-            let opts_c = options.clone();
+            let target = &targets[*idx];
+            let built = realized.get(&target.host.name).cloned().unwrap_or_else(|| {
+                Err(NodError::internal(format!(
+                    "no realization result for '{}'",
+                    target.host.name
+                )))
+            });
             let ctx_c = self.ctx.clone();
-            let flake_c = flake.clone();
+            let host_c = target.host.clone();
+            let opts_c = options.clone();
             let run_id_c = run_id.clone();
-            tasks.push(Box::pin(run_host(ctx_c, host_c, opts_c, flake_c, run_id_c)));
+            tasks.push(Box::pin(run_host(ctx_c, host_c, built, opts_c, run_id_c)));
         }
         run_bounded(options.concurrency, tasks).await
     }
 
-    /// `--action build`: evaluate and build each host's toplevel closure,
-    /// creating the out-link symlink when requested, and never transferring or
-    /// activating (ADR-006 lifecycle commands). Builds run concurrently under
-    /// the same semaphore budget as activation waves (ADR-005).
-    async fn build_only(
+    /// Realizes every target's closure, grouped by build placement.
+    ///
+    /// A placement failure is a per-target error, never a reason to abort the
+    /// group. The number of realizations is the number of distinct builder
+    /// groups, not the number of hosts; `--concurrency` bounds those groups.
+    async fn build_targets(
         &self,
-        hosts: Vec<HostEntity>,
-        options: DeploymentOptions,
+        targets: &[DeploymentTarget],
+        options: &DeploymentOptions,
         flake_path: &Path,
-        run_id: RunId,
-    ) -> FleetSummary {
-        let flake = flake_path.display().to_string();
-        let out_link = options.out_link.clone();
-        let verbose = options.verbose;
-        let builder = options.builder.clone();
-        let ctx = self.ctx.clone();
+    ) -> Result<HashMap<String, Result<RealizedClosure, NodError>>, NodError> {
+        let mut results = HashMap::with_capacity(targets.len());
+        let mut groups = Vec::<BuildGroup>::new();
 
-        let mut tasks: Vec<Pin<Box<dyn Future<Output = HostOutcome> + Send>>> = Vec::new();
-        for host in hosts {
-            let ctx_c = ctx.clone();
-            let flake_c = flake.clone();
-            let out_link_c = out_link.clone();
-            let builder_c = builder.clone();
-            let name_c = host.name.clone();
-            let closure_attr_c = host.closure_attr.clone();
-            tasks.push(Box::pin(async move {
-                let started = Instant::now();
-                let built = ctx_c
-                    .build_toplevel_for(
-                        &host,
-                        Path::new(&flake_c),
-                        closure_attr_c.clone(),
-                        builder_c.as_ref(),
-                        verbose,
-                    )
-                    .await;
-                let mut outcome = match built {
-                    Ok(closure) => {
-                        if let Some(link) = out_link_c {
-                            // Best-effort: a symlink failure does not fail
-                            // the build (the closure was already built).
-                            std::os::unix::fs::symlink(&closure, &link).ok();
-                        }
-                        HostOutcome::new(name_c, DeploymentState::Prepared)
+        for target in targets {
+            let request = ClosureRequest::for_host(&target.host, target.declared.clone());
+            match &target.placement {
+                BuildPlacement::Failed(error) => {
+                    results.insert(target.host.name.clone(), Err(error.clone()));
+                }
+                BuildPlacement::Local => {
+                    if let Some(group) = groups.iter_mut().find(|group| group.builder.is_none()) {
+                        group.requests.push(request);
+                    } else {
+                        groups.push(BuildGroup {
+                            builder: None,
+                            requests: vec![request],
+                        });
                     }
-                    Err(err) => {
-                        let mut outcome = HostOutcome::new(name_c, DeploymentState::Failed);
-                        outcome.failure = Some(err.to_string());
-                        outcome
+                }
+                BuildPlacement::Remote(builder) => {
+                    if let Some(group) = groups
+                        .iter_mut()
+                        .find(|group| group.builder.as_ref() == Some(builder))
+                    {
+                        group.requests.push(request);
+                    } else {
+                        groups.push(BuildGroup {
+                            builder: Some(builder.clone()),
+                            requests: vec![request],
+                        });
                     }
-                };
-                outcome.duration_ms = Some(elapsed_ms(started));
-                outcome
-            }));
+                }
+            }
         }
 
-        let outcomes = run_bounded(options.concurrency, tasks).await;
+        let semaphore = Arc::new(Semaphore::new(options.concurrency.max(1)));
+        let mut set = JoinSet::new();
+        for group in groups {
+            let ctx = self.ctx.clone();
+            let flake = flake_path.to_path_buf();
+            let verbose = options.verbose;
+            let permit = semaphore.clone();
+            set.spawn(async move {
+                let _permit = permit.acquire().await.ok();
+                let target_names = group
+                    .requests
+                    .iter()
+                    .map(|request| request.target.clone())
+                    .collect::<Vec<_>>();
+                let result = ctx
+                    .realize_closures(&flake, &group.requests, group.builder.as_ref(), verbose)
+                    .await;
+                (target_names, result)
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            let (target_names, result) = joined.map_err(|error| {
+                NodError::internal(format!("closure realization task failed: {error}"))
+            })?;
+            match result {
+                Ok(target_results) => {
+                    let mut seen = HashSet::with_capacity(target_results.len());
+                    for result in target_results {
+                        seen.insert(result.target.clone());
+                        results.insert(result.target, result.result);
+                    }
+                    for target in target_names {
+                        if !seen.contains(&target) {
+                            results.insert(
+                                target.clone(),
+                                Err(NodError::internal(format!(
+                                    "closure realization returned no result for '{target}'"
+                                ))),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    for target in target_names {
+                        results.insert(target, Err(error.clone()));
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// `--action build`: report realized closures without transferring or
+    /// activating them, creating the out-link symlink when requested.
+    fn build_outcomes(
+        &self,
+        targets: &[DeploymentTarget],
+        realized: &HashMap<String, Result<RealizedClosure, NodError>>,
+        options: &DeploymentOptions,
+        run_id: RunId,
+    ) -> FleetSummary {
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for target in targets {
+            match realized.get(&target.host.name) {
+                Some(Ok(closure)) => {
+                    if let Some(link) = &options.out_link {
+                        // Best-effort: a symlink failure does not fail the
+                        // build (the closure was already realized).
+                        std::os::unix::fs::symlink(&closure.path, link).ok();
+                    }
+                    outcomes.push(HostOutcome::new(
+                        target.host.name.clone(),
+                        DeploymentState::Prepared,
+                    ));
+                }
+                Some(Err(error)) => outcomes.push(failed_outcome(&target.host.name, error)),
+                None => outcomes.push(failed_outcome(
+                    &target.host.name,
+                    &NodError::internal(format!(
+                        "no realization result for '{}'",
+                        target.host.name
+                    )),
+                )),
+            }
+        }
         FleetSummary {
             run_id,
             outcomes,
@@ -388,14 +570,18 @@ impl DeployFleetUseCase {
         }
     }
 
-    /// Dry-run: stage every host as `Prepared`; the closures were built but no
-    /// switch was ever issued.
+    /// Dry-run: stage every host as `Prepared`; no closure is built and no
+    /// switch is ever issued.
     async fn stage_preview(
         &self,
-        hosts: Vec<HostEntity>,
+        targets: Vec<DeploymentTarget>,
         options: DeploymentOptions,
-        run_id: RunId,
     ) -> FleetSummary {
+        let hosts = targets
+            .into_iter()
+            .map(|target| target.host)
+            .collect::<Vec<_>>();
+        let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
         let plan = self.plan_for(hosts, options);
         let mut outcomes = Vec::<HostOutcome>::with_capacity(plan.targets.len());
         for target in plan.targets {
@@ -504,12 +690,12 @@ fn tick_and_emit(
 async fn run_host(
     ctx: Arc<AppContext>,
     host: HostEntity,
+    build: Result<RealizedClosure, NodError>,
     options: DeploymentOptions,
-    flake: String,
     run_id: RunId,
 ) -> HostOutcome {
     let started = Instant::now();
-    let mut outcome = run_host_inner(ctx, host, options, flake, run_id).await;
+    let mut outcome = run_host_inner(ctx, host, build, options, run_id).await;
     outcome.duration_ms = Some(elapsed_ms(started));
     outcome
 }
@@ -517,8 +703,8 @@ async fn run_host(
 async fn run_host_inner(
     ctx: Arc<AppContext>,
     host: HostEntity,
+    build: Result<RealizedClosure, NodError>,
     options: DeploymentOptions,
-    flake: String,
     run_id: RunId,
 ) -> HostOutcome {
     let mut machine = DeploymentStateMachine::prepared();
@@ -530,29 +716,6 @@ async fn run_host_inner(
         &run_id,
         &host.name,
     );
-
-    let closure = ctx
-        .build_toplevel_for(
-            &host,
-            std::path::Path::new(&flake),
-            host.closure_attr.clone(),
-            None,
-            options.verbose,
-        )
-        .await;
-
-    if closure.is_err() {
-        return end_host(
-            &mut machine,
-            DeploymentEvent::EvalFail,
-            &host,
-            &options,
-            &ctx,
-            &run_id,
-        )
-        .await;
-    }
-
     tick_and_emit(
         &ctx,
         &mut machine,
@@ -560,13 +723,33 @@ async fn run_host_inner(
         &run_id,
         &host.name,
     );
-    tick_and_emit(
-        &ctx,
-        &mut machine,
-        DeploymentEvent::BuildOk,
-        &run_id,
-        &host.name,
-    );
+
+    let closure = match build {
+        Ok(closure) => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::BuildOk,
+                &run_id,
+                &host.name,
+            );
+            closure
+        }
+        Err(error) => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::BuildFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+    };
+
     tick_and_emit(
         &ctx,
         &mut machine,
@@ -578,12 +761,7 @@ async fn run_host_inner(
     let deployer = ctx.deployer_for(&host);
     let activation_action = options.action.to_str();
     let report = match deployer
-        .deploy_and_activate(
-            &host,
-            &closure.unwrap(),
-            &activation_action,
-            options.verbose,
-        )
+        .deploy_and_activate(&host, &closure.path, &activation_action, options.verbose)
         .await
     {
         Ok(report) => report,
@@ -696,6 +874,23 @@ async fn run_host_inner(
     outcome
 }
 
+/// Builds a failed outcome carrying the build error.
+fn failed_outcome(host_name: &str, error: &NodError) -> HostOutcome {
+    let mut outcome = HostOutcome::new(host_name, DeploymentState::Failed);
+    outcome.failure = Some(error.to_string());
+    outcome.error = Some(error.clone());
+    outcome
+}
+
+/// Builds an outcome for a host that was never activated because a
+/// `--fail-fast` run stopped after a build failure.
+fn aborted_outcome(host_name: &str, detail: &str) -> HostOutcome {
+    let mut outcome = HostOutcome::new(host_name, DeploymentState::Prepared);
+    outcome.ok = false;
+    outcome.failure = Some(detail.to_string());
+    outcome
+}
+
 /// Bounded concurrent collector (ADR-005): runs `tasks` under a shared
 /// semaphore of `concurrency` permits and joins them, returning outcomes as
 /// each task completes (JoinSet completion order, not spawn order). Shared by
@@ -727,6 +922,13 @@ async fn end_host(
     ctx: &Arc<AppContext>,
     run_id: &RunId,
 ) -> HostOutcome {
+    debug_assert!(
+        matches!(
+            event,
+            DeploymentEvent::SwitchFail | DeploymentEvent::VerifyFail
+        ),
+        "pre-activation failures must not enter the rollback path"
+    );
     tick_and_emit(ctx, machine, event, run_id, &host.name);
     let deployer = ctx.deployer_for(host);
     if options.auto_rollback {
@@ -756,6 +958,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use mockall::mock;
+    use nod_domain::closure::{ClosureRequest, RealizedClosure, TargetResult};
     use nod_domain::health::{DeploymentReport, HealthVerdict};
     use nod_domain::host::BuilderHost;
     use nod_domain::ports::deployer::DeployerPort;
@@ -783,6 +986,16 @@ mod tests {
         }
     }
 
+    mock! {
+        BatchEvaluator {}
+        #[async_trait]
+        impl EvaluatorPort for BatchEvaluator {
+            async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
+            async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, closure_attr: Option<String>, builder: Option<&'a BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
+            async fn realize_closures<'a>(&self, flake_path: &Path, requests: &[ClosureRequest], builder: Option<&'a BuilderHost>, verbose: bool) -> Result<Vec<TargetResult<RealizedClosure>>, NodError>;
+        }
+    }
+
     /// Context with the evaluator and both deployer slots bound to mocks.
     fn ctx_with(
         eval: MockFakeEvaluator,
@@ -794,6 +1007,49 @@ mod tests {
             Arc::new(local),
             Arc::new(remote),
         ))
+    }
+
+    fn ctx_with_batch(
+        eval: MockBatchEvaluator,
+        local: MockFakeDeployer,
+        remote: MockFakeDeployer,
+    ) -> Arc<AppContext> {
+        Arc::new(AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(remote),
+        ))
+    }
+
+    fn realized(name: &str, path: &str) -> RealizedClosure {
+        RealizedClosure {
+            target: name.to_string(),
+            path: PathBuf::from(path),
+        }
+    }
+
+    fn realized_batch(
+        requests: &[ClosureRequest],
+        path: &str,
+    ) -> Vec<TargetResult<RealizedClosure>> {
+        requests
+            .iter()
+            .map(|request| TargetResult {
+                target: request.target.clone(),
+                result: Ok(RealizedClosure {
+                    target: request.target.clone(),
+                    path: PathBuf::from(path),
+                }),
+            })
+            .collect()
+    }
+
+    fn declared(name: &str, out: &str) -> nod_domain::closure::DeclaredClosure {
+        nod_domain::closure::DeclaredClosure {
+            target: name.to_string(),
+            drv_path: PathBuf::from(format!("/nix/store/{name}.drv")),
+            out_path: PathBuf::from(out),
+        }
     }
 
     fn options_with(action: DeploymentAction) -> DeploymentOptions {
@@ -968,31 +1224,308 @@ mod tests {
 
     #[tokio::test]
     async fn build_with_explicit_builder_forwards_builder_to_evaluator() {
-        let mut eval = MockFakeEvaluator::new();
-        eval.expect_build_toplevel()
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
             .times(1)
-            .withf(|_, _, _, builder, _| builder.map(|b| b.name == "buildy").unwrap_or(false))
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-remote")));
+            .withf(|_, _, builder, _| {
+                builder
+                    .map(|builder| builder.name == "buildy")
+                    .unwrap_or(false)
+            })
+            .returning(|_, requests, _, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| TargetResult {
+                        target: request.target.clone(),
+                        result: Ok(realized(&request.target, "/nix/store/aaa-remote")),
+                    })
+                    .collect())
+            });
 
         let local = MockFakeDeployer::new();
-        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let ctx = ctx_with_batch(eval, local, MockFakeDeployer::new());
         let host = HostEntity::new("jello", "jello-machine", true);
-        let mut options = options_with(DeploymentAction::Build);
-        options.builder = Some(BuilderHost {
+        let builder = BuilderHost {
             name: "buildy".to_string(),
             node_id: None,
             peer_endpoint: Some("nod-iroh:v1:ticket".to_string()),
-        });
+        };
 
         let use_case = DeployFleetUseCase::new(ctx);
         let summary = use_case
-            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .execute_targets(
+                vec![DeploymentTarget::new(
+                    host,
+                    None,
+                    BuildPlacement::Remote(builder),
+                )],
+                options_with(DeploymentAction::Build),
+                Path::new("/tmp/flake"),
+            )
             .await
             .unwrap();
 
         assert_eq!(summary.outcomes.len(), 1);
         assert_eq!(summary.outcomes[0].state, DeploymentState::Prepared);
         assert!(summary.outcomes[0].ok);
+    }
+
+    #[tokio::test]
+    async fn several_local_targets_are_realized_in_one_batch() {
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, builder, _| builder.is_none() && requests.len() == 3)
+            .returning(|_, requests, _, _| Ok(realized_batch(requests, "/nix/store/batch")));
+        eval.expect_build_toplevel().times(0);
+
+        let ctx = ctx_with_batch(eval, MockFakeDeployer::new(), MockFakeDeployer::new());
+        let hosts = vec![
+            HostEntity::new("a", "a", true),
+            HostEntity::new("b", "b", true),
+            HostEntity::new("c", "c", true),
+        ];
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(
+                hosts,
+                options_with(DeploymentAction::Build),
+                Path::new("/tmp/flake"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summary.outcomes.len(), 3);
+        assert!(summary.outcomes.iter().all(|outcome| outcome.ok));
+    }
+
+    #[tokio::test]
+    async fn a_declared_closure_is_realized_without_evaluating_it_again() {
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| {
+                requests.len() == 1
+                    && requests[0].declared.as_ref().is_some_and(|declared| {
+                        declared.out_path == Path::new("/nix/store/declared")
+                    })
+            })
+            .returning(|_, requests, _, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| {
+                        let path = request
+                            .declared
+                            .as_ref()
+                            .map(|declared| declared.out_path.clone())
+                            .unwrap_or_else(|| PathBuf::from("/nix/store/realized"));
+                        TargetResult {
+                            target: request.target.clone(),
+                            result: Ok(RealizedClosure {
+                                target: request.target.clone(),
+                                path,
+                            }),
+                        }
+                    })
+                    .collect())
+            });
+        eval.expect_build_toplevel().times(0);
+
+        let mut local = MockFakeDeployer::new();
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|_, closure, _, _| closure == Path::new("/nix/store/declared"))
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let ctx = ctx_with_batch(eval, local, MockFakeDeployer::new());
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute_targets(
+                vec![DeploymentTarget::new(
+                    host,
+                    Some(declared("jello", "/nix/store/declared")),
+                    BuildPlacement::Local,
+                )],
+                options_with(DeploymentAction::Switch),
+                Path::new("/tmp/flake"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summary.outcomes[0].state, DeploymentState::Completed);
+    }
+
+    #[tokio::test]
+    async fn two_builders_are_realized_in_two_calls() {
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
+            .times(2)
+            .returning(|_, requests, _, _| Ok(realized_batch(requests, "/nix/store/remote")));
+        eval.expect_build_toplevel().times(0);
+
+        let ctx = ctx_with_batch(eval, MockFakeDeployer::new(), MockFakeDeployer::new());
+        let first = BuilderHost {
+            name: "builder-a".to_string(),
+            node_id: None,
+            peer_endpoint: Some("builder-a-peer".to_string()),
+        };
+        let second = BuilderHost {
+            name: "builder-b".to_string(),
+            node_id: None,
+            peer_endpoint: Some("builder-b-peer".to_string()),
+        };
+        let targets = vec![
+            DeploymentTarget::new(
+                HostEntity::new("a", "a", true),
+                None,
+                BuildPlacement::Remote(first.clone()),
+            ),
+            DeploymentTarget::new(
+                HostEntity::new("b", "b", true),
+                None,
+                BuildPlacement::Remote(second),
+            ),
+            DeploymentTarget::new(
+                HostEntity::new("c", "c", true),
+                None,
+                BuildPlacement::Remote(first),
+            ),
+        ];
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute_targets(
+                targets,
+                options_with(DeploymentAction::Build),
+                Path::new("/tmp/flake"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summary.outcomes.len(), 3);
+        assert!(summary.outcomes.iter().all(|outcome| outcome.ok));
+    }
+
+    #[tokio::test]
+    async fn a_bad_builder_placement_fails_only_that_target() {
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
+            .times(1)
+            .withf(|_, requests, _, _| requests.len() == 1 && requests[0].target == "healthy")
+            .returning(|_, requests, _, _| Ok(realized_batch(requests, "/nix/store/local")));
+        eval.expect_build_toplevel().times(0);
+
+        let ctx = ctx_with_batch(eval, MockFakeDeployer::new(), MockFakeDeployer::new());
+        let targets = vec![
+            DeploymentTarget::new(
+                HostEntity::new("broken", "broken", true),
+                None,
+                BuildPlacement::Failed(NodError::config("unknown builder 'missing'")),
+            ),
+            DeploymentTarget::new(
+                HostEntity::new("healthy", "healthy", true),
+                None,
+                BuildPlacement::Local,
+            ),
+        ];
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute_targets(
+                targets,
+                options_with(DeploymentAction::Build),
+                Path::new("/tmp/flake"),
+            )
+            .await
+            .unwrap();
+
+        let broken = summary
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.host_name == "broken")
+            .unwrap();
+        assert_eq!(broken.state, DeploymentState::Failed);
+        assert!(broken
+            .failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains("unknown builder")));
+        let healthy = summary
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.host_name == "healthy")
+            .unwrap();
+        assert_eq!(healthy.state, DeploymentState::Prepared);
+        assert!(healthy.ok);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_does_not_roll_back_an_untouched_host() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(1)
+            .returning(|_, _, _, _, _| Err(NodError::build_failure("jello", "eval failed")));
+
+        let mut local = MockFakeDeployer::new();
+        local.expect_deploy_and_activate().times(0);
+        local.expect_rollback().times(0);
+
+        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let host = HostEntity::new("jello", "jello-machine", true);
+        let mut options = options_with(DeploymentAction::Switch);
+        options.auto_rollback = true;
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(vec![host], options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+        assert!(!summary.outcomes[0].ok);
+        assert!(summary.outcomes[0]
+            .failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains("eval failed")));
+    }
+
+    #[tokio::test]
+    async fn fail_fast_aborts_before_activation_when_a_build_fails() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_build_toplevel()
+            .times(2)
+            .returning(|_, host_name, _, _, _| {
+                if host_name == "broken" {
+                    Err(NodError::build_failure("broken", "eval failed"))
+                } else {
+                    Ok(PathBuf::from("/nix/store/healthy"))
+                }
+            });
+
+        let mut local = MockFakeDeployer::new();
+        local.expect_deploy_and_activate().times(0);
+        local.expect_rollback().times(0);
+
+        let ctx = ctx_with(eval, local, MockFakeDeployer::new());
+        let hosts = vec![
+            HostEntity::new("broken", "broken", true),
+            HostEntity::new("healthy", "healthy", true),
+        ];
+        let mut options = options_with(DeploymentAction::Switch);
+        options.fail_fast = true;
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute(hosts, options, Path::new("/tmp/flake"))
+            .await
+            .unwrap();
+
+        assert!(summary.aborted);
+        assert_eq!(summary.outcomes.len(), 2);
+        assert!(summary
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.state == DeploymentState::Failed));
+        assert!(summary
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.state == DeploymentState::Prepared && !outcome.ok));
     }
 
     #[tokio::test]
@@ -1530,7 +2063,7 @@ mod tests {
     async fn canary_gate_failure_aborts_promotion_without_rolling_back_canary() {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_build_toplevel()
-            .times(1)
+            .times(3)
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-gate-fail")));
         let mut local = MockFakeDeployer::new();
         local
@@ -1614,7 +2147,7 @@ mod tests {
     async fn canary_gate_checks_initial_verdict_when_no_hold_is_configured() {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_build_toplevel()
-            .times(1)
+            .times(2)
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/aaa-unverified")));
         let mut local = MockFakeDeployer::new();
         local

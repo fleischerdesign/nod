@@ -349,8 +349,16 @@
           ]
         },
         "drifted": {
-          "description": "Whether the built closure differs from the live one.",
+          "description": "Whether the declared closure differs from the live one.",
           "type": "boolean"
+        },
+        "error": {
+          "default": null,
+          "description": "Why the declared closure could not be evaluated, when it could not.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "health": {
           "anyOf": [

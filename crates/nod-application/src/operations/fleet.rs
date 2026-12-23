@@ -7,6 +7,7 @@ use std::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::build_placement::BuilderOverride;
 use crate::catalog::CapabilityId;
 use crate::catalog::ScopeRequirement;
 use crate::concurrency::{map_bounded, DEFAULT_QUERY_CONCURRENCY};
@@ -190,7 +191,6 @@ async fn build_deploy_plan(
         action,
         verbose: ctx.verbose(),
         out_link: None,
-        builder: None,
         run_id: None,
         canary_hold_secs: 0,
         require_canary_healthy: false,
@@ -238,7 +238,6 @@ pub async fn fleet_plan(
         action,
         verbose: ctx.verbose(),
         out_link: None,
-        builder: None,
         run_id: None,
         canary_hold_secs: 0,
         require_canary_healthy: false,
@@ -632,6 +631,7 @@ pub async fn deploy_apply_inner(
     validate_scope(ScopeRequirement::Required, &input.scope)?;
     let app = ctx.app()?;
     let hosts = discover_hosts(ctx).await?;
+    let inventory = hosts.clone();
     let selected = require_selected(
         select_hosts(
             ctx,
@@ -698,14 +698,19 @@ pub async fn deploy_apply_inner(
         action,
         verbose: ctx.verbose(),
         out_link: None,
-        builder: None,
         run_id: Some(run_id.clone()),
         canary_hold_secs,
         require_canary_healthy,
     };
     let started = Instant::now();
     let summary = DeployFleetUseCase::new(app)
-        .execute(staged, options, ctx.flake_path())
+        .execute_placed(
+            staged,
+            &inventory,
+            BuilderOverride::None,
+            options,
+            ctx.flake_path(),
+        )
         .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1084,6 +1089,9 @@ mod tests {
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut local = MockFakeDeployer::new();
         local
             .expect_current_closure()
@@ -1126,6 +1134,9 @@ mod tests {
             .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut diff = MockFakeClosureDiff::new();
         diff.expect_diff().returning(|_, _| {
             Ok(ClosureDiff {
@@ -1165,6 +1176,9 @@ mod tests {
             .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut audit = MockFakeAuditStore::new();
         audit
             .expect_record()
@@ -1236,6 +1250,9 @@ mod tests {
             .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut audit = MockFakeAuditStore::new();
         audit.expect_record().times(1).returning(|_| {
             Err(NodError::policy(
@@ -1280,6 +1297,9 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         struct PreflightFailingAudit;
         #[async_trait]
         impl AuditStorePort for PreflightFailingAudit {
@@ -1343,6 +1363,9 @@ mod tests {
             .returning(|_, _, _, _| Err(NodError::deployment("boom")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1388,6 +1411,9 @@ mod tests {
         local.expect_rollback().times(0);
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let app = AppContext::new(
             Arc::new(eval),
             Arc::new(local),
@@ -1654,6 +1680,9 @@ require_plan = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut local = MockFakeDeployer::new();
         local.expect_deploy_and_activate().times(0);
         local
@@ -1734,6 +1763,9 @@ require_plan = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
@@ -1939,6 +1971,9 @@ require_canary_healthy = true
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()
@@ -2001,10 +2036,13 @@ require_canary_healthy = true
             ])
         });
         eval.expect_build_toplevel()
-            .times(1)
+            .times(2)
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let mut local = MockFakeDeployer::new();
         local
             .expect_deploy_and_activate()

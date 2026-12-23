@@ -29,7 +29,7 @@ pub struct SyncStatusInput {
     /// Optional host scope (used when `drift` is true).
     #[serde(default)]
     pub scope: Option<TargetScope>,
-    /// Compare every selected host's closure (builds them).
+    /// Compare every selected host's declared closure (never builds).
     #[serde(default)]
     pub drift: bool,
     /// Skip the remote-head check (`remote_revision` and `behind` become `None`).
@@ -53,7 +53,9 @@ pub async fn sync_status(
     let hosts = if input.drift {
         let hosts = discover_hosts(ctx).await?;
         let hostname = ctx.local_hostname();
-        let selected = select_hosts(hosts, &options, &hostname).map_err(map_selection_error)?;
+        let selected = select_hosts(hosts, &options, &hostname)
+            .map_err(map_selection_error)?
+            .targets;
         ctx.authorize(
             CapabilityId::SyncStatus.as_str(),
             &policy_hosts(&selected),
@@ -275,8 +277,8 @@ mod tests {
         let mut options = options();
         options.targets = vec!["atlas".into(), "a*".into()];
         let selected = select_hosts(hosts, &options, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "atlas");
     }
 
     #[test]
@@ -309,8 +311,8 @@ mod tests {
         everything.all = true;
         everything.role = Some("GPU-BUILDER".to_string());
         let selected = select_hosts(vec![cache.clone(), atlas], &everything, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "cache-01");
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "cache-01");
 
         let mut explicit = options();
         explicit.targets = vec!["cache-01".to_string()];

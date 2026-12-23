@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::context::AppContext;
-use crate::selection::TargetSelection;
+use crate::selection::{HostSelection, TargetSelection};
 use crate::use_cases::sync_reconciler::SyncReconcilerUseCase;
 use nod_domain::actor::Actor;
 use nod_domain::audit::{AuditEntry, AuditOperation};
@@ -108,7 +108,8 @@ pub fn select_hosts(
     hosts: Vec<HostEntity>,
     options: &SyncOptions,
     local_hostname: &str,
-) -> Result<Vec<HostEntity>, NodError> {
+) -> Result<HostSelection, NodError> {
+    let inventory = hosts.clone();
     let mut selected = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |host: HostEntity| {
@@ -157,7 +158,10 @@ pub fn select_hosts(
         return Err(NodError::config("no hosts matched the selection"));
     }
 
-    Ok(selected)
+    Ok(HostSelection {
+        targets: selected,
+        inventory,
+    })
 }
 
 /// Rejects option combinations that cannot mean anything useful.
@@ -266,8 +270,9 @@ mod tests {
         let mut options = options();
         options.targets = vec!["atlas".into(), "a*".into()];
         let selected = select_hosts(hosts, &options, "atlas").unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "atlas");
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "atlas");
+        assert_eq!(selected.inventory.len(), 2);
     }
 
     #[test]

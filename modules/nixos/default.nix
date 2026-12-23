@@ -318,7 +318,13 @@ in
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = ''
-              Machine that builds the toplevel closure for this host.
+              Machine that builds this host's toplevel closure, for every
+              deployment path (`nod build`, `switch`/`test`/`boot`, `sync`,
+              the daemon). Null uses the target's own `exec.build` when
+              advertised, otherwise a local build. The builder must be a
+              discovered fleet host advertising `exec.build`. A `.nod.toml`
+              `[hosts.<name>.build].build_host` overrides this flake default;
+              `nod build --builder` overrides both for that invocation.
             '';
           };
           substituters = lib.mkOption {

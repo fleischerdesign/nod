@@ -43,7 +43,7 @@
   "properties": {
     "drift": {
       "default": false,
-      "description": "Compare every selected host's closure (builds them).",
+      "description": "Compare every selected host's declared closure (never builds).",
       "type": "boolean"
     },
     "offline": {

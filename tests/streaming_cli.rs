@@ -59,7 +59,7 @@ fn fake_tools(dir: &Path) -> String {
     write_script(
         &bin.join("nix"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  eval)\n    case \"$*\" in\n      *'#nodTargets'*) echo '{{}}' ;;\n      *'builtins.attrNames'*) echo '[]' ;;\n      *) printf '%s' '{}' ;;\n    esac\n    ;;\n  build) echo '[{{\"outputs\":{{\"out\":\"/nix/store/fake-new\"}}}}]' ;;\n  store) echo 'fake closure diff' ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  eval)\n    case \"$*\" in\n      *'#nodTargets'*) echo '{{}}' ;;\n      *'builtins.attrNames'*) echo '[]' ;;\n      *) printf '%s' '{}' ;;\n    esac\n    ;;\n  build) echo '[{{\"drvPath\":\"/nix/store/fake-new.drv\",\"outputs\":{{\"out\":\"/nix/store/fake-new\"}}}}]' ;;\n  store) echo 'fake closure diff' ;;\n  *) exit 0 ;;\nesac\n",
             fleet
         ),
     );

@@ -163,6 +163,28 @@ pub fn resolve_targets(
     .collect()
 }
 
+/// The discovered fleet plus the selected subset.
+///
+/// `inventory` is kept because a target's configured build host does not have
+/// to be a deployment target itself. Selection therefore returns the whole
+/// discovered fleet alongside the targets, instead of discarding the rest.
+#[derive(Debug, Clone)]
+pub struct HostSelection {
+    /// Hosts the run acts on.
+    pub targets: Vec<HostEntity>,
+    /// Every discovered host, for resolving names such as a builder.
+    pub inventory: Vec<HostEntity>,
+}
+
+impl From<Vec<HostEntity>> for HostSelection {
+    fn from(hosts: Vec<HostEntity>) -> Self {
+        Self {
+            inventory: hosts.clone(),
+            targets: hosts,
+        }
+    }
+}
+
 /// Pure host selection/filtering logic (target `all`, `local`, a named host
 /// or a glob, narrowed by optional tag/role filters). Extracted so it can be
 /// unit tested without Nix or a transport.

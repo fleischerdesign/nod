@@ -50,6 +50,20 @@ and pre/post switch hooks. `roles` is an open list of validated strings;
 `dependsOn` is camelCase in `NodConfig` and `depends_on` in the `.nod.toml`
 adapter, without aliases.
 
+### Build placement and closure realization
+
+`config.nod.build.buildHost` (flake) and `.nod.toml`
+`[hosts.<name>.build].build_host` feed one placement policy used by `nod
+build`, `switch`/`test`/`boot`, the TUI switch action, `sync` and the daemon:
+`--builder` (where offered) > `.nod.toml` `build_host` > flake `buildHost` >
+the target's own `exec.build` when advertised > local. A configured builder
+must be a discovered fleet host advertising `exec.build`; a bad per-host
+builder fails only that target, while a bad explicit `--builder` fails the
+`nod build` invocation. Inspection resolves closures without building;
+`sync status --drift` and `sync --dry-run` never build (except `--plan`
+realizes the executing host for unit detail); deployment realizes only the
+drifted set with one batch per builder group before the first activation.
+
 ## Node configuration (`node.toml` / `options.nod.node`)
 
 `nod_domain::node_config::NodeConfig` is strict at every level and shares its

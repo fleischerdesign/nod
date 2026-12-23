@@ -72,9 +72,10 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
 - `AppContext` / `OperationsContext` bind ports and governance state;
   `nod-engine::wiring` is the composition root.
 - Use cases own fleet semantics: planning, rollout waves/canary, deployment
-  state machine, rollback, sync/GitOps, provider reconciliation, artifact
-  export/pull/import, health verdicts, audit, policy/approval enforcement and
-  capability execution routing.
+  state machine, build placement and evaluate-once/drift-only realization,
+  rollback, sync/GitOps, provider reconciliation, artifact export/pull/import,
+  health verdicts, audit, policy/approval enforcement and capability execution
+  routing.
 - Security/governance services: `agent.rs` (token resolution/actor binding),
   `governance.rs` (policy authorization, plan binding, destructive
   enforcement, approval assertions), `approval.rs` (requests, approvals,

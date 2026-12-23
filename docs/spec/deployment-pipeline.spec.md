@@ -2,7 +2,8 @@
 
 > Gherkin feature specification for the resilient deployment pipeline, rollback
 > engine and fleet orchestration (ADR-003 `003-deployment-state-machine.md`,
-> ADR-005 `005-fleet-concurrency.md`). Each `Feature` is behavior-observable
+> ADR-005 `005-fleet-concurrency.md`, ADR-071
+> `071-evaluate-once-realize-once.md`). Each `Feature` is behavior-observable
 > against **mock adapters** — no real Nix/network is required.
 
 ---
@@ -62,10 +63,12 @@ Feature: A failing host reverts through an explicit rollback stage
     When the rollback then fails
     Then the host ends in `Failed`
 
-  Scenario: evaluation, build and transfer failures enter recovery
+  Scenario: evaluation, build and transfer failures end failed without rollback
     Given a host in `Evaluating`, `Building` or `Transferring`
     When the active step reports failure
-    Then the host transitions to `RollbackTriggered` and recovers
+    Then the host ends in `Failed`
+    And the deployer is never asked to roll back
+    Because nothing on the host was activated (ADR-071)
 
   Scenario: a failed rollback marks the host failed
     Given a host in `RollbackTriggered`
@@ -149,6 +152,24 @@ Feature: The fleet use case bounds in-flight hosts and applies a rollout strateg
     Given a concurrency budget of topologically `--concurrency 2`
     When 6 hosts deploy under strategy `All`
     Then never more than 2 hosts are in flight at one instant
+
+  Scenario: the build phase realizes the drift set before the first wave
+    Given 3 drifted hosts whose closures inspection already resolved
+    When the fleet use case runs a switch
+    Then all 3 closures are realized before the first activation wave
+    And no closure is evaluated a second time
+
+  Scenario: one realization per builder group
+    Given 3 drifted hosts that share one configured builder
+    When the build phase runs
+    Then exactly one realization invocation is made for that group
+    And it receives all 3 derivations together
+
+  Scenario: fail-fast aborts before activation on a build failure
+    Given a `fail_fast` run where one target's build fails
+    When the build phase completes
+    Then no host is activated
+    And the run summary is `aborted`
 ```
 
 ---

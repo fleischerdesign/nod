@@ -6,6 +6,7 @@ pub mod agent;
 pub mod approval;
 pub mod artifacts;
 pub mod audit;
+pub mod build_placement;
 pub mod catalog;
 pub mod concurrency;
 pub mod context;

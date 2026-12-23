@@ -13,6 +13,7 @@ pub mod authority;
 pub mod cache;
 pub mod canonical;
 pub mod capability;
+pub mod closure;
 pub mod config;
 pub mod control;
 pub mod coordinator;

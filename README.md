@@ -10,7 +10,7 @@ Remote node communication uses the transport-neutral **nod node protocol over Ir
 - **Open capability model**: validated capability descriptors and explicit enablement; plugin/provider capability descriptors; open roles/labels/tags, secret-backend descriptors (built-in `sops`/`agenix` as data), topology/inventory format registry, init templates and artifact kinds/transports; strict current config schemas with no legacy aliases.
 - **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
 - **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, signed manifests, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
-- **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`.
+- **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`. Build placement honors `--builder` > `.nod.toml` `build_host` > flake `config.nod.build.buildHost` > the target's `exec.build` > local; inspection resolves closures without building and deployments realize only the drift set per builder group.
 - **Remote security**: Ed25519 node identity, enrollment/rotation/revocation, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and strict policy conjunction across mandatory system, local and signed platform layers with atomic fail-closed reload.
 - **Agent credentials**: per-agent `nod agent add|list|revoke|rotate` tokens (hashed in daemon-private state, optional owner binding), `agent:` actors and `NOD_AGENT_TOKEN` authentication for CLI/MCP through the daemon.
 - **Governance and audit**: single-use daemon-mediated approvals and pending requests, private/shared state layout, node-signed Ed25519 SHA-256 hash-chained audit log with head anchor, offline forwarding buffer with acknowledged batches, and `nod audit --verify`.
@@ -30,7 +30,8 @@ nod capabilities --json
 nod switch [TARGET/GLOB] [--tag TAG] [--role ROLE] [--all] [--strategy batch|canary]
 nod test   [TARGET/GLOB] [--all]
 nod boot   [TARGET/GLOB] [--all]
-nod build  [TARGET] [--builder HOST]
+# Build on each host's configured buildHost (--builder overrides this run)
+nod build  [TARGET] [--builder HOST] [--out-link PATH]
 nod plan   [TARGET/GLOB] [--all]
 nod diff   [TARGET/GLOB] [--all]
 nod drift  [TARGET/GLOB] [--all]

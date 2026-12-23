@@ -2,7 +2,8 @@
 
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 
-- **Status:** Accepted (target-state for `nod v2`)
+- **Status:** Accepted (target-state for `nod v2`); amended by ADR-071 for
+  pre-activation failures
 - **Date:** nod v2.0.0 transformation
 - **Decisions:** adopt a single, explicit lifecycle for every host's deployment.
 
@@ -35,19 +36,19 @@ Model each host deployment as an **explicit state machine** owned by Application
                         │ begin
                         ▼
                  ┌──────────────┐
-                 │  Evaluating  │   ← discovery / closure eval
+                 │  Evaluating  │   ← discovery / closure resolution
                  └──────┬───────┘
-                        │                eval failure → ROLLBACK
+                        │                eval failure → FAILED (terminal)
                         ▼
                  ┌──────────────┐
-                 │   Building   │   ← nix build toplevel
+                 │   Building   │   ← realize the declared closure
                  └──────┬───────┘
-                        │                build failure → ROLLBACK
+                        │                build failure → FAILED (terminal)
                         ▼
                  ┌──────────────┐
-                 │ Transferring │   ← copy closure (store / SSH)
+                 │ Transferring │   ← copy closure (artifact/capability plane)
                  └──────┬───────┘
-                        │                transfer failure → ROLLBACK
+                        │                transfer failure → FAILED (terminal)
                         ▼
                  ┌──────────────┐
                  │   Switching  │   ← activate switch-to-configuration
@@ -65,7 +66,12 @@ Model each host deployment as an **explicit state machine** owned by Application
 ```
 
 - **Every transition is guarded**: a host may only advance to the *successor* state, and only when the prior step returned `Ok`.
-- **On any failure at states Evaluating…Verifying**, the host drives `→ ROLLBACK` (reversion to the previously known-good generation profile). Rollback is itself a first-class step with an explicit outcome.
+- **On a failure before activation** (Evaluating, Building, Transferring) the host ends in `Failed`. Nothing on the host was changed, so there is nothing to roll back; a rollback here would move an untouched host to the generation before its current one (ADR-071).
+- **On a failure during activation or verification** (Switching, Verifying), the host drives `→ ROLLBACK` (reversion to the previously known-good generation profile). Rollback is itself a first-class step with an explicit outcome.
+- The deployer port currently combines closure copy and activation in
+  `deploy_and_activate`; a failure returned by that call is classified as an
+  activation failure. Pre-activation placement/build failures are classified
+  before the deployer call; separating copy from switch is a follow-up (ADR-071).
 - `ROLLBACK` is handled as the terminal recovery state; a failed rollback yields `DeploymentRollbackError` (ADR-002) and the host is marked **degraded**, not `Completed`.
 - A host is **Completed** only after a successful `Verifying`.
 
@@ -112,3 +118,5 @@ Application drives `Next()/Fail()`; each port call is sandwiched between the cor
 - The state graph in the Gherkin spec `../spec/foundation.spec.md` must match this document.
 - ADR-002 supplies the typed transitions (rollback, deployment failure classification).
 - ADR-005 composes these per-host machines under a rollout concurrency controller.
+- ADR-071 amends the failure rule: evaluation, build and placement/transfer failures are
+  terminal `Failed`; only activation and verification failures roll back.

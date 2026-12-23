@@ -22,7 +22,8 @@ This works for a single-operator tool, but it cannot support what v2 needs: test
 Adopt **Hexagonal Architecture (Ports & Adapters) with a Clean-Architecture layer ordering**:
 
 1. **Domain Core** — pure, dependency-free Rust: entities and value objects (`HostEntity`, `SshProfile`, ...) and the **ports** (interfaces) that the rest of the world must satisfy:
-   - `EvaluatorPort` — `discover_hosts`, `build_toplevel`.
+   - `EvaluatorPort` — `discover_hosts`, `resolve_closures`,
+     `realize_closures` (and the single-host `build_toplevel` path).
    - `DeployerPort` — `check_reachability`, `deploy_and_activate`, `rollback`.
    - `ConfigSource` — configuration resolution for a host.
    - `HealthCheckPort` — post-activation verification.

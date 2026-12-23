@@ -6,6 +6,7 @@ use tokio::process::Command;
 
 use serde_json::json;
 
+use nod_application::build_placement::effective_build_host;
 use nod_application::context::AppContext;
 use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
@@ -114,7 +115,9 @@ impl InspectInfoUseCase {
                 is_self: host.is_self,
                 roles: host.roles.clone(),
                 tags: host.tags.clone(),
-                builder: host.nod_config.build.build_host.clone(),
+                builder: effective_build_host(&self.ctx, host)
+                    .await
+                    .unwrap_or_else(|_| host.nod_config.build.build_host.clone()),
                 active_generation,
                 current_closure,
                 booted_closure,

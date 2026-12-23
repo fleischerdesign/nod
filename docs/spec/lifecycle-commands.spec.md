@@ -81,7 +81,7 @@ Feature: `nod build` evaluates `system.build.toplevel` and never transfers it
   Scenario: plain build evaluates and builds the toplevel closure
     Given a host targeted by `nod build atlas`
     When `DeployFleetUseCase` runs with `DeploymentAction::Build`
-    Then the evaluator receives `build_toplevel` for atlas
+    Then the evaluator resolves/realizes the closure for atlas through the placement policy
     And the host outcome is staged
     And the resolved deployer receives no `deploy_and_activate` call
 

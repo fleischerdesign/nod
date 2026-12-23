@@ -157,10 +157,14 @@ fn render(status: &SyncStatus) {
                 "unreachable".yellow().to_string()
             }
             _ if host.unreachable => "unreachable".yellow().to_string(),
+            _ if host.error.is_some() => "check-failed".red().to_string(),
             _ if host.drifted => "drifted".yellow().to_string(),
             _ => "current".green().to_string(),
         };
         println!("  {} {}", host.host.bold(), label);
+        if let Some(error) = &host.error {
+            println!("      {}", error.dimmed());
+        }
     }
     if status.hosts.is_empty() {
         println!("  {}", "drift not checked (pass --drift)".dimmed());

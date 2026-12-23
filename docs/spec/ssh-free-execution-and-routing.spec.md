@@ -143,6 +143,59 @@ Feature: The engine routes operations to local or remote node capability executo
 
 ---
 
+## Feature: Build placement and batched realization
+
+```gherkin
+@execution @build @placement @adr-071
+Feature: Every build path uses one placement policy and realizes closures in batches
+
+  Scenario: placement cascade
+    Given a target host with an explicit `--builder` override
+    Then `--builder` wins for that invocation
+    Given no CLI override and `.nod.toml` `[hosts.<name>.build].build_host`
+    Then the TOML tier wins over the flake tier
+    Given only flake `config.nod.build.buildHost`
+    Then the flake builder is used
+    Given no configured builder and a remote target advertising `exec.build`
+    Then the target builds its own closure through `exec.build`
+    Given no configured builder and no remote `exec.build`
+    Then the closure is built locally
+
+  Scenario: one placement policy everywhere
+    When `nod build`, `switch`/`test`/`boot`, the TUI switch action, `sync` or
+    the daemon builds a target
+    Then the same placement policy is used
+
+  Scenario: a bad configured builder isolates its target
+    Given one target configures a builder that is not a discovered host or lacks
+    `exec.build`
+    And another target has a valid placement
+    When the fleet build runs
+    Then the bad target fails with the builder name
+    And the healthy target is still realized
+
+  Scenario: explicit CLI builder errors fail the invocation
+    Given `nod build --builder <missing-or-ambiguous-selector>`
+    Then the invocation fails before any build
+    And the per-target configured builder cascade is not used
+
+  Scenario: resolution is build-free and batched
+    Given several reachable hosts declaring closures
+    When inspection runs
+    Then closure resolution evaluates the declarations in one batch
+    And no closure is built by inspection
+
+  Scenario: drift-only realization per builder group
+    Given inspection resolved closures and only the drift set proceeds
+    When deployment realizes the drift set
+    Then a local builder group is realized with one batched local Nix invocation
+    And a remote builder group is realized with one batched `exec.build`
+      capability call
+    And a per-target build failure is attributed to that target
+```
+
+---
+
 ## Feature: Target-side deployment lock
 
 ```gherkin

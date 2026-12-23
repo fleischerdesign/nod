@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::artifacts::ArtifactService;
 use crate::execution::ExecutionRouter;
 use nod_domain::actor::Actor;
+use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
 use nod_domain::host::{BuilderHost, HostEntity};
@@ -158,6 +159,53 @@ impl AppContext {
             .await
     }
 
+    /// Resolves a batch of declared closures without building them.
+    pub async fn resolve_closures(
+        &self,
+        flake_path: &std::path::Path,
+        requests: &[ClosureRequest],
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+        self.evaluator
+            .resolve_closures(flake_path, requests, verbose)
+            .await
+    }
+
+    /// Realizes a batch of closures. A configured remote builder is reached
+    /// through its `exec.build` capability on the execution router; without a
+    /// router (embedded tests/adapters) the evaluator handles the batch.
+    pub async fn realize_closures(
+        &self,
+        flake_path: &std::path::Path,
+        requests: &[ClosureRequest],
+        builder: Option<&BuilderHost>,
+        verbose: bool,
+    ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+        if let (Some(router), Some(builder)) = (&self.execution_router, builder) {
+            return router
+                .realize_closures_on_builder(builder, flake_path, requests, verbose)
+                .await;
+        }
+        self.evaluator
+            .realize_closures(flake_path, requests, builder, verbose)
+            .await
+    }
+
+    /// Whether `host` is the local machine or advertises the build capability
+    /// through its node descriptor. Used to preserve target-side self builds
+    /// when no configured builder is present.
+    pub async fn host_supports_build(&self, host: &HostEntity) -> Result<bool, NodError> {
+        if host.is_self {
+            return Ok(true);
+        }
+        if let Some(router) = &self.execution_router {
+            return router
+                .host_supports_capability(host, nod_domain::capability::builtin::EXEC_BUILD)
+                .await;
+        }
+        Ok(false)
+    }
+
     /// Routes a capability call for `host` through the bound execution router.
     pub async fn execute_capability_for(
         &self,
@@ -209,6 +257,12 @@ impl AppContext {
         self.config_store
             .clone()
             .ok_or_else(|| NodError::missing_binding("ConfigStorePort"))
+    }
+
+    /// The config store when one is registered (build placement uses it for
+    /// the optional `.nod.toml` tier).
+    pub fn config_store_opt(&self) -> Option<Arc<dyn ConfigStorePort>> {
+        self.config_store.clone()
     }
 
     /// Registers an audit store.

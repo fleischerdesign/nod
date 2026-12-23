@@ -263,6 +263,9 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
         let ctx = test_ctx(
             eval,
             MockFakeDeployer::new(),
@@ -335,6 +338,9 @@ mod tests {
 
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
 
         let ctx = test_ctx(eval, local, MockFakeDeployer::new(), store);
         let mut params = dummy_params();

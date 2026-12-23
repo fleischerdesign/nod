@@ -516,6 +516,16 @@ exit 4) because activations are serialized by the target-side lock
 `/run/nod/deploy.lock`. Health verification during a deployment reports
 `Unverified` rather than a false verdict.
 
+Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
+switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
+`build_host` > flake `config.nod.build.buildHost` > the target's own
+`exec.build` when advertised > local. A bad per-host builder fails only that
+target; a bad explicit `--builder` fails `nod build`. Inspection and
+`sync status --drift` resolve declared closures without building; deployment
+realizes only the drifted set (one batch per builder group) before the first
+activation. Resolution/build/placement failures end `Failed` without rollback;
+`--fail-fast` aborts before the first activation on any pre-deployment failure.
+
 Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
