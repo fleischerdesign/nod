@@ -1148,6 +1148,217 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Tier 0 on-demand export/serve completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes": {
+                  "description": "Raw bytes exported.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks": {
+                  "description": "Chunks produced/served.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "chunks",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_tier0_exported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Tier 0 on-demand export/serve failed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe failure classification.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_tier0_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Tier 1 staging cleanup evicted expired chunks.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes": {
+                  "description": "Bytes reclaimed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks": {
+                  "description": "Chunks evicted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "chunks",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_stage_evicted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A peer cache request was denied by authorization/policy.",
+          "properties": {
+            "data": {
+              "properties": {
+                "namespace": {
+                  "description": "Namespace requested.",
+                  "type": "string"
+                },
+                "peer_node_id": {
+                  "description": "Requester node id hex.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe denial reason label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "peer_node_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_peer_denied",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A client cache fetch completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_fetched": {
+                  "description": "Bytes fetched remotely.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_fetched": {
+                  "description": "Chunks fetched remotely.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "imported_paths": {
+                  "description": "Paths imported.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "local_store_skips": {
+                  "description": "Local-store paths skipped.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "chunks_fetched",
+                "bytes_fetched",
+                "imported_paths",
+                "local_store_skips"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_fetch_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

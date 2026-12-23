@@ -1,0 +1,289 @@
+{
+  "$defs": {
+    "CacheManifest": {
+      "additionalProperties": false,
+      "description": "Canonical, optionally node-signed NAR manifest.",
+      "properties": {
+        "ca": {
+          "default": null,
+          "description": "Optional content-addressed field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chunking": {
+          "description": "Versioned FastCDC identifier (`fastcdc-v1:<min>/<avg>/<max>`).",
+          "type": "string"
+        },
+        "chunks": {
+          "description": "Ordered NAR chunks.",
+          "items": {
+            "$ref": "#/$defs/NarChunk"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "Creation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "deriver": {
+          "default": null,
+          "description": "Deriver store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest_sig": {
+          "default": null,
+          "description": "Ed25519 signature over canonical manifest bytes without this field.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest_signer": {
+          "default": null,
+          "description": "Node id that signed this manifest, when signed.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace this manifest belongs to."
+        },
+        "nar_hash": {
+          "description": "SHA-256 of the uncompressed NAR.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Size of the uncompressed NAR.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provenance": {
+          "$ref": "#/$defs/CacheProvenance",
+          "default": {
+            "builder": null,
+            "builder_node_id": null,
+            "built_at": null,
+            "derivation": null,
+            "inputs_hash": null,
+            "metadata": {},
+            "source": null
+          },
+          "description": "Provenance metadata."
+        },
+        "references": {
+          "default": [],
+          "description": "Full referenced store paths, sorted and unique.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sigs": {
+          "default": [],
+          "description": "Nix signatures preserved from uploaders/upstream.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "store_path": {
+          "description": "Full store path this NAR belongs to.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Manifest format version (must be [`CACHE_MANIFEST_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "namespace",
+        "store_path",
+        "nar_hash",
+        "nar_size",
+        "chunking",
+        "chunks",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "CacheProvenance": {
+      "additionalProperties": false,
+      "description": "Provenance attached to a cache manifest. All fields are optional and\nbounded; secret-looking metadata is rejected.",
+      "properties": {
+        "builder": {
+          "default": null,
+          "description": "Builder label or agent name, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Building node identity, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "built_at": {
+          "default": null,
+          "description": "Build/upload timestamp, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "derivation": {
+          "default": null,
+          "description": "Derivation store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs_hash": {
+          "default": null,
+          "description": "Hash of build inputs, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Additional small, non-secret metadata.",
+          "type": "object"
+        },
+        "source": {
+          "default": null,
+          "description": "Source label (`local`, `http`, `cli`, ...).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CacheTier": {
+      "description": "Storage/serving tier involved in an operation.",
+      "oneOf": [
+        {
+          "const": "tier0",
+          "description": "Tier 0: on-demand serving from the local Nix store (zero extra\npersistent bytes).",
+          "type": "string"
+        },
+        {
+          "const": "tier1",
+          "description": "Tier 1: bounded ephemeral staging for in-flight/resumable pulls.",
+          "type": "string"
+        },
+        {
+          "const": "tier2",
+          "description": "Tier 2: retained namespace cache node (pins/GC/quota).",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "Explicitly configured upstream HTTP binary cache read-through.",
+          "type": "string"
+        }
+      ]
+    },
+    "NarChunk": {
+      "additionalProperties": false,
+      "description": "One NAR chunk in a manifest.",
+      "properties": {
+        "content_hash": {
+          "description": "BLAKE3-256 raw chunk content hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Byte offset in the uncompressed NAR.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw_len": {
+          "description": "Raw chunk length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "offset",
+        "raw_len"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Authorized cache peer manifest response.",
+  "properties": {
+    "manifest": {
+      "$ref": "#/$defs/CacheManifest",
+      "description": "Canonical manifest."
+    },
+    "manifest_hash": {
+      "description": "Canonical manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "namespace": {
+      "$ref": "#/$defs/CacheNamespace",
+      "description": "Namespace of the manifest."
+    },
+    "request_id": {
+      "description": "Request id echoed from the request.",
+      "type": "string"
+    },
+    "store_path": {
+      "description": "Store path of the manifest.",
+      "type": "string"
+    },
+    "tier": {
+      "$ref": "#/$defs/CacheTier",
+      "description": "Serving tier (Tier 0 or Tier 2)."
+    }
+  },
+  "required": [
+    "request_id",
+    "namespace",
+    "store_path",
+    "manifest",
+    "manifest_hash",
+    "tier"
+  ],
+  "title": "CacheManifestResponse",
+  "type": "object"
+}

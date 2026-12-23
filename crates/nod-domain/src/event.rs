@@ -301,6 +301,57 @@ pub enum Event {
         /// Bytes reclaimed.
         bytes_reclaimed: u64,
     },
+    /// Tier 0 on-demand export/serve completed.
+    CacheTier0Exported {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Chunks produced/served.
+        chunks: u64,
+        /// Raw bytes exported.
+        bytes: u64,
+    },
+    /// Tier 0 on-demand export/serve failed.
+    CacheTier0Failed {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Safe failure classification.
+        reason: String,
+    },
+    /// Tier 1 staging cleanup evicted expired chunks.
+    CacheStageEvicted {
+        /// Chunks evicted.
+        chunks: u64,
+        /// Bytes reclaimed.
+        bytes: u64,
+    },
+    /// A peer cache request was denied by authorization/policy.
+    CachePeerDenied {
+        /// Namespace requested.
+        namespace: String,
+        /// Requester node id hex.
+        peer_node_id: String,
+        /// Safe denial reason label.
+        reason: String,
+    },
+    /// A client cache fetch completed.
+    CacheFetchCompleted {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Chunks fetched remotely.
+        chunks_fetched: u64,
+        /// Bytes fetched remotely.
+        bytes_fetched: u64,
+        /// Paths imported.
+        imported_paths: u64,
+        /// Local-store paths skipped.
+        local_store_skips: u64,
+    },
 }
 
 impl Event {
@@ -332,6 +383,11 @@ impl Event {
             Event::CacheGcFinished { .. } => "cache_gc_finished",
             Event::CachePinChanged { .. } => "cache_pin_changed",
             Event::CacheDataDeleted { .. } => "cache_data_deleted",
+            Event::CacheTier0Exported { .. } => "cache_tier0_exported",
+            Event::CacheTier0Failed { .. } => "cache_tier0_failed",
+            Event::CacheStageEvicted { .. } => "cache_stage_evicted",
+            Event::CachePeerDenied { .. } => "cache_peer_denied",
+            Event::CacheFetchCompleted { .. } => "cache_fetch_completed",
         }
     }
 }

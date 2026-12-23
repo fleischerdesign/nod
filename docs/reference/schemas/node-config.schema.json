@@ -320,6 +320,18 @@
           "description": "Whether the cache engine and its capabilities are enabled.",
           "type": "boolean"
         },
+        "fetch": {
+          "$ref": "#/$defs/CacheFetchConfig",
+          "default": {
+            "availability_max_entries": 1024,
+            "availability_ttl_secs": 300,
+            "max_parallel_chunks": 8,
+            "max_parallel_sources": 2,
+            "quarantine_secs": 60,
+            "request_timeout_secs": 30
+          },
+          "description": "Client-side peer/upstream fetch configuration."
+        },
         "gc_grace_secs": {
           "default": 86400,
           "description": "GC grace period in seconds.",
@@ -378,6 +390,17 @@
           },
           "type": "array"
         },
+        "stage": {
+          "$ref": "#/$defs/CacheStageConfig",
+          "default": {
+            "cleanup_interval_secs": 30,
+            "max_bytes": 268435456,
+            "max_concurrent_transfers": 4,
+            "max_disk_percent": null,
+            "ttl_secs": 3600
+          },
+          "description": "Bounded Tier 1 ephemeral staging configuration."
+        },
         "trust": {
           "$ref": "#/$defs/CacheTrustConfig",
           "default": {
@@ -401,11 +424,60 @@
         },
         "upstream_http_caches": {
           "default": [],
-          "description": "Optional upstream HTTP binary cache base URLs (parse-only in I10a).",
+          "description": "Optional explicit upstream HTTP binary cache base URLs for read-through.",
           "items": {
             "$ref": "#/$defs/HttpCacheConfig"
           },
           "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CacheFetchConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.fetch]` client-side peer/upstream fetch and source-selection bounds.",
+      "properties": {
+        "availability_max_entries": {
+          "default": 1024,
+          "description": "Maximum availability hints retained in memory.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "availability_ttl_secs": {
+          "default": 300,
+          "description": "TTL for availability/manifest hints in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_chunks": {
+          "default": 8,
+          "description": "Maximum concurrent chunk streams per source.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_sources": {
+          "default": 2,
+          "description": "Maximum concurrent sources (hedge budget) for one fetch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quarantine_secs": {
+          "default": 60,
+          "description": "Failed-source quarantine/backoff in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_timeout_secs": {
+          "default": 30,
+          "description": "Per-request timeout for peer/upstream manifest/chunk operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -574,6 +646,52 @@
         "max_pins": {
           "default": 10000,
           "description": "Maximum pins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheStageConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.stage]` bounded Tier 1 ephemeral staging configuration.",
+      "properties": {
+        "cleanup_interval_secs": {
+          "default": 30,
+          "description": "Periodic cleanup interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes": {
+          "default": 268435456,
+          "description": "Hard staging byte quota.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_transfers": {
+          "default": 4,
+          "description": "Maximum concurrent staging transfers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_disk_percent": {
+          "default": null,
+          "description": "Optional filesystem percentage cap (1..=90) applied on top of bytes.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ttl_secs": {
+          "default": 3600,
+          "description": "Staging entry TTL in seconds.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1321,11 +1439,39 @@
         },
         "expected_capabilities": {
           "default": [],
-          "description": "Capabilities expected from this peer.",
+          "description": "Capabilities expected from this peer (`store.serve`, `cache.serve`,\ncoordinator/runtime capabilities).",
           "items": {
             "description": "Namespaced node capability identifier (for example `exec.build`).",
             "maxLength": 128,
             "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_bytes_per_sec": {
+          "default": null,
+          "description": "Per-peer cache bandwidth cap in bytes/sec (`None`/0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrent_requests": {
+          "default": null,
+          "description": "Per-peer concurrent cache request cap (`None` uses the default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Explicit cache namespace grants exchanged with this peer. Empty means\nno cache access (default deny).",
+          "items": {
             "type": "string"
           },
           "type": "array"
@@ -1462,6 +1608,91 @@
         "shared_dir": {
           "default": null,
           "description": "Shared state directory (defaults to `<root>/shared`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StoreConfig": {
+      "additionalProperties": false,
+      "description": "Local-store serving configuration (`[store.serve]`).",
+      "properties": {
+        "serve": {
+          "$ref": "#/$defs/StoreServeConfig",
+          "default": {
+            "allow_store_paths": [],
+            "enabled": false,
+            "manifest_cache_entries": 256,
+            "max_bandwidth_bytes_per_sec": 0,
+            "max_concurrent_exports": 4,
+            "max_requests_per_sec": 0,
+            "namespaces": [],
+            "temp_dir": null
+          },
+          "description": "Tier 0 on-demand serving policy."
+        }
+      },
+      "type": "object"
+    },
+    "StoreServeConfig": {
+      "additionalProperties": false,
+      "description": "`[store.serve]` Tier 0 on-demand serving from the local Nix store.\n\nDisabled by default and default-deny: peers need explicit namespace grants\nunder `[peers.<name>]` and the namespace must be enabled here.",
+      "properties": {
+        "allow_store_paths": {
+          "default": [],
+          "description": "Optional explicit store-path allowlist; empty allows any valid local\nstore path in an enabled namespace (still authorization-gated).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable Tier 0 on-demand serving from the local Nix store.",
+          "type": "boolean"
+        },
+        "manifest_cache_entries": {
+          "default": 256,
+          "description": "Bounded in-memory Tier 0 manifest metadata cache entries.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bandwidth_bytes_per_sec": {
+          "default": 0,
+          "description": "Per-peer bandwidth cap in bytes/sec (0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_exports": {
+          "default": 4,
+          "description": "Maximum concurrent on-demand NAR exports/chunk streams.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_sec": {
+          "default": 0,
+          "description": "Per-peer request rate cap (0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces this node may serve from Tier 0 (required when enabled).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "temp_dir": {
+          "default": null,
+          "description": "Optional absolute temporary directory for Tier 0 export files.",
           "type": [
             "string",
             "null"
@@ -1662,6 +1893,14 @@
         "compression_level": 3,
         "default_compression": "zstd",
         "enabled": false,
+        "fetch": {
+          "availability_max_entries": 1024,
+          "availability_ttl_secs": 300,
+          "max_parallel_chunks": 8,
+          "max_parallel_sources": 2,
+          "quarantine_secs": 60,
+          "request_timeout_secs": 30
+        },
         "gc_grace_secs": 86400,
         "http": {
           "allow_agent_tokens": true,
@@ -1691,6 +1930,13 @@
           "max_pins": 10000
         },
         "signing_key_paths": [],
+        "stage": {
+          "cleanup_interval_secs": 30,
+          "max_bytes": 268435456,
+          "max_concurrent_transfers": 4,
+          "max_disk_percent": null,
+          "ttl_secs": 3600
+        },
         "trust": {
           "allow_unsigned": false,
           "conflict_policy": "reject",
@@ -1825,6 +2071,22 @@
         "shared_dir": null
       },
       "description": "State directory layout."
+    },
+    "store": {
+      "$ref": "#/$defs/StoreConfig",
+      "default": {
+        "serve": {
+          "allow_store_paths": [],
+          "enabled": false,
+          "manifest_cache_entries": 256,
+          "max_bandwidth_bytes_per_sec": 0,
+          "max_concurrent_exports": 4,
+          "max_requests_per_sec": 0,
+          "namespaces": [],
+          "temp_dir": null
+        }
+      },
+      "description": "Local-store serving policy (Tier 0 peer serving)."
     },
     "tags": {
       "default": [],

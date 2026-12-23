@@ -1,0 +1,32 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Authorized cache peer manifest request (namespace + store path; never a\nhash-only oracle).",
+  "properties": {
+    "namespace": {
+      "$ref": "#/$defs/CacheNamespace",
+      "description": "Cache namespace requested."
+    },
+    "request_id": {
+      "description": "Request id echoed in the response/error.",
+      "type": "string"
+    },
+    "store_path": {
+      "description": "Nix store path requested.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "namespace",
+    "store_path"
+  ],
+  "title": "CacheManifestRequest",
+  "type": "object"
+}

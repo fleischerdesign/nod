@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Terminal marker for a cache peer chunk stream.",
+  "properties": {
+    "bytes_sent": {
+      "description": "Raw bytes sent in the stream.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "chunks_sent": {
+      "description": "Chunks sent in the stream.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "chunks_sent",
+    "bytes_sent"
+  ],
+  "title": "CacheChunkEnd",
+  "type": "object"
+}

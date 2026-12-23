@@ -18,6 +18,7 @@ use crate::artifact::{
     DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS, DEFAULT_MAX_CLOSURE_PATHS,
     DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
 };
+use crate::cache::config::StoreServeConfig;
 use crate::cache::CacheConfig;
 use crate::capability::{
     CapabilityDescriptor, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
@@ -88,6 +89,9 @@ pub struct NodeConfig {
     /// Namespace-scoped cache engine and opt-in HTTP binary-cache listener.
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Local-store serving policy (Tier 0 peer serving).
+    #[serde(default)]
+    pub store: StoreConfig,
     /// Audit forwarding configuration.
     #[serde(default)]
     pub audit: AuditConfig,
@@ -139,6 +143,7 @@ impl NodeConfig {
         self.exec.validate()?;
         self.artifacts.validate()?;
         self.cache.validate()?;
+        self.store.validate()?;
         self.audit.validate(&self.peers)?;
 
         Ok(())
@@ -336,9 +341,20 @@ pub struct NodePeerConfig {
     /// Explicit Iroh endpoint ticket or node address.
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Capabilities expected from this peer.
+    /// Capabilities expected from this peer (`store.serve`, `cache.serve`,
+    /// coordinator/runtime capabilities).
     #[serde(default)]
     pub expected_capabilities: Vec<NodeCapabilityId>,
+    /// Explicit cache namespace grants exchanged with this peer. Empty means
+    /// no cache access (default deny).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Per-peer concurrent cache request cap (`None` uses the default).
+    #[serde(default)]
+    pub max_concurrent_requests: Option<u32>,
+    /// Per-peer cache bandwidth cap in bytes/sec (`None`/0 = unlimited).
+    #[serde(default)]
+    pub max_bytes_per_sec: Option<u64>,
 }
 
 impl NodePeerConfig {
@@ -352,6 +368,30 @@ impl NodePeerConfig {
             if !seen.insert(capability.clone()) {
                 return Err(NodError::config(format!(
                     "peers.{name}.expected_capabilities contains duplicate `{capability}`"
+                )));
+            }
+        }
+        let mut namespaces = std::collections::BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = crate::cache::CacheNamespace::parse(namespace)
+                .map_err(|error| NodError::config(format!("peers.{name}.namespaces: {error}")))?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(format!(
+                    "peers.{name}.namespaces contains duplicates"
+                )));
+            }
+        }
+        if let Some(max) = self.max_concurrent_requests {
+            if max == 0 || max > 256 {
+                return Err(NodError::config(format!(
+                    "peers.{name}.max_concurrent_requests must be 1..=256"
+                )));
+            }
+        }
+        if let Some(bytes) = self.max_bytes_per_sec {
+            if bytes == 0 {
+                return Err(NodError::config(format!(
+                    "peers.{name}.max_bytes_per_sec must be greater than zero when set"
                 )));
             }
         }
@@ -662,6 +702,21 @@ impl TlsFallbackConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// Local-store serving configuration (`[store.serve]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// Tier 0 on-demand serving policy.
+    #[serde(default)]
+    pub serve: StoreServeConfig,
+}
+
+impl StoreConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        self.serve.validate()
     }
 }
 
@@ -2016,5 +2071,63 @@ max_backoff_secs = 30
             "[audit.forward]\nretry_backoff_secs = 10\nmax_backoff_secs = 5\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn store_serve_and_peer_cache_grants_parse_and_validate() {
+        let valid = NodeConfig::parse(
+            r#"
+[peers.cache]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+endpoint = "nod-iroh:v1:ticket"
+expected_capabilities = ["store.serve"]
+namespaces = ["default"]
+max_concurrent_requests = 4
+max_bytes_per_sec = 1048576
+
+[store.serve]
+enabled = true
+namespaces = ["default"]
+max_concurrent_exports = 2
+max_requests_per_sec = 10
+max_bandwidth_bytes_per_sec = 4096
+allow_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"]
+manifest_cache_entries = 32
+temp_dir = "/var/tmp/nod-tier0"
+"#,
+        )
+        .unwrap();
+        let peer = &valid.peers["cache"];
+        assert_eq!(peer.namespaces, vec!["default".to_string()]);
+        assert_eq!(peer.max_concurrent_requests, Some(4));
+        assert_eq!(peer.max_bytes_per_sec, Some(1048576));
+        assert!(valid
+            .peer_trust_anchors()
+            .unwrap()
+            .contains(&peer.node_id().unwrap()));
+        assert!(valid.store.serve.enabled);
+        assert_eq!(valid.store.serve.namespaces, vec!["default".to_string()]);
+        assert_eq!(valid.store.serve.max_concurrent_exports, 2);
+        assert_eq!(valid.store.serve.manifest_cache_entries, 32);
+        assert_eq!(
+            valid.store.serve.temp_dir,
+            Some(PathBuf::from("/var/tmp/nod-tier0"))
+        );
+        for raw in [
+            "[store.serve]\nenabled = true\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"bad namespace\"]\n",
+            "[store.serve]\nnamespaces = [\"default\", \"default\"]\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nmax_concurrent_exports = 0\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nmanifest_cache_entries = 0\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"relative\"]\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\ntemp_dir = \"relative\"\n",
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nnamespaces = [\"default\", \"default\"]\n",
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nnamespaces = [\"bad namespace\"]\n",
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nmax_concurrent_requests = 0\n",
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nmax_concurrent_requests = 257\n",
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nmax_bytes_per_sec = 0\n",
+        ] {
+            assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
+        }
     }
 }

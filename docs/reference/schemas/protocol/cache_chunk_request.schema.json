@@ -1,0 +1,48 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Authorized cache peer chunk stream request.",
+  "properties": {
+    "chunks": {
+      "default": [],
+      "description": "Requested chunk indices; empty requests all chunks.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "manifest_hash": {
+      "description": "Authorized manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "namespace": {
+      "$ref": "#/$defs/CacheNamespace",
+      "description": "Cache namespace requested."
+    },
+    "request_id": {
+      "description": "Request id echoed in chunk/end/error messages.",
+      "type": "string"
+    },
+    "store_path": {
+      "description": "Store path of the authorized manifest.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "namespace",
+    "store_path",
+    "manifest_hash"
+  ],
+  "title": "CacheChunkRequest",
+  "type": "object"
+}

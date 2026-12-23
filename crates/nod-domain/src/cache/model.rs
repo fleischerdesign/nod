@@ -22,6 +22,7 @@ use crate::cache::nix::{
     store_path_fingerprint, validate_ca_field, validate_reference_basename, verify_nix_fingerprint,
     NarInfo, NixSha256,
 };
+use crate::cache::peer::{CachePeerMetrics, CacheStageStats, CacheTier0Status};
 use crate::canonical::{
     canonical_json, canonical_json_without_fields, decode_canonical, JsonLimits,
 };
@@ -1549,6 +1550,9 @@ pub struct CacheMetrics {
     /// Used storage bytes.
     #[serde(default)]
     pub used_bytes: u64,
+    /// Peer/Tier 0/Tier 1/source metrics (additive counters).
+    #[serde(default)]
+    pub peer: CachePeerMetrics,
 }
 
 /// Usage event emitted by cache operations (metering/audit correlation).
@@ -1634,6 +1638,10 @@ pub enum CacheUsageOperation {
     Export,
     /// Trust/conflict event.
     Conflict,
+    /// Tier 0 on-demand serving from the local Nix store.
+    Tier0Serve,
+    /// Client-side multi-source cache fetch/import.
+    Fetch,
 }
 
 /// One marked/retained manifest in a GC plan.
@@ -1879,6 +1887,12 @@ pub struct CacheStatus {
     /// HTTP listener address when enabled/started.
     #[serde(default)]
     pub http_listen: Option<String>,
+    /// Tier 0 local-store on-demand serving status.
+    #[serde(default)]
+    pub tier0: CacheTier0Status,
+    /// Tier 1 bounded staging runtime status.
+    #[serde(default)]
+    pub staging: CacheStageStats,
 }
 
 /// Metadata for one local Nix store path exported as a raw NAR.

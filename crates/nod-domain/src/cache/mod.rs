@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod config;
 pub mod model;
 pub mod nix;
+pub mod peer;
 
 pub use config::*;
 pub use model::*;

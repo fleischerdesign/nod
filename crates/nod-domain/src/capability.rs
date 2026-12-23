@@ -97,6 +97,10 @@ pub mod builtin {
     pub const CACHE_DELETE: &str = "cache.delete";
     /// Rebuild the embedded cache metadata index from storage.
     pub const CACHE_REBUILD: &str = "cache.rebuild";
+    /// Fetch and verify a cached store-path closure over peer tiers/upstream.
+    pub const CACHE_FETCH: &str = "cache.fetch";
+    /// List configured cache peers, grants and TTL-bound availability hints.
+    pub const CACHE_PEERS: &str = "cache.peers";
 }
 
 /// A validated, namespaced node capability identifier (`exec.build`,
@@ -1039,12 +1043,12 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
         descriptor(
             builtin::STORE_SERVE,
             "1",
-            "Serve content-addressed store artifacts to peers.",
+            "Serve local Nix store paths/artifacts to authorized peers on demand.",
             CapabilityRequirements {
                 nix: true,
                 network: true,
                 transports: vec!["iroh".to_string()],
-                features: vec!["artifacts".to_string()],
+                features: vec!["cache".to_string()],
                 ..Default::default()
             },
             limits(Some(8), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
@@ -1373,6 +1377,36 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &[],
             "cache-rebuild.schema.json",
             "cache-rebuild-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_FETCH,
+            "1",
+            "Fetch and verify a cached store-path closure over authorized peers or explicit upstream HTTP caches.",
+            CapabilityRequirements {
+                nix: true,
+                network: true,
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
+            &["progress"],
+            &["operation_progress"],
+            "cache-fetch.schema.json",
+            "cache-fetch-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_PEERS,
+            "1",
+            "List configured cache peers, explicit namespace grants and TTL-bound availability hints.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(8), None, Some(30), None),
+            &[],
+            &[],
+            "cache-peers.schema.json",
+            "cache-peers-result.schema.json",
         ),
     ];
     descriptors.sort_by(|left, right| left.id.cmp(&right.id));

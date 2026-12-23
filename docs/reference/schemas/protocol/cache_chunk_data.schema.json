@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One verified raw chunk in a cache peer stream.",
+  "properties": {
+    "chunk_index": {
+      "description": "Chunk index in the manifest.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "content_hash": {
+      "description": "Raw BLAKE3 chunk content hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "data_base64": {
+      "description": "Base64-encoded raw chunk bytes.",
+      "type": "string"
+    },
+    "manifest_hash": {
+      "description": "Authorized manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "namespace": {
+      "$ref": "#/$defs/CacheNamespace",
+      "description": "Namespace of the authorized manifest."
+    },
+    "raw_len": {
+      "description": "Raw chunk length in bytes.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    },
+    "store_path": {
+      "description": "Store path of the authorized manifest.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "namespace",
+    "store_path",
+    "manifest_hash",
+    "chunk_index",
+    "content_hash",
+    "raw_len",
+    "data_base64"
+  ],
+  "title": "CacheChunkData",
+  "type": "object"
+}

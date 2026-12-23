@@ -10,7 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use nod_domain::artifact::{validate_nix_store_path, ArtifactHash};
 pub use nod_domain::artifact::{ArtifactChunk, ArtifactManifest};
+use nod_domain::cache::model::{CacheLimits, CacheManifest, CacheNamespace};
+use nod_domain::cache::peer::CacheTier;
 use nod_domain::canonical::{canonical_json_without_fields, canonicalize_value};
 use nod_domain::capability::{CapabilityDescriptor, NodeCapabilityId};
 use nod_domain::governance::PolicyDocument;
@@ -29,6 +32,8 @@ const MAX_ID_LEN: usize = 256;
 const MAX_TEXT_LEN: usize = 4096;
 const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_CACHE_CHUNK_WIRE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHE_CHUNK_QUERY_ENTRIES: usize = 100_000;
 
 /// Transport envelope carrying correlation metadata and one protocol message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -131,6 +136,16 @@ pub enum Message {
     BlobServe(BlobServe),
     /// Blob serve chunk.
     BlobServeChunk(BlobServeChunk),
+    /// Authorized cache peer manifest request.
+    CacheManifestRequest(CacheManifestRequest),
+    /// Authorized cache peer manifest response.
+    CacheManifestResponse(Box<CacheManifestResponse>),
+    /// Authorized cache peer chunk stream request.
+    CacheChunkRequest(CacheChunkRequest),
+    /// One verified raw chunk in a cache peer stream.
+    CacheChunkData(CacheChunkData),
+    /// Terminal marker for a cache peer chunk stream.
+    CacheChunkEnd(CacheChunkEnd),
     /// Build request.
     BuildRequest(BuildRequest),
     /// Build result.
@@ -205,6 +220,11 @@ impl Message {
             Message::ArtifactVerifyResult(value) => value.validate(),
             Message::BlobServe(value) => value.validate(),
             Message::BlobServeChunk(value) => value.validate(),
+            Message::CacheManifestRequest(value) => value.validate(),
+            Message::CacheManifestResponse(value) => value.validate(),
+            Message::CacheChunkRequest(value) => value.validate(),
+            Message::CacheChunkData(value) => value.validate(),
+            Message::CacheChunkEnd(value) => value.validate(),
             Message::BuildRequest(value) => value.validate(),
             Message::BuildResult(value) => value.validate(),
             Message::AuditRecord(value) => value.validate(),
@@ -1201,6 +1221,207 @@ impl BlobServeChunk {
             )));
         }
         Ok(())
+    }
+}
+
+/// Authorized cache peer manifest request (namespace + store path; never a
+/// hash-only oracle).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheManifestRequest {
+    /// Request id echoed in the response/error.
+    pub request_id: String,
+    /// Cache namespace requested.
+    pub namespace: CacheNamespace,
+    /// Nix store path requested.
+    pub store_path: String,
+}
+
+impl CacheManifestRequest {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        self.namespace
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        validate_nix_store_path(&self.store_path)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))
+    }
+}
+
+/// Authorized cache peer manifest response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheManifestResponse {
+    /// Request id echoed from the request.
+    pub request_id: String,
+    /// Namespace of the manifest.
+    pub namespace: CacheNamespace,
+    /// Store path of the manifest.
+    pub store_path: String,
+    /// Canonical manifest.
+    pub manifest: CacheManifest,
+    /// Canonical manifest hash.
+    pub manifest_hash: ArtifactHash,
+    /// Serving tier (Tier 0 or Tier 2).
+    pub tier: CacheTier,
+}
+
+impl CacheManifestResponse {
+    /// Validates fields and manifest hash binding.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        self.namespace
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        validate_nix_store_path(&self.store_path)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if !self.tier.is_peer_servable() {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache manifest response tier must be tier0 or tier2".into(),
+            ));
+        }
+        if self.manifest.namespace != self.namespace || self.manifest.store_path != self.store_path
+        {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache manifest response namespace/store path mismatch".into(),
+            ));
+        }
+        self.manifest
+            .validate(&CacheLimits::default())
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        let actual = self
+            .manifest
+            .manifest_hash()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if actual != self.manifest_hash {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache manifest response manifest_hash mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Authorized cache peer chunk stream request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheChunkRequest {
+    /// Request id echoed in chunk/end/error messages.
+    pub request_id: String,
+    /// Cache namespace requested.
+    pub namespace: CacheNamespace,
+    /// Store path of the authorized manifest.
+    pub store_path: String,
+    /// Authorized manifest hash.
+    pub manifest_hash: ArtifactHash,
+    /// Requested chunk indices; empty requests all chunks.
+    #[serde(default)]
+    pub chunks: Vec<u32>,
+}
+
+impl CacheChunkRequest {
+    /// Validates fields and bounds.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        self.namespace
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        validate_nix_store_path(&self.store_path)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if self.chunks.len() > MAX_CACHE_CHUNK_QUERY_ENTRIES {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "cache chunk request exceeds {MAX_CACHE_CHUNK_QUERY_ENTRIES} indices"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for index in &self.chunks {
+            if !seen.insert(*index) {
+                return Err(ProtocolFailure::InvalidMessage(
+                    "cache chunk request contains duplicate indices".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One verified raw chunk in a cache peer stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheChunkData {
+    /// Request id.
+    pub request_id: String,
+    /// Namespace of the authorized manifest.
+    pub namespace: CacheNamespace,
+    /// Store path of the authorized manifest.
+    pub store_path: String,
+    /// Authorized manifest hash.
+    pub manifest_hash: ArtifactHash,
+    /// Chunk index in the manifest.
+    pub chunk_index: u32,
+    /// Raw BLAKE3 chunk content hash.
+    pub content_hash: ArtifactHash,
+    /// Raw chunk length in bytes.
+    pub raw_len: u64,
+    /// Base64-encoded raw chunk bytes.
+    pub data_base64: String,
+}
+
+impl CacheChunkData {
+    /// Validates fields and bounded chunk payload.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        self.namespace
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        validate_nix_store_path(&self.store_path)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if self.raw_len == 0 || self.raw_len > MAX_CACHE_CHUNK_WIRE_BYTES as u64 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache chunk raw_len is outside the wire bound".into(),
+            ));
+        }
+        if self.data_base64.len() > MAX_CACHE_CHUNK_WIRE_BYTES * 2 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache chunk base64 payload exceeds bound".into(),
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| {
+                ProtocolFailure::InvalidMessage("cache chunk is not valid base64".into())
+            })?;
+        if decoded.len() > MAX_CACHE_CHUNK_WIRE_BYTES {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "cache chunk exceeds {MAX_CACHE_CHUNK_WIRE_BYTES} bytes"
+            )));
+        }
+        if decoded.len() as u64 != self.raw_len {
+            return Err(ProtocolFailure::InvalidMessage(
+                "cache chunk raw_len does not match decoded length".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Terminal marker for a cache peer chunk stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheChunkEnd {
+    /// Request id.
+    pub request_id: String,
+    /// Chunks sent in the stream.
+    pub chunks_sent: u32,
+    /// Raw bytes sent in the stream.
+    pub bytes_sent: u64,
+}
+
+impl CacheChunkEnd {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)
     }
 }
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::parse_nix_public_key;
+use crate::artifact::{parse_nix_public_key, validate_nix_store_path};
 use crate::cache::model::{
     CacheCompression, CacheLimits, CacheNamespace, CacheNamespaceRecord, CacheQuota,
     CacheTrustPolicy, ChunkPoolMode, ChunkingSpec, ConflictPolicy, ProofOfPossessionPolicy,
@@ -27,6 +27,24 @@ pub const DEFAULT_CACHE_UPLOAD_TXN_TTL_SECS: u64 = 3600;
 pub const DEFAULT_CACHE_GC_GRACE_SECS: u64 = 24 * 60 * 60;
 /// Default quota bytes (10 GiB).
 pub const DEFAULT_CACHE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Default Tier 1 staging byte quota (256 MiB).
+pub const DEFAULT_CACHE_STAGE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default Tier 1 staging TTL (1 hour).
+pub const DEFAULT_CACHE_STAGE_TTL_SECS: u64 = 3600;
+/// Default Tier 1 periodic cleanup interval (30 seconds).
+pub const DEFAULT_CACHE_STAGE_CLEANUP_SECS: u64 = 30;
+/// Default parallel chunk requests per fetch source.
+pub const DEFAULT_CACHE_FETCH_PARALLEL_CHUNKS: u32 = 8;
+/// Default parallel source/hedge budget for one fetch.
+pub const DEFAULT_CACHE_FETCH_PARALLEL_SOURCES: u32 = 2;
+/// Default availability/manifest hint TTL (5 minutes).
+pub const DEFAULT_CACHE_AVAILABILITY_TTL_SECS: u64 = 300;
+/// Default peer/upstream request timeout.
+pub const DEFAULT_CACHE_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Default failed-source quarantine backoff.
+pub const DEFAULT_CACHE_QUARANTINE_SECS: u64 = 60;
+/// Default per-peer concurrent request cap when not overridden.
+pub const DEFAULT_CACHE_PEER_CONCURRENCY: u32 = 8;
 
 /// Strict `[cache]` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -59,11 +77,17 @@ pub struct CacheConfig {
     /// GC grace period in seconds.
     #[serde(default = "default_gc_grace")]
     pub gc_grace_secs: u64,
+    /// Bounded Tier 1 ephemeral staging configuration.
+    #[serde(default)]
+    pub stage: CacheStageConfig,
+    /// Client-side peer/upstream fetch configuration.
+    #[serde(default)]
+    pub fetch: CacheFetchConfig,
     /// Active Nix signing key file paths (mode 0600; required for server-side
     /// signing).
     #[serde(default)]
     pub signing_key_paths: Vec<PathBuf>,
-    /// Optional upstream HTTP binary cache base URLs (parse-only in I10a).
+    /// Optional explicit upstream HTTP binary cache base URLs for read-through.
     #[serde(default)]
     pub upstream_http_caches: Vec<HttpCacheConfig>,
     /// FastCDC chunking parameters.
@@ -111,6 +135,8 @@ impl Default for CacheConfig {
             default_compression: CacheCompression::Zstd,
             upload_txn_ttl_secs: DEFAULT_CACHE_UPLOAD_TXN_TTL_SECS,
             gc_grace_secs: DEFAULT_CACHE_GC_GRACE_SECS,
+            stage: CacheStageConfig::default(),
+            fetch: CacheFetchConfig::default(),
             signing_key_paths: Vec::new(),
             upstream_http_caches: Vec::new(),
             chunking: CacheChunkingConfig::default(),
@@ -171,6 +197,8 @@ impl CacheConfig {
         }
         self.quota()?;
         self.trust_policy()?;
+        self.stage.validate()?;
+        self.fetch.validate()?;
         self.http.validate()?;
         Ok(())
     }
@@ -486,6 +514,301 @@ impl Default for CacheTrustConfig {
     }
 }
 
+/// `[store.serve]` Tier 0 on-demand serving from the local Nix store.
+///
+/// Disabled by default and default-deny: peers need explicit namespace grants
+/// under `[peers.<name>]` and the namespace must be enabled here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreServeConfig {
+    /// Enable Tier 0 on-demand serving from the local Nix store.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Namespaces this node may serve from Tier 0 (required when enabled).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Optional explicit store-path allowlist; empty allows any valid local
+    /// store path in an enabled namespace (still authorization-gated).
+    #[serde(default)]
+    pub allow_store_paths: Vec<String>,
+    /// Maximum concurrent on-demand NAR exports/chunk streams.
+    #[serde(default = "default_serve_concurrency")]
+    pub max_concurrent_exports: u32,
+    /// Per-peer request rate cap (0 = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: u32,
+    /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
+    #[serde(default)]
+    pub max_bandwidth_bytes_per_sec: u64,
+    /// Bounded in-memory Tier 0 manifest metadata cache entries.
+    #[serde(default = "default_manifest_cache_entries")]
+    pub manifest_cache_entries: u32,
+    /// Optional absolute temporary directory for Tier 0 export files.
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
+}
+
+fn default_serve_concurrency() -> u32 {
+    4
+}
+
+fn default_manifest_cache_entries() -> u32 {
+    256
+}
+
+impl Default for StoreServeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            namespaces: Vec::new(),
+            allow_store_paths: Vec::new(),
+            max_concurrent_exports: default_serve_concurrency(),
+            max_requests_per_sec: 0,
+            max_bandwidth_bytes_per_sec: 0,
+            manifest_cache_entries: default_manifest_cache_entries(),
+            temp_dir: None,
+        }
+    }
+}
+
+impl StoreServeConfig {
+    /// Validates Tier 0 serving configuration.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let mut namespaces = BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = CacheNamespace::parse(namespace)
+                .map_err(|error| NodError::config(format!("store.serve.namespaces: {error}")))?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(
+                    "store.serve.namespaces contains duplicates",
+                ));
+            }
+        }
+        if self.enabled && self.namespaces.is_empty() {
+            return Err(NodError::config(
+                "store.serve.namespaces must not be empty when store.serve.enabled = true",
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        for path in &self.allow_store_paths {
+            validate_nix_store_path(path).map_err(|error| {
+                NodError::config(format!("store.serve.allow_store_paths: {error}"))
+            })?;
+            if !paths.insert(path.as_str()) {
+                return Err(NodError::config(
+                    "store.serve.allow_store_paths contains duplicates",
+                ));
+            }
+        }
+        if self.max_concurrent_exports == 0 || self.max_concurrent_exports > 64 {
+            return Err(NodError::config(
+                "store.serve.max_concurrent_exports must be 1..=64",
+            ));
+        }
+        if self.manifest_cache_entries == 0 || self.manifest_cache_entries > 4096 {
+            return Err(NodError::config(
+                "store.serve.manifest_cache_entries must be 1..=4096",
+            ));
+        }
+        if let Some(path) = &self.temp_dir {
+            validate_absolute_path("store.serve.temp_dir", path)?;
+        }
+        Ok(())
+    }
+
+    /// Parsed enabled namespaces.
+    pub fn parsed_namespaces(&self) -> Result<BTreeSet<CacheNamespace>, NodError> {
+        self.namespaces
+            .iter()
+            .map(|value| {
+                CacheNamespace::parse(value)
+                    .map_err(|error| NodError::config(format!("store.serve.namespaces: {error}")))
+            })
+            .collect()
+    }
+}
+
+/// `[cache.stage]` bounded Tier 1 ephemeral staging configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheStageConfig {
+    /// Hard staging byte quota.
+    #[serde(default = "default_stage_max_bytes")]
+    pub max_bytes: u64,
+    /// Optional filesystem percentage cap (1..=90) applied on top of bytes.
+    #[serde(default)]
+    pub max_disk_percent: Option<u8>,
+    /// Staging entry TTL in seconds.
+    #[serde(default = "default_stage_ttl")]
+    pub ttl_secs: u64,
+    /// Maximum concurrent staging transfers.
+    #[serde(default = "default_stage_concurrency")]
+    pub max_concurrent_transfers: u32,
+    /// Periodic cleanup interval in seconds.
+    #[serde(default = "default_stage_cleanup")]
+    pub cleanup_interval_secs: u64,
+}
+
+fn default_stage_max_bytes() -> u64 {
+    DEFAULT_CACHE_STAGE_MAX_BYTES
+}
+
+fn default_stage_ttl() -> u64 {
+    DEFAULT_CACHE_STAGE_TTL_SECS
+}
+
+fn default_stage_concurrency() -> u32 {
+    4
+}
+
+fn default_stage_cleanup() -> u64 {
+    DEFAULT_CACHE_STAGE_CLEANUP_SECS
+}
+
+impl Default for CacheStageConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_stage_max_bytes(),
+            max_disk_percent: None,
+            ttl_secs: default_stage_ttl(),
+            max_concurrent_transfers: default_stage_concurrency(),
+            cleanup_interval_secs: default_stage_cleanup(),
+        }
+    }
+}
+
+impl CacheStageConfig {
+    /// Validates staging bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.max_bytes == 0 {
+            return Err(NodError::config(
+                "cache.stage.max_bytes must be greater than zero",
+            ));
+        }
+        if let Some(percent) = self.max_disk_percent {
+            if percent == 0 || percent > 90 {
+                return Err(NodError::config(
+                    "cache.stage.max_disk_percent must be 1..=90",
+                ));
+            }
+        }
+        if self.ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.stage.ttl_secs must be greater than zero",
+            ));
+        }
+        if self.max_concurrent_transfers == 0 || self.max_concurrent_transfers > 64 {
+            return Err(NodError::config(
+                "cache.stage.max_concurrent_transfers must be 1..=64",
+            ));
+        }
+        if self.cleanup_interval_secs == 0 {
+            return Err(NodError::config(
+                "cache.stage.cleanup_interval_secs must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[cache.fetch]` client-side peer/upstream fetch and source-selection bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheFetchConfig {
+    /// Maximum concurrent chunk streams per source.
+    #[serde(default = "default_fetch_parallel_chunks")]
+    pub max_parallel_chunks: u32,
+    /// Maximum concurrent sources (hedge budget) for one fetch.
+    #[serde(default = "default_fetch_parallel_sources")]
+    pub max_parallel_sources: u32,
+    /// TTL for availability/manifest hints in seconds.
+    #[serde(default = "default_availability_ttl")]
+    pub availability_ttl_secs: u64,
+    /// Maximum availability hints retained in memory.
+    #[serde(default = "default_availability_entries")]
+    pub availability_max_entries: u32,
+    /// Per-request timeout for peer/upstream manifest/chunk operations.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u64,
+    /// Failed-source quarantine/backoff in seconds.
+    #[serde(default = "default_quarantine_secs")]
+    pub quarantine_secs: u64,
+}
+
+fn default_fetch_parallel_chunks() -> u32 {
+    DEFAULT_CACHE_FETCH_PARALLEL_CHUNKS
+}
+
+fn default_fetch_parallel_sources() -> u32 {
+    DEFAULT_CACHE_FETCH_PARALLEL_SOURCES
+}
+
+fn default_availability_ttl() -> u64 {
+    DEFAULT_CACHE_AVAILABILITY_TTL_SECS
+}
+
+fn default_availability_entries() -> u32 {
+    crate::cache::peer::DEFAULT_AVAILABILITY_MAX_ENTRIES
+}
+
+fn default_request_timeout() -> u64 {
+    DEFAULT_CACHE_REQUEST_TIMEOUT_SECS
+}
+
+fn default_quarantine_secs() -> u64 {
+    DEFAULT_CACHE_QUARANTINE_SECS
+}
+
+impl Default for CacheFetchConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel_chunks: default_fetch_parallel_chunks(),
+            max_parallel_sources: default_fetch_parallel_sources(),
+            availability_ttl_secs: default_availability_ttl(),
+            availability_max_entries: default_availability_entries(),
+            request_timeout_secs: default_request_timeout(),
+            quarantine_secs: default_quarantine_secs(),
+        }
+    }
+}
+
+impl CacheFetchConfig {
+    /// Validates fetch/source-selection bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.max_parallel_chunks == 0 || self.max_parallel_chunks > 64 {
+            return Err(NodError::config(
+                "cache.fetch.max_parallel_chunks must be 1..=64",
+            ));
+        }
+        if self.max_parallel_sources == 0 || self.max_parallel_sources > 16 {
+            return Err(NodError::config(
+                "cache.fetch.max_parallel_sources must be 1..=16",
+            ));
+        }
+        if self.availability_ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.fetch.availability_ttl_secs must be greater than zero",
+            ));
+        }
+        if self.availability_max_entries == 0 || self.availability_max_entries > 100_000 {
+            return Err(NodError::config(
+                "cache.fetch.availability_max_entries must be 1..=100000",
+            ));
+        }
+        if self.request_timeout_secs == 0 {
+            return Err(NodError::config(
+                "cache.fetch.request_timeout_secs must be greater than zero",
+            ));
+        }
+        if self.quarantine_secs == 0 {
+            return Err(NodError::config(
+                "cache.fetch.quarantine_secs must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `[cache.http]` opt-in HTTP binary-cache listener configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -704,6 +1027,52 @@ mod tests {
         let mut config = CacheConfig::default();
         config.quota.max_bytes = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn store_serve_stage_and_fetch_config_validate() {
+        let defaults = CacheConfig::default();
+        defaults.validate().unwrap();
+        assert!(defaults.stage.max_bytes > 0);
+        let mut serve = StoreServeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(serve.validate().is_err());
+        serve.namespaces = vec!["default".into()];
+        serve.validate().unwrap();
+        serve.namespaces = vec!["bad namespace".into()];
+        assert!(serve.validate().is_err());
+        let serve = StoreServeConfig {
+            allow_store_paths: vec!["relative".into()],
+            ..Default::default()
+        };
+        assert!(serve.validate().is_err());
+        let stage = CacheStageConfig {
+            max_bytes: 0,
+            ..Default::default()
+        };
+        assert!(stage.validate().is_err());
+        let stage = CacheStageConfig {
+            max_disk_percent: Some(0),
+            ..Default::default()
+        };
+        assert!(stage.validate().is_err());
+        let fetch = CacheFetchConfig {
+            max_parallel_chunks: 0,
+            ..Default::default()
+        };
+        assert!(fetch.validate().is_err());
+        let fetch = CacheFetchConfig {
+            max_parallel_sources: 17,
+            ..Default::default()
+        };
+        assert!(fetch.validate().is_err());
+        let fetch = CacheFetchConfig {
+            availability_ttl_secs: 0,
+            ..Default::default()
+        };
+        assert!(fetch.validate().is_err());
     }
 
     #[test]

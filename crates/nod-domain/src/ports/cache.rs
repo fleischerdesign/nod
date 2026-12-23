@@ -16,10 +16,13 @@ use crate::cache::model::{
     CacheDeleteCommitOutcome, CacheDeleteCommitRequest, CacheGcCommitOutcome, CacheGcCommitRequest,
     CacheIndexRebuild, CacheIndexRebuildOutcome, CacheManifest, CacheMetrics, CacheNamespace,
     CacheNamespaceRecord, CachePin, CacheTrustPolicy, CacheUploadCommit, CacheUsageEvent,
-    CacheVerifyIssue, ChunkEncoding, ChunkPoolMode, ChunkRecord, NarVariant, StorePathMetadata,
-    StoredManifestEntry, UploadTransaction,
+    CacheVerifyIssue, ChunkEncoding, ChunkPoolMode, ChunkRecord, ChunkingSpec, NarVariant,
+    StorePathMetadata, StoredManifestEntry, UploadTransaction,
 };
 use crate::cache::nix::NixSha256;
+use crate::cache::peer::{
+    CacheGcRootLease, CacheImportOutcome, CacheNarScan, CachePeerGrant, CachePeerStatus, CacheTier,
+};
 use crate::errors::NodError;
 use crate::identity::NodeId;
 use crate::time::{now, Timestamp};
@@ -52,30 +55,50 @@ pub trait CacheTrustSourcePort: Send + Sync {
     ) -> Result<Option<CacheTrustPolicy>, NodError>;
 }
 
-/// Best-effort peer/endpoint candidate exposed by a future peer-tier source.
+/// Configured or TTL-bounded peer/endpoint candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachePeerCandidate {
+    /// Explicit peer/name label from configuration.
+    pub name: String,
     /// Peer node id.
     pub node_id: NodeId,
     /// Explicit configured endpoint/ticket (no public discovery).
     pub endpoint: String,
-    /// Tier label (for example `peer`, `cache`).
-    pub tier: String,
-    /// Optional availability expiry.
+    /// Serve tier advertised by this candidate (Tier 0 or Tier 2).
+    pub tier: CacheTier,
+    /// Optional availability expiry (`None` = authoritative explicit config).
     pub expires_at: Option<Timestamp>,
+    /// Per-peer concurrent request cap.
+    pub max_concurrent_requests: u32,
+    /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
+    pub max_bytes_per_sec: u64,
 }
 
-/// Injectable peer/provider discovery port reserved for I10b peer tiers. It
-/// carries explicit configured/coordinator-provisioned hints only; there is
-/// no public discovery in core.
+/// Injectable peer/provider directory port. It carries explicit configured
+/// grants and TTL-bounded availability hints only; there is no public
+/// discovery in core.
 #[async_trait]
 pub trait CachePeerDiscoveryPort: Send + Sync {
-    /// Returns candidate endpoints for a namespace/store path.
+    /// Returns authorized candidate endpoints for a namespace/store path.
     async fn candidates(
         &self,
         namespace: &CacheNamespace,
         store_path: &str,
     ) -> Result<Vec<CachePeerCandidate>, NodError>;
+
+    /// Returns the explicit namespace grant for a peer, default deny.
+    async fn authorize(
+        &self,
+        namespace: &CacheNamespace,
+        peer: &NodeId,
+    ) -> Result<Option<CachePeerGrant>, NodError>;
+
+    /// Lists configured peers and their grants for operator status.
+    async fn list_peers(
+        &self,
+        namespace: Option<&CacheNamespace>,
+        now: Timestamp,
+    ) -> Result<Vec<CachePeerStatus>, NodError>;
 }
 
 /// Usage/metering sink receiving exact byte/request/dedup/GC accounting with
@@ -354,6 +377,14 @@ pub trait CacheStoragePort: Send + Sync {
     /// Available filesystem bytes for disk-space preflight.
     async fn available_bytes(&self) -> Result<u64, NodError>;
 
+    /// Reads a byte range from a temporary file created by this adapter.
+    async fn read_temp_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, NodError>;
+
     /// Cleans temporary/staging files older than their TTL or all on startup.
     async fn cleanup_tmp(&self) -> Result<(), NodError>;
 
@@ -451,6 +482,26 @@ pub trait CacheDataPort: Send + Sync {
     /// Verifies a stored variant file hash/size.
     async fn verify_variant(&self, namespace: &CacheNamespace, variant: &NarVariant) -> bool;
 
+    /// Scans/chunks a raw NAR file deterministically without storing chunks
+    /// (Tier 0 manifest parity check and upstream verification).
+    async fn scan_nar_file(
+        &self,
+        path: &Path,
+        chunking: ChunkingSpec,
+        limits: &crate::cache::model::CacheLimits,
+        expected_nar_hash: Option<NixSha256>,
+        expected_nar_size: Option<u64>,
+    ) -> Result<CacheNarScan, NodError>;
+
+    /// Reads and verifies one stored chunk as raw bytes, decoding its stored
+    /// encoding when needed.
+    async fn read_chunk_raw(
+        &self,
+        namespace: &CacheNamespace,
+        pool: ChunkPoolMode,
+        record: &ChunkRecord,
+    ) -> Result<Vec<u8>, NodError>;
+
     /// Writes export metadata and copies selected objects to a destination
     /// directory.
     async fn export_objects(
@@ -477,6 +528,38 @@ pub trait CacheNixExportPort: Send + Sync {
         destination: &Path,
         limits: &crate::cache::model::CacheLimits,
     ) -> Result<(), NodError>;
+
+    /// Acquires a temporary Nix GC root/lease for a store path.
+    async fn acquire_gc_root(&self, store_path: &str) -> Result<CacheGcRootLease, NodError>;
+
+    /// Releases a temporary GC-root lease and removes its root link.
+    async fn release_gc_root(&self, lease: &CacheGcRootLease) -> Result<(), NodError>;
+
+    /// Removes stale temporary GC-root leases left by a crash/restart.
+    async fn cleanup_stale_gc_roots(&self) -> Result<u64, NodError>;
+
+    /// Whether a store path is present and valid in the local Nix store.
+    async fn has_store_path(&self, store_path: &str) -> Result<bool, NodError>;
+
+    /// Imports one raw NAR manifest into the local Nix store, verifies trust,
+    /// registers a GC root and reports idempotent presence.
+    async fn import_nar_manifest(
+        &self,
+        nar_path: &Path,
+        manifest: &CacheManifest,
+        trust: &CacheTrustPolicy,
+        limits: &crate::cache::model::CacheLimits,
+    ) -> Result<CacheImportOutcome, NodError>;
+
+    /// Verifies the local Nix closure of `root` matches `expected_paths`.
+    async fn verify_closure_complete(
+        &self,
+        root: &str,
+        expected_paths: &[String],
+    ) -> Result<(), NodError>;
+
+    /// Free bytes available on the Nix store filesystem.
+    async fn available_bytes(&self) -> Result<u64, NodError>;
 }
 
 /// Convenience bundle of the core cache ports used by runtime wiring.

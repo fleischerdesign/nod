@@ -14,11 +14,13 @@ use crate::handshake::{HandshakeFinish, NodeHello, NodeHelloAck, SessionParamete
 use crate::messages::{
     ArtifactChunk, ArtifactChunkData, ArtifactManifest, ArtifactPull, ArtifactVerify,
     ArtifactVerifyResult, AuditAck, AuditForward, AuditRecord, BlobServe, BlobServeChunk,
-    BuildRequest, BuildResult, CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate, DesiredStateAck,
-    DesiredStateUpdate, Envelope, EventMessage, EventSubscribe, EventUnsubscribe, HealthProbe,
-    HealthResult, Heartbeat, LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted,
-    OperationCancel, OperationCancelled, OperationError, OperationProgress, OperationRequest,
-    OperationResult, PolicyUpdate, Presence, SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
+    BuildRequest, BuildResult, CacheChunkData, CacheChunkEnd, CacheChunkRequest,
+    CacheManifestRequest, CacheManifestResponse, CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate,
+    DesiredStateAck, DesiredStateUpdate, Envelope, EventMessage, EventSubscribe, EventUnsubscribe,
+    HealthProbe, HealthResult, Heartbeat, LeaseAck, LeaseRenew, LeaseRevoke, Message,
+    OperationAccepted, OperationCancel, OperationCancelled, OperationError, OperationProgress,
+    OperationRequest, OperationResult, PolicyUpdate, Presence, SubscriptionAccepted,
+    SubscriptionClosed, TrustUpdate,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -68,6 +70,11 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("artifact_verify_result", schema::<ArtifactVerifyResult>()),
         ("blob_serve", schema::<BlobServe>()),
         ("blob_serve_chunk", schema::<BlobServeChunk>()),
+        ("cache_manifest_request", schema::<CacheManifestRequest>()),
+        ("cache_manifest_response", schema::<CacheManifestResponse>()),
+        ("cache_chunk_request", schema::<CacheChunkRequest>()),
+        ("cache_chunk_data", schema::<CacheChunkData>()),
+        ("cache_chunk_end", schema::<CacheChunkEnd>()),
         ("build_request", schema::<BuildRequest>()),
         ("build_result", schema::<BuildResult>()),
         ("audit_record", schema::<AuditRecord>()),
