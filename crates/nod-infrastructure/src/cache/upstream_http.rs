@@ -32,12 +32,26 @@ pub struct HttpUpstreamCache {
 }
 
 impl HttpUpstreamCache {
-    /// Builds the adapter with a bounded redirect-free HTTP client.
+    /// Builds the adapter with a bounded redirect-free HTTP client using
+    /// bundled webpki roots (no dependency on ambient OS certificate paths).
     pub fn new() -> Result<Self, NodError> {
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| {
+                NodError::artifact(
+                    "cache.upstream.unavailable",
+                    format!("cannot configure upstream HTTP TLS versions: {error}"),
+                )
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .tls_backend_preconfigured(tls)
             .build()
             .map_err(|error| {
                 NodError::artifact(
