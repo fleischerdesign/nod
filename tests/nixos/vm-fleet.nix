@@ -9,6 +9,8 @@
 let
   system = pkgs.stdenv.hostPlatform.system;
   nodBin = "${nod}/bin/nod";
+  harnessBin = "${nod}/libexec/nod/nod-test-harness";
+  irohRelayBin = "${pkgs.iroh-relay}/bin/iroh-relay";
   flockBin = "${pkgs.util-linux}/bin/flock";
   sleepBin = "${pkgs.coreutils}/bin/sleep";
   trueBin = "${pkgs.coreutils}/bin/true";
@@ -76,6 +78,7 @@ in
       pkgs.gawk
       pkgs.iproute2
       pkgs.openssl
+      pkgs.iroh-relay
     ];
 
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
@@ -124,6 +127,8 @@ in
     import time
 
     nod = "${nodBin}"
+    harness = "${harnessBin}"
+    iroh_relay = "${irohRelayBin}"
     flock = "${flockBin}"
     sleep_bin = "${sleepBin}"
     true_bin = "${trueBin}"
@@ -177,6 +182,29 @@ in
                 last = f"status {status}: {out!r}"
             time.sleep(0.5)
         raise AssertionError(f"timed out waiting for {label}; last={last}")
+
+    def stop_target_daemon():
+        target.succeed("systemctl stop nod-target.service || true")
+        target.wait_until_succeeds("test ! -S /run/nod/target.sock", timeout=30)
+
+    def start_target_daemon(config_text, label):
+        stop_target_daemon()
+        target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{config_text}\nEOF")
+        target.succeed(
+            "systemd-run --unit=nod-target --collect "
+            "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
+            "--setenv=NOD_NODE_CONFIG=/root/target-node.toml "
+            "--setenv=NOD_POLICY=/root/target-policy.toml "
+            f"{nod} daemon --flake /root/fleet --node-config /root/target-node.toml "
+            "--socket /run/nod/target.sock --state-dir /var/lib/nod-target "
+            "--all --interval 3600 --gate-interval 0"
+        )
+        target.wait_until_succeeds("test -S /run/nod/target.sock", timeout=60)
+        snapshot = wait_for_daemon(target, "/run/nod/target.sock", "/root/fleet", label)
+        transports = snapshot["node_descriptor"]["transports"]
+        iroh = [entry for entry in transports if entry["transport"] == "iroh"]
+        assert len(iroh) == 1 and iroh[0]["ready"], transports
+        return iroh[0]["address"], snapshot
 
     closure_script = r"""
     set -euo pipefail
@@ -421,5 +449,161 @@ in
 
     target.succeed("systemctl stop hold-nod-lock.service")
     target.wait_until_succeeds(f"{flock} -n /run/nod/deploy.lock {true_bin}")
+
+    # Deterministic gateway keypair (seed 201) used by the coordinator phase.
+    control.succeed("printf '\\xc9%.0s' $(seq 1 32) > /root/gateway.key && chmod 600 /root/gateway.key")
+    gateway_id = node_id_for_key(control, "/root/gateway.key")
+
+    # Local self-hosted relay with manual TLS (no public relays).
+    control.succeed(
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/relay.key "
+        "-out /root/relay.crt -days 1 -subj '/CN=localhost' "
+        f"-addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{control_ip}'"
+    )
+    relay_config = (
+        "enable_metrics = false\n"
+        "http_bind_addr = \"127.0.0.1:18080\"\n"
+        "[tls]\n"
+        "https_bind_addr = \"0.0.0.0:3443\"\n"
+        "cert_mode = \"Manual\"\n"
+        "manual_cert_path = \"/root/relay.crt\"\n"
+        "manual_key_path = \"/root/relay.key\"\n"
+        "hostname = [\"localhost\"]\n"
+    )
+    control.succeed(f"cat > /root/relay.toml <<'EOF'\n{relay_config}\nEOF")
+    control.succeed(
+        f"systemd-run --unit=nod-relay --collect --property=Type=simple {iroh_relay} -c /root/relay.toml"
+    )
+    control.wait_until_succeeds("ss -ltn | grep -q ':3443'", timeout=30)
+    relay_cert = control.succeed("cat /root/relay.crt")
+    target.succeed(f"cat > /root/relay.crt <<'EOF'\n{relay_cert}\nEOF")
+    relay_url = f"https://{control_ip}:3443"
+
+    # Relay-only topology: both endpoints bind loopback so cross-VM direct
+    # dialing is impossible and the configured local relay carries the traffic.
+    target_relay_config = f"""
+    [identity]
+    key_path = "/root/target-node.key"
+
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{control_id}"]
+
+    [state]
+    root = "/var/lib/nod-target"
+
+    [capabilities]
+    enabled = [
+      "exec.probe",
+      "exec.status",
+      "exec.build",
+      "exec.activate",
+      "exec.rollback",
+      "exec.health",
+      "transport.iroh",
+    ]
+
+    [transport.iroh]
+    enabled = true
+    relay_mode = "configured"
+    relay_urls = ["{relay_url}"]
+    relay_tls_roots = ["/root/relay.crt"]
+    bind_addr = "127.0.0.1"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """
+    relay_ticket, _ = start_target_daemon(target_relay_config, "relay target daemon running")
+    control_relay_config = f"""
+    [identity]
+    key_path = "/root/control-node.key"
+
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+
+    [state]
+    root = "/var/lib/nod-control"
+
+    [transport.iroh]
+    enabled = true
+    relay_mode = "configured"
+    relay_urls = ["{relay_url}"]
+    relay_tls_roots = ["/root/relay.crt"]
+    bind_addr = "127.0.0.1"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """
+    control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_relay_config}\nEOF")
+    relay_flake = fleet_flake(relay_ticket)
+    control.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{relay_flake}\nFLAKE_EOF")
+    target.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{relay_flake}\nFLAKE_EOF")
+    relay_switched = run_json(
+        control,
+        f"{control_env}{nod} --json switch target --flake /root/fleet --strategy all --concurrency 1",
+        timeout=300,
+    )
+    assert relay_switched["ok"] is True, relay_switched
+    activations = target.succeed("cat /run/nod-test/activations.log")
+    assert "nod-test-closure-v1" in activations, activations
+
+    # Coordinator/customer-gateway topology over Iroh: the harness gateway
+    # accepts a platform coordinate.apply intent and drives the real target
+    # daemon's desired-state authority over the node protocol.
+    target_coordinator_config = f"""
+    [identity]
+    key_path = "/root/target-node.key"
+
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{control_id}", "{gateway_id}"]
+
+    [authority]
+    kind = "coordinator"
+    coordinator_node_id = "{gateway_id}"
+    tenant = "vm"
+
+    [state]
+    root = "/var/lib/nod-target"
+
+    [capabilities]
+    enabled = [
+      "exec.probe",
+      "exec.status",
+      "exec.build",
+      "exec.activate",
+      "exec.rollback",
+      "exec.health",
+      "transport.iroh",
+    ]
+
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{target_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    """
+    direct_ticket, _ = start_target_daemon(target_coordinator_config, "coordinator target daemon running")
+    coord = run_json(
+        control,
+        f"{harness} coordinate --bind {control_ip} --target-node-id {target_id} "
+        f"--target-ticket '{direct_ticket}' --revision vm-coord-1 "
+        "--tenant vm --trust-domain default",
+        timeout=120,
+    )
+    assert coord["ok"] is True, coord
+    assert coord["revision"] == "vm-coord-1", coord
+    authority = json.loads(
+        target.succeed("cat /var/lib/nod-target/private/authority-state.json")
+    )
+    assert authority["desired"]["revision"] == "vm-coord-1", authority
+
+    stop_target_daemon()
+    control.succeed("systemctl stop nod-relay.service || true")
   '';
 }

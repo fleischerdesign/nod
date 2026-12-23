@@ -7,6 +7,7 @@
 { pkgs, nod, nodModule, providerExample }:
 let
   nodBin = "${nod}/bin/nod";
+  harnessBin = "${nod}/libexec/nod/nod-test-harness";
   runuser = "${pkgs.util-linux}/bin/runuser";
   envBin = "${pkgs.coreutils}/bin/env";
   exampleProviderBin = "${providerExample}/bin/nod-provider-example";
@@ -127,6 +128,18 @@ in
       peerEndpoint = "machine";
       roles = [ "server" ];
       tags = [ "vm-test" ];
+      node = {
+        identity.keyPath = "/var/lib/nod/private/node.key";
+        capabilities.enabled = [ "transport.iroh" ];
+        transport.iroh = {
+          enabled = true;
+          relayMode = "direct_only";
+          bindAddr = "127.0.0.1";
+          ipv4 = true;
+          ipv6 = false;
+          port = 0;
+        };
+      };
       daemon = {
         enable = true;
         package = nod;
@@ -221,6 +234,31 @@ in
     assert snapshot["state_dir"] == "/var/lib/nod"
     assert snapshot["repo"] == "origin/main", snapshot["repo"]
     assert snapshot["scope"]["all"] is True
+
+    # Iroh node identity is generated in private state with 0600 and the
+    # daemon advertises a ready direct-only transport (no inbound TCP listener).
+    node_key = "/var/lib/nod/private/node.key"
+    key_mode = machine.succeed(f"stat -c '%a' {node_key}").strip()
+    key_owner = machine.succeed(f"stat -c '%U:%G' {node_key}").strip()
+    assert key_mode == "600", f"node key mode is {key_mode}, expected 600"
+    assert key_owner == "nod:nod", f"node key owner is {key_owner}, expected nod:nod"
+    node_id = snapshot["node_descriptor"]["node_id"]
+    assert len(node_id) == 64 and all(c in "0123456789abcdef" for c in node_id), node_id
+    transports = snapshot["node_descriptor"]["transports"]
+    iroh = [entry for entry in transports if entry["transport"] == "iroh"]
+    assert len(iroh) == 1 and iroh[0]["ready"], transports
+    assert iroh[0]["address"].startswith("nod-iroh:v1:"), iroh[0]
+    assert iroh[0]["relay_mode"] == "direct_only", iroh[0]
+
+    # The official package carries no SSH dependency; operator rescue/bootstrap
+    # stays out-of-band and is not a nod transport.
+    closure = machine.succeed("nix-store -qR ${nod}")
+    assert "openssh" not in closure, closure
+
+    # TLS fallback transport path in a real VM (loopback mTLS/HTTP2 gateway).
+    tls = run_json(f"{harness} tls")
+    assert tls["ok"] is True and tls["transport"] == "tls_fallback", tls
+    assert tls["echo"]["tls"] is True, tls
 
     wait_for_json(
         f"{nod} --json daemon status",
