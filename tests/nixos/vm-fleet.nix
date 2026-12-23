@@ -122,6 +122,7 @@ in
   };
 
   testScript = ''
+    import base64
     import datetime as dt
     import json
     import time
@@ -142,6 +143,12 @@ in
         lines = [line for line in out.strip().splitlines() if line.strip()]
         assert lines, "expected JSON output, got empty output"
         return json.loads(lines[-1])
+
+    def ticket_has_relay(ticket):
+        payload = ticket.split("nod-iroh:v1:", 1)[1]
+        payload += "=" * ((4 - len(payload) % 4) % 4)
+        address = json.loads(base64.urlsafe_b64decode(payload))
+        return any("Relay" in entry for entry in address.get("addrs", []))
 
     def run_json(machine, cmd, timeout=120):
         if not isinstance(timeout, dt.timedelta):
@@ -206,7 +213,7 @@ in
         assert len(iroh) == 1 and iroh[0]["ready"], transports
         if iroh[0]["relay_mode"] == "configured":
             deadline = time.time() + 30
-            while not iroh[0]["connected_relays"] and time.time() < deadline:
+            while not ticket_has_relay(iroh[0]["address"]) and time.time() < deadline:
                 time.sleep(0.25)
                 snapshot = wait_for_daemon(
                     target, "/run/nod/target.sock", "/root/fleet", label
@@ -214,7 +221,7 @@ in
                 transports = snapshot["node_descriptor"]["transports"]
                 iroh = [entry for entry in transports if entry["transport"] == "iroh"]
                 assert len(iroh) == 1 and iroh[0]["ready"], transports
-            assert iroh[0]["connected_relays"], iroh[0]
+            assert ticket_has_relay(iroh[0]["address"]), iroh[0]
         return iroh[0]["address"], snapshot
 
     closure_script = r"""

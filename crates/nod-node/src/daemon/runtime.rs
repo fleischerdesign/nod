@@ -360,6 +360,8 @@ pub struct RuntimeHandle {
     approval_service: Option<Arc<ApprovalService>>,
     audit_service: Option<Arc<AuditService>>,
     capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>>,
+    live_transports: Arc<RwLock<Option<Arc<RuntimeTransports>>>>,
+    node_config: NodeConfig,
 }
 
 fn agent_control_error(error: AgentAuthError) -> DaemonControlError {
@@ -420,6 +422,14 @@ impl RuntimeHandle {
     pub fn set_capability_executor(&self, executor: Arc<dyn CapabilityExecutorPort>) {
         if let Ok(mut slot) = self.capability_executor.write() {
             *slot = Some(executor);
+        }
+    }
+
+    /// Publishes live transport state so snapshots carry current tickets and
+    /// relay readiness after relay connections establish.
+    fn set_live_transports(&self, transports: Arc<RuntimeTransports>) {
+        if let Ok(mut slot) = self.live_transports.write() {
+            *slot = Some(transports);
         }
     }
 
@@ -634,6 +644,14 @@ impl RuntimeHandle {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
+        let transports = self
+            .live_transports
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(transports) = transports {
+            snapshot.node_descriptor.transports = transports.descriptors(&self.node_config);
+        }
         let elapsed = now().signed_duration_since(snapshot.started_at);
         snapshot.metrics.uptime_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
         snapshot
@@ -827,6 +845,7 @@ impl DaemonRuntime {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>> =
             Arc::new(RwLock::new(None));
+        let live_transports = Arc::new(RwLock::new(None));
         let handle = RuntimeHandle {
             snapshot: snapshot.clone(),
             control: control_tx,
@@ -836,6 +855,8 @@ impl DaemonRuntime {
             approval_service,
             audit_service,
             capability_executor: capability_executor.clone(),
+            live_transports,
+            node_config: config.node_config.clone(),
         };
         let _ = node_descriptor_for_runtime;
         Self {
@@ -996,7 +1017,7 @@ impl DaemonRuntime {
         )
         .await
         {
-            Ok(transports) => transports,
+            Ok(transports) => Arc::new(transports),
             Err(error) => {
                 event_bus.emit(Event::DaemonStopped {});
                 if let Err(flush_error) = event_bus.flush() {
@@ -1030,6 +1051,7 @@ impl DaemonRuntime {
         } else {
             None
         };
+        handle.set_live_transports(transports.clone());
         let transport_descriptors = transports.descriptors(&config.node_config);
 
         let mut next_sweep = Instant::now();
