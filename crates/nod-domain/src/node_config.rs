@@ -84,6 +84,9 @@ pub struct NodeConfig {
     /// Artifact/store transfer, cache and Nix import configuration.
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
+    /// Audit forwarding configuration.
+    #[serde(default)]
+    pub audit: AuditConfig,
 }
 
 impl NodeConfig {
@@ -131,6 +134,7 @@ impl NodeConfig {
         }
         self.exec.validate()?;
         self.artifacts.validate()?;
+        self.audit.validate(&self.peers)?;
 
         Ok(())
     }
@@ -1191,6 +1195,113 @@ impl LeaseConfig {
     }
 }
 
+/// Audit forwarding configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Signed audit forwarding to a configured platform/coordinator peer.
+    #[serde(default)]
+    pub forward: AuditForwardConfig,
+}
+
+impl AuditConfig {
+    fn validate(&self, peers: &BTreeMap<String, NodePeerConfig>) -> Result<(), NodError> {
+        self.forward.validate(peers)
+    }
+}
+
+/// Bounded background audit forwarding settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditForwardConfig {
+    /// Configured `[peers.<name>]` target; unset disables forwarding.
+    #[serde(default)]
+    pub peer: Option<String>,
+    /// Poll/flush interval in seconds.
+    #[serde(default = "default_audit_forward_interval")]
+    pub interval_secs: u64,
+    /// Maximum records per forwarding batch.
+    #[serde(default = "default_audit_forward_max_records")]
+    pub max_records: usize,
+    /// Initial retry backoff in seconds.
+    #[serde(default = "default_audit_forward_retry_backoff")]
+    pub retry_backoff_secs: u64,
+    /// Maximum retry backoff in seconds.
+    #[serde(default = "default_audit_forward_max_backoff")]
+    pub max_backoff_secs: u64,
+}
+
+fn default_audit_forward_interval() -> u64 {
+    5
+}
+
+fn default_audit_forward_max_records() -> usize {
+    64
+}
+
+fn default_audit_forward_retry_backoff() -> u64 {
+    5
+}
+
+fn default_audit_forward_max_backoff() -> u64 {
+    300
+}
+
+impl Default for AuditForwardConfig {
+    fn default() -> Self {
+        Self {
+            peer: None,
+            interval_secs: default_audit_forward_interval(),
+            max_records: default_audit_forward_max_records(),
+            retry_backoff_secs: default_audit_forward_retry_backoff(),
+            max_backoff_secs: default_audit_forward_max_backoff(),
+        }
+    }
+}
+
+impl AuditForwardConfig {
+    fn validate(&self, peers: &BTreeMap<String, NodePeerConfig>) -> Result<(), NodError> {
+        if self.interval_secs == 0 {
+            return Err(NodError::config(
+                "audit.forward.interval_secs must be greater than zero",
+            ));
+        }
+        if self.max_records == 0 || self.max_records > 1024 {
+            return Err(NodError::config(
+                "audit.forward.max_records must be 1..=1024",
+            ));
+        }
+        if self.retry_backoff_secs == 0 {
+            return Err(NodError::config(
+                "audit.forward.retry_backoff_secs must be greater than zero",
+            ));
+        }
+        if self.max_backoff_secs < self.retry_backoff_secs {
+            return Err(NodError::config(
+                "audit.forward.max_backoff_secs must be at least retry_backoff_secs",
+            ));
+        }
+        if let Some(peer) = &self.peer {
+            if peer.trim().is_empty() || peer.trim() != peer {
+                return Err(NodError::config(
+                    "audit.forward.peer must be a non-empty configured peer name",
+                ));
+            }
+            let Some(configured) = peers.get(peer) else {
+                return Err(NodError::config(format!(
+                    "audit.forward.peer `{peer}` is not configured under [peers]"
+                )));
+            };
+            if configured.endpoint.as_deref().is_none_or(str::is_empty) {
+                return Err(NodError::config(format!(
+                    "audit.forward.peer `{peer}` must configure an Iroh endpoint ticket"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Optional command execution configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1831,5 +1942,40 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
             &env(),
         );
         assert!(!descriptor.has_capability(&NodeCapabilityId::parse("store.pull").unwrap()));
+    }
+    #[test]
+    fn audit_forward_config_validates_peer_and_bounds() {
+        let config = NodeConfig::default();
+        assert_eq!(config.audit.forward.peer, None);
+        assert_eq!(config.audit.forward.interval_secs, 5);
+        assert_eq!(config.audit.forward.max_records, 64);
+
+        let valid = NodeConfig::parse(
+            r#"
+[peers.coordinator]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+endpoint = "nod-iroh:v1:ticket"
+
+[audit.forward]
+peer = "coordinator"
+interval_secs = 2
+max_records = 16
+retry_backoff_secs = 1
+max_backoff_secs = 30
+"#,
+        )
+        .unwrap();
+        assert_eq!(valid.audit.forward.peer.as_deref(), Some("coordinator"));
+
+        assert!(NodeConfig::parse("[audit.forward]\npeer = \"missing\"\n").is_err());
+        assert!(NodeConfig::parse(
+            "[peers.coordinator]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n[audit.forward]\npeer = \"coordinator\"\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse("[audit.forward]\ninterval_secs = 0\n").is_err());
+        assert!(NodeConfig::parse(
+            "[audit.forward]\nretry_backoff_secs = 10\nmax_backoff_secs = 5\n"
+        )
+        .is_err());
     }
 }

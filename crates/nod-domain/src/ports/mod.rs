@@ -11,6 +11,7 @@ pub mod authority;
 pub mod capability_executor;
 pub mod closure_diff;
 pub mod config_store;
+pub mod coordinator;
 pub mod daemon_control;
 pub mod deployer;
 pub mod evaluator;

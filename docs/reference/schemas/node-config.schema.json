@@ -116,6 +116,67 @@
       },
       "type": "object"
     },
+    "AuditConfig": {
+      "additionalProperties": false,
+      "description": "Audit forwarding configuration.",
+      "properties": {
+        "forward": {
+          "$ref": "#/$defs/AuditForwardConfig",
+          "default": {
+            "interval_secs": 5,
+            "max_backoff_secs": 300,
+            "max_records": 64,
+            "peer": null,
+            "retry_backoff_secs": 5
+          },
+          "description": "Signed audit forwarding to a configured platform/coordinator peer."
+        }
+      },
+      "type": "object"
+    },
+    "AuditForwardConfig": {
+      "additionalProperties": false,
+      "description": "Bounded background audit forwarding settings.",
+      "properties": {
+        "interval_secs": {
+          "default": 5,
+          "description": "Poll/flush interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_backoff_secs": {
+          "default": 300,
+          "description": "Maximum retry backoff in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_records": {
+          "default": 64,
+          "description": "Maximum records per forwarding batch.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer": {
+          "default": null,
+          "description": "Configured `[peers.<name>]` target; unset disables forwarding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retry_backoff_secs": {
+          "default": 5,
+          "description": "Initial retry backoff in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "AuthorityConfig": {
       "additionalProperties": false,
       "description": "Desired-state authority configuration.",
@@ -1111,6 +1172,19 @@
         "trusted_nodes": []
       },
       "description": "Artifact/store transfer, cache and Nix import configuration."
+    },
+    "audit": {
+      "$ref": "#/$defs/AuditConfig",
+      "default": {
+        "forward": {
+          "interval_secs": 5,
+          "max_backoff_secs": 300,
+          "max_records": 64,
+          "peer": null,
+          "retry_backoff_secs": 5
+        }
+      },
+      "description": "Audit forwarding configuration."
     },
     "authority": {
       "anyOf": [
