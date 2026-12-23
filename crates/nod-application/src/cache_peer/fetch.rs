@@ -1004,6 +1004,10 @@ async fn fetch_missing_arc(
             if assigned.is_empty() {
                 continue;
             }
+            if source.tier() == CacheTier::Upstream {
+                accounting.metrics.upstream_http_requests =
+                    accounting.metrics.upstream_http_requests.saturating_add(1);
+            }
             let deps = deps.clone();
             let namespace = namespace.clone();
             let locations = locations.clone();
@@ -1048,6 +1052,10 @@ async fn fetch_missing_arc(
                             accounting.metrics.peer_failures.saturating_add(1);
                         accounting.metrics.peer_fallbacks =
                             accounting.metrics.peer_fallbacks.saturating_add(1);
+                        if source.tier() == CacheTier::Upstream {
+                            accounting.metrics.upstream_http_failures =
+                                accounting.metrics.upstream_http_failures.saturating_add(1);
+                        }
                         deps.quarantine_source(&source.key());
                         if let Some(error) = outcome.error {
                             last_error = Some(error);
