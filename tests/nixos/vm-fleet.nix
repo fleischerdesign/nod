@@ -308,6 +308,28 @@ in
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
+    target.succeed(
+        "cat > /root/target-policy.toml <<'POLICY_EOF'\n"
+        "version = 1\n"
+        "default = \"deny\"\n"
+        "[[rules]]\n"
+        "id = \"control-peer\"\n"
+        "actors = [\"user:root\"]\n"
+        "capabilities = [\n"
+        "  \"exec.probe\",\n"
+        "  \"exec.status\",\n"
+        "  \"exec.build\",\n"
+        "  \"exec.activate\",\n"
+        "  \"exec.rollback\",\n"
+        "  \"exec.health\",\n"
+        "  \"fleet_status\",\n"
+        "  \"fleet_plan\",\n"
+        "  \"deploy_apply\",\n"
+        "  \"rollback_apply\",\n"
+        "]\n"
+        "effect = \"allow\"\n"
+        "POLICY_EOF"
+    )
 
     target.succeed("mkdir -p /root/fleet")
     target.succeed(f"cp {minimal_flake}/flake.nix /root/fleet/flake.nix")
@@ -316,6 +338,7 @@ in
         "systemd-run --unit=nod-target --collect "
         "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
         f"--setenv=NOD_NODE_CONFIG=/root/target-node.toml "
+        f"--setenv=NOD_POLICY=/root/target-policy.toml "
         f"{nod} daemon --flake /root/fleet --node-config /root/target-node.toml "
         "--socket /run/nod/target.sock --state-dir /var/lib/nod-target "
         "--all --interval 3600 --gate-interval 0"
