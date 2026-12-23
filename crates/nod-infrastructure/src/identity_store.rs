@@ -39,9 +39,29 @@ impl FileNodeKeyStore {
     }
 
     fn read_existing(&self) -> Result<Option<NodeKeypair>, NodError> {
+        self.read_existing_impl(false)
+    }
+
+    /// Loads the key for a local CLI client, treating an unreadable private
+    /// key as absent so local daemon observation commands can still run as an
+    /// unprivileged operator. Corrupt or insecure keys remain hard errors.
+    pub fn load_for_cli(&self) -> Result<Option<NodeKeypair>, NodError> {
+        self.read_existing_impl(true)
+    }
+
+    fn read_existing_impl(
+        &self,
+        allow_permission_denied: bool,
+    ) -> Result<Option<NodeKeypair>, NodError> {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if allow_permission_denied
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(None)
+            }
             Err(error) => {
                 return Err(NodError::config(format!(
                     "cannot inspect node key {}: {error}",
@@ -62,12 +82,21 @@ impl FileNodeKeyStore {
                 self.path.display()
             )));
         }
-        let raw = fs::read(&self.path).map_err(|error| {
-            NodError::config(format!(
-                "cannot read node key {}: {error}",
-                self.path.display()
-            ))
-        })?;
+        let raw = match fs::read(&self.path) {
+            Ok(raw) => raw,
+            Err(error)
+                if allow_permission_denied
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(None)
+            }
+            Err(error) => {
+                return Err(NodError::config(format!(
+                    "cannot read node key {}: {error}",
+                    self.path.display()
+                )))
+            }
+        };
         let bytes: [u8; 32] = raw.try_into().map_err(|_| {
             NodError::config(format!(
                 "invalid node key {}: expected 32 bytes",
@@ -280,6 +309,44 @@ pub fn load_or_generate_node_identity(
             let keypair = generate_node_keypair()?;
             store.store_atomic(&keypair)?;
             keypair
+        }
+    };
+    if let Some(pinned) = pinned {
+        if keypair.node_id() != pinned {
+            return Err(NodError::auth(format!(
+                "node key {} does not match pinned identity.node_id",
+                store.path().display()
+            )));
+        }
+    }
+    Ok(Some(keypair))
+}
+
+/// Loads the node identity for a local CLI client. A configured key that is
+/// unreadable because it lives in another user's private state is treated as
+/// absent; the CLI then uses an ephemeral key for local-only work. Pinned
+/// identities without a key still fail closed.
+pub fn load_node_identity_for_cli(config: &NodeConfig) -> Result<Option<NodeKeypair>, NodError> {
+    if !config.identity_enabled() {
+        return Ok(None);
+    }
+    let pinned = config.pinned_node_id()?;
+    let path = config
+        .identity
+        .key_path
+        .clone()
+        .unwrap_or_else(|| config.state.root.join("private").join("node.key"));
+    let store = FileNodeKeyStore::new(path);
+    let keypair = match store.load_for_cli()? {
+        Some(keypair) => keypair,
+        None => {
+            if pinned.is_some() {
+                return Err(NodError::auth(format!(
+                    "identity.node_id is pinned but no readable node key exists at {}",
+                    store.path().display()
+                )));
+            }
+            return Ok(None);
         }
     };
     if let Some(pinned) = pinned {

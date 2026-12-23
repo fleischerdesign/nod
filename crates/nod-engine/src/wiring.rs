@@ -140,7 +140,7 @@ fn production_with_governance(
     let capability_registry =
         nod_infrastructure::capabilities::load_capability_registry(&node_config)?;
     let keypair = Arc::new(
-        nod_infrastructure::identity_store::load_or_generate_node_identity(&node_config)?
+        nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
             .unwrap_or(generate_node_keypair()?),
     );
     let environment = detect_runtime_environment(&node_config);
