@@ -574,13 +574,13 @@ mod tests {
     async fn a_provider_that_logs_on_stdout_breaks_the_protocol() {
         let _guard = SERIAL.lock().await;
         let (_dir, path) = fake_provider(
-            "#!/bin/sh\nwhile read -r line; do\n  echo 'starting up'\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":1,\"ownership\":\"marker\"}'\ndone\n",
+            "#!/bin/sh\necho 'starting up'\nwhile read -r line; do\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":1,\"ownership\":\"marker\"}'\ndone\n",
         );
 
         let error = ProcessProvider::open(&path, Duration::from_secs(5), &[])
             .await
             .err()
             .expect("invalid JSON must fail");
-        assert!(error.to_string().contains("invalid JSON"));
+        assert!(error.to_string().contains("invalid JSON"), "{error}");
     }
 }
