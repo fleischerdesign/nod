@@ -302,6 +302,8 @@ pub struct IrohTransport {
     connections: Arc<Mutex<HashMap<EndpointId, Weak<IrohConnectionInner>>>>,
     active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
     incoming: tokio::sync::Mutex<mpsc::Receiver<IncomingItem>>,
+    incoming_tx: mpsc::Sender<IncomingItem>,
+    bidirectional_accept: Arc<AtomicBool>,
     relay_states: Arc<RwLock<Vec<IrohRelayState>>>,
     events: broadcast::Sender<IrohTransportEvent>,
     watcher: Mutex<Option<JoinHandle<()>>>,
@@ -473,10 +475,11 @@ impl IrohTransport {
             connect_timeout,
             connections.clone(),
             active.clone(),
-            incoming_tx,
+            incoming_tx.clone(),
             alpn.clone(),
             extra_protocols.clone(),
         ));
+        let bidirectional_accept = Arc::new(AtomicBool::new(false));
         let transport = Arc::new(Self {
             endpoint,
             node_id,
@@ -491,6 +494,8 @@ impl IrohTransport {
             connections,
             active,
             incoming: tokio::sync::Mutex::new(incoming_rx),
+            incoming_tx,
+            bidirectional_accept,
             relay_states: relay_states.clone(),
             events: events.clone(),
             watcher: Mutex::new(None),
@@ -631,6 +636,21 @@ impl IrohTransport {
     fn register_connection(&self, endpoint_id: EndpointId, inner: Arc<IrohConnectionInner>) {
         register_connection_shared(&self.connections, &self.active, endpoint_id, inner);
     }
+
+    async fn enqueue_outbound_for_server(&self, inner: &Arc<IrohConnectionInner>) {
+        if !self.bidirectional_accept.load(Ordering::SeqCst) {
+            return;
+        }
+        if inner.server_enqueued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self
+            .incoming_tx
+            .send(IncomingItem::Connection(Box::new(IrohConnection {
+                inner: inner.clone(),
+            })))
+            .await;
+    }
 }
 
 fn register_connection_shared(
@@ -738,6 +758,7 @@ async fn spawn_accept_loop(
             max_streams,
             Some(permit),
         ));
+        inner.server_enqueued.store(true, Ordering::SeqCst);
         register_connection_shared(&connections, &active, remote, inner.clone());
         if incoming_tx
             .send(IncomingItem::Connection(Box::new(IrohConnection { inner })))
@@ -763,6 +784,7 @@ impl TransportPort for IrohTransport {
         let remote = address.id;
 
         if let Some(inner) = self.connection_is_live(&remote) {
+            self.enqueue_outbound_for_server(&inner).await;
             return Ok(Box::new(IrohConnection { inner }));
         }
 
@@ -797,7 +819,12 @@ impl TransportPort for IrohTransport {
             return Ok(Box::new(IrohConnection { inner: existing }));
         }
         self.register_connection(remote, inner.clone());
+        self.enqueue_outbound_for_server(&inner).await;
         Ok(Box::new(IrohConnection { inner }))
+    }
+
+    fn enable_bidirectional_accept(&self) {
+        self.bidirectional_accept.store(true, Ordering::SeqCst);
     }
 
     async fn accept(&self) -> Result<Box<dyn ConnectionPort>, TransportError> {
@@ -904,6 +931,7 @@ struct IrohConnectionInner {
     stream_slots: Arc<Semaphore>,
     max_streams: u32,
     closed: AtomicBool,
+    server_enqueued: AtomicBool,
     permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
@@ -918,6 +946,7 @@ impl IrohConnectionInner {
             stream_slots: Arc::new(Semaphore::new(max_streams as usize)),
             max_streams,
             closed: AtomicBool::new(false),
+            server_enqueued: AtomicBool::new(false),
             permit: Mutex::new(permit),
         }
     }

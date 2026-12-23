@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nod_application::contract::ApiError;
+use nod_application::coordinator::CoordinatorControlPort;
 use nod_application::protocol_error::protocol_error_from_api;
-use nod_application::remote_security::NodeProtocolSecurity;
+use nod_application::remote_security::{AuditForwardSender, NodeProtocolSecurity};
 use nod_domain::capability::{
     CapabilityDescriptor, EffectiveCapability, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
@@ -36,15 +37,16 @@ use nod_protocol::handshake::{
     SessionParameters,
 };
 use nod_protocol::messages::{
-    AuditAck, Envelope, Message, OperationAccepted, OperationError, OperationProgress,
-    OperationRequest, OperationResult,
+    AuditAck, DesiredStateAck, DesiredStateUpdate, Envelope, LeaseAck, LeaseRenew, LeaseRevoke,
+    Message, OperationAccepted, OperationError, OperationProgress, OperationRequest,
+    OperationResult,
 };
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::capabilities::detect_runtime_environment;
 use crate::crypto::random_nonce;
-use crate::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport};
+use crate::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport, TlsFallbackTransport};
 
 const NODE_FEATURES: &[&str] = &["capabilities-v1"];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
@@ -205,7 +207,7 @@ pub struct NodeProtocolServer {
 impl NodeProtocolServer {
     /// Starts accepting node protocol connections from `transport`.
     pub async fn start(
-        transport: Arc<IrohTransport>,
+        transport: Arc<dyn TransportPort>,
         config: NodeConfig,
         keypair: Arc<NodeKeypair>,
         mut descriptor: NodeDescriptor,
@@ -215,6 +217,7 @@ impl NodeProtocolServer {
         if descriptor.node_id.is_empty() {
             descriptor.node_id = keypair.node_id().to_hex();
         }
+        transport.enable_bidirectional_accept();
         let expectation = HandshakeExpectation {
             anchors: config.peer_trust_anchors()?,
             tenant: config.trust.tenant.clone(),
@@ -612,18 +615,62 @@ async fn handle_server_stream(
                 }
             }
             Message::DesiredStateUpdate(update) => {
-                if let Err(error) = security.service.apply_desired_state(&update, now()).await {
-                    send_operation_error(&mut stream, "authority.desired_state", error).await;
+                match security.service.apply_desired_state(&update, now()).await {
+                    Ok(record) => {
+                        send_message(
+                            &mut stream,
+                            Message::DesiredStateAck(DesiredStateAck {
+                                version: record.version,
+                                authority_epoch: record.authority_epoch,
+                                revision: record.revision,
+                                accepted: true,
+                                error: None,
+                            }),
+                            None,
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "authority.desired_state", error).await;
+                    }
                 }
             }
-            Message::LeaseRenew(renew) => {
-                if let Err(error) = security.service.renew_lease(&renew, now()).await {
+            Message::LeaseRenew(renew) => match security.service.renew_lease(&renew, now()).await {
+                Ok(()) => {
+                    send_message(
+                        &mut stream,
+                        Message::LeaseAck(LeaseAck {
+                            lease_id: renew.lease_id.clone(),
+                            authority_epoch: renew.authority_epoch,
+                            accepted: true,
+                            error: None,
+                        }),
+                        None,
+                    )
+                    .await?;
+                }
+                Err(error) => {
                     send_operation_error(&mut stream, "authority.lease_renew", error).await;
                 }
-            }
+            },
             Message::LeaseRevoke(revoke) => {
-                if let Err(error) = security.service.revoke_lease(&revoke, now()).await {
-                    send_operation_error(&mut stream, "authority.lease_revoke", error).await;
+                match security.service.revoke_lease(&revoke, now()).await {
+                    Ok(()) => {
+                        send_message(
+                            &mut stream,
+                            Message::LeaseAck(LeaseAck {
+                                lease_id: revoke.lease_id.clone(),
+                                authority_epoch: revoke.authority_epoch,
+                                accepted: true,
+                                error: None,
+                            }),
+                            None,
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "authority.lease_revoke", error).await;
+                    }
                 }
             }
             _ => {
@@ -785,6 +832,7 @@ pub struct IrohRemoteNodePort {
     keypair: Arc<NodeKeypair>,
     descriptor: NodeDescriptor,
     transport: Mutex<Option<Arc<IrohTransport>>>,
+    tls_transport: Option<Arc<TlsFallbackTransport>>,
 }
 
 impl IrohRemoteNodePort {
@@ -803,6 +851,54 @@ impl IrohRemoteNodePort {
             keypair,
             descriptor,
             transport: Mutex::new(None),
+            tls_transport: None,
+        }
+    }
+
+    /// Builds a remote node client that reuses an already bound Iroh endpoint.
+    pub fn new_with_transport(
+        config: NodeConfig,
+        keypair: Arc<NodeKeypair>,
+        transport: Arc<IrohTransport>,
+    ) -> Self {
+        let environment = detect_runtime_environment(&config);
+        let mut descriptor = config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec![format!("nod-node/{NODE_PROTOCOL_VERSION}")],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        descriptor.node_id = keypair.node_id().to_hex();
+        Self {
+            config,
+            keypair,
+            descriptor,
+            transport: Mutex::new(Some(transport)),
+            tls_transport: None,
+        }
+    }
+
+    /// Builds a remote node client that speaks the node protocol over the
+    /// outbound TLS fallback transport.
+    pub fn new_with_tls(
+        config: NodeConfig,
+        keypair: Arc<NodeKeypair>,
+        transport: Arc<TlsFallbackTransport>,
+    ) -> Self {
+        let environment = detect_runtime_environment(&config);
+        let mut descriptor = config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec![format!("nod-node/{NODE_PROTOCOL_VERSION}")],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        descriptor.node_id = keypair.node_id().to_hex();
+        Self {
+            config,
+            keypair,
+            descriptor,
+            transport: Mutex::new(None),
+            tls_transport: Some(transport),
         }
     }
 
@@ -856,42 +952,60 @@ impl IrohRemoteNodePort {
                 format!("peer `{}` has no endpoint ticket", peer.host),
             )
         })?;
-        let ticket = IrohEndpointTicket::parse(endpoint).map_err(|error| {
-            NodError::transport(
-                "transport.unavailable",
-                format!("invalid peer endpoint for `{}`: {error}", peer.host),
-            )
-        })?;
-        let ticket_node_id = ticket
-            .node_id()
-            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
         let configured_node_id = peer.node_id.or_else(|| {
             named_peer
                 .and_then(|configured| configured.node_id().ok())
                 .or_else(|| pinned_peer.and_then(|configured| configured.node_id().ok()))
         });
-        let target = match configured_node_id {
-            Some(node_id) => {
-                if node_id != ticket_node_id {
-                    return Err(NodError::unauthorized(format!(
-                        "peer `{}` ticket node id does not match pinned node id",
-                        peer.host
-                    )));
+        let (target, connection) = if let Some(tls) = &self.tls_transport {
+            let target = configured_node_id.ok_or_else(|| {
+                NodError::transport(
+                    "transport.unavailable",
+                    format!("TLS peer `{}` requires a pinned node id", peer.host),
+                )
+            })?;
+            let connection = tokio::time::timeout(
+                Duration::from_secs(10),
+                tls.connect(&TransportEndpoint::new(endpoint.to_string())),
+            )
+            .await
+            .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
+            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            (target, connection)
+        } else {
+            let ticket = IrohEndpointTicket::parse(endpoint).map_err(|error| {
+                NodError::transport(
+                    "transport.unavailable",
+                    format!("invalid peer endpoint for `{}`: {error}", peer.host),
+                )
+            })?;
+            let ticket_node_id = ticket
+                .node_id()
+                .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            let target = match configured_node_id {
+                Some(node_id) => {
+                    if node_id != ticket_node_id {
+                        return Err(NodError::unauthorized(format!(
+                            "peer `{}` ticket node id does not match pinned node id",
+                            peer.host
+                        )));
+                    }
+                    node_id
                 }
-                node_id
-            }
-            None => ticket_node_id,
+                None => ticket_node_id,
+            };
+            let transport = self.transport().await?;
+            let connection = tokio::time::timeout(
+                Duration::from_secs(10),
+                transport.connect(&TransportEndpoint::new(ticket.encode().map_err(
+                    |error| NodError::transport("transport.unavailable", error.to_string()),
+                )?)),
+            )
+            .await
+            .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
+            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            (target, connection)
         };
-        let transport = self.transport().await?;
-        let connection = tokio::time::timeout(
-            Duration::from_secs(10),
-            transport.connect(&TransportEndpoint::new(ticket.encode().map_err(
-                |error| NodError::transport("transport.unavailable", error.to_string()),
-            )?)),
-        )
-        .await
-        .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
-        .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
         let mut stream = connection
             .open_stream()
             .await
@@ -953,6 +1067,114 @@ impl IrohRemoteNodePort {
                 _ => {}
             }
         }
+    }
+
+    /// Sends a signed desired-state update and waits for the node acknowledgement.
+    pub async fn send_desired_state(
+        &self,
+        peer: &NodePeer,
+        update: &DesiredStateUpdate,
+    ) -> Result<DesiredStateAck, NodError> {
+        let (mut stream, _ack) = self.open_session(peer).await?;
+        send_message(
+            &mut stream,
+            Message::DesiredStateUpdate(update.clone()),
+            None,
+        )
+        .await?;
+        loop {
+            let Some(message) = recv_message(&mut stream).await? else {
+                return Err(NodError::transport(
+                    "transport.unavailable",
+                    "peer closed the desired-state stream before acknowledgement",
+                ));
+            };
+            match message {
+                Message::DesiredStateAck(ack) => return Ok(ack),
+                Message::OperationError(error) => return Err(protocol_error_to_nod(&error.error)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends a signed lease renewal and waits for the node acknowledgement.
+    pub async fn renew_lease(
+        &self,
+        peer: &NodePeer,
+        renew: &LeaseRenew,
+    ) -> Result<LeaseAck, NodError> {
+        let (mut stream, _ack) = self.open_session(peer).await?;
+        send_message(&mut stream, Message::LeaseRenew(renew.clone()), None).await?;
+        loop {
+            let Some(message) = recv_message(&mut stream).await? else {
+                return Err(NodError::transport(
+                    "transport.unavailable",
+                    "peer closed the lease stream before acknowledgement",
+                ));
+            };
+            match message {
+                Message::LeaseAck(ack) => return Ok(ack),
+                Message::OperationError(error) => return Err(protocol_error_to_nod(&error.error)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends a signed lease revocation and waits for the node acknowledgement.
+    pub async fn revoke_lease(
+        &self,
+        peer: &NodePeer,
+        revoke: &LeaseRevoke,
+    ) -> Result<LeaseAck, NodError> {
+        let (mut stream, _ack) = self.open_session(peer).await?;
+        send_message(&mut stream, Message::LeaseRevoke(revoke.clone()), None).await?;
+        loop {
+            let Some(message) = recv_message(&mut stream).await? else {
+                return Err(NodError::transport(
+                    "transport.unavailable",
+                    "peer closed the lease stream before acknowledgement",
+                ));
+            };
+            match message {
+                Message::LeaseAck(ack) => return Ok(ack),
+                Message::OperationError(error) => return Err(protocol_error_to_nod(&error.error)),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AuditForwardSender for IrohRemoteNodePort {
+    async fn send_audit_forward(
+        &self,
+        peer: &NodePeer,
+        forward: nod_protocol::messages::AuditForward,
+    ) -> Result<AuditAck, NodError> {
+        IrohRemoteNodePort::send_audit_forward(self, peer, forward).await
+    }
+}
+
+#[async_trait]
+impl CoordinatorControlPort for IrohRemoteNodePort {
+    async fn send_desired_state(
+        &self,
+        peer: &NodePeer,
+        update: &DesiredStateUpdate,
+    ) -> Result<DesiredStateAck, NodError> {
+        IrohRemoteNodePort::send_desired_state(self, peer, update).await
+    }
+
+    async fn renew_lease(&self, peer: &NodePeer, renew: &LeaseRenew) -> Result<LeaseAck, NodError> {
+        IrohRemoteNodePort::renew_lease(self, peer, renew).await
+    }
+
+    async fn revoke_lease(
+        &self,
+        peer: &NodePeer,
+        revoke: &LeaseRevoke,
+    ) -> Result<LeaseAck, NodError> {
+        IrohRemoteNodePort::revoke_lease(self, peer, revoke).await
     }
 }
 

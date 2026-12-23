@@ -4,6 +4,7 @@ pub mod agent_store;
 pub mod approval_store;
 pub mod audit_store;
 pub mod authority_store;
+pub mod coordinator_snapshot;
 pub mod daemon_approval;
 pub mod daemon_audit;
 pub mod event_journal;
@@ -17,6 +18,7 @@ pub use agent_store::FileAgentCredentialStore;
 pub use approval_store::PrivateApprovalStore;
 pub use audit_store::{AuditPublicKeyFile, LocalAuditStore, PrivateAuditStore};
 pub use authority_store::PrivateAuthorityStore;
+pub use coordinator_snapshot::FileCoordinatorSnapshotStore;
 pub use daemon_approval::DaemonApprovalStore;
 pub use daemon_audit::DaemonAuditStore;
 pub use event_journal::{

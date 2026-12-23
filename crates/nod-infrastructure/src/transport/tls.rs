@@ -378,11 +378,10 @@ impl ConnectionPort for TlsFallbackConnection {
             )));
         }
         let recv_stream = response.into_body();
-        Ok(Box::new(H2Stream::new(
-            send_stream,
-            recv_stream,
-            Some(permit),
-        )))
+        Ok(Box::new(
+            H2Stream::new(send_stream, recv_stream, Some(permit))
+                .hold_connection(self.inner.clone()),
+        ))
     }
 
     async fn accept_stream(&self) -> Result<Box<dyn StreamPort>, TransportError> {
@@ -411,6 +410,7 @@ pub struct H2Stream {
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
     permit: Option<OwnedSemaphorePermit>,
+    connection: Option<Arc<TlsConnectionInner>>,
     closed: bool,
 }
 
@@ -436,8 +436,14 @@ impl H2Stream {
             writer: Some(writer),
             reader: Some(reader),
             permit,
+            connection: None,
             closed: false,
         }
+    }
+
+    fn hold_connection(mut self, connection: Arc<TlsConnectionInner>) -> Self {
+        self.connection = Some(connection);
+        self
     }
 }
 

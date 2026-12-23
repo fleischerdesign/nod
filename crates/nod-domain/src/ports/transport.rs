@@ -69,6 +69,10 @@ pub trait TransportPort: Send + Sync {
     /// Accepts the next inbound connection.
     async fn accept(&self) -> Result<Box<dyn ConnectionPort>, TransportError>;
 
+    /// Enables server-side acceptance of peer-initiated streams on outbound
+    /// connections (bidirectional connection reuse for node protocol servers).
+    fn enable_bidirectional_accept(&self) {}
+
     /// Closes the transport (listener stops accepting; socket cleaned up).
     async fn close(&self) -> Result<(), TransportError> {
         Ok(())

@@ -46,7 +46,8 @@ use nod_infrastructure::provider::process::ProcessProviderFactory;
 use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
-    DaemonApprovalStore, DaemonAuditStore, LocalAuditStore, PrivateApprovalStore,
+    DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, LocalAuditStore,
+    PrivateApprovalStore,
 };
 use nod_infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::provider_state::FileProviderState;
@@ -88,6 +89,9 @@ fn production_with_governance(
     let state_dir = governance
         .map(|governance| governance.state_dir.clone())
         .unwrap_or_else(default_state_dir);
+    let coordinator_snapshot_store: Arc<
+        dyn nod_domain::ports::coordinator::CoordinatorSnapshotStorePort,
+    > = Arc::new(FileCoordinatorSnapshotStore::new(&state_dir));
     let audit_store = default_audit_store(
         governance.and_then(|governance| governance.policy.as_ref()),
         &state_dir,
@@ -126,7 +130,8 @@ fn production_with_governance(
     .with_process_runner(process_runner.clone())
     .with_input_files(input_files.clone())
     .with_system(system.clone())
-    .with_state_dir(state_dir.clone());
+    .with_state_dir(state_dir.clone())
+    .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
     if let Some(governance) = governance {
         inner = governance.apply(inner);
     }
@@ -184,6 +189,7 @@ fn production_with_governance(
         .with_input_files(input_files)
         .with_system(system)
         .with_state_dir(state_dir)
+        .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_capability_executor(local_handler)
         .with_execution_router(router);
     if let Some(governance) = governance {
@@ -287,6 +293,9 @@ impl Governance {
             .with_actor(self.actor.clone())
             .with_policy(self.policy.clone())
             .with_approvals(self.approvals.clone())
+            .with_coordinator_snapshot_store(Some(Arc::new(FileCoordinatorSnapshotStore::new(
+                &self.state_dir,
+            ))))
             .with_state_dir(self.state_dir.clone())
     }
 
