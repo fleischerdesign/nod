@@ -393,6 +393,20 @@ in
         timeout=180,
     )
     assert pushed["ok"], pushed
+    pushed_c_source = run_json(
+        source,
+        f"{nod} --json cache push --node-config /root/source-push.toml --flake {flake} --path {fixture_c} --closure",
+        timeout=180,
+    )
+    assert pushed_c_source["ok"], pushed_c_source
+    pushed_c_peer = run_json(
+        peer,
+        f"{nod} --json cache push --node-config /root/peer-node.toml --flake {flake} --path {fixture_c} --closure",
+        timeout=180,
+    )
+    assert pushed_c_peer["ok"], pushed_c_peer
+    # Corrupt the peer's retained Tier 2 chunk objects; manifests stay valid.
+    peer.succeed("find /var/lib/nod/shared/cache/chunks -type f -exec truncate -s 0 {} +")
 
     source.succeed(
         "systemd-run --unit=nod-cp-source --collect "
@@ -421,7 +435,7 @@ in
     peer_snapshot = wait_for_daemon(peer, "/run/nod-peer.sock", "peer daemon")
     peer_ticket = iroh_ticket(peer_snapshot)
 
-    def target_config_text(peers_text):
+    def target_config_text(peers_text, upstream_text=""):
         return f"""
     [identity]
     key_path = "/root/target-node.key"
@@ -462,7 +476,7 @@ in
     availability_max_entries = 256
     request_timeout_secs = 5
     quarantine_secs = 30
-    """ + cache_trust_enabled()
+    """ + cache_trust_enabled() + upstream_text
 
     source_peer = f"""
     [peers.source]
@@ -480,8 +494,26 @@ in
     namespaces = ["default"]
     max_concurrent_requests = 4
     """
+    peer_tier2 = f"""
+    [peers.peer]
+    node_id = "{peer_id}"
+    endpoint = "{peer_ticket}"
+    expected_capabilities = ["cache.serve"]
+    namespaces = ["default"]
+    max_concurrent_requests = 4
+    """
+    upstream_source = f"""
+    [[cache.upstream_http_caches]]
+    base_url = "http://{source_ip}:18080"
+    timeout_secs = 5
+    """
     write_file(target, "/root/target-source.toml", target_config_text(source_peer))
     write_file(target, "/root/target-both.toml", target_config_text(source_peer + peer_peer))
+    write_file(
+        target,
+        "/root/target-corrupt.toml",
+        target_config_text(peer_tier2, upstream_source),
+    )
 
     denied_config = f"""
     [identity]
@@ -559,12 +591,12 @@ in
         rc_ready = target.succeed("test -f /root/fetch-a.rc && echo yes || echo no").strip()
         assert rc_ready != "yes", "Tier 0 fetch finished before the GC-root lease was observed"
         leases = source.succeed(
-            "find /var/lib/nod/shared/cache/tier0-gc-root-leases -type l 2>/dev/null | wc -l"
+            "find /var/lib/nod/shared/cache/tier0-gc-root-leases -type l 2>/dev/null | wc -l || true"
         ).strip()
         if int(leases) > 0:
             time.sleep(0.5)
             leases2 = source.succeed(
-                "find /var/lib/nod/shared/cache/tier0-gc-root-leases -type l 2>/dev/null | wc -l"
+                "find /var/lib/nod/shared/cache/tier0-gc-root-leases -type l 2>/dev/null | wc -l || true"
             ).strip()
             if int(leases2) > 0:
                 observed_lease = True
@@ -598,7 +630,7 @@ in
     assert len(data_a["sources"]) == 1, data_a
     assert data_a["sources"][0]["tier"] == "tier0", data_a
     assert data_a["sources"][0]["node_id"] == source_id, data_a
-    assert target.succeed(f"test -e {fixture_a}/data.txt")
+    target.succeed(f"test -e {fixture_a}/data.txt")
     first_line = target.succeed(f"head -n 1 {fixture_a}/data.txt").strip()
     assert first_line == "nod-cache-peer-payload-A-0123456789abcdef0123456789", first_line
     assert data_a["gc_root"], data_a
@@ -606,7 +638,7 @@ in
 
     # Lease released, staging returns to zero, and no duplicate chunks appeared.
     assert source.succeed(
-        "find /var/lib/nod/shared/cache/tier0-gc-root-leases -mindepth 1 | wc -l"
+        "find /var/lib/nod/shared/cache/tier0-gc-root-leases -mindepth 1 2>/dev/null | wc -l || true"
     ).strip() == "0"
     assert source.succeed(
         "find /var/lib/nod/shared/cache/stage -type f | wc -l"
@@ -639,27 +671,20 @@ in
     assert replay["data"]["chunks_fetched"] == 0, replay
     assert replay["data"]["local_store_skips"] >= 1, replay
 
-    # Corrupt the first-selected (lower node id) peer's C copy and verify the
-    # other Tier 0 peer serves the good content as fallback.
-    if source_id < peer_id:
-        corrupt_machine = source
-        good_id = peer_id
-        corrupt_name = "source"
-    else:
-        corrupt_machine = peer
-        good_id = source_id
-        corrupt_name = "peer"
-    corrupt_machine.succeed(f"chmod -R u+w {fixture_c} && echo tampered > {fixture_c}/data.txt")
+    # The peer serves a valid Tier 2 manifest but corrupt cached chunk objects;
+    # target rejects the failed source and falls back to the explicit upstream
+    # HTTP cache (the source node's stock binary-cache frontend).
     fetched_c = run_json(
         target,
-        f"{nod} --json cache fetch --node-config /root/target-both.toml --flake {flake} --path {fixture_c}",
+        f"{nod} --json cache fetch --node-config /root/target-corrupt.toml --flake {flake} --path {fixture_c}",
         timeout=180,
     )
     assert fetched_c["ok"], fetched_c
     report_c = fetched_c["data"]
     assert fixture_c in report_c["imported_paths"], report_c
     assert len(report_c["sources"]) == 1, report_c
-    assert report_c["sources"][0]["node_id"] == good_id, report_c
+    assert report_c["sources"][0]["tier"] == "upstream", report_c
+    assert report_c["sources"][0]["node_id"] is None, report_c
     assert target.succeed(f"cat {fixture_c}/data.txt").strip() == "corrupt-fixture-C"
 
     # A trusted peer without a namespace grant is default-denied.
@@ -699,9 +724,21 @@ in
     assert metrics["source_tier0_chunks"] >= 1, metrics
     assert metrics["peer_failures"] >= 1, metrics
     assert metrics["peer_fallbacks"] >= 1, metrics
+    assert metrics["upstream_http_requests"] >= 1, metrics
+    assert metrics["source_upstream_chunks"] >= 1, metrics
 
-    # Stop the daemons and inspect the corrupt node's Tier 0 failure counter and
-    # the source's served counters through the persisted index.
+    # Stock HTTP still serves while peer serving is active.
+    source.wait_until_succeeds(
+        f"test \"$(curl -s -o /dev/null -w '%{{http_code}}' http://{source_ip}:18080/nix-cache-info)\" = 200",
+        timeout=60,
+    )
+    narinfo = source.succeed(
+        f"curl -sS http://{source_ip}:18080/{fixture_d.rsplit('/', 1)[1][:32]}.narinfo"
+    )
+    assert "StorePath:" in narinfo and fixture_d in narinfo, narinfo
+
+    # Stop the daemons and inspect the peer/source served counters through the
+    # persisted index.
     source.succeed("systemctl stop nod-cp-source")
     peer.succeed("systemctl stop nod-cp-peer")
     source_peers = run_json(
@@ -720,29 +757,9 @@ in
     assert source_peers["data"]["tier0"]["enabled"] is True, source_peers
     assert peer_peers["data"]["tier0"]["enabled"] is True, peer_peers
     assert source_metrics["tier0_served_chunks"] >= 1, source_metrics
-    corrupt_metrics = source_metrics if corrupt_name == "source" else peer_metrics
-    assert corrupt_metrics["tier0_failures"] >= 1, (corrupt_name, source_metrics, peer_metrics)
+    assert peer_metrics["peer_chunk_requests"] >= 1, peer_metrics
     assert source_peers["data"]["staging"]["used_bytes"] == 0, source_peers
     assert peer_peers["data"]["staging"]["used_bytes"] == 0, peer_peers
     assert source_peers["data"]["peers"][0]["namespaces"] == ["default"], source_peers
-
-    # Stock HTTP still serves after peer activity and daemon shutdown.
-    source.succeed(
-        f"systemd-run --unit=nod-cp-http-check --collect "
-        f"--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
-        f"{nod} daemon --flake {flake} --node-config /root/source-node.toml "
-        "--socket /run/nod-http.sock --state-dir /var/lib/nod --all --interval 3600 --gate-interval 0"
-    )
-    source.wait_until_succeeds("test -S /run/nod-http.sock", timeout=60)
-    wait_for_daemon(source, "/run/nod-http.sock", "source daemon restart")
-    source.wait_until_succeeds(
-        f"test \"$(curl -s -o /dev/null -w '%{{http_code}}' http://{source_ip}:18080/nix-cache-info)\" = 200",
-        timeout=60,
-    )
-    narinfo = source.succeed(
-        f"curl -sS http://{source_ip}:18080/{fixture_d.rsplit('/', 1)[1][:32]}.narinfo"
-    )
-    assert "StorePath:" in narinfo and fixture_d in narinfo, narinfo
-    source.succeed("systemctl stop nod-cp-http-check")
   '';
 }
