@@ -12,6 +12,10 @@ use serde_json::Value;
 use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
+use crate::operations::cache::{
+    CacheDeleteInput, CacheExportInput, CacheGcInput, CachePinInput, CachePushInput,
+    CachePushOutput, CacheRebuildInput, CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
+};
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::coordinator::{
     CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
@@ -645,6 +649,154 @@ define_catalog! {
         input_schema: || schema_of::<CacheServeInput>(),
         output_schema: || envelope_schema::<CacheServeOutput>(),
     }, handler: crate::operations::store::cache_serve, input: CacheServeInput, output: CacheServeOutput;
+    CacheStatus => "cache_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Cache status",
+        description:
+        "Report namespace cache manifests, chunks, variants, pins, quotas, usage metrics and active uploads.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.status"],
+        input_schema: || schema_of::<CacheStatusInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheStatus>(),
+    }, handler: crate::operations::cache::cache_status, input: CacheStatusInput, output: nod_domain::cache::model::CacheStatus;
+    CachePush => "cache_push", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache push",
+        description:
+        "Push Nix store paths (or closures) into the namespace cache with hash verification, trust policy, conflict guard and server-side signing.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.push"],
+        input_schema: || schema_of::<CachePushInput>(),
+        output_schema: || envelope_schema::<CachePushOutput>(),
+    }, handler: crate::operations::cache::cache_push, input: CachePushInput, output: CachePushOutput;
+    CacheVerify => "cache_verify", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Cache verify",
+        description:
+        "Verify cache manifests, chunk encodings, NAR reconstruction and cached HTTP variants.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.verify"],
+        input_schema: || schema_of::<CacheVerifyInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheVerifyReport>(),
+    }, handler: crate::operations::cache::cache_verify, input: CacheVerifyInput, output: nod_domain::cache::model::CacheVerifyReport;
+    CacheGc => "cache_gc", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache GC",
+        description:
+        "Compute or execute closure-aware cache garbage collection with pin/lease protection and commit-before-delete.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.gc"],
+        input_schema: || schema_of::<CacheGcInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheGcReport>(),
+    }, handler: crate::operations::cache::cache_gc, input: CacheGcInput, output: nod_domain::cache::model::CacheGcReport;
+    CachePin => "cache_pin", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache pin",
+        description: "Create a manual or rollout/generation pin for a cached store path or closure.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.pin"],
+        input_schema: || schema_of::<CachePinInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CachePinReport>(),
+    }, handler: crate::operations::cache::cache_pin, input: CachePinInput, output: nod_domain::cache::model::CachePinReport;
+    CacheUnpin => "cache_unpin", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache unpin",
+        description: "Remove cache pins by id, store path or owner.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.unpin"],
+        input_schema: || schema_of::<CacheUnpinInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CachePinReport>(),
+    }, handler: crate::operations::cache::cache_unpin, input: CacheUnpinInput, output: nod_domain::cache::model::CachePinReport;
+    CacheExport => "cache_export", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache export",
+        description: "Export namespace metadata, manifests, chunks and variants to a directory.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.export"],
+        input_schema: || schema_of::<CacheExportInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheExportReport>(),
+    }, handler: crate::operations::cache::cache_export, input: CacheExportInput, output: nod_domain::cache::model::CacheExportReport;
+    CacheDelete => "cache_delete", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache delete",
+        description: "Delete cache store paths or a whole namespace with tombstones and physical cleanup.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.delete"],
+        input_schema: || schema_of::<CacheDeleteInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheDeleteReport>(),
+    }, handler: crate::operations::cache::cache_delete, input: CacheDeleteInput, output: nod_domain::cache::model::CacheDeleteReport;
+    CacheRebuildIndex => "cache_rebuild_index", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache rebuild index",
+        description: "Rebuild namespace metadata from stored manifest/chunk objects.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.rebuild"],
+        input_schema: || schema_of::<CacheRebuildInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::model::CacheRebuildReport>(),
+    }, handler: crate::operations::cache::cache_rebuild_index, input: CacheRebuildInput, output: nod_domain::cache::model::CacheRebuildReport;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -905,7 +1057,7 @@ pub mod cli_ops {
     pub const PROVIDER_ADOPT: &str = "provider_adopt";
     pub const CONFIG: &str = "config";
     pub const STORE_OPTIMIZE: &str = "store_optimize";
-    pub const CACHE_PUSH: &str = "cache_push";
+    pub const STORE_PUSH: &str = "store_push";
     pub const GRAPH: &str = "graph";
     pub const EXPORT: &str = "export";
     pub const INIT: &str = "init";
@@ -1230,11 +1382,11 @@ static CLI_OPERATIONS: &[CliOperationSpec] = &[
         Effect::StateChanging
     ),
     cli_operation!(
-        cli_ops::CACHE_PUSH,
-        "cli_cache",
+        cli_ops::STORE_PUSH,
+        "cli_store",
         "cli_policy",
-        "Push cache",
-        "Push closures to a binary cache.",
+        "Push store cache",
+        "Push closures to a remote binary cache.",
         CapabilityGroup::Cli,
         Effect::StateChanging
     ),
@@ -1347,14 +1499,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 33);
+        assert_eq!(entries.len(), 42);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 33);
+        assert_eq!(unique.len(), 42);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1390,7 +1542,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            32
+            41
         );
     }
 
@@ -1437,6 +1589,14 @@ mod tests {
             CapabilityId::CoordinatorNodes,
             CapabilityId::CoordinatorQueue,
             CapabilityId::CoordinatorLeases,
+            CapabilityId::CacheStatus,
+            CapabilityId::CacheVerify,
+            CapabilityId::CacheGc,
+            CapabilityId::CachePin,
+            CapabilityId::CacheUnpin,
+            CapabilityId::CacheExport,
+            CapabilityId::CacheDelete,
+            CapabilityId::CacheRebuildIndex,
         ]
         .into_iter()
         .collect();
@@ -1472,6 +1632,9 @@ mod tests {
                 CapabilityId::ProviderApply,
                 CapabilityId::StorePull,
                 CapabilityId::StoreServe,
+                CapabilityId::CachePush,
+                CapabilityId::CacheVerify,
+                CapabilityId::CacheGc,
             ]
             .into_iter()
             .collect()
@@ -1573,7 +1736,7 @@ mod tests {
             cli_ops::PROVIDER_ADOPT,
             cli_ops::CONFIG,
             cli_ops::STORE_OPTIMIZE,
-            cli_ops::CACHE_PUSH,
+            cli_ops::STORE_PUSH,
             cli_ops::GRAPH,
             cli_ops::EXPORT,
             cli_ops::INIT,

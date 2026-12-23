@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_status`.",
+  "properties": {
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CacheStatusInput",
+  "type": "object"
+}

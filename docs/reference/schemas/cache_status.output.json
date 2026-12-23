@@ -1,0 +1,490 @@
+{
+  "$defs": {
+    "CacheMetrics": {
+      "additionalProperties": false,
+      "description": "Aggregate usage counters per namespace for status/metrics.",
+      "properties": {
+        "bytes_deduplicated": {
+          "default": 0,
+          "description": "Bytes saved by chunk dedup.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_reclaimed": {
+          "default": 0,
+          "description": "Bytes reclaimed by GC/deletion.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_served": {
+          "default": 0,
+          "description": "Bytes served/read.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_uploaded": {
+          "default": 0,
+          "description": "Bytes uploaded/accepted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "default": 0,
+          "description": "Chunks currently stored.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_deduplicated": {
+          "default": 0,
+          "description": "Chunks deduplicated.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_written": {
+          "default": 0,
+          "description": "Chunks written.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conflicts": {
+          "default": 0,
+          "description": "Conflict rejections/quarantines.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gc_runs": {
+          "default": 0,
+          "description": "GC runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifests": {
+          "default": 0,
+          "description": "Manifests currently active.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pins": {
+          "default": 0,
+          "description": "Pins currently active (including unexpired future expiries).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests": {
+          "default": 0,
+          "description": "Total handled requests (HTTP and internal operations).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_bytes": {
+          "default": 0,
+          "description": "Used storage bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "variants": {
+          "default": 0,
+          "description": "Variants currently stored.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verify_failures": {
+          "default": 0,
+          "description": "Verification failures/corruption detections.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "CacheQuota": {
+      "additionalProperties": false,
+      "description": "Namespace quota (hard, fail-closed).",
+      "properties": {
+        "max_bytes": {
+          "description": "Maximum stored bytes (chunks + variants + manifests).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "description": "Maximum distinct chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifests": {
+          "description": "Maximum active manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_pins": {
+          "description": "Maximum pins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_bytes",
+        "max_manifests",
+        "max_chunks",
+        "max_pins"
+      ],
+      "type": "object"
+    },
+    "CacheStatus": {
+      "additionalProperties": false,
+      "description": "Complete operator-facing cache status for one namespace.",
+      "properties": {
+        "active_uploads": {
+          "description": "Active (unexpired) upload transactions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "available_bytes": {
+          "description": "Remaining quota bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunk_pool": {
+          "$ref": "#/$defs/ChunkPoolMode",
+          "description": "Chunk pool mode."
+        },
+        "chunks": {
+          "description": "Distinct chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conflicts": {
+          "description": "Recorded conflicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "encoded_chunks": {
+          "description": "Stored encodings.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "http_listen": {
+          "default": null,
+          "description": "HTTP listener address when enabled/started.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifests": {
+          "description": "Active manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metrics": {
+          "$ref": "#/$defs/CacheMetrics",
+          "description": "Usage counters."
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace status."
+        },
+        "pins": {
+          "description": "Active pins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quota": {
+          "$ref": "#/$defs/CacheQuota",
+          "description": "Configured quota."
+        },
+        "used_bytes": {
+          "description": "Used bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "variants": {
+          "description": "Stored HTTP variants.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "namespace",
+        "chunk_pool",
+        "quota",
+        "manifests",
+        "chunks",
+        "encoded_chunks",
+        "variants",
+        "pins",
+        "active_uploads",
+        "conflicts",
+        "used_bytes",
+        "available_bytes",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "ChunkPoolMode": {
+      "description": "Whether chunks are physically shared across namespaces or isolated per\nnamespace. Metadata is always namespace-isolated; shared pools are opt-in.",
+      "oneOf": [
+        {
+          "const": "isolated",
+          "description": "Each namespace has its own chunk object namespace.",
+          "type": "string"
+        },
+        {
+          "const": "shared",
+          "description": "Physical chunk objects are deduplicated across namespaces; access\nremains authorized through manifests/grants.",
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CacheStatus",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_unpin`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ids": {
+      "default": [],
+      "description": "Pin ids to remove.",
+      "items": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "owner": {
+      "default": null,
+      "description": "Remove pins owned by this owner.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "store_path": {
+      "default": null,
+      "description": "Remove pins for this store path.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CacheUnpinInput",
+  "type": "object"
+}

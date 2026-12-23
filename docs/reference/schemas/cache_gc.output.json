@@ -1,0 +1,503 @@
+{
+  "$defs": {
+    "CacheGcChunkCandidate": {
+      "additionalProperties": false,
+      "description": "One collectable chunk candidate in a GC plan.",
+      "properties": {
+        "bytes_reclaimable": {
+          "description": "Bytes reclaimed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "content_hash": {
+          "description": "Raw content hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "encoded_hashes": {
+          "description": "Encodings that can be removed.",
+          "items": {
+            "description": "BLAKE3-256 content hash encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "content_hash",
+        "encoded_hashes",
+        "bytes_reclaimable"
+      ],
+      "type": "object"
+    },
+    "CacheGcManifestCandidate": {
+      "additionalProperties": false,
+      "description": "One collectable manifest candidate in a GC plan.",
+      "properties": {
+        "manifest_bytes": {
+          "description": "Stored manifest bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest_hash": {
+          "description": "Manifest hash removed.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Raw NAR size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "store_path": {
+          "description": "Store path removed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "store_path",
+        "manifest_hash",
+        "nar_size",
+        "manifest_bytes"
+      ],
+      "type": "object"
+    },
+    "CacheGcMissingReference": {
+      "additionalProperties": false,
+      "description": "Missing reference discovered while marking a pinned closure.",
+      "properties": {
+        "from": {
+          "description": "Path whose closure referenced the missing path.",
+          "type": "string"
+        },
+        "missing": {
+          "description": "Missing referenced path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "missing"
+      ],
+      "type": "object"
+    },
+    "CacheGcPlan": {
+      "additionalProperties": false,
+      "description": "Dry-run or executable GC plan.",
+      "properties": {
+        "bytes_reclaimable": {
+          "description": "Total bytes reclaimable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "description": "Chunks selected for removal.",
+          "items": {
+            "$ref": "#/$defs/CacheGcChunkCandidate"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "Creation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "dry_run": {
+          "description": "Whether this plan was dry-run.",
+          "type": "boolean"
+        },
+        "grace_until": {
+          "description": "Grace cutoff; manifests newer than this are retained when unpinned.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "manifests": {
+          "description": "Manifests selected for removal.",
+          "items": {
+            "$ref": "#/$defs/CacheGcManifestCandidate"
+          },
+          "type": "array"
+        },
+        "missing_references": {
+          "default": [],
+          "description": "Missing references discovered while traversing pinned closures.",
+          "items": {
+            "$ref": "#/$defs/CacheGcMissingReference"
+          },
+          "type": "array"
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace evaluated."
+        },
+        "retained": {
+          "description": "Retained manifests with reasons.",
+          "items": {
+            "$ref": "#/$defs/CacheGcRetained"
+          },
+          "type": "array"
+        },
+        "variants": {
+          "description": "Variants selected for removal.",
+          "items": {
+            "$ref": "#/$defs/CacheGcVariantCandidate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "namespace",
+        "dry_run",
+        "created_at",
+        "grace_until",
+        "retained",
+        "manifests",
+        "chunks",
+        "variants",
+        "bytes_reclaimable"
+      ],
+      "type": "object"
+    },
+    "CacheGcReport": {
+      "additionalProperties": false,
+      "description": "Result of executing GC (metadata committed before deletes).",
+      "properties": {
+        "bytes_reclaimed": {
+          "description": "Bytes reclaimed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_removed": {
+          "description": "Chunks removed from metadata.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "executed": {
+          "description": "Whether metadata/objects were actually removed.",
+          "type": "boolean"
+        },
+        "manifests_removed": {
+          "description": "Manifests removed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "physical_objects_deleted": {
+          "description": "Physical chunk objects deleted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plan": {
+          "$ref": "#/$defs/CacheGcPlan",
+          "description": "The executed plan."
+        },
+        "variants_removed": {
+          "description": "Variants removed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plan",
+        "executed",
+        "manifests_removed",
+        "chunks_removed",
+        "physical_objects_deleted",
+        "variants_removed",
+        "bytes_reclaimed"
+      ],
+      "type": "object"
+    },
+    "CacheGcRetained": {
+      "additionalProperties": false,
+      "description": "One marked/retained manifest in a GC plan.",
+      "properties": {
+        "manifest_hash": {
+          "description": "Manifest hash kept.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "pin_ids": {
+          "default": [],
+          "description": "Pin ids protecting the path, when applicable.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Reason (`pin`, `closure`, `grace`, `pending_upload`).",
+          "type": "string"
+        },
+        "store_path": {
+          "description": "Store path kept.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "store_path",
+        "manifest_hash",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "CacheGcVariantCandidate": {
+      "additionalProperties": false,
+      "description": "One collectable variant candidate in a GC plan.",
+      "properties": {
+        "bytes_reclaimable": {
+          "description": "File bytes reclaimed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key": {
+          "description": "Variant key.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Relative URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "url",
+        "bytes_reclaimable"
+      ],
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CacheGcReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

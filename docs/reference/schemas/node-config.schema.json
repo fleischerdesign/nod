@@ -227,6 +227,413 @@
         }
       ]
     },
+    "CacheChunkingConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.chunking]` parameters.",
+      "properties": {
+        "avg": {
+          "default": 262144,
+          "description": "Average chunk size (power of two).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max": {
+          "default": 1048576,
+          "description": "Maximum chunk size.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min": {
+          "default": 65536,
+          "description": "Minimum chunk size.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheCompression": {
+      "description": "Supported NAR compression codecs.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "Uncompressed raw NAR.",
+          "type": "string"
+        },
+        {
+          "const": "zstd",
+          "description": "Zstandard frame(s).",
+          "type": "string"
+        }
+      ]
+    },
+    "CacheConfig": {
+      "additionalProperties": false,
+      "description": "Strict `[cache]` configuration.",
+      "properties": {
+        "cache_dir": {
+          "default": null,
+          "description": "Cache storage root (defaults to `<state.shared>/cache`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chunk_pool": {
+          "$ref": "#/$defs/ChunkPoolMode",
+          "default": "isolated",
+          "description": "Chunk pool isolation (`isolated` default, `shared` opt-in)."
+        },
+        "chunking": {
+          "$ref": "#/$defs/CacheChunkingConfig",
+          "default": {
+            "avg": 262144,
+            "max": 1048576,
+            "min": 65536
+          },
+          "description": "FastCDC chunking parameters."
+        },
+        "compression": {
+          "$ref": "#/$defs/CacheCompression",
+          "default": "zstd",
+          "description": "At-rest chunk compression (`zstd` default, `none`)."
+        },
+        "compression_level": {
+          "default": 3,
+          "description": "Zstd level for chunks (1..=22; default 3).",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "default_compression": {
+          "$ref": "#/$defs/CacheCompression",
+          "default": "zstd",
+          "description": "Default HTTP NAR variant compression (`zstd` default, `none`)."
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the cache engine and its capabilities are enabled.",
+          "type": "boolean"
+        },
+        "gc_grace_secs": {
+          "default": 86400,
+          "description": "GC grace period in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "http": {
+          "$ref": "#/$defs/CacheHttpConfig",
+          "default": {
+            "allow_agent_tokens": true,
+            "auth_file": null,
+            "enabled": false,
+            "listen": null,
+            "max_body_bytes": 8589934592,
+            "max_concurrent_requests": 64,
+            "priority": 30,
+            "rate_limit_per_sec": 1000,
+            "read_policy": "authenticated",
+            "staging_ttl_secs": 3600
+          },
+          "description": "Opt-in HTTP binary-cache listener."
+        },
+        "limits": {
+          "$ref": "#/$defs/CacheLimitsConfig",
+          "default": {
+            "max_chunk_bytes": 1048576,
+            "max_chunks": 1000000,
+            "max_closure_paths": 100000,
+            "max_manifest_bytes": 67108864,
+            "max_nar_bytes": 8589934592,
+            "max_narinfo_bytes": 1048576
+          },
+          "description": "Validation/storage bounds."
+        },
+        "namespace": {
+          "default": "default",
+          "description": "Namespace served/used by default.",
+          "type": "string"
+        },
+        "quota": {
+          "$ref": "#/$defs/CacheQuotaConfig",
+          "default": {
+            "max_bytes": 10737418240,
+            "max_chunks": 1000000,
+            "max_manifests": 100000,
+            "max_pins": 10000
+          },
+          "description": "Namespace quota."
+        },
+        "signing_key_paths": {
+          "default": [],
+          "description": "Active Nix signing key file paths (mode 0600; required for server-side\nsigning).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/CacheTrustConfig",
+          "default": {
+            "allow_unsigned": false,
+            "conflict_policy": "reject",
+            "proof_of_possession": "require_on_duplicate",
+            "require_closure_complete": true,
+            "require_manifest_signature": true,
+            "require_nix_signatures": true,
+            "trusted_builders": [],
+            "trusted_nix_keys": []
+          },
+          "description": "Namespace trust/conflict/proof-of-possession policy."
+        },
+        "upload_txn_ttl_secs": {
+          "default": 3600,
+          "description": "Pending upload transaction TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_http_caches": {
+          "default": [],
+          "description": "Optional upstream HTTP binary cache base URLs (parse-only in I10a).",
+          "items": {
+            "$ref": "#/$defs/HttpCacheConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CacheHttpConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.http]` opt-in HTTP binary-cache listener configuration.",
+      "properties": {
+        "allow_agent_tokens": {
+          "default": true,
+          "description": "Allow daemon-issued agent credentials as bearer tokens.",
+          "type": "boolean"
+        },
+        "auth_file": {
+          "default": null,
+          "description": "Optional auth file (JSON, mode 0600) with hashed basic/bearer secrets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable the HTTP binary-cache listener (off by default).",
+          "type": "boolean"
+        },
+        "listen": {
+          "default": null,
+          "description": "Explicit listen address (`IP:port`, e.g. `127.0.0.1:8080`); required\nwhen enabled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_body_bytes": {
+          "default": 8589934592,
+          "description": "Maximum request body size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_requests": {
+          "default": 64,
+          "description": "Maximum in-flight HTTP requests.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priority": {
+          "default": 30,
+          "description": "`nix-cache-info` Priority value.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "rate_limit_per_sec": {
+          "default": 1000,
+          "description": "Global requests-per-second limit (0 disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "read_policy": {
+          "$ref": "#/$defs/CacheHttpReadPolicy",
+          "default": "authenticated",
+          "description": "Read authentication policy (`public` or `authenticated`; writes are\nalways authenticated)."
+        },
+        "staging_ttl_secs": {
+          "default": 3600,
+          "description": "Staging file TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheHttpReadPolicy": {
+      "description": "HTTP read authentication policy.",
+      "oneOf": [
+        {
+          "const": "public",
+          "description": "Reads (`nix-cache-info`, narinfo, NAR) are unauthenticated.",
+          "type": "string"
+        },
+        {
+          "const": "authenticated",
+          "description": "Reads require authentication like writes.",
+          "type": "string"
+        }
+      ]
+    },
+    "CacheLimitsConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.limits]` bounds.",
+      "properties": {
+        "max_chunk_bytes": {
+          "default": 1048576,
+          "description": "Maximum chunk size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 1000000,
+          "description": "Maximum chunks per manifest.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_closure_paths": {
+          "default": 100000,
+          "description": "Maximum closure references.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifest_bytes": {
+          "default": 67108864,
+          "description": "Maximum canonical manifest size.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nar_bytes": {
+          "default": 8589934592,
+          "description": "Maximum raw NAR size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_narinfo_bytes": {
+          "default": 1048576,
+          "description": "Maximum narinfo document size.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheQuotaConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.quota]` hard limits.",
+      "properties": {
+        "max_bytes": {
+          "default": 10737418240,
+          "description": "Maximum stored bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 1000000,
+          "description": "Maximum distinct chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifests": {
+          "default": 100000,
+          "description": "Maximum active manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_pins": {
+          "default": 10000,
+          "description": "Maximum pins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheTrustConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.trust]` policy.",
+      "properties": {
+        "allow_unsigned": {
+          "default": false,
+          "description": "Explicit development-mode bypass for unsigned content.",
+          "type": "boolean"
+        },
+        "conflict_policy": {
+          "$ref": "#/$defs/ConflictPolicy",
+          "default": "reject",
+          "description": "Same-path different-NAR conflict policy."
+        },
+        "proof_of_possession": {
+          "$ref": "#/$defs/ProofOfPossessionPolicy",
+          "default": "require_on_duplicate",
+          "description": "Proof-of-possession policy."
+        },
+        "require_closure_complete": {
+          "default": true,
+          "description": "Require references to already exist in the namespace.",
+          "type": "boolean"
+        },
+        "require_manifest_signature": {
+          "default": true,
+          "description": "Require a valid node/manifest signature.",
+          "type": "boolean"
+        },
+        "require_nix_signatures": {
+          "default": true,
+          "description": "Require a trusted Nix signature on non-CA paths.",
+          "type": "boolean"
+        },
+        "trusted_builders": {
+          "default": [],
+          "description": "Trusted builder node ids (64 lowercase hex).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trusted_nix_keys": {
+          "default": [],
+          "description": "Trusted Nix public keys (`<name>:<base64>`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "CapabilitiesConfig": {
       "additionalProperties": false,
       "description": "Enabled capabilities configuration.",
@@ -487,6 +894,41 @@
         {
           "const": "deprecated",
           "description": "Deprecated, scheduled for removal.",
+          "type": "string"
+        }
+      ]
+    },
+    "ChunkPoolMode": {
+      "description": "Whether chunks are physically shared across namespaces or isolated per\nnamespace. Metadata is always namespace-isolated; shared pools are opt-in.",
+      "oneOf": [
+        {
+          "const": "isolated",
+          "description": "Each namespace has its own chunk object namespace.",
+          "type": "string"
+        },
+        {
+          "const": "shared",
+          "description": "Physical chunk objects are deduplicated across namespaces; access\nremains authorized through manifests/grants.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConflictPolicy": {
+      "description": "Conflict handling policy for same store path with different NAR hash.",
+      "oneOf": [
+        {
+          "const": "reject",
+          "description": "Reject the conflicting upload and record it.",
+          "type": "string"
+        },
+        {
+          "const": "quarantine",
+          "description": "Store the incoming manifest as quarantined (not active) and record it.",
+          "type": "string"
+        },
+        {
+          "const": "allow_content_addressed",
+          "description": "Allow replacement only for content-addressed paths (`ca` present);\nnon-CA paths are still rejected.",
           "type": "string"
         }
       ]
@@ -913,6 +1355,21 @@
       },
       "type": "object"
     },
+    "ProofOfPossessionPolicy": {
+      "description": "Proof-of-possession policy for deduplicated pushes.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "No proof required.",
+          "type": "string"
+        },
+        {
+          "const": "require_on_duplicate",
+          "description": "If referenced NAR/chunks already exist, the pusher must prove it has\nthe content (streamed NAR verification or chunk proofs).",
+          "type": "string"
+        }
+      ]
+    },
     "ProviderNodeConfig": {
       "additionalProperties": false,
       "description": "One provider runner configured on the node.",
@@ -1190,6 +1647,64 @@
       ],
       "default": null,
       "description": "Optional desired-state authority configuration."
+    },
+    "cache": {
+      "$ref": "#/$defs/CacheConfig",
+      "default": {
+        "cache_dir": null,
+        "chunk_pool": "isolated",
+        "chunking": {
+          "avg": 262144,
+          "max": 1048576,
+          "min": 65536
+        },
+        "compression": "zstd",
+        "compression_level": 3,
+        "default_compression": "zstd",
+        "enabled": false,
+        "gc_grace_secs": 86400,
+        "http": {
+          "allow_agent_tokens": true,
+          "auth_file": null,
+          "enabled": false,
+          "listen": null,
+          "max_body_bytes": 8589934592,
+          "max_concurrent_requests": 64,
+          "priority": 30,
+          "rate_limit_per_sec": 1000,
+          "read_policy": "authenticated",
+          "staging_ttl_secs": 3600
+        },
+        "limits": {
+          "max_chunk_bytes": 1048576,
+          "max_chunks": 1000000,
+          "max_closure_paths": 100000,
+          "max_manifest_bytes": 67108864,
+          "max_nar_bytes": 8589934592,
+          "max_narinfo_bytes": 1048576
+        },
+        "namespace": "default",
+        "quota": {
+          "max_bytes": 10737418240,
+          "max_chunks": 1000000,
+          "max_manifests": 100000,
+          "max_pins": 10000
+        },
+        "signing_key_paths": [],
+        "trust": {
+          "allow_unsigned": false,
+          "conflict_policy": "reject",
+          "proof_of_possession": "require_on_duplicate",
+          "require_closure_complete": true,
+          "require_manifest_signature": true,
+          "require_nix_signatures": true,
+          "trusted_builders": [],
+          "trusted_nix_keys": []
+        },
+        "upload_txn_ttl_secs": 3600,
+        "upstream_http_caches": []
+      },
+      "description": "Namespace-scoped cache engine and opt-in HTTP binary-cache listener."
     },
     "capabilities": {
       "$ref": "#/$defs/CapabilitiesConfig",

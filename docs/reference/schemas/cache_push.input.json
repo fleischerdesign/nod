@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_push`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "closure": {
+      "default": false,
+      "description": "Push each path's full reference closure.",
+      "type": "boolean"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paths": {
+      "description": "Nix store paths to push into the cache.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "paths"
+  ],
+  "title": "CachePushInput",
+  "type": "object"
+}

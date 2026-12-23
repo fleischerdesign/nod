@@ -235,7 +235,16 @@
         "approval_request",
         "store_pull",
         "store_serve",
-        "cache_serve"
+        "cache_serve",
+        "cache_status",
+        "cache_push",
+        "cache_verify",
+        "cache_gc",
+        "cache_pin",
+        "cache_unpin",
+        "cache_export",
+        "cache_delete",
+        "cache_rebuild_index"
       ],
       "type": "string"
     },

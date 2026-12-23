@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_pin`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "closure": {
+      "default": true,
+      "description": "Pin the full reference closure.",
+      "type": "boolean"
+    },
+    "kind": {
+      "default": "manual",
+      "description": "Pin kind (`manual`, `generation`, `rollout`, `desired_state`).",
+      "type": "string"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "owner": {
+      "default": null,
+      "description": "Owner label (defaults to actor label).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "store_path": {
+      "description": "Store path to pin.",
+      "type": "string"
+    },
+    "ttl_secs": {
+      "default": null,
+      "description": "Optional TTL in seconds.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "store_path"
+  ],
+  "title": "CachePinInput",
+  "type": "object"
+}

@@ -924,6 +924,230 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Cache upload committed (ids only; no paths or secrets).",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_stored": {
+                  "description": "Stored bytes.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "nar_hash": {
+                  "description": "NAR SHA-256 (narinfo form).",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "nar_hash",
+                "bytes_stored"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_upload_committed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Conflicting cache upload rejected or quarantined.",
+          "properties": {
+            "data": {
+              "properties": {
+                "existing_nar_hash": {
+                  "description": "Existing NAR hash.",
+                  "type": "string"
+                },
+                "incoming_nar_hash": {
+                  "description": "Incoming NAR hash.",
+                  "type": "string"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "existing_nar_hash",
+                "incoming_nar_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_conflict_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Cache GC run finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_reclaimed": {
+                  "description": "Bytes reclaimed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_removed": {
+                  "description": "Chunks removed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "dry_run": {
+                  "description": "Whether this was a dry-run.",
+                  "type": "boolean"
+                },
+                "manifests_removed": {
+                  "description": "Manifests removed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "dry_run",
+                "manifests_removed",
+                "chunks_removed",
+                "bytes_reclaimed"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_gc_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Cache pin or unpin occurred.",
+          "properties": {
+            "data": {
+              "properties": {
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "pinned": {
+                  "description": "Whether the path is now pinned.",
+                  "type": "boolean"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "pinned"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_pin_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Cache path/namespace data was deleted.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_reclaimed": {
+                  "description": "Bytes reclaimed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_removed": {
+                  "description": "Chunks removed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "manifests_removed": {
+                  "description": "Manifests removed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "namespace_deleted": {
+                  "description": "Whether the whole namespace was deleted.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "namespace",
+                "namespace_deleted",
+                "manifests_removed",
+                "chunks_removed",
+                "bytes_reclaimed"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_data_deleted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

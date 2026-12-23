@@ -1,0 +1,652 @@
+//! `cache_*` catalog operations over the application cache service.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::cache::{
+    CacheDeleteRequest, CacheExportRequest, CacheGcRequest, CacheNixPushRequest,
+    CacheOperationContext, CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest,
+    CacheUnpinRequest, CacheVerifyRequest,
+};
+use crate::catalog::CapabilityId;
+use crate::contract::ApiError;
+use crate::governance::{enforce_destructive, DestructiveCheck};
+use crate::observability::OperationEvents;
+use crate::operations::OperationsContext;
+use nod_domain::cache::model::{
+    CacheDeleteReport, CacheExportReport, CacheGcReport, CachePinReport, CacheRebuildReport,
+    CacheStatus, CacheVerifyReport,
+};
+use nod_domain::cache::CacheNamespace;
+use nod_domain::time::now;
+
+/// Input for `cache_status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheStatusInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// Input for `cache_push`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePushInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Nix store paths to push into the cache.
+    pub paths: Vec<String>,
+    /// Push each path's full reference closure.
+    #[serde(default)]
+    pub closure: bool,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Output for `cache_push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePushOutput {
+    /// Namespace pushed into.
+    pub namespace: CacheNamespace,
+    /// Per-path push outcomes.
+    pub pushes: Vec<CachePushOutcome>,
+}
+
+/// Input for `cache_verify`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheVerifyInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional subset of store paths (empty = all).
+    #[serde(default)]
+    pub store_paths: Vec<String>,
+    /// Whether to verify cached HTTP variants too.
+    #[serde(default = "default_true")]
+    pub verify_variants: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Input for `cache_gc`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheGcInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Plan only without deleting metadata/objects.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Optional grace period override in seconds.
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Input for `cache_pin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePinInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Store path to pin.
+    pub store_path: String,
+    /// Pin the full reference closure.
+    #[serde(default = "default_true")]
+    pub closure: bool,
+    /// Owner label (defaults to actor label).
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Pin kind (`manual`, `generation`, `rollout`, `desired_state`).
+    #[serde(default = "default_pin_kind")]
+    pub kind: String,
+    /// Optional TTL in seconds.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+fn default_pin_kind() -> String {
+    "manual".to_string()
+}
+
+/// Input for `cache_unpin`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheUnpinInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Pin ids to remove.
+    #[serde(default)]
+    pub ids: Vec<Uuid>,
+    /// Remove pins for this store path.
+    #[serde(default)]
+    pub store_path: Option<String>,
+    /// Remove pins owned by this owner.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Input for `cache_export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheExportInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Destination directory for exported metadata/objects.
+    pub destination: PathBuf,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Input for `cache_delete`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheDeleteInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Store paths to delete.
+    #[serde(default)]
+    pub store_paths: Vec<String>,
+    /// Delete the entire namespace.
+    #[serde(default)]
+    pub delete_namespace: bool,
+    /// Safe reason label recorded in tombstones.
+    #[serde(default = "default_delete_reason")]
+    pub reason: String,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+fn default_delete_reason() -> String {
+    "delete".to_string()
+}
+
+/// Input for `cache_rebuild_index`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRebuildInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Reset the namespace's index entries before repopulating.
+    #[serde(default)]
+    pub reset: bool,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+fn cache_context(ctx: &OperationsContext, run_id: &str) -> CacheOperationContext {
+    CacheOperationContext::from_actor(Some(ctx.actor()), Some(run_id.to_string()))
+}
+
+async fn authorize_cache(
+    ctx: &OperationsContext,
+    capability: CapabilityId,
+    approval_id: Option<String>,
+    mutating: bool,
+) -> Result<(), ApiError> {
+    let now_ts = now();
+    let permit = ctx.authorize(capability.as_str(), &[], now_ts)?;
+    if mutating {
+        ctx.preflight_audit().await?;
+        enforce_destructive(DestructiveCheck {
+            capability: capability.as_str().to_string(),
+            permit,
+            approvers: ctx.approvers(),
+            computed_plan_hash: None,
+            provided_plan_hash: None,
+            approval_id,
+            approval_assertion: ctx.approval_assertion(),
+            plan_supported: false,
+            now: now_ts,
+            approvals: ctx.approvals(),
+        })
+        .await
+        .map_err(ApiError::from)?;
+    }
+    Ok(())
+}
+
+fn resolve_namespace(
+    ctx: &OperationsContext,
+    explicit: Option<&str>,
+) -> Result<CacheNamespace, ApiError> {
+    let app = ctx.app()?;
+    app.resolve_cache_namespace(explicit)
+        .map_err(ApiError::from)
+}
+
+/// Reads namespace cache status.
+pub async fn cache_status(
+    ctx: &OperationsContext,
+    input: CacheStatusInput,
+) -> Result<CacheStatus, ApiError> {
+    authorize_cache(ctx, CapabilityId::CacheStatus, None, false).await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let listen = app.cache_http_listen();
+    service
+        .status(&namespace, listen)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Pushes Nix store paths into the cache.
+pub async fn cache_push(
+    ctx: &OperationsContext,
+    input: CachePushInput,
+) -> Result<CachePushOutput, ApiError> {
+    if input.paths.is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_push requires at least one store path",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CachePush,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CachePush.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let started = Instant::now();
+    let mut pushes = Vec::new();
+    let result: Result<_, ApiError> = async {
+        for path in &input.paths {
+            events.progress(None, "push", Some("pushing store path"));
+            let outcomes = service
+                .push_nix_store(CacheNixPushRequest {
+                    namespace: namespace.clone(),
+                    root: path.clone(),
+                    closure: input.closure,
+                    context: context.clone(),
+                })
+                .await?;
+            pushes.extend(outcomes);
+        }
+        Ok(CachePushOutput {
+            namespace: namespace.clone(),
+            pushes,
+        })
+    }
+    .await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    let _ = duration_ms;
+    result
+}
+
+/// Verifies cache manifests/chunks/variants.
+pub async fn cache_verify(
+    ctx: &OperationsContext,
+    input: CacheVerifyInput,
+) -> Result<CacheVerifyReport, ApiError> {
+    authorize_cache(ctx, CapabilityId::CacheVerify, None, false).await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheVerify.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .verify(CacheVerifyRequest {
+            namespace,
+            store_paths: input.store_paths,
+            verify_variants: input.verify_variants,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(report.ok, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Plans or executes closure-aware cache GC.
+pub async fn cache_gc(
+    ctx: &OperationsContext,
+    input: CacheGcInput,
+) -> Result<CacheGcReport, ApiError> {
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheGc,
+        input.approval_id.clone(),
+        !input.dry_run,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheGc.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .gc(CacheGcRequest {
+            namespace,
+            dry_run: input.dry_run,
+            grace_secs: input.grace_secs,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Creates a cache pin.
+pub async fn cache_pin(
+    ctx: &OperationsContext,
+    input: CachePinInput,
+) -> Result<CachePinReport, ApiError> {
+    let kind = CachePinKind::parse(&input.kind)
+        .map_err(|error| ApiError::invalid_input(error.to_string()))?;
+    if kind == CachePinKind::PendingUpload {
+        return Err(ApiError::invalid_input(
+            "pending_upload pins are managed by upload transactions",
+        ));
+    }
+    authorize_cache(ctx, CapabilityId::CachePin, input.approval_id.clone(), true).await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CachePin.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .pin(CachePinRequest {
+            namespace,
+            store_path: input.store_path,
+            closure: input.closure,
+            owner: input.owner,
+            kind,
+            ttl_secs: input.ttl_secs,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Removes cache pins.
+pub async fn cache_unpin(
+    ctx: &OperationsContext,
+    input: CacheUnpinInput,
+) -> Result<CachePinReport, ApiError> {
+    if input.ids.is_empty() && input.store_path.is_none() && input.owner.is_none() {
+        return Err(ApiError::invalid_input(
+            "cache_unpin requires pin ids, a store path or an owner",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheUnpin,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheUnpin.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .unpin(CacheUnpinRequest {
+            namespace,
+            ids: input.ids,
+            store_path: input.store_path,
+            owner: input.owner,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Exports namespace metadata and objects.
+pub async fn cache_export(
+    ctx: &OperationsContext,
+    input: CacheExportInput,
+) -> Result<CacheExportReport, ApiError> {
+    if input.destination.as_os_str().is_empty() {
+        return Err(ApiError::invalid_input("cache_export destination is empty"));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheExport,
+        input.approval_id.clone(),
+        false,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheExport.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .export(CacheExportRequest {
+            namespace,
+            destination: input.destination,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Deletes cache paths or a whole namespace.
+pub async fn cache_delete(
+    ctx: &OperationsContext,
+    input: CacheDeleteInput,
+) -> Result<CacheDeleteReport, ApiError> {
+    if input.store_paths.is_empty() && !input.delete_namespace {
+        return Err(ApiError::invalid_input(
+            "cache_delete requires store paths or delete_namespace",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheDelete,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheDelete.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .delete(CacheDeleteRequest {
+            namespace,
+            store_paths: input.store_paths,
+            delete_namespace: input.delete_namespace,
+            reason: input.reason,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Rebuilds the embedded metadata index from storage.
+pub async fn cache_rebuild_index(
+    ctx: &OperationsContext,
+    input: CacheRebuildInput,
+) -> Result<CacheRebuildReport, ApiError> {
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheRebuildIndex,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheRebuildIndex.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .rebuild_index(CacheRebuildRequest {
+            namespace,
+            reset: input.reset,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(_) => events.finish(true, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::AppContext;
+    use crate::operations::OperationsContext;
+    use nod_domain::actor::Actor;
+    use nod_domain::errors::NodError;
+    use nod_domain::governance::{PolicyDocument, PolicySet};
+    use nod_domain::host::{BuilderHost, HostEntity};
+    use nod_domain::ports::deployer::DeployerPort;
+    use nod_domain::ports::evaluator::EvaluatorPort;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct NoEvaluator;
+    #[async_trait::async_trait]
+    impl EvaluatorPort for NoEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(Vec::new())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Err(NodError::internal("not used"))
+        }
+    }
+    struct NoDeployer;
+    #[async_trait::async_trait]
+    impl DeployerPort for NoDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Err(NodError::internal("not used"))
+        }
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Err(NodError::internal("not used"))
+        }
+        async fn deploy_and_activate(
+            &self,
+            _: &HostEntity,
+            _: &Path,
+            _: &str,
+            _: bool,
+        ) -> Result<nod_domain::health::DeploymentReport, NodError> {
+            Err(NodError::internal("not used"))
+        }
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+            Err(NodError::internal("not used"))
+        }
+    }
+
+    fn actor() -> Actor {
+        Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: Vec::new(),
+            agent: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_operations_enforce_policy_and_approval() {
+        let deny = OperationsContext::bare(".")
+            .with_actor(actor())
+            .with_policy(Some(Arc::new(PolicySet::from_document(
+                PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap(),
+            ))));
+        let error = cache_status(&deny, CacheStatusInput::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.body.code, "policy.denied");
+
+        let require = OperationsContext::new(
+            Arc::new(AppContext::new(
+                Arc::new(NoEvaluator),
+                Arc::new(NoDeployer),
+                Arc::new(NoDeployer),
+            )),
+            ".",
+        )
+        .with_actor(actor())
+        .with_policy(Some(Arc::new(PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n",
+            )
+            .unwrap(),
+        ))));
+        let error = cache_push(
+            &require,
+            CachePushInput {
+                namespace: None,
+                paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into()],
+                closure: false,
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
+    }
+}

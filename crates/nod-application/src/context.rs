@@ -7,8 +7,10 @@
 use std::sync::Arc;
 
 use crate::artifacts::ArtifactService;
+use crate::cache::CacheService;
 use crate::execution::ExecutionRouter;
 use nod_domain::actor::Actor;
+use nod_domain::cache::CacheNamespace;
 use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
@@ -70,6 +72,9 @@ pub struct AppContext {
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     artifact_service: Option<Arc<ArtifactService>>,
+    cache_service: Option<Arc<CacheService>>,
+    cache_namespace: Option<CacheNamespace>,
+    cache_http_listen: Option<String>,
     capability_executor: Option<Arc<dyn CapabilityExecutorPort>>,
     execution_router: Option<Arc<ExecutionRouter>>,
     state_dir: Option<std::path::PathBuf>,
@@ -112,6 +117,9 @@ impl AppContext {
             approvals: None,
             coordinator_snapshot_store: None,
             artifact_service: None,
+            cache_service: None,
+            cache_namespace: None,
+            cache_http_listen: None,
             capability_executor: None,
             execution_router: None,
             state_dir: None,
@@ -603,6 +611,57 @@ impl AppContext {
     /// The local artifact/store service, when bound.
     pub fn artifact_service_opt(&self) -> Option<Arc<ArtifactService>> {
         self.artifact_service.clone()
+    }
+
+    /// Binds the local cache engine service.
+    pub fn with_cache_service(mut self, service: Arc<CacheService>) -> Self {
+        self.cache_service = Some(service);
+        self
+    }
+
+    /// Resolves the local cache engine service.
+    pub fn cache_service(&self) -> Result<Arc<CacheService>, NodError> {
+        self.cache_service
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("CacheService"))
+    }
+
+    /// The local cache engine service, when bound.
+    pub fn cache_service_opt(&self) -> Option<Arc<CacheService>> {
+        self.cache_service.clone()
+    }
+
+    /// Binds the default cache namespace for operations that omit one.
+    pub fn with_cache_namespace(mut self, namespace: CacheNamespace) -> Self {
+        self.cache_namespace = Some(namespace);
+        self
+    }
+
+    /// Binds the running cache HTTP listener address for status reporting.
+    pub fn with_cache_http_listen(mut self, listen: Option<String>) -> Self {
+        self.cache_http_listen = listen;
+        self
+    }
+
+    /// Configured/running cache HTTP listener address, when bound.
+    pub fn cache_http_listen(&self) -> Option<String> {
+        self.cache_http_listen.clone()
+    }
+
+    /// Resolves an explicit namespace or the bound default (falling back to
+    /// `default` when no runtime namespace was bound).
+    pub fn resolve_cache_namespace(
+        &self,
+        explicit: Option<&str>,
+    ) -> Result<CacheNamespace, NodError> {
+        match explicit {
+            Some(value) => CacheNamespace::parse(value)
+                .map_err(|error| NodError::config(format!("cache.namespace: {error}"))),
+            None => Ok(self
+                .cache_namespace
+                .clone()
+                .unwrap_or_else(CacheNamespace::default_namespace)),
+        }
     }
 }
 

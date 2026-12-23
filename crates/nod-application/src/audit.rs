@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use nod_domain::actor::Actor;
 use nod_domain::audit::AuditEntry;
 use nod_domain::errors::NodError;
-use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
+use nod_domain::ports::audit_store::{
+    AuditAdminPort, AuditInfo, AuditStorePort, AuditVerifyResult,
+};
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
 
@@ -141,5 +143,21 @@ impl AuditService {
     /// Public key information.
     pub async fn info(&self) -> Result<AuditInfo, NodError> {
         self.store.info().await
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditStorePort for AuditService {
+    async fn record(&self, entry: AuditEntry) -> Result<(), NodError> {
+        let actor = entry.actor.clone().unwrap_or_default();
+        self.record(&actor, entry).await.map(|_| ())
+    }
+
+    async fn entries(
+        &self,
+        host: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AuditEntry>, NodError> {
+        self.list(host, limit).await
     }
 }

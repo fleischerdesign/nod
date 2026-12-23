@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_delete`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delete_namespace": {
+      "default": false,
+      "description": "Delete the entire namespace.",
+      "type": "boolean"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "default": "delete",
+      "description": "Safe reason label recorded in tombstones.",
+      "type": "string"
+    },
+    "store_paths": {
+      "default": [],
+      "description": "Store paths to delete.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "title": "CacheDeleteInput",
+  "type": "object"
+}
