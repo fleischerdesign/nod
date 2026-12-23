@@ -620,6 +620,10 @@ in
     ipv6 = false
     port = 0
     """
+    stop_target_daemon()
+    # The coordinator phase adds a gateway trust anchor; persisted identity
+    # state initializes anchors on first use, so start from a clean state dir.
+    target.succeed("rm -rf /var/lib/nod-target")
     direct_ticket, _ = start_target_daemon(target_coordinator_config, "coordinator target daemon running")
     coord = run_json(
         control,
