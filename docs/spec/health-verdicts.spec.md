@@ -154,7 +154,7 @@ Feature: A deployment concludes exactly one verdict per host
     And the host does not count as converged
 
   Scenario: An unobservable host is unverified
-    Given the probe cannot run, for example because SSH fails or times out
+    Given the probe cannot run, for example because the node transport fails or times out
     Then the verdict is Unverified with the probe's reason
     And the host does not count as converged
 

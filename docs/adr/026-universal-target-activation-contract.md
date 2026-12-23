@@ -1,5 +1,7 @@
 # ADR-026: Universal Target Activation Contract (Heterogeneous & Agentless Target Orchestration)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Status
 Accepted (target-state for `nod v2.x`)
 

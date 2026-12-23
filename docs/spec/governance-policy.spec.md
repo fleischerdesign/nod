@@ -5,7 +5,7 @@
 > documents, actor identity, operation authorization, plan binding, single-use
 > approvals, audit v3 and daemon policy deferral. Scenarios are observable
 > against the operation functions, the approval file store and mock adapters;
-> no real Nix/SSH/network is required.
+> no real Nix/network is required.
 
 ---
 

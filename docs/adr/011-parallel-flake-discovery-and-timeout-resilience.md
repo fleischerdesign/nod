@@ -1,5 +1,7 @@
 # ADR-011: Parallel Flake Discovery & Subprocess Resilience
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 - **Status:** Accepted
 - **Date:** nod v2.1 hardening
 - **Deciders:** nod maintainers

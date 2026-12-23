@@ -13,7 +13,7 @@ Provide operators with safe, automated, and verifiable host reboot workflows acr
 - It must support rollout strategies (`batch`, `canary`, `all`) with configurable wave sizing (`--batch-size N`) and concurrency limits (`--concurrency N`).
 
 ### AC2: Online Recovery Verification
-- By default, `nod reboot` must wait for rebooted hosts to cycle offline and verify their recovery online (SSH reachability + systemd health).
+- By default, `nod reboot` must wait for rebooted hosts to cycle offline and verify their recovery online (node transport reachability + systemd health).
 - `--no-wait` must trigger the reboot command asynchronously without polling.
 - `--timeout <SECS>` must set a maximum recovery wait deadline (default: 180s).
 

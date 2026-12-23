@@ -5,7 +5,7 @@
 > envelope, error taxonomy, exit codes, stdout/stderr discipline, global
 > output flags, schema snapshots, audit v3 and offline sync status. Scenarios
 > are observable against the operation functions and mock adapters; no real
-> Nix/SSH/network is required.
+> Nix/network is required.
 
 ---
 

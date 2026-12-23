@@ -1,5 +1,7 @@
 # ADR-021: Day-0 Provisioning, Scaffolding & ISO Generation (`nod bootstrap`, `nod init`, `nod iso`)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 Before an operator can perform lifecycle management (`nod switch`, `reboot`, `gc`) on a NixOS fleet, they encounter Day-0 challenges:
 1. **Scaffolding Fresh Repositories** (`nod init`): Creating a standard, best-practice Nix flake repository pre-configured with `nod` modules, sane tier-3 defaults, and directory structures (`hosts/`, `modules/`).

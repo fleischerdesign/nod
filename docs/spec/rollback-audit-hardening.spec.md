@@ -40,9 +40,8 @@ while the caller believes it was recorded. `AuditStorePort::record` returns
 is state-changing; silent truncation is a correctness defect.
 
 ### Decision
-Rollback currently supports **exactly one host** (the `RollbackUseCase` and the SSH
-deployer's `rollback` operate per-host via `nixos-rebuild --rollback switch` on one
-target). Fleet rollback is not built; advertising fleet semantics while truncating is the
+Rollback currently supports **exactly one host** (the `RollbackUseCase` and the target
+deployer's `rollback` operate per-host on one target). Fleet rollback is not built; advertising fleet semantics while truncating is the
 defect. The clean, minimal, honest fix is:
 - Rollback accepts **exactly one** target (reject multi-match rather than silently
   truncating).
@@ -90,8 +89,7 @@ at which point the flag returns with a working implementation.
 ## Out of Scope
 - Fleet rollback (multi-host) — a future feature; B3 only prevents silent truncation.
 - Generation-targeted rollback — a future feature; B4 only removes the inert flag.
-- P2 wiring (central composition root), P3 SSH-field consolidation, P4/P5 cleanups —
-  separate waves.
+- P2 wiring (central composition root) and P4/P5 cleanups — separate waves.
 
 ## Verification (all gates must pass)
 - `cargo test` — all existing tests + new B2/B3/B4 tests pass.

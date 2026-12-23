@@ -14,14 +14,9 @@ Equip developers and operators with tools to inspect NixOS configuration values,
 - When `--json` is provided, output must be valid JSON mapped per host.
 - When `--raw` is provided, string outputs must omit surrounding quotes.
 
-### AC2: Interactive REPL (`nod repl`)
-- `nod repl [TARGET]` must resolve the target host (defaulting to the local host if omitted).
-- It must launch `nix repl --impure` seeded with `{ flake, host, config, options, pkgs }`.
-- Stdio must be connected interactively to the terminal.
-
 ### AC3: Host Diagnostic Dashboard (`nod info`)
 - `nod info [TARGET/GLOB]` must resolve target hosts and gather:
-  - Configuration attributes: host name, target host / IP, role, tags, builder, SSH profile.
+  - Configuration attributes: host name, peer endpoint, node id, roles, tags and expected capabilities.
   - Runtime attributes (if reachable): active profile generation, current system closure path, booted system closure path, kernel version, uptime, systemd health state.
 - When `--json` is provided, it must output a structured array of `HostInfo` objects.
 

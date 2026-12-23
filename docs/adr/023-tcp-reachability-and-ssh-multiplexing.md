@@ -1,5 +1,7 @@
 # ADR-023: TCP Socket Reachability Probe & SSH Connection Multiplexing
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 
 Previously, `nod` used `ping -c 1 -W 2 <target_host>` in `SshCliDeployer::check_reachability` to verify if a remote host was online. In real-world cloud and enterprise environments (such as AWS VPCs with strict security groups, Hetzner Cloud Firewalls, corporate VPNs, and Tailscale overlays), ICMP Echo Requests are frequently filtered or disabled, causing false-negative reachability failures even when SSH on port 22 (or a custom configured port) is completely functional.

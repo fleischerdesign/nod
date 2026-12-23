@@ -1,5 +1,7 @@
 # ADR-017: Fleet Orchestration Reboot (`nod reboot`)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 After system deployments and kernel/driver upgrades (as surfaced by `nod info`'s `reboot pending` indicator), operators need an orchestrated, safe reboot workflow across one or more fleet hosts:
 1. Orchestration: Ability to reboot hosts according to rollout strategies (`batch`, `canary`, `all`) with concurrency bounding to avoid simultaneous fleet outages.

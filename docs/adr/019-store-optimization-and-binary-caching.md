@@ -1,5 +1,7 @@
 # ADR-019: Store Optimization & Binary Cache Integration (`nod store optimize`, `nod cache push`)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 As fleets grow and deployments accumulate, operators need:
 1. **Store Optimization** (`nod store optimize`): Deduplicating identical files in the Nix store across local and remote fleet hosts via hardlinks (`nix-store --optimise`).

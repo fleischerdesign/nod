@@ -5,7 +5,7 @@
 > ownership parts of ADR-050
 > (`../adr/050-fleet-ownership-and-deployment-locks.md`). Scenarios are
 > observable against an in-process runtime with mock ports and a temporary
-> socket; no real Nix/SSH/systemd is required unless stated.
+> socket; no real Nix/systemd/network is required unless stated.
 
 ---
 
@@ -556,73 +556,6 @@ Feature: The daemon socket is private, peer-authorized and cleaned up
 
 ---
 
-## Feature: SSH bridge and fleet queries
-
-```gherkin
-@control @ssh @fleet @adr-048
-Feature: Remote daemon control travels through the SSH bridge
-
-  Scenario: the hidden bridge relays bytes
-    Given `nod daemon bridge --socket PATH` runs on a host
-    When bytes arrive on stdin
-    Then they are relayed to the local UDS byte-for-byte
-    And bytes from the UDS are relayed to stdout byte-for-byte
-
-  Scenario: --host uses the resolved SSH profile
-    Given `nod daemon status --host web-01`
-    When the command runs
-    Then the host's `SshProfile` is resolved from fleet configuration
-    And `ssh ... nod daemon bridge --socket PATH` is spawned with piped stdio
-    And the same JSON-RPC handshake and methods are used
-    And non-interactive SSH options compatible with the profile apply
-
-  Scenario: local host uses the UDS directly
-    When `nod daemon status --host local` or `--host` is omitted
-    Then the local UDS is used without spawning SSH
-
-  Scenario: control subcommands use the configured socket when --socket is omitted
-    Given a fleet host whose `nod_config.daemon.socket` is `/run/nod/web.sock`
-    When `nod daemon status --host web-01` runs without `--socket`
-    Then the SSH bridge command uses `/run/nod/web.sock`
-    When `nod daemon status --host web-01 --socket /tmp/other.sock` runs
-    Then the explicit socket overrides the configured socket
-
-  Scenario: local daemon control defaults to the default socket
-    Given no `--host` and no `--socket` are passed
-    When a daemon control subcommand runs
-    Then the local UDS `/run/nod/daemon.sock` is used
-
-  Scenario: unknown host is not found
-    When `nod daemon status --host ghost-01` runs
-    Then the error code is `scope.unknown_host`
-    And the error kind is `not_found`
-    And the exit code is 2
-
-  Scenario: unreachable host is unavailable
-    Given the SSH connection to the host fails
-    When `nod daemon status --host web-01` runs
-    Then the error code is `daemon.unavailable`
-    And the error kind is `unavailable`
-    And the exit code is 4
-
-  Scenario: --all queries enabled daemons concurrently
-    Given inventory hosts whose host `nod_config` has `daemon.enable` true and false
-    When `nod daemon status --all` runs
-    Then only hosts with `daemon.enable == true` are queried
-    And each host is queried on its configured `daemon.socket`
-    And queries run concurrently
-    And the result lists each queried host with its socket and status result
-
-  Scenario: partial failures remain per-host data
-    Given one enabled host is unreachable and another answers
-    When `daemon_fleet_status` runs
-    Then the unreachable host's error is in its own result entry
-    And the reachable host's snapshot is in its own result entry
-    And the command exits 0 because the query ran
-```
-
----
-
 ## Feature: Overlapping daemon scopes
 
 ```gherkin
@@ -699,8 +632,8 @@ Feature: Per-host deployment locks serialize activation and protect health verdi
     And the error is retryable
     And the exit code is 4
 
-  Scenario: the SSH deployer maps lock exit 75 to busy
-    Given the remote wrapper exits with status 75 from `flock -n -E 75`
+  Scenario: the target deployer maps lock exit 75 to busy
+    Given the local activation wrapper exits with status 75 from `flock -n -E 75`
     When the deployer classifies the result
     Then it returns `NodError::Busy` with code `host.busy`
 
@@ -775,7 +708,7 @@ Feature: options.nod.daemon renders the daemon unit and endpoint metadata
 
   Scenario: the service path includes the runtime tools
     When the unit is rendered
-    Then its path includes bash, coreutils, gawk, git, nix and openssh
+    Then its path includes bash, coreutils, gawk, git and nix (no SSH package)
 ```
 
 ---

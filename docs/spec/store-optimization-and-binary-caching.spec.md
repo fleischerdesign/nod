@@ -10,7 +10,7 @@ Equip operators with tools to optimize disk space via Nix store hardlink dedupli
 
 ### AC1: Store Hardlink Optimization (`nod store optimize`)
 - `nod store optimize [TARGET/GLOB]` must resolve target hosts matching standard selector criteria (`[TARGET]`, `--tag`, `--role`, `--all`).
-- It must run `nix-store --optimise` or `nix store optimise` locally or via SSH.
+- It must run `nix-store --optimise` or `nix store optimise` locally or on the target node through the node protocol.
 - When `--json` is provided, output must be valid JSON mapped per host.
 
 ### AC2: Binary Cache Push (`nod cache push`)

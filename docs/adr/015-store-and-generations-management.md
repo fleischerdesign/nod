@@ -1,5 +1,7 @@
 # ADR-015: Store and Generations Management (Generations, GC, Copy)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 Operators need robust capabilities to inspect, clean up, and stage NixOS system generations across the fleet:
 1. `nod generations`: List historical and active profile generations on local and remote hosts without requiring root locks.

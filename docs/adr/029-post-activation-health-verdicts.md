@@ -1,5 +1,7 @@
 # ADR-029: Post-activation health verdicts
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 - **Status:** Proposed
 - **Date:** 2026-10-21
 - **Deciders:** maintainers

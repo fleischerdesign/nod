@@ -3,7 +3,7 @@
 > Gherkin feature specification for post-deployment health checking, closure
 > drift detection and audit logging (ADR-003 `003-deployment-state-machine.md`).
 > Each `Feature` is behavior-observable against **mock adapters** — no real
-> Nix/SSH/systemd/network is required.
+> Nix/systemd/network is required.
 
 ---
 
@@ -76,7 +76,7 @@ Feature: A host exposes drift when its live closure differs from the flake
     When drift detection resolves the live closure
     Then the local deployer reads the active system profile (`/run/current-system`)
     When the host is remote
-    Then the SSH deployer reads the live closure over the transport
+    Then the remote node deployer reads the live closure over the node transport
 ```
 
 ---

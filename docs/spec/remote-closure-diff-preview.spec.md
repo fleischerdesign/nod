@@ -4,7 +4,7 @@
 Approved (ADR-012)
 
 ## Motivation
-`nod diff` must provide parity across all fleet hosts regardless of whether they are local machines or remote servers managed over SSH. Operators need to preview exact package and systemd unit changes before executing `nod switch`.
+`nod diff` must provide parity across all fleet hosts regardless of whether they are local machines or remote nodes managed over the node protocol. Operators need to preview exact package and systemd unit changes before executing `nod switch`.
 
 ## Acceptance Criteria
 

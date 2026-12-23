@@ -5,7 +5,7 @@
 > event variants, operation event streams, MCP progress notifications, runtime
 > metrics, the dashboard daemon panel and the asynchronous event notify hook.
 > Scenarios are observable against mock adapters, the CLI/MCP binaries and an
-> in-process daemon; no real Nix/SSH/network is required.
+> in-process daemon; no real Nix/network is required.
 
 ---
 

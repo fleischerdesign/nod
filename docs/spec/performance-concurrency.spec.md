@@ -4,7 +4,7 @@
 > (`../adr/056-performance-instrumentation-and-bounded-parallel-queries.md`):
 > optional timing fields, the shared bounded map, parallel fleet query paths,
 > deterministic ordering and measured scaling. Scenarios are observable with
-> mock ports and atomic counters/barriers; no real Nix/SSH is required.
+> mock ports and atomic counters/barriers; no real Nix is required.
 
 ---
 

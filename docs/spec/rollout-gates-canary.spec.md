@@ -5,7 +5,7 @@
 > windows enforced on operations and daemon scheduling, canary promotion
 > gates, policy constraint combination, sync failure mapping and staged
 > promotion. Scenarios are observable with mock deployers/health verdicts and
-> an in-process runtime; no real Nix/SSH is required.
+> an in-process runtime; no real Nix is required.
 
 ---
 

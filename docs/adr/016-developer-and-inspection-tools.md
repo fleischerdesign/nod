@@ -1,5 +1,7 @@
 # ADR-016: Developer & Inspection Tools (Eval, REPL, Info)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 Developers and operators need interactive and programmatically accessible tools to evaluate Nix expressions across fleet targets, enter REPL environments pre-loaded with host context, and view comprehensive diagnostic summaries:
 1. `nod eval [EXPR] [TARGET/GLOB]`: Evaluate arbitrary Nix attribute paths (e.g. `config.services.nginx.enable`, `config.networking.firewall.allowedTCPPorts`) in the scope of targeted host configurations, supporting both human-readable and structured `--json` output.

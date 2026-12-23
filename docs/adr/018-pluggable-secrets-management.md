@@ -1,5 +1,7 @@
 # ADR-018: Pluggable Secret Verification and Fleet Rekeying (`nod secrets`)
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 Operators managing fleets of NixOS systems use various secrets management solutions, predominantly `sops-nix` (SOPS with Age/PGP) and `agenix` (Age encryption), as well as custom scripts or no secret tooling at all. Before performing multi-host deployments or rotating key material, operators need:
 1. **Pre-flight verification** (`nod secrets check`): Verify that all declared secrets for target hosts can be decrypted by the operator's current key material and that target hosts' public keys are included in the encryption recipient set.

@@ -10,7 +10,7 @@
 (`cli_evaluator.rs:174`, `let meta = Self::eval_meta(&name, meta_output)?;`). One broken
 host config aborts discovery for the whole fleet — a sharp UX edge for large fleets
 audit W7 follow-up. But a blanket "skip-and-return-partial" would be wrong for *targeted*
-commands: `ssh`/`rollback` gate on `select_exact_one`, so silently skipping a failed
+commands: `rollback` gates on `select_exact_one`, so silently skipping a failed
 targeted host would surface as a confusing "no hosts matched" instead of the real error.
 
 ## Decision — contingent degradation
@@ -60,7 +60,7 @@ split keeps the port stable and the decision at the command seam.)
 
 Command layer chooses the strict or degraded variant:
 
-- **Targeted single-host** (`ssh`, `rollback`, and a `switch`/`diff`/`plan`/`boot`/
+- **Targeted single-host** (`rollback`, and a `switch`/`diff`/`plan`/`boot`/
   `build`/`test`/`drift`/`exec`/`status` invoked with an explicit positional `target`
   meaning exactly one host): use `discover_hosts_strict` → a targeted host that fails
   eval reports the real host error, not a confusing empty match.
@@ -82,7 +82,7 @@ intent (after target/filter parsing).
   hard-fails (unchanged).
 - **AC3** — `discover_hosts_strict` fails hard on the first per-host failure with the
   host name (current `discover_hosts` behaviour, preserved).
-- **AC4** — Targeted single-host commands (`ssh`, `rollback`) use the strict variant; the
+- **AC4** — Targeted single-host commands (`rollback`) use the strict variant; the
   reaching `select_exact_one` error surface is unchanged for them. `--all`/fleet commands
   and `status` use the degraded variant with the warning.
 - **AC5** — Tests: `discover_hosts_degraded` with one failing + several succeeding hosts

@@ -1,5 +1,7 @@
 # ADR-012: Polymorphic Remote & Local Closure Diff Preview
 
+> **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+
 ## Context
 `nod diff` previously contained a branching implementation in `src/commands/diff.rs`:
 - For local hosts (`host.is_local`), it compared `/run/current-system` against the freshly evaluated flake closure using `nvd diff` or `nix store diff-closures`.

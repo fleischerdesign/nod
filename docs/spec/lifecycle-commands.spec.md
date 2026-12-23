@@ -3,7 +3,7 @@
 > Gherkin feature specification for the `nod test`, `nod boot` and
 > `nod build` lifecycle commands (ADR-006 lifecycle commands, ADR-005 fleet
 > concurrency, ADR-003 state machine). Each `Feature` is behavior-observable
-> against **mock adapters** — no real Nix/SSH/network is required. The
+> against **mock adapters** — no real Nix/network is required. The
 > deployer seam (`DeployerPort::deploy_and_activate`) receives the concrete
 > switch-to-configuration subcommand (`switch` / `test` / `boot`) as its
 > `action` argument; `build` never reaches the deployer.

@@ -3,7 +3,7 @@
 > Gherkin feature specification for the resilient deployment pipeline, rollback
 > engine and fleet orchestration (ADR-003 `003-deployment-state-machine.md`,
 > ADR-005 `005-fleet-concurrency.md`). Each `Feature` is behavior-observable
-> against **mock adapters** — no real Nix/SSH/network is required.
+> against **mock adapters** — no real Nix/network is required.
 
 ---
 

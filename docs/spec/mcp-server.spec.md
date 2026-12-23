@@ -252,12 +252,6 @@ Feature: Daemon tools use the daemon client port
     When the client calls `daemon_pause`
     Then `structuredContent.data.paused` is true
 
-  Scenario: a remote host target uses the SSH bridge
-    Given a host configured in fleet inventory
-    When the client calls `daemon_status` with `{ "target": { "host": "web-01" } }`
-    Then the daemon client connects through the SSH bridge
-    And the same JSON-RPC contract applies
-
   Scenario: a missing daemon returns an unavailable envelope
     Given no daemon is listening on the target socket
     When the client calls `daemon_status`

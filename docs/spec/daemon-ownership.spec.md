@@ -5,7 +5,7 @@
 > conservative overlap detection, startup preflight, the `daemon_ownership`
 > operation and live fleet warnings. Scenarios are observable against pure
 > domain functions, an in-process runtime with mock ports and the CLI; no real
-> Nix/SSH/systemd is required.
+> Nix/systemd is required.
 
 ---
 
