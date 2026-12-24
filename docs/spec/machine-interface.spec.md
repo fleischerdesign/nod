@@ -396,6 +396,13 @@ Feature: The catalog is the single source for operations, schemas and annotation
     Then its root declares `"type": "object"`
     And it contains the success and error branches
 
+  Scenario: GitOps plan outputs carry the deterministic plan
+    Given `fleet_plan` or `sync_plan`/`sync_apply` output schemas
+    Then they include optional `gitops_plan` and `plan_hash`
+    And `sync_status` includes optional `rollout`, `rollout_error` and `pull`
+    And `pull_status` returns `PullPermitStatus` read-only with scope `none`,
+      `open_world` false and MCP exposure
+
   Scenario: daemon_events target is optional
     Given a `daemon_events` input with only `tail` 10
     When the input is deserialized

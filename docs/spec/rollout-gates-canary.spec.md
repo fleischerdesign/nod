@@ -86,11 +86,13 @@ Feature: Callers and policy configure the canary promotion gate
     And require_healthy is true
 
   Scenario: module renders canary options
-    Given `options.nod.daemon.canaryHoldSecs = 45`
-    And `options.nod.daemon.requireCanaryHealthy = true`
-    When the module renders `nod-daemon`
-    Then `ExecStart` contains `--canary-hold-secs 45`
-    And it contains `--require-canary-healthy`
+    Given `options.nod.node.gitops.canaryHoldSecs = 45`
+    And `options.nod.node.gitops.requireCanaryHealthy = true`
+    When the module renders `/etc/nod/node.toml`
+    Then `[gitops]` carries `canary_hold_secs = 45` and
+      `require_canary_healthy = true`
+    And the `nod-daemon` ExecStart carries no canary/GitOps sync flags
+      (ADR-075)
 ```
 
 ---

@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 50 tools
+    Then there are 51 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -224,7 +224,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 51 catalog operations in deterministic order
+    And it lists the 52 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts

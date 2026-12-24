@@ -1,11 +1,12 @@
 # nod — Daemon Runtime and Control Protocol Specification
 
 > Gherkin feature specification for ADR-048
-> (`../adr/048-daemon-runtime-and-control-protocol.md`) and the lock and
+> (`../adr/048-daemon-runtime-and-control-protocol.md`), the lock and
 > ownership parts of ADR-050
-> (`../adr/050-fleet-ownership-and-deployment-locks.md`). Scenarios are
-> observable against an in-process runtime with mock ports and a temporary
-> socket; no real Nix/systemd/network is required unless stated.
+> (`../adr/050-fleet-ownership-and-deployment-locks.md`), and the optional
+> worker/runtime model of ADR-075 (`../adr/075-unified-runtime-optional-gitops-workers.md`).
+> Scenarios are observable against an in-process runtime with mock ports and a
+> temporary socket; no real Nix/systemd/network is required unless stated.
 
 ---
 
@@ -18,15 +19,32 @@ Feature: The daemon runtime starts in order and exposes a snapshot
   Scenario: startup follows the fixed order
     Given valid daemon options
     When the daemon starts
-    Then it validates options before acquiring the sync lock
-    And it acquires the sync lock before binding the UDS
+    Then it validates options before acquiring the runtime lock
+    And it acquires `shared/runtime.lock` for every daemon
+    And it acquires `shared/sync.lock` only when a GitOps worker is enabled
     And it binds the UDS and serves control with lifecycle `starting`
-    And it runs the ownership preflight before the local self-check
+    And for a GitOps worker it runs the ownership preflight before the local
+      self-check
     And it runs the local self-check before loading providers
+    And it loads providers only when the provider reconciliation loop is
+      enabled
     And it requires the node identity/optional enrollment/revocation config
       to initialize security and transports before serving
+    And it starts configured transports/artifacts/cache/node protocol
     And it sets lifecycle `running` and emits `daemon_started`
     And it enters the event loop
+    And a runtime-only daemon needs no flake path and skips GitOps lock,
+      ownership preflight, self-check, gate and sweep scheduling
+
+  Scenario: provider-only daemon runs without GitOps
+    Given `[providers].reconcile = true` or `--reconcile-providers` with a
+      flake/config path
+    And no GitOps scope
+    When the daemon starts
+    Then no GitOps lock/ownership preflight/self-check runs
+    And provider entries are loaded and scheduled
+    And control `trigger` starts a provider pass
+    And control `trigger` with no worker returns `invalid_input`
 
   Scenario: a refused ownership preflight aborts startup cleanly
     Given the ownership preflight refuses the runtime scope
@@ -36,7 +54,7 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And the socket is removed and the lock released
 
   Scenario: the status snapshot carries the runtime identity and schedule
-    Given a running daemon
+    Given a running GitOps daemon
     When `status` is requested
     Then the snapshot has `schema_version`
     And it has `instance_id`, `pid`, `version` and `started_at`
@@ -47,6 +65,7 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `providers` lists each configured provider with `name`, `order`,
       `apply`, `interval_secs`, `next_run_at` and `failures`
     And `scope` has `targets`, `all`, `tag` and `role`
+    And `workers` reports `gitops`, `providers` and `pull` booleans
     And `metrics` has cycle, host, provider, gate, event, permit and rollout
       counters and uptime
     And it has `repo`, `branch`, `flake_path`, optional `rollout` summary,
@@ -54,6 +73,13 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `node_descriptor` carries the secret-free node id, labels/tags/roles,
       protocol versions, effective capabilities, limits and transport
       readiness (Iroh ticket/relay state, optional TLS fallback)
+
+  Scenario: runtime-only snapshot omits GitOps fields
+    Given a running runtime-only daemon started without a flake path
+    When `status` is requested
+    Then `schedule`, `scope`, `repo`, `branch`, `flake_path`, `last_cycle`,
+      `last_gate`, `rollout` and `pull` are null/absent
+    And `workers` reports only the configured workers
 
   Scenario: snapshot deadlines are wall-clock timestamps
     Given the runtime schedules the next sweep using a monotonic instant
@@ -491,10 +517,11 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     Given a daemon state directory `S`
     Then `S` is `0750`, `S/private` is `0700` (`0600` files for node key,
       identity state, approvals, agents, journal, signed audit/key/head,
-      authority state, platform policy)
+      authority state, platform policy and `pull-permits.json`)
     And `S/audit.pub` is `0644`
-    And `S/shared` is `2770` with `0660` files (`state.json`, `sync.lock`,
-      `runtime.lock`, `events.jsonl`, `providers/`, `coordinator-state.json`)
+    And `S/shared` is `2770` with `0660` files (`state.json`,
+      `gitops-rollout.json`, `sync.lock`, `runtime.lock`, `events.jsonl`,
+      `providers/`, `coordinator-state.json`)
     And legacy root-level state/layout files are rejected at startup
 
   Scenario: a protocol version mismatch is rejected
@@ -692,10 +719,15 @@ Feature: Per-host deployment locks serialize activation and protect health verdi
     When an operator runs `nod switch web-01`
     Then the manual switch fails with `host.busy` rather than interleaving
 
-  Scenario: the state-dir PID lock still admits one reconciler per repository
-    Given a daemon holds the state-dir PID lock
-    When a second daemon starts for the same repository
-    Then it refuses to start
+  Scenario: the runtime lock and GitOps writer lock admit distinct writers
+    Given a runtime-only daemon holds `shared/runtime.lock`
+    When `nod sync --once` acquires `shared/sync.lock`
+    Then the one-shot sync runs
+    Given a second daemon runtime starts on the same state dir/identity/socket
+    Then it refuses to start (runtime lock)
+    Given a GitOps worker holds `shared/sync.lock`
+    When a one-shot apply/sync or second GitOps worker tries to acquire it
+    Then it refuses to write until released
 ```
 
 ---

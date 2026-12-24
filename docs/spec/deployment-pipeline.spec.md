@@ -3,8 +3,15 @@
 > Gherkin feature specification for the resilient deployment pipeline, rollback
 > engine and fleet orchestration (ADR-003 `003-deployment-state-machine.md`,
 > ADR-005 `005-fleet-concurrency.md`, ADR-071
-> `071-evaluate-once-realize-once.md`). Each `Feature` is behavior-observable
-> against **mock adapters** — no real Nix/network is required.
+> `071-evaluate-once-realize-once.md`, refined by GitOps 2.0 ADRs 076–079:
+> deterministic plans, builder pool/distribution, rollout state/federation and
+> pull permits). Each `Feature` is behavior-observable against **mock adapters** —
+> no real Nix/network is required. Plan/builder/distribution details live in
+> [gitops-v2-model-and-plan.spec.md](gitops-v2-model-and-plan.spec.md) and
+> [gitops-builder-placement-and-distribution.spec.md](gitops-builder-placement-and-distribution.spec.md);
+> rollout state/federation in
+> [gitops-rollout-state-and-authority.spec.md](gitops-rollout-state-and-authority.spec.md);
+> pull permits in [gitops-pull-permits.spec.md](gitops-pull-permits.spec.md).
 
 ---
 

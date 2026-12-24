@@ -153,7 +153,9 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     Then `metrics` has cycles_started, cycles_finished, cycles_failed,
       hosts_deployed, hosts_rolled_back, hosts_failed, hosts_unreachable,
       provider_runs, provider_failures, gate_checks, gate_failures,
-      events_emitted, last_cycle_duration_ms and uptime_secs
+      events_emitted, last_cycle_duration_ms, permits_sent,
+      permits_accepted, permits_rejected, permits_executed, permits_failed,
+      rollout_resumes, rollout_resets and uptime_secs
 
   Scenario: events update counters
     Given the event bus emits events
@@ -162,6 +164,11 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And provider_finished updates provider_runs and failed outcomes update provider_failures
     And gate_evaluated updates gate_checks and failed gates update gate_failures
     And last_cycle_duration_ms records the last completed cycle duration when known
+    And gitops_permit_sent/accepted/rejected/executed update
+      permits_sent/permits_accepted/permits_rejected/permits_executed or
+      permits_failed on failed execution
+    And rollout_resumed and rollout_reset update rollout_resumes and
+      rollout_resets
 
   Scenario: uptime is computed when the snapshot is read
     Given a daemon started at a known time
@@ -180,6 +187,10 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And metric names include `nod_cycles_started_total`,
       `nod_events_emitted_total`, `nod_gate_checks_total` and
       `nod_provider_failures_total`
+    And the Prometheus formatter renders the base cycle/host/provider/gate/
+      event counters and the two gauges; permit/rollout counters are present
+      in `--format json`/`--json` and the snapshot metrics (JSON-only in the
+      current formatter)
 
   Scenario: JSON format returns the daemon_metrics envelope
     When `nod daemon metrics --format json` runs

@@ -1,10 +1,11 @@
 # nod — Daemon Ownership Specification
 
 > Gherkin feature specification for ADR-052
-> (`../adr/052-enforceable-daemon-ownership.md`): declared daemon scopes,
-> conservative overlap detection, startup preflight, the `daemon_ownership`
-> operation and live fleet warnings. Scenarios are observable against pure
-> domain functions, an in-process runtime with mock ports and the CLI; no real
+> (`../adr/052-enforceable-daemon-ownership.md`), refined by ADR-050/075/078:
+> declared GitOps scopes in `node.gitops`, conservative overlap detection,
+> startup preflight only for a GitOps worker, the `daemon_ownership` operation
+> and live fleet warnings. Scenarios are observable against pure domain
+> functions, an in-process runtime with mock ports and the CLI; no real
 > Nix/systemd is required.
 
 ---
@@ -54,7 +55,8 @@ Feature: Daemon scopes are compared conservatively
 Feature: A daemon refuses to start with a mismatched or overlapping scope
 
   Scenario: preflight runs during startup before running
-    Given valid daemon options and an acquired sync lock
+    Given valid daemon options and an acquired runtime lock (plus GitOps lock
+      for a GitOps worker)
     When the control socket is bound and served with lifecycle `starting`
     Then the ownership preflight runs before the local self-check and provider loading
     And the daemon becomes `running` only when preflight passes
@@ -98,7 +100,7 @@ Feature: A daemon refuses to start with a mismatched or overlapping scope
     And `daemon_started` is not emitted
     And the journal is flushed
     And the control socket is removed
-    And the sync lock is released
+    And the runtime/GitOps locks are released
 
   Scenario: discovery failure fails closed
     Given fleet discovery fails during preflight
@@ -148,17 +150,21 @@ Feature: The catalog reports declared daemons and conflicts
 @ownership @config @adr-052
 Feature: Declared scope round-trips and live daemons still warn
 
-  Scenario: module scope options round-trip into NodConfig.daemon
-    Given `options.nod.daemon` sets enable, socket, targets, all, tag and role
+  Scenario: gitops scope round-trips into NodeConfig and daemon_ownership
+    Given `options.nod.node.gitops` sets a scope (targets/all/tag/role)
     When the host metadata is evaluated and deserialized
-    Then `NodConfig.daemon` carries the same scope
-    And `DaemonEndpointConfig::scope()` produces the matching ScopeSummary
+    Then `NodeConfig.gitops` carries the same scope normalized (targets sorted;
+      `targets=["all"]` becomes `all=true`)
+    And `DeclaredDaemon::from_host` projects that scope
+    And `options.nod.daemon` carries only runtime endpoint metadata (enable,
+      socket)
 
-  Scenario: daemon_fleet_status warns about live overlapping daemons
-    Given two answering daemons with the same repo and branch
-    And their reported scopes overlap
+  Scenario: daemon_fleet_status warns about live overlapping GitOps daemons
+    Given two answering daemons with the same repo and branch and reported
+      GitOps scopes that overlap
     When `daemon_fleet_status` runs
     Then `warnings` names both hosts and the overlapping scope condition
     And a different repo or branch does not warn
     And disjoint scopes on the same repo and branch do not warn
+    And runtime-only daemons without repo/scope do not warn
 ```

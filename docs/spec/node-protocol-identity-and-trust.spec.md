@@ -2,12 +2,16 @@
 
 > Gherkin feature specification for ADR-064 and ADR-068
 > (`../adr/064-node-protocol-and-ed25519-identity.md`,
-> `../adr/068-remote-trust-platform-policy-approvals-and-authority.md`):
+> `../adr/068-remote-trust-platform-policy-approvals-and-authority.md`),
+> extended by ADR-079 for the optional `gitops-permit-v1` message pair
+> (`../adr/079-signed-pull-permits-and-target-execution.md`):
 > canonical framing/messages, signed handshake, Ed25519 identity/enrollment/
 > rotation/revocation, principals/signed requests/grants/approval assertions,
 > replay guards and protocol server enforcement. Scenarios are observable
 > against `nod-protocol`, `nod-domain` and in-process transport fixtures; no
-> real network is required.
+> real network is required. Full permit verification/worker/coordinator
+> behavior is specified in
+> [gitops-pull-permits.spec.md](gitops-pull-permits.spec.md).
 
 ---
 

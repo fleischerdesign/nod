@@ -199,18 +199,20 @@ Feature: The state directory has one enforced private/shared layout
   Scenario: private state files live under private
     Then the layout holds node key, identity state, operation journal,
       approvals/requests/assertions, agent credentials, signed audit
-      log/key/head/lock, authority state and platform policy
+      log/key/head/lock, authority state, platform policy and
+      `pull-permits.json` (target pull-permit queue/result/history)
     And `<state-dir>/audit.pub` is published at 0644
 
   Scenario: shared operational state lives under shared
-    Then the layout holds `state.json`, `sync.lock` (GitOps writer), `runtime.lock` (daemon runtime), `events.jsonl` (rotated),
-      `providers/`, `coordinator-state.json`, the default artifact cache
-      (`artifacts/`) and the default namespace cache under `cache/`
-      (`chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral
-      `stage/`, optional `peer-cache/`, `keys/`, `gc-roots/`,
-      `tier0-gc-root-leases/`, scratch `tmp/` and `staging/`; with S3 storage
-      the immutable objects live in the bucket and local state keeps
-      index/staging/temp/keys)
+    Then the layout holds `state.json`, `gitops-rollout.json` (persisted
+      GitOps rollout state), `sync.lock` (GitOps writer), `runtime.lock`
+      (daemon runtime), `events.jsonl` (rotated), `providers/`,
+      `coordinator-state.json`, the default artifact cache (`artifacts/`) and
+      the default namespace cache under `cache/` (`chunks/`, `manifests/`,
+      `variants/`, `metadata.redb`, ephemeral `stage/`, optional
+      `peer-cache/`, `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, scratch
+      `tmp/` and `staging/`; with S3 storage the immutable objects live in the
+      bucket and local state keeps index/staging/temp/keys)
 
   Scenario: legacy layouts are rejected
     Given any of state.json, sync.lock, events.jsonl, approvals.json,

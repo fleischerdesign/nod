@@ -18,10 +18,15 @@
 
 - `providers`: builds and checks the provider packages and manifests.
 - `module-eval`: evaluates the NixOS module and asserts rendered `nod-daemon`
-  unit flags, permissions, generated `node.toml` (including `transport.iroh`,
-  `transport.tls_fallback`, `artifacts`, `cache` including storage/scrub
-  options, `audit.forward` and relay TLS roots) and default/disabled module
-  assertions.
+  unit flags (`--node-config /etc/nod/node.toml`, `--socket`, `--state-dir`,
+  optional `--flake`/`--config`/`--policy`/`--event-notify`/extraArgs; no
+  GitOps sync/selection flags or `--reconcile-providers`), permissions,
+  generated `node.toml` (including `transport.iroh`, `transport.tls_fallback`,
+  `artifacts`, `cache` including storage/scrub options, `audit.forward`, relay
+  TLS roots, `providers.reconcile` and the complete `[gitops]`/build/pull
+  rendering), runtime-only/pull/provider-loop configurations, `desired.gitops`
+  capability append, and default/disabled/assertion cases (package,
+  state-dir match, GitOps/provider flake or config paths, pull authority).
 - `vm-daemon`: boots one NixOS VM with systemd and the module. It verifies the
   service user/group, socket mode 0660, private/shared state modes, node key
   generation with 0600, a ready direct-only Iroh transport, no `openssh`
@@ -98,8 +103,10 @@
   hosted artifact/build services and per-tenant quotas are out of scope.
 - TLS fallback and coordinator/gateway VM checks use the in-repo test harness
   (`nod-test-harness`) rather than a production gateway service.
-- Canary promotion gates, full sync cycles and 8 MiB journal rotation remain
-  covered by in-process tests; cursor expiry uses an unknown cursor.
+- Canary promotion gates, full `nod sync` cycles and 8 MiB journal rotation
+  remain covered by in-process tests; cursor expiry uses an unknown cursor.
+  `vm-gitops-build` and `vm-gitops-pull` cover real plan/build/distribution and
+  permit-target paths over Iroh without a full Git remote sync cycle.
 - Cache TLS/mTLS termination is not in core (plain opt-in HTTP listener behind
   a reverse proxy); xz/bzip2 codecs, real cloud S3 services, public discovery/
   WAN relays and multi-writer S3 coordination are explicit deferrals.

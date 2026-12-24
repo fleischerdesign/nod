@@ -160,14 +160,14 @@ Feature: MCP tools, schemas and annotations derive from the catalog
 
   Scenario: tool list exposes all mcp-exposed catalog operations
     When the MCP client calls `tools/list`
-    Then there are 50 tools in deterministic catalog order
+    Then there are 51 tools in deterministic catalog order
     And every catalog operation except `capabilities_list` is present
     And `capabilities_list` and unknown names are invalid-params errors
 
   Scenario: read-only mode filters to read-only tools
     Given `nod mcp --read-only`
     When the client lists tools
-    Then 23 read-only tools remain
+    Then 24 read-only tools remain
     And mutating tools are absent
     When the client calls a mutating tool
     Then the result has `isError: true` and an error envelope with kind
