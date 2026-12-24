@@ -96,9 +96,11 @@ uptime_secs
 ```
 
 Permit/rollout counters are updated from the GitOps permit/rollout events
-(ADR-078/079); they are present in the JSON snapshot/metrics envelope.
-Prometheus text renders the cycle/host/provider/gate/event counters and the
-two gauges; permit/rollout counters are JSON-only in the current formatter.
+(ADR-078/079); they are present in the JSON snapshot/metrics envelope and in
+Prometheus text. Prometheus output renders every `RuntimeMetrics` counter
+(base cycle/host/provider/gate/event plus `nod_permits_*_total` and
+`nod_rollout_*_total`) with `# HELP`/`# TYPE ... counter`, followed by the
+`nod_last_cycle_duration_ms` and `nod_uptime_seconds` gauges.
 
 The event bus increments counters from emitted events: `events_emitted` on
 every record; `cycles_started`/`cycles_finished`/`cycles_failed` and host

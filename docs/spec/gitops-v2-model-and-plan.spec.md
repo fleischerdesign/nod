@@ -385,7 +385,8 @@ Feature: GitOps 2.0 state is discoverable through CLI, control and MCP
       (`permits_sent`, `permits_accepted`, `permits_rejected`,
       `permits_executed`, `permits_failed`) and rollout counters
       (`rollout_resumes`, `rollout_resets`)
-    And Prometheus text exposes the base counters and
+    And Prometheus text exposes all `RuntimeMetrics` counters as
+      `nod_*_total` counters (including permit and rollout counters) and the
       `nod_last_cycle_duration_ms`/`nod_uptime_seconds` gauges
 
   Scenario: GitOps errors are typed refusals

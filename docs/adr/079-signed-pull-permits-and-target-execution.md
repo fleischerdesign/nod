@@ -208,9 +208,12 @@ chain, plan hash, capability `gitops.pull` and stage detail.
   `gitops_permit_rejected`, `gitops_permit_executed`. Metrics:
   `permits_sent`, `permits_accepted`, `permits_rejected`,
   `permits_executed` (success), `permits_failed` (failed execution), plus
-  rollout counters (ADR-078). The daemon JSON metrics/status expose these;
-  Prometheus text renders the base runtime counters/gauges (see verification
-  notes for the current JSON-only permit/rollout counters).
+  rollout counters (ADR-078). Daemon JSON metrics/status and Prometheus text
+  expose these; Prometheus renders them as `nod_permits_sent_total`,
+  `nod_permits_accepted_total`, `nod_permits_rejected_total`,
+  `nod_permits_executed_total`, `nod_permits_failed_total`,
+  `nod_rollout_resumes_total` and `nod_rollout_resets_total` counters with the
+  two gauges.
 - VM `vm-gitops-pull` exercises real target policy denial before activation,
   offline failure without silent success, later retry with newer epoch/sequence,
   artifact transfer/verification, local activation lock, health polling,

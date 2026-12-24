@@ -181,16 +181,19 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
 
   Scenario: Prometheus format uses nod counters and gauges
     When `nod daemon metrics --format prometheus` runs
-    Then it prints counters named `nod_*_total`
+    Then it prints counters named `nod_*_total` with `# HELP`/`# TYPE ... counter`
     And it prints gauge `nod_last_cycle_duration_ms` (0 when unset)
     And it prints gauge `nod_uptime_seconds`
     And metric names include `nod_cycles_started_total`,
       `nod_events_emitted_total`, `nod_gate_checks_total` and
       `nod_provider_failures_total`
-    And the Prometheus formatter renders the base cycle/host/provider/gate/
-      event counters and the two gauges; permit/rollout counters are present
-      in `--format json`/`--json` and the snapshot metrics (JSON-only in the
-      current formatter)
+    And it renders every `RuntimeMetrics` counter, including
+      `nod_permits_sent_total`, `nod_permits_accepted_total`,
+      `nod_permits_rejected_total`, `nod_permits_executed_total`,
+      `nod_permits_failed_total`, `nod_rollout_resumes_total` and
+      `nod_rollout_resets_total`
+    And the permit/rollout metrics match the JSON snapshot and `--format json`/
+      `--json` envelope values (Prometheus and JSON expose the same counters)
 
   Scenario: JSON format returns the daemon_metrics envelope
     When `nod daemon metrics --format json` runs

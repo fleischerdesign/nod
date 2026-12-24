@@ -442,8 +442,8 @@ Revocation (compromise/emergency):
   Usage/metering events are emitted through the `CacheUsageSinkPort`; the
   self-hosted runtime binds the no-op sink (a hosted service can bind a sink),
   so rely on events/audit/CLI JSON for self-hosted monitoring. `nod daemon
-  metrics --format prometheus` exposes daemon cycle/provider/gate counters, not
-  cache counters.
+  metrics --format prometheus` exposes daemon runtime counters
+  (cycle/host/provider/gate/event/permit/rollout), not cache counters.
 - **Labels/privacy:** event/load/source metrics use safe labels — namespace,
   tier (`tier0`/`tier1`/`tier1b`/`tier2`/`upstream`), peer node id (64-hex),
   fixed fallback-reason labels (`stale_hint`, `quarantined`, `unreachable`,

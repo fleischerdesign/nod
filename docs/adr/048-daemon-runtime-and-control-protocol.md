@@ -341,10 +341,10 @@ The NixOS module exposes runtime service options under `options.nod.daemon`
 worker options including `canaryHoldSecs`/`requireCanaryHealthy` live under
 `options.nod.node.gitops` and are rendered into `/etc/nod/node.toml`
 (ADR-050/052/053/054/075). Runtime metrics are served through
-`daemon_metrics`; Prometheus text renders `nod_*_total` counters plus gauges
-`nod_last_cycle_duration_ms` and `nod_uptime_seconds`, while the JSON
-snapshot/envelope also carries permit/rollout counters; there is no metrics
-listener.
+`daemon_metrics`; Prometheus text renders every `RuntimeMetrics` counter as a
+`nod_*_total` counter (including the permit/rollout counters) plus gauges
+`nod_last_cycle_duration_ms` and `nod_uptime_seconds`, and the JSON
+snapshot/envelope carries the same metrics; there is no metrics listener.
 
 Control subcommands also accept `--flake PATH` (default `.`) to resolve remote
 host profiles. `--socket` is optional: a named host falls back to its

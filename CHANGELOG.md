@@ -78,7 +78,8 @@ single `nod` CLI/catalog/MCP.
 - **Surface and observability**: new read-only `pull_status` catalog/CLI/MCP
   operation (`nod sync pull-status`); `sync_status` includes rollout/pull
   state; daemon status exposes optional worker/rollout/pull snapshots plus
-  `workers`; JSON metrics add permit/rollout counters; events
+  `workers`; daemon JSON and Prometheus metrics add permit/rollout counters
+  (`nod_permits_*_total`, `nod_rollout_*_total`); events
   `gitops_permit_sent|accepted|rejected|executed` and
   `rollout_resumed|reset`; `nod sync`/`daemon`/`sync status`/`pull-status`
   accept `--node-config` and `sync`/`daemon` accept `--builder`; catalog is 52
@@ -143,11 +144,10 @@ regenerated main/protocol schema snapshots; the documented gate remains
 - **Pull targets need config/capabilities**: `[authority]`, artifacts enabled,
   `desired.gitops`, action capabilities, and target-side policy grants for the
   permit signer; trust/source checks fail closed.
-- **Observability limits**: permit/rollout counters are exposed in daemon JSON
-  snapshot/metrics and events; the current Prometheus text formatter renders
-  the base counters/gauges. VM checks do not cover a full Git remote sync cycle
-  or canary promotion gates (in-process tests) and remain offline/direct-Iroh
-  without public relays or real cloud S3.
+- **Verification limits**: daemon permit/rollout counters are exposed in JSON
+  and Prometheus (`nod_*_total`) plus events; VM checks do not cover a full Git
+  remote sync cycle or canary promotion gates (in-process tests) and remain
+  offline/direct-Iroh without public relays or real cloud S3.
 - **Nixfiles adaptation**: consuming Nixfiles must migrate to `nod.node.gitops`
   and runtime-only/worker module options in a separate follow-up.
 

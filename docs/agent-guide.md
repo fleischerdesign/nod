@@ -1038,12 +1038,15 @@ state dir is refused.
   cycle, host, provider, gate and event counters plus
   `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
   (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
-  `permits_failed`, `rollout_resumes`, `rollout_resets`). Prometheus text uses
-  `nod_<name>_total` counters for the base cycle/host/provider/gate/event
-  counters and gauges `nod_last_cycle_duration_ms` and `nod_uptime_seconds`;
-  permit/rollout counters are present in the JSON snapshot and
-  `--format json`/`--json` envelope (the current Prometheus formatter renders
-  the base counters). `--format json` or global `--json` emits the envelope.
+  `permits_failed`, `rollout_resumes`, `rollout_resets`). Prometheus text
+  renders every `RuntimeMetrics` counter as a `nod_<field>_total` counter
+  with `# HELP`/`# TYPE ... counter` (including `nod_permits_sent_total`,
+  `nod_permits_accepted_total`, `nod_permits_rejected_total`,
+  `nod_permits_executed_total`, `nod_permits_failed_total`,
+  `nod_rollout_resumes_total` and `nod_rollout_resets_total`) plus gauges
+  `nod_last_cycle_duration_ms` and `nod_uptime_seconds`; the JSON snapshot and
+  `--format json`/`--json` envelope carry the same values. `--format json` or
+  global `--json` emits the envelope.
 - **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
   runtime endpoint (host, enable, socket, optional GitOps scope, is_self) in
   sorted host order and pairwise conservative overlap conflicts among enabled

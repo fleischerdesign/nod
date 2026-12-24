@@ -294,8 +294,9 @@ Feature: Pull state is observable locally and through daemon status
     Then `workers.pull` is true and `workers.gitops` may be false
     And `RuntimeSnapshot.pull` carries the private status and
       `processed_this_run`
-    And JSON metrics count permits_sent, permits_accepted, permits_rejected,
-      permits_executed and permits_failed
+    And JSON and Prometheus metrics count permits_sent, permits_accepted,
+      permits_rejected, permits_executed and permits_failed
+      (`nod_permits_*_total`)
     And `exec.status {kind: "gitops_pull"}` on the target returns the local
       pull status
     And events gitops_permit_sent/accepted/rejected/executed are journaled and

@@ -48,8 +48,9 @@
   GitOps specs, README/CHANGELOG/guide/reference/matrix synchronized.
   Explicit limits: no consensus/leader election, disjoint declared scopes only,
   no split derivation across builders, artifact data plane only (not cache
-  Tier-2), pull targets require authority/artifacts/capabilities, Prometheus
-  text renders base counters while permit/rollout counters are JSON-only.
+  Tier-2), pull targets require authority/artifacts/capabilities. Daemon
+  permit/rollout counters are exposed in JSON and Prometheus
+  (`nod_*_total`).
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,
@@ -187,9 +188,9 @@
   follow-up. Multi-writer consensus/leader election and splitting one Nix
   derivation closure across builders remain explicitly out of scope; GitOps
   artifact transfer stays on the artifact data plane (`store.serve`/
-  `store.pull`), not cache Tier-2. Prometheus text rendering of permit/rollout
-  counters and a full `nod sync` remote-cycle/canary VM check are optional
-  follow-ups (JSON counters and in-process cycle/gate tests exist).
+  `store.pull`), not cache Tier-2. A full `nod sync` remote-cycle/canary VM
+  check is an optional follow-up (in-process cycle/gate tests exist; daemon
+  permit/rollout counters are rendered in both JSON and Prometheus).
 - **Cache deferred items** (I10 is implemented; documented limits are tracked
   in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
   `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a

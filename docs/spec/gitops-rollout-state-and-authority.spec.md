@@ -206,7 +206,8 @@ Feature: Rollout policies and status remain observable across resume/reset
     And daemon `RuntimeSnapshot.rollout` summarizes the latest cycle revision/
       plan hash, applied/verified counts, persisted phase/wave/epoch, pending
       permits and finish time
-    And daemon JSON metrics expose `rollout_resumes` and `rollout_resets`
+    And daemon JSON and Prometheus metrics expose `rollout_resumes` and
+      `rollout_resets` (`nod_rollout_resumes_total`, `nod_rollout_resets_total`)
     And events `rollout_resumed` and `rollout_reset` are emitted on the
       corresponding paths
 
