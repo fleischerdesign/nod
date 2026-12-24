@@ -861,6 +861,11 @@ async fn a_create_is_recorded_before_the_provider_performs_it() {
         "one write-ahead and one finished record, got {writes:#?}"
     );
     assert_eq!(
+        writes[0].provider, "fake",
+        "a fresh ownership record carries the provider name before the first persist"
+    );
+    assert_eq!(writes[1].provider, "fake");
+    assert_eq!(
         writes[0].pending.len(),
         1,
         "the intent is on disk before the provider is asked"

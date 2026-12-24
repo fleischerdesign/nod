@@ -725,7 +725,11 @@ async fn reconcile_provider_inner(
     };
 
     let ownership = match request.provider.as_deref() {
-        Some(name) => state_port.load_ownership(&request.state_dir, name)?,
+        Some(name) => {
+            let mut record = state_port.load_ownership(&request.state_dir, name)?;
+            record.provider = name.to_string();
+            record
+        }
         None => Ownership::default(),
     };
 

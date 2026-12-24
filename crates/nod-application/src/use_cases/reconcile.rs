@@ -370,6 +370,9 @@ pub async fn execute_guarded_with_observer(
     // does not report never happened - keeping it would claim a resource that is
     // not ours.
     let mut record = record.clone();
+    if record.provider.is_empty() {
+        record.provider = handshake.provider.clone();
+    }
     if !record.pending.is_empty() {
         record.resolve_pending(|kind, id| {
             observed
@@ -457,6 +460,9 @@ pub async fn execute_guarded_with_observer(
             .collect();
         if !creates.is_empty() {
             let mut write_ahead = record.clone();
+            if write_ahead.provider.is_empty() {
+                write_ahead.provider = handshake.provider.clone();
+            }
             write_ahead.mark_pending(&creates);
             sink.persist(&write_ahead)?;
         }
