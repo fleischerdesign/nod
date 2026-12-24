@@ -172,6 +172,621 @@
         }
       ]
     },
+    "GitOpsAuthority": {
+      "description": "Rollout authority identity recorded in the plan.",
+      "properties": {
+        "authority_epoch": {
+          "default": null,
+          "description": "Rollout authority epoch, when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coordinator_node_id": {
+          "default": null,
+          "description": "Coordinator node id, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "description": "Authority kind (`platform`, `coordinator`, `local_gitops`), when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitOpsBuildCandidate": {
+      "description": "One ordered builder candidate.",
+      "properties": {
+        "host": {
+          "default": null,
+          "description": "Builder host name when remote/target-self.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/GitOpsBuildCandidateKind",
+          "description": "Candidate kind."
+        },
+        "local": {
+          "default": false,
+          "description": "Whether the build runs in the executor's local store.",
+          "type": "boolean"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Builder pinned node id when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_endpoint": {
+          "description": "Peer endpoint/ticket when known (execution only; not serialized in plans).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "writeOnly": true
+        },
+        "selector": {
+          "default": null,
+          "description": "Pool/CLI selector that produced this candidate, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "GitOpsBuildCandidateKind": {
+      "description": "Kind of build candidate in the ordered fallback list.",
+      "oneOf": [
+        {
+          "const": "explicit_cli",
+          "description": "Explicit CLI `--builder` override.",
+          "type": "string"
+        },
+        {
+          "const": "configured_build_host",
+          "description": "Explicit configured `buildHost` (base or `.nod.toml`).",
+          "type": "string"
+        },
+        {
+          "const": "pool_host",
+          "description": "Host expanded from a pool selector.",
+          "type": "string"
+        },
+        {
+          "const": "pool_local",
+          "description": "Pool `local` selector (executor local build).",
+          "type": "string"
+        },
+        {
+          "const": "target_self",
+          "description": "Target's own advertised `exec.build`.",
+          "type": "string"
+        },
+        {
+          "const": "local_fallback",
+          "description": "Executor local fallback.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsBuildGroup": {
+      "description": "One deterministic builder group.",
+      "properties": {
+        "candidates": {
+          "description": "Ordered fallback candidates (including primary first).",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildCandidate"
+          },
+          "type": "array"
+        },
+        "primary": {
+          "$ref": "#/$defs/GitOpsBuildCandidate",
+          "description": "Primary builder candidate."
+        },
+        "targets": {
+          "description": "Targets assigned to this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "primary",
+        "candidates",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "GitOpsDeclaredClosure": {
+      "description": "Declared closure recorded in a plan.",
+      "properties": {
+        "drv_path": {
+          "description": "Derivation path.",
+          "type": "string"
+        },
+        "out_path": {
+          "description": "Declared output path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "drv_path",
+        "out_path"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistribution": {
+      "description": "Planned distribution order for one target.",
+      "properties": {
+        "builder": {
+          "default": null,
+          "description": "Primary builder host when remote/self, `None` for local executor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Primary builder node id, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Target host.",
+          "type": "string"
+        },
+        "sources": {
+          "description": "Ordered source kinds and trust requirements.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistributionSource"
+          },
+          "type": "array"
+        },
+        "target_closure": {
+          "description": "Target closure path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "target_closure",
+        "sources"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributionSource": {
+      "description": "One ordered distribution step/source in a target plan.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Optional human-readable detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/GitOpsDistributionSourceKind",
+          "description": "Source kind."
+        },
+        "node_id": {
+          "default": null,
+          "description": "Node providing the artifact (builder or executor).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires_trust": {
+          "default": [],
+          "description": "Nodes that must trust the source (trust requirements).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributionSourceKind": {
+      "description": "Source kind in the ordered distribution plan for a target.",
+      "oneOf": [
+        {
+          "const": "target_existing",
+          "description": "Already present on the target.",
+          "type": "string"
+        },
+        {
+          "const": "local_existing",
+          "description": "Already present on the executor/local store.",
+          "type": "string"
+        },
+        {
+          "const": "executor_serve",
+          "description": "Executor serves its local store to the target (`store.serve` -> `store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "builder_artifact",
+          "description": "Target pulls directly from the builder's artifact source (`store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "executor_pull_from_builder",
+          "description": "Executor pulls the builder artifact into its own store (`store.pull`).",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsExecutionKind": {
+      "description": "How a target executes activation (push capability or pull permit).",
+      "oneOf": [
+        {
+          "const": "capability",
+          "description": "Push capability routing (`exec.activate`/`exec.health`).",
+          "type": "string"
+        },
+        {
+          "const": "pull",
+          "description": "Target-side signed permit execution (`gitops.pull`).",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsPlan": {
+      "description": "Complete deterministic GitOps plan.",
+      "properties": {
+        "action": {
+          "description": "Deployment action name (`switch`, `test`, `boot`, ...).",
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/GitOpsAuthority",
+          "description": "Rollout authority identity."
+        },
+        "build_groups": {
+          "default": [],
+          "description": "Ordered builder groups.",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildGroup"
+          },
+          "type": "array"
+        },
+        "distribution": {
+          "default": [],
+          "description": "Ordered distribution plan per target.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistribution"
+          },
+          "type": "array"
+        },
+        "plan_hash": {
+          "default": "",
+          "description": "Canonical deterministic plan hash (`sha256:<hex>`).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Revision the plan reconciles.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeSummary",
+          "description": "Normalized selection scope."
+        },
+        "source": {
+          "$ref": "#/$defs/GitOpsSource",
+          "description": "Source identity."
+        },
+        "targets": {
+          "default": [],
+          "description": "Selected targets, sorted by host.",
+          "items": {
+            "$ref": "#/$defs/GitOpsTargetPlan"
+          },
+          "type": "array"
+        },
+        "waves": {
+          "$ref": "#/$defs/GitOpsWaves",
+          "description": "Rollout waves and gate options."
+        }
+      },
+      "required": [
+        "schema_version",
+        "action",
+        "revision",
+        "source",
+        "scope",
+        "waves",
+        "authority"
+      ],
+      "type": "object"
+    },
+    "GitOpsSource": {
+      "description": "Source identity recorded in a GitOps plan.",
+      "properties": {
+        "branch": {
+          "description": "Git branch.",
+          "type": "string"
+        },
+        "digest": {
+          "default": null,
+          "description": "Optional source digest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source path is pinned in the store.",
+          "type": "boolean"
+        },
+        "remote": {
+          "description": "Git remote name.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Resolved revision.",
+          "type": "string"
+        },
+        "source_path": {
+          "description": "Source path used for evaluation/build.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "remote",
+        "branch",
+        "revision",
+        "source_path"
+      ],
+      "type": "object"
+    },
+    "GitOpsTargetPlan": {
+      "description": "Planned state for one selected target.",
+      "properties": {
+        "candidates": {
+          "default": [],
+          "description": "Ordered build candidates for this target.",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildCandidate"
+          },
+          "type": "array"
+        },
+        "closure_attr": {
+          "default": null,
+          "description": "Flake closure attribute.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_closure": {
+          "default": null,
+          "description": "Current closure when observed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsDeclaredClosure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declared closure when evaluated."
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Declared host dependencies.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "detail": {
+          "default": null,
+          "description": "Reachability/skip detail, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drifted": {
+          "default": false,
+          "description": "Whether the target drifted from its declared closure.",
+          "type": "boolean"
+        },
+        "execution": {
+          "$ref": "#/$defs/GitOpsExecutionKind",
+          "description": "Execution modality."
+        },
+        "host": {
+          "description": "Target host name.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/GitOpsTargetStatus",
+          "description": "Target status in this plan."
+        },
+        "target_closure": {
+          "default": null,
+          "description": "Target closure when declared.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wave": {
+          "default": null,
+          "description": "Rollout wave index when planned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "status",
+        "execution"
+      ],
+      "type": "object"
+    },
+    "GitOpsTargetStatus": {
+      "description": "Resulting state of one target in a plan.",
+      "oneOf": [
+        {
+          "const": "planned",
+          "description": "Target drifted and is planned for build/rollout.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Target already matches the declared closure.",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "Target was unreachable/deferred.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Target evaluation failed.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Target was skipped (dry run, abort, inventory target).",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsWaves": {
+      "description": "Rollout wave and gate plan.",
+      "properties": {
+        "auto_rollback": {
+          "description": "Auto rollback on activation failure.",
+          "type": "boolean"
+        },
+        "batch_size": {
+          "description": "Batch size.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "canary_hold_secs": {
+          "default": 0,
+          "description": "Effective canary hold seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "canary_host": {
+          "default": null,
+          "description": "Canary host, when the strategy has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "concurrency": {
+          "description": "Maximum in-flight hosts.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fail_fast": {
+          "description": "Abort on first failure.",
+          "type": "boolean"
+        },
+        "last_hosts": {
+          "default": [],
+          "description": "Hosts deployed last.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_canary_healthy": {
+          "default": false,
+          "description": "Effective require-canary-healthy flag.",
+          "type": "boolean"
+        },
+        "strategy": {
+          "description": "Rollout strategy.",
+          "type": "string"
+        },
+        "waves": {
+          "default": [],
+          "description": "Ordered waves of host names.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "strategy",
+        "batch_size",
+        "concurrency",
+        "fail_fast",
+        "auto_rollback"
+      ],
+      "type": "object"
+    },
     "HealthVerdict": {
       "description": "What a deployment concludes about one host.",
       "oneOf": [
@@ -262,6 +877,43 @@
           "type": "object"
         }
       ]
+    },
+    "ScopeSummary": {
+      "description": "The scope a daemon owns.",
+      "properties": {
+        "all": {
+          "description": "Whether every discovered host is targeted.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Role filter, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Tag filter, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "default": [],
+          "description": "Explicit target names/globs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "all"
+      ],
+      "type": "object"
     },
     "SuccessEnvelope": {
       "description": "Success envelope body.",
@@ -459,6 +1111,17 @@
             "integer",
             "null"
           ]
+        },
+        "gitops_plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full deterministic GitOps plan (source, targets, groups, distribution,\nwaves, authority), when computed."
         },
         "hosts": {
           "description": "Per-host outcomes.",

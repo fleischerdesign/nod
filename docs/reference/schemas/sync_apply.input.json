@@ -103,6 +103,14 @@
         "null"
       ]
     },
+    "builder": {
+      "default": null,
+      "description": "Explicit builder override (`local` or a host name).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "canary_hold_secs": {
       "default": 0,
       "description": "Seconds to hold the canary before promoting remaining waves.",
