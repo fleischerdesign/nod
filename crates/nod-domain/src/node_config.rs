@@ -165,8 +165,48 @@ impl NodeConfig {
                     "gitops.pull.enabled requires an [authority] configuration",
                 ));
             }
+            if gitops.pull.enabled {
+                self.validate_pull_executor(gitops)?;
+            }
         }
 
+        Ok(())
+    }
+
+    fn validate_pull_executor(&self, gitops: &GitOpsConfig) -> Result<(), NodError> {
+        if !self.artifacts.enabled {
+            return Err(NodError::config(
+                "gitops.pull.enabled requires [artifacts].enabled = true",
+            ));
+        }
+        let mut required = vec![
+            crate::capability::builtin::STORE_PULL,
+            crate::capability::builtin::EXEC_HEALTH,
+            crate::capability::builtin::EXEC_STATUS,
+        ];
+        if gitops
+            .pull
+            .actions
+            .iter()
+            .any(|action| *action != GitOpsPullAction::Rollback)
+        {
+            required.push(crate::capability::builtin::EXEC_ACTIVATE);
+        }
+        if gitops.pull.actions.contains(&GitOpsPullAction::Rollback) {
+            required.push(crate::capability::builtin::EXEC_ROLLBACK);
+        }
+        for capability in required {
+            if !self
+                .capabilities
+                .enabled
+                .iter()
+                .any(|id| id.as_str() == capability)
+            {
+                return Err(NodError::config(format!(
+                    "gitops.pull.enabled requires capabilities.enabled to include `{capability}`"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -2576,9 +2616,11 @@ targets = ["all"]
         let config = NodeConfig::parse(
             r#"
 [capabilities]
-enabled = ["desired.gitops"]
+enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.status"]
 [authority]
 kind = "local_gitops"
+[artifacts]
+enabled = true
 [gitops.pull]
 enabled = true
 actions = ["switch", "rollback"]
@@ -2591,11 +2633,34 @@ actions = ["switch", "rollback"]
             vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback]
         );
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\nactions = [\"destroy\"]\n"
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"destroy\"]\n"
         )
         .is_err());
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\nactions = [\"switch\", \"switch\"]\n"
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"switch\", \"switch\"]\n"
+        )
+        .is_err());
+        // Exact failure paths: artifacts disabled, missing store.pull, missing
+        // exec.status, and rollback-only action missing exec.rollback.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.rollback\", \"exec.health\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
+        )
+        .is_err());
+        // Rollback-only pull execution requires exec.rollback.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"rollback\"]\n"
         )
         .is_err());
     }

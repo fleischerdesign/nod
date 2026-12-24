@@ -88,6 +88,10 @@ impl AuditOperation {
     pub fn audit() -> Self {
         Self("audit".into())
     }
+    /// GitOps pull permit acceptance or execution.
+    pub fn pull() -> Self {
+        Self("pull".into())
+    }
 
     /// Parses and validates an open operation id.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, crate::errors::NodError> {

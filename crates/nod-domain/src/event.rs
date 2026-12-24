@@ -494,6 +494,100 @@ pub enum Event {
         /// Bytes reclaimed.
         bytes_reclaimed: u64,
     },
+    /// A signed pull permit was sent by the rollout coordinator.
+    GitOpsPermitSent {
+        /// Permit id.
+        permit_id: String,
+        /// Target host.
+        target: String,
+        /// Requested action.
+        action: String,
+        /// Permit sequence.
+        sequence: u64,
+        /// Rollout authority epoch.
+        authority_epoch: u64,
+        /// Plan hash the permit belongs to.
+        plan_hash: String,
+    },
+    /// A target accepted and queued a signed pull permit.
+    GitOpsPermitAccepted {
+        /// Permit id.
+        permit_id: String,
+        /// Target host.
+        target: String,
+        /// Requested action.
+        action: String,
+        /// Permit sequence.
+        sequence: u64,
+        /// Rollout authority epoch.
+        authority_epoch: u64,
+        /// Plan hash the permit belongs to.
+        plan_hash: String,
+    },
+    /// A target rejected a signed pull permit.
+    GitOpsPermitRejected {
+        /// Permit id, when parseable.
+        permit_id: String,
+        /// Target host, when known.
+        #[serde(default)]
+        target: Option<String>,
+        /// Stable rejection code.
+        code: String,
+        /// Safe rejection detail.
+        detail: String,
+    },
+    /// A target finished executing a pull permit (success or failure).
+    GitOpsPermitExecuted {
+        /// Permit id.
+        permit_id: String,
+        /// Target host.
+        target: String,
+        /// Action performed.
+        action: String,
+        /// Permit sequence.
+        sequence: u64,
+        /// Rollout authority epoch.
+        authority_epoch: u64,
+        /// Plan hash the permit belongs to.
+        plan_hash: String,
+        /// Whether execution succeeded.
+        ok: bool,
+        /// Safe failure detail, when failed.
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// An interrupted GitOps rollout resumed from persisted state.
+    RolloutResumed {
+        /// Git revision being rolled out.
+        revision: String,
+        /// Plan hash of the resumed rollout.
+        plan_hash: String,
+        /// Rollout authority epoch.
+        authority_epoch: u64,
+        /// Persisted phase resumed from.
+        phase: String,
+        /// Persisted wave index resumed from.
+        wave_index: usize,
+    },
+    /// An interrupted GitOps rollout was reset/aborted instead of mixed.
+    RolloutReset {
+        /// Typed reset reason code (`gitops.plan_changed` or state-invalid).
+        code: String,
+        /// Previous rollout revision, when known.
+        #[serde(default)]
+        previous_revision: Option<String>,
+        /// Previous rollout plan hash, when known.
+        #[serde(default)]
+        previous_plan_hash: Option<String>,
+        /// New revision, when known.
+        #[serde(default)]
+        revision: Option<String>,
+        /// New plan hash, when known.
+        #[serde(default)]
+        plan_hash: Option<String>,
+        /// Safe detail.
+        detail: String,
+    },
 }
 
 impl Event {
@@ -541,6 +635,12 @@ impl Event {
             Event::CacheKeyRevoked { .. } => "cache_key_revoked",
             Event::CacheScrubCompleted { .. } => "cache_scrub_completed",
             Event::CacheRepairCompleted { .. } => "cache_repair_completed",
+            Event::GitOpsPermitSent { .. } => "gitops_permit_sent",
+            Event::GitOpsPermitAccepted { .. } => "gitops_permit_accepted",
+            Event::GitOpsPermitRejected { .. } => "gitops_permit_rejected",
+            Event::GitOpsPermitExecuted { .. } => "gitops_permit_executed",
+            Event::RolloutResumed { .. } => "rollout_resumed",
+            Event::RolloutReset { .. } => "rollout_reset",
         }
     }
 }

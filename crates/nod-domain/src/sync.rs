@@ -766,6 +766,15 @@ pub struct SyncStatus {
     /// Why the state document could not be read, when it could not.
     #[serde(default)]
     pub state_error: Option<String>,
+    /// Persisted GitOps rollout state, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<crate::rollout::GitOpsRolloutState>,
+    /// Why the rollout state document could not be read, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_error: Option<String>,
+    /// Local target-side pull permit status, when configured/bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<crate::permit::PullPermitStatus>,
 }
 
 impl SyncReport {

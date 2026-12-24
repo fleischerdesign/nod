@@ -312,6 +312,27 @@ pub struct RuntimeMetrics {
     /// Duration of the last completed reconciliation cycle, when measured.
     #[serde(default)]
     pub last_cycle_duration_ms: Option<u64>,
+    /// Pull permits sent by this daemon's GitOps worker.
+    #[serde(default)]
+    pub permits_sent: u64,
+    /// Pull permits accepted by this daemon as a target.
+    #[serde(default)]
+    pub permits_accepted: u64,
+    /// Pull permits rejected by this daemon as a target.
+    #[serde(default)]
+    pub permits_rejected: u64,
+    /// Pull permits executed successfully by this daemon as a target.
+    #[serde(default)]
+    pub permits_executed: u64,
+    /// Pull permits that failed execution on this daemon as a target.
+    #[serde(default)]
+    pub permits_failed: u64,
+    /// Interrupted rollouts resumed from persisted state.
+    #[serde(default)]
+    pub rollout_resumes: u64,
+    /// Interrupted rollouts reset/aborted because state or plan changed.
+    #[serde(default)]
+    pub rollout_resets: u64,
     /// Daemon uptime in seconds, computed when the snapshot is read.
     #[serde(default)]
     pub uptime_secs: u64,
@@ -350,9 +371,32 @@ pub struct RolloutSummary {
     pub hosts_deployed: u32,
     /// Hosts that failed in the latest cycle.
     pub hosts_failed: u32,
+    /// Persisted rollout phase, when rollout state exists.
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// Persisted rollout wave index, when rollout state exists.
+    #[serde(default)]
+    pub wave_index: Option<usize>,
+    /// Persisted rollout authority epoch, when rollout state exists.
+    #[serde(default)]
+    pub authority_epoch: Option<u64>,
+    /// Pending pull permits recorded in rollout state.
+    #[serde(default)]
+    pub pending_permits: u32,
     /// When the latest cycle finished.
     #[serde(default)]
     pub finished_at: Option<Timestamp>,
+}
+
+/// Snapshot of the target-side pull permit executor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullWorkerSnapshot {
+    /// Status view of the private permit queue and last result.
+    #[serde(default)]
+    pub status: crate::permit::PullPermitStatus,
+    /// Number of permits processed since process start.
+    #[serde(default)]
+    pub processed_this_run: u64,
 }
 
 /// Complete runtime snapshot served by `status`.
@@ -412,6 +456,9 @@ pub struct RuntimeSnapshot {
     /// Summary of the latest rollout cycle, when one ran.
     #[serde(default)]
     pub rollout: Option<RolloutSummary>,
+    /// Target-side pull executor status, when configured.
+    #[serde(default)]
+    pub pull: Option<PullWorkerSnapshot>,
     /// Secret-free node descriptor with effective capabilities.
     #[serde(default)]
     pub node_descriptor: NodeDescriptor,

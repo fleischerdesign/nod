@@ -306,6 +306,30 @@ mod tests {
     }
 
     #[test]
+    fn two_federated_controllers_with_disjoint_scopes_have_no_conflicts() {
+        let declared = vec![
+            daemon(
+                "web-controller",
+                true,
+                Some(scope(&["web-01", "web-02"], false, None, None)),
+            ),
+            daemon(
+                "db-controller",
+                true,
+                Some(scope(&["db-01"], false, None, None)),
+            ),
+            daemon("runtime-builder", true, None),
+        ];
+        assert!(declared_conflicts(&declared).is_empty());
+        assert!(ownership_conflicts(
+            &declared,
+            "web-controller",
+            &scope(&["web-01", "web-02"], false, None, None)
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn runtime_only_host_has_no_scope() {
         let mut host = HostEntity::new("builder", "10.0.0.8", false);
         host.nod_config.daemon.enable = true;

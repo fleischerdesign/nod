@@ -11,6 +11,7 @@ use crate::errors::NodError;
 use crate::event::{EventCursor, EventsPage};
 use crate::host::NodePeer;
 use crate::identity::NodeId;
+use crate::permit::{GitOpsPermit, GitOpsPermitAck};
 use crate::time::Timestamp;
 use crate::trust::{ApprovalAssertion, DelegationGrant, Principal};
 
@@ -171,4 +172,20 @@ pub trait RemoteNodePort: Send + Sync {
 
     /// Reads the peer's advertised node descriptor through a handshake.
     async fn descriptor(&self, peer: &NodePeer) -> Result<NodeDescriptor, NodError>;
+
+    /// Sends one signed pull permit and waits for its acknowledgement.
+    ///
+    /// Transports that do not implement `gitops-permit-v1` fail closed with a
+    /// typed capability error before any target side effect.
+    async fn send_gitops_permit(
+        &self,
+        peer: &NodePeer,
+        permit: GitOpsPermit,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        let _ = (peer, permit);
+        Err(NodError::capability(
+            "capability.version_mismatch",
+            "remote node port does not support protocol feature `gitops-permit-v1`",
+        ))
+    }
 }

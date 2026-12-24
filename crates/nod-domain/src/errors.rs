@@ -133,6 +133,14 @@ pub enum NodError {
         /// Human-readable detail.
         detail: String,
     },
+    /// GitOps plan, rollout, federation or pull-permit refusal.
+    #[error("gitops refused: {detail}")]
+    GitOps {
+        /// Stable machine code (`gitops.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+    },
 }
 
 impl NodError {
@@ -206,6 +214,14 @@ impl NodError {
     /// Raises a timeout error.
     pub fn timeout(detail: impl Into<String>) -> Self {
         NodError::Timeout {
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a GitOps refusal with a stable machine code.
+    pub fn gitops(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::GitOps {
+            code: code.into(),
             detail: detail.into(),
         }
     }
