@@ -1,6 +1,6 @@
 # ADR-053: Observability, Streaming, Metrics, Dashboard and Event Notify
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10 additions (51 operations, 50 tools, 23 read-only).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10/GitOps additions (52 operations, 51 tools, 24 read-only). GitOps 2.0 adds `gitops_permit_sent|accepted|rejected|executed` and `rollout_resumed|reset` events plus permit/rollout metrics (ADR-078/079).
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
@@ -89,8 +89,16 @@ hosts_deployed, hosts_rolled_back, hosts_failed, hosts_unreachable,
 provider_runs, provider_failures,
 gate_checks, gate_failures,
 events_emitted,
-last_cycle_duration_ms, uptime_secs
+last_cycle_duration_ms,
+permits_sent, permits_accepted, permits_rejected, permits_executed,
+permits_failed, rollout_resumes, rollout_resets,
+uptime_secs
 ```
+
+Permit/rollout counters are updated from the GitOps permit/rollout events
+(ADR-078/079); they are present in the JSON snapshot/metrics envelope.
+Prometheus text renders the cycle/host/provider/gate/event counters and the
+two gauges; permit/rollout counters are JSON-only in the current formatter.
 
 The event bus increments counters from emitted events: `events_emitted` on
 every record; `cycles_started`/`cycles_finished`/`cycles_failed` and host

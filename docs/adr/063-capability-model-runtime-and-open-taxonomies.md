@@ -76,7 +76,11 @@ configuration presets over capabilities, not binaries or exclusive modes. The
 engine stays the single fleet-semantics implementation; capability execution is
 routed to the local or remote node port (ADR-067). Local CLI/MCP, the local
 Unix-socket API, the node protocol and the coordinator worker share the same
-domain/application services and catalog.
+domain/application services and catalog. GitOps 2.0 (ADR-075) makes the node
+runtime the default of `nod daemon` and GitOps/provider/pull workers optional
+configurations; a scope or enabled pull requires the `desired.gitops`
+capability explicitly in manual node config (the module appends it when
+`node.gitops` is set).
 
 ### 3. Open taxonomies and extensible extension points
 

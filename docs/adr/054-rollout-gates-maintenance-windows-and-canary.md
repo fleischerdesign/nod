@@ -42,8 +42,9 @@ and `require_canary_healthy: bool` (default false). The machine-facing inputs
 that omit them deserialize as zero/false. The CLI exposes
 `--canary-hold-secs SECS` and `--require-canary-healthy` on `switch`, `test`,
 `boot`, `sync` and `daemon`. The NixOS module exposes `canaryHoldSecs`
-(default 0) and `requireCanaryHealthy` (default false), rendered as those
-flags.
+(default 0) and `requireCanaryHealthy` (default false) under
+`options.nod.node.gitops`, rendered into strict node config `[gitops]`
+(ADR-075; no longer daemon ExecStart flags).
 
 Policy constraints and caller options combine as a minimum and an additive
 requirement: effective hold is `max(caller_hold, policy.canary_hold_secs)`,

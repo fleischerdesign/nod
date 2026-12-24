@@ -1,6 +1,6 @@
 # ADR-047: Machine Interface Contract
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 51 operations after agent/approval/coordinator/store/cache additions), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout` (ADR-058–062).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 52 operations after agent/approval/coordinator/store/cache/GitOps additions, including `pull_status`; 51 MCP tools and 24 read-only), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout` and GitOps refusal codes (ADR-058–062, 075–079).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -74,11 +74,14 @@ object root accept `outputSchema`.
   has the same semantics as the existing target selector (`[TARGET/GLOB]
   [--tag] [--role] [--all]`); selecting every host requires `all`.
 - `SyncRunInput` carries `scope: TargetScope`, `remote?`, `branch?`,
-  `state_dir?`, `strategy?`, `batch_size?`, `concurrency?`, `fail_fast?`,
-  `auto_rollback?`, `allow_downgrade?`, `require_signature?`,
-  `last_hosts: Vec<String>`, `offline_backoff_secs?`,
-  `offline_backoff_max_secs?`, `gone_after_secs?`, `jitter_percent?`; omitted
-  fields take the existing `SyncOptions` defaults.
+  `state_dir?`, `strategy?`, `batch_size?`, `concurrency?`, `builder?`
+  (`local` or host name), `fail_fast?`, `auto_rollback?`,
+  `allow_downgrade?`, `require_signature?`, `last_hosts`,
+  `offline_backoff_secs?`, `offline_backoff_max_secs?`, `gone_after_secs?`,
+  `jitter_percent?`, optional `plan_hash`/`approval_id`, and
+  `canary_hold_secs`/`require_canary_healthy`; omitted fields take the
+  existing `SyncOptions` defaults. `SyncReport` and `FleetPlanOutput` carry
+  `plan_hash` and an optional full `gitops_plan` (ADR-076).
 - `DaemonTarget { host: Option<String>, socket: Option<String> }` defaults to
   the local default socket.
 
@@ -90,8 +93,15 @@ control codes `scope.required` and `scope.unknown_host`.
 
 ### 3. Capability catalog v1
 
-> **Amended 2026-12-22 (ADRs 051–057):** the catalog now contains 24
-> operations. `daemon_metrics` (ADR-053) and `daemon_ownership` (ADR-052) were
+> **Amended 2026-12-22 (ADRs 051–057):** the catalog then contained 24
+> operations.
+>
+> **Amended 2026-12-24 (ADRs 072–079):** the catalog now contains 52
+> operations (51 MCP tools, 24 read-only), adding cache operations
+> (`cache_*`), `pull_status` and the GitOps plan/rollout/pull fields on
+> existing sync/fleet/daemon operations; `fleet_plan`/`sync_plan` return
+> `gitops_plan` plus `plan_hash`. The table below records the 24-operation
+> state and is historical. `daemon_metrics` (ADR-053) and `daemon_ownership` (ADR-052) were
 > added; `fleet_plan`, `fleet_diff`, `fleet_drift`, `provider_plan` and
 > `provider_apply` now stream operation events; destructive inputs gained
 > plan/approval/canary fields (ADR-051, ADR-054); and error codes gained

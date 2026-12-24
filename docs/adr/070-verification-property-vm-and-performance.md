@@ -55,16 +55,21 @@ explicit rather than implied.
   agent auth/audit verification; coordinator revocation/tenant tests.
 - **VM checks** (`pkgs.testers.nixosTest`, offline/loopback/local relay):
   `providers`; `module-eval` (unit flags, permissions, generated `node.toml`
-  with transport/artifacts/audit forwarding/relay TLS roots, defaults);
-  `vm-daemon` (systemd unit/socket/state modes, node key 0600, ready
-  direct-only Iroh transport, no `openssh` in closure, TLS fallback harness,
-  event journal/follow, control operations, reader/agent auth,
-  cross-user approvals, provider reconcile, signed audit verification and CLI
-  audit); `vm-fleet` (direct Iroh switch/rollback with fake closure, target
-  lock `host.busy`, local manual-TLS `iroh-relay` restart forcing relay
-  traffic and repeat switch, coordinator harness desired-state authority
-  against real target daemon); `vm-artifacts` (real Nix store export/import
-  over direct Iroh blobs, signature verification, GC root, idempotent replay).
+  with transport/artifacts/audit forwarding/relay TLS roots, GitOps/provider
+  config and runtime-only/default assertions, defaults); `vm-daemon`
+  (systemd unit/socket/state modes, node key 0600, ready direct-only Iroh
+  transport, no `openssh` in closure, TLS fallback harness, event
+  journal/follow, control operations, reader/agent auth, cross-user approvals,
+  provider reconcile, signed audit verification and CLI audit); `vm-fleet`
+  (direct Iroh switch/rollback with fake closure, target lock `host.busy`,
+  local manual-TLS `iroh-relay` restart forcing relay traffic and repeat
+  switch, coordinator harness desired-state authority against real target
+  daemon); `vm-gitops-build` (pool fan-out/fallback/source provisioning/direct
+  artifact distribution/trust refusal); `vm-gitops-pull` (signed permit
+  delivery/policy denial/offline retry/activation/health/persisted state);
+  `vm-artifacts` (real Nix store export/import over direct Iroh blobs,
+  signature verification, GC root, idempotent replay); and the I10
+  `vm-cache*` checks (cache HTTP/peer/build-through/rollout/fleet).
 - **No SSH/no TCP audit**: `ssh://`/`git+ssh://` store URIs and legacy config
   fields rejected; package closure checked for `openssh` in VM; no SSH
   adapter or inbound TCP listener.
@@ -81,9 +86,11 @@ nix build .#default --no-link
 nix flake check
 ```
 
-`nix flake check` runs `providers`, `module-eval`, `vm-daemon`, `vm-fleet`
-and `vm-artifacts` on a KVM-capable Linux host. Schema snapshots under
-`docs/reference/schemas/` are regenerated with
+`nix flake check` runs `providers`, `module-eval`, `vm-daemon`, `vm-fleet`,
+`vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`,
+`vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` on
+a KVM-capable Linux host. Schema snapshots under `docs/reference/schemas/`
+(both the main and protocol suites) are regenerated with
 `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` whenever contract DTOs
 change.
 

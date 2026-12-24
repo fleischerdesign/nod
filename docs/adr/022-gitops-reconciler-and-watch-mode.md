@@ -1,5 +1,7 @@
 # ADR-022: GitOps Reconciler and Interactive Watch Mode (`nod watch`, `nod sync`, `nod daemon`)
 
+> **Historical note (GitOps 2.0):** `nod daemon` is now the unified node runtime with GitOps as an optional worker (ADR-075); reconciler semantics are refined by ADR-028 and ADRs 076–079 (deterministic plan/hash, builder pool/distribution, rollout state/federation, pull permits). `nod watch` remains current; the placeholder module/field paths below are historical.
+
 ## Context
 Operators need modern automation and rapid feedback loops:
 1. **Interactive Watch Mode** (`nod watch`): Live developer feedback loop that watches the repository directory for `.nix` / `.toml` changes and instantly triggers evaluation, build validation, and diff previews without applying them.

@@ -1,6 +1,8 @@
 # ADR-048: Daemon Runtime and Control Protocol
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The hidden SSH bridge/remote daemon control and the shared approvals/audit files were later replaced by node capabilities, daemon-private H1–H4 state stores and signed audit (ADR-058–061, 067).
+>
+> **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` always starts the node runtime and GitOps/provider/pull workers are optional. The startup order now acquires `shared/runtime.lock` for every daemon and `shared/sync.lock` only for a GitOps worker, runs ownership preflight/self-check only for a GitOps worker, loads providers only for the provider loop, and starts transports/artifacts/cache/protocol before `daemon_started`. `RuntimeSnapshot` makes GitOps fields optional and adds `workers`, `rollout` and `pull`; new GitOps permit/rollout events and metrics exist; the NixOS module moved GitOps options to `options.nod.node.gitops`. Details below are updated where practical; see ADR-075 for the contract.
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -65,15 +67,18 @@ commands and signals while an activity runs.
 
 Startup order is fixed:
 
-1. validate options;
-2. acquire the sync lock;
+1. validate options and normalize scope;
+2. acquire `shared/runtime.lock`; when a GitOps worker is enabled also acquire
+   `shared/sync.lock` (ADR-050/075/078);
 3. bind the UDS;
 4. serve control with lifecycle `starting`;
-5. run the ownership preflight (ADR-052);
-6. run the local self-check;
-7. load providers;
-8. set lifecycle `running` and emit `daemon_started`;
-9. enter the loop.
+5. when a GitOps worker is enabled, run the ownership preflight (ADR-052/075)
+   and the local self-check; when the provider loop is enabled load providers;
+6. start configured transports, artifacts/cache and node protocol server;
+7. set lifecycle `running` and emit `daemon_started`;
+8. enter the loop.
+
+A runtime-only daemon skips steps 2/5's GitOps pieces and needs no flake path.
 
 A preflight refusal emits `daemon_stopped` (not `daemon_started`), flushes the
 journal, removes the socket and releases the lock. Policy deferrals
@@ -151,11 +156,19 @@ metrics: RuntimeMetrics {
   cycles_started, cycles_finished, cycles_failed,
   hosts_deployed, hosts_rolled_back, hosts_failed, hosts_unreachable,
   provider_runs, provider_failures, gate_checks, gate_failures,
-  events_emitted, last_cycle_duration_ms, uptime_secs
+  events_emitted, last_cycle_duration_ms,
+  permits_sent, permits_accepted, permits_rejected, permits_executed,
+  permits_failed, rollout_resumes, rollout_resets, uptime_secs
 },
-scope: ScopeSummary { targets, all, tag, role },
-repo, branch, flake_path, state_dir
+scope: Option<ScopeSummary>, repo: Option<String>, branch: Option<String>,
+flake_path: Option<String>, state_dir,
+workers: { gitops, providers, pull },
+rollout: Option<RolloutSummary>, pull: Option<PullWorkerSnapshot>
 ```
+
+GitOps fields (`schedule`, `scope`, `repo`, `branch`, `flake_path`,
+`last_cycle`, `last_gate`) are absent/null on runtime-only nodes; `rollout`
+and `pull` are present when the corresponding worker/cycle has data.
 
 Monotonic `Instant` deadlines are converted to wall-clock timestamps for
 display. Snapshot consistency uses one shared `Arc<RwLock<RuntimeSnapshot>>`
@@ -194,6 +207,12 @@ at 1.
 | `deployment_finished` | `{ run_id, aborted, outcomes: Vec<HostOutcomeDto>, duration_ms: Option<u64> }` |
 | `provider_started` | `{ provider }` |
 | `provider_finished` | `{ provider, outcome: ProviderRunOutcome ("unchanged" \| "planned" \| "applied" \| "refused" \| "failed" \| "deferred"), detail: Option<String> }` |
+| `gitops_permit_sent` | `{ permit_id, target, action, sequence, authority_epoch, plan_hash }` (ADR-079) |
+| `gitops_permit_accepted` | `{ permit_id, target, action, sequence, authority_epoch, plan_hash }` |
+| `gitops_permit_rejected` | `{ permit_id, target: Option<String>, code, detail }` |
+| `gitops_permit_executed` | `{ permit_id, target, action, sequence, authority_epoch, plan_hash, ok, detail: Option<String> }` |
+| `rollout_resumed` | `{ revision, plan_hash, authority_epoch, phase, wave_index }` (ADR-078) |
+| `rollout_reset` | `{ code, previous_revision?, previous_plan_hash?, revision?, plan_hash?, detail }` |
 
 `deployment_started.action` serializes `DeploymentAction`; `rollback` is
 emitted by `rollback_apply` and is internal/event-only, not accepted by CLI
@@ -317,13 +336,15 @@ nod daemon          [run mode; same flags as sync without --once] [--socket PATH
 nod daemon bridge   --socket PATH   (hidden)
 ```
 
-The NixOS module exposes `policyFile` (`--policy`), `eventNotify`
-(`--event-notify`), `canaryHoldSecs` (`--canary-hold-secs`),
-`requireCanaryHealthy` (`--require-canary-healthy`) and the declared daemon
-scope in `config.nod.daemon` (ADR-050/052/053/054). Runtime metrics are served
-through `daemon_metrics` and rendered as Prometheus counters `nod_*_total` plus
-gauges `nod_last_cycle_duration_ms` and `nod_uptime_seconds`; there is no
-metrics listener.
+The NixOS module exposes runtime service options under `options.nod.daemon`
+(`policyFile` → `--policy`, `eventNotify` → `--event-notify`, etc.); GitOps
+worker options including `canaryHoldSecs`/`requireCanaryHealthy` live under
+`options.nod.node.gitops` and are rendered into `/etc/nod/node.toml`
+(ADR-050/052/053/054/075). Runtime metrics are served through
+`daemon_metrics`; Prometheus text renders `nod_*_total` counters plus gauges
+`nod_last_cycle_duration_ms` and `nod_uptime_seconds`, while the JSON
+snapshot/envelope also carries permit/rollout counters; there is no metrics
+listener.
 
 Control subcommands also accept `--flake PATH` (default `.`) to resolve remote
 host profiles. `--socket` is optional: a named host falls back to its
@@ -347,8 +368,10 @@ the peer is local or behind the SSH bridge.
 `state.json` remains internal reconciler memory and is not part of the public
 contract. `in_progress` recovery is unchanged: a run that starts with a
 non-empty `in_progress` performs a drift check instead of assuming the previous
-attempt succeeded. Events, journal and snapshot are the public observation
-contract; deleting `state.json` costs one drift check.
+attempt succeeded. GitOps 2.0 adds the durable rollout document
+`shared/gitops-rollout.json` and target-private `private/pull-permits.json`
+(ADR-078/079); events, journal and snapshot remain the public observation
+contract, and deleting `state.json` still costs one drift check.
 
 After a crash or restart mid-cycle the journal may lack `cycle_finished`, and
 the new daemon has a new `instance_id`. A cursor from the old instance replays

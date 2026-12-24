@@ -1,5 +1,14 @@
 # ADR-071: Evaluate Once, Realize Once — Batched Closure Builds
 
+> **Amended by GitOps 2.0 (ADRs 075–079):** the placement cascade now includes
+> the `[gitops.build]` builder pool with ordered fallbacks and deterministic
+> fan-out (ADR-077); previews (`nod plan`, `nod sync --plan`/`--dry-run`) no
+> longer realize the executing host's closure for unit detail (ADR-076);
+> approvals bind the deterministic GitOps `plan_hash`; remote builder results
+> are verified and distributed through artifact trust paths before activation
+> (ADR-077); rollouts persist/resume state and pull targets use signed permits
+> (ADR-078/079).
+
 - **Status:** Accepted
 - **Date:** 2026-12-03
 - **Deciders:** maintainers
@@ -71,9 +80,9 @@ is unknown in a distinct, reportable way (`Declared::Unknown` /
 
 `nod sync status --drift` and `nod sync --dry-run` therefore evaluate but do not
 build. They no longer prove that the closure builds; that proof belongs to the
-deployment (or to `nod build`). The one exception is `--plan`, which realizes
-the executing host's closure so `dry-activate` can report the units the local
-switch would touch.
+deployment (or to `nod build`). The original `--plan` exception (realizing the
+executing host's closure for `dry-activate` unit detail) was removed by
+ADR-076: previews never build or activate.
 
 ### 3. Deployment realizes only the drift set, once per builder group
 
@@ -117,8 +126,9 @@ Per target, highest tier first:
 CLI --builder <HOST>
 .nod.toml [hosts.<name>.build].build_host
 config.nod.build.buildHost                 (flake)
-target's own exec.build capability        (no configured builder, ADR-067)
-local
+[gitops.build].pool selectors              (ordered fallbacks, ADR-077)
+target's own exec.build capability        (allow_self_build, ADR-067)
+local fallback                             (allow_local_fallback)
 ```
 
 The policy lives in `application::build_placement` and is used by `nod build`,
@@ -196,7 +206,9 @@ removes.
   constructs a context. The two provided methods keep the change additive.
 - **Nix `--builders ssh://…` remote builders.** Rejected: SSH is not a nod
   transport. Remote builders are discovered node peers reached through their
-  `exec.build` capability, keeping identity, policy and transport in one model.
+  `exec.build` capability, keeping identity, policy and transport in one model;
+  ADR-077 adds the deterministic builder pool, pinned source provisioning and
+  artifact distribution around that same capability.
 
 ## Compliance
 

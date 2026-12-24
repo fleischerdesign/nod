@@ -96,9 +96,11 @@ One current on-disk layout is supported:
 | `<state-dir>/private/audit.jsonl`, `audit.key`, `audit.head`, `audit.lock` | `0600` | signed audit chain, key, head anchor and lock |
 | `<state-dir>/private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
 | `<state-dir>/private/platform-policy.json` | `0600` | signed platform policy layer |
+| `<state-dir>/private/pull-permits.json` | `0600` | target pull-permit queue, result/latest state and watermark (ADR-079) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key document |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational state |
 | `<state-dir>/shared/state.json` | `0660` | reconciler state document |
+| `<state-dir>/shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (ADR-078) |
 | `<state-dir>/shared/sync.lock` | `0660` | GitOps writer PID lock |
 | `<state-dir>/shared/runtime.lock` | `0660` | daemon runtime-instance PID lock |
 | `<state-dir>/shared/events.jsonl` (+ `.1..3`) | `0660` | event journal, rotated at 8 MiB |

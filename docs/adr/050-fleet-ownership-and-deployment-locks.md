@@ -1,6 +1,8 @@
 # ADR-050: Fleet Ownership and Deployment Locks
 
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+>
+> **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` is the runtime with optional workers; GitOps scope now derives from `node.gitops` (not `DaemonEndpointConfig`/`daemon` scope fields), runtime-only daemons need no flake path and do not participate in ownership, and `options.nod.daemon` is runtime-only with GitOps settings under `options.nod.node.gitops`. The module service PATH no longer includes SSH; `/run/nod/deploy.lock` still serializes target activation and pull-target activation.
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -60,13 +62,15 @@ below remains for daemons that are already running or whose configuration
 changed underneath them. To make violations visible:
 
 - `RuntimeSnapshot` exposes `repo`, `branch` and `scope` (`ScopeSummary {
-  targets, all, tag, role }`) for every running daemon (ADR-048).
+  targets, all, tag, role }`) when a GitOps worker is enabled; they are
+  optional/null on runtime-only nodes (ADR-048/075).
 - `daemon_fleet_status` queries all inventory hosts whose host `NodConfig` has
-  `daemon.enable == true` concurrently and computes overlap warnings: when two
-  daemons share the same repo and branch and their scopes overlap, a warning
-  naming the hosts is returned in `warnings: Vec<String>`.
+  `daemon.enable == true` concurrently and computes overlap warnings when two
+  GitOps daemons share the same repo and branch and their scopes overlap;
+  runtime-only daemons have no repo/scope and do not warn.
 - Per-host query failures remain in the result data; the command exits 0 if
-  the query ran (ADR-047).
+  the query ran (ADR-047). Remote daemon control is not tunnelled over the
+  local socket; use node capabilities for remote hosts.
 
 ### 3. NixOS module `options.nod.daemon`
 
@@ -108,25 +112,29 @@ When `enable` is true the module renders `systemd.services.nod-daemon`:
 - `KillSignal = "SIGTERM"`.
 - `EnvironmentFile=` entries from `environmentFiles` (paths or strings).
 - `User` and `Group` from `user` and `group`.
-- `path` includes bash, coreutils, gawk, git, nix and openssh (added in ADR-057
-  so the service can run git, Nix, SSH and shell hooks without an ambient
-  PATH).
+- `path` includes bash, coreutils, gawk, git and nix (no SSH package; SSH was
+  removed by the Iroh migration/ADR-067).
 
-`package` and `flakePath` are required when the daemon is enabled. The module
-asserts those two options only; no other daemon option is asserted. Target
-scope and selection options are passed through to `nod daemon`; the daemon
-runtime validates options at startup and requires an explicit scope when
-resolving its target selection (a missing scope is a configuration error, not
-an implicit fleet-wide deploy).
+Only `package` is required when the daemon is enabled; `flakePath` is optional
+for runtime-only nodes. The module asserts `package`, `node.state.root ==
+daemon.stateDir`, a flake path for a GitOps scope or provider loop (where
+required), a scope or enabled pull for `node.gitops`, `node.authority` for
+enabled pull and the cache/S3 invariants. GitOps scope/selection options are
+not passed to `nod daemon` as flags: they are rendered in `/etc/nod/node.toml`
+and read through `--node-config` (ADR-075). The daemon runtime validates
+options/config at startup; a GitOps worker still requires an explicit scope
+and matching ownership declaration (a missing scope is a configuration error,
+not an implicit fleet-wide deploy).
 
 ### 4. NodConfig daemon endpoint discovery and multi-instance sockets
 
 The host `NodConfig` type in `src/domain/config.rs` (emitted as `nod_config`)
 deserializes an optional `daemon: DaemonEndpointConfig` with serde camelCase
-and defaults (`enable = false`, `socket = "/run/nod/daemon.sock"`, `targets =
-[]`, `all = false`, `tag = null`, `role = null`; ADR-052 added the scope
-fields). `RuntimeConfig` in `src/domain/runtime_config.rs` is the operational
-process configuration and does not carry the daemon endpoint.
+and defaults (`enable = false`, `socket = "/run/nod/daemon.sock"`).
+GitOps scope fields were removed from `DaemonEndpointConfig` by ADR-075; the
+scope lives in `nod_config.node.gitops` and `DeclaredDaemon::from_host`
+projects it from there. `RuntimeConfig` in `src/domain/runtime_config.rs` is
+the operational process configuration and does not carry the daemon endpoint.
 
 - `nod daemon status --all` uses inventory hosts with `daemon.enable == true`
   and queries each host's configured `daemon.socket` through the local socket
@@ -176,8 +184,9 @@ process configuration and does not carry the daemon endpoint.
   declaration equality and conservative overlap using the fleet declaration,
   without a global registry.)*
 - **A second `.nod.toml [daemon]` configuration tier** — the systemd unit
-  rendered from the module is the persistent configuration (ADR-028 §9);
-  endpoint metadata in `nod_config` only tells clients where to connect.
+  rendered from the module and the strict node config are the persistent
+  configuration (ADR-028 §9, amended by ADR-075); endpoint metadata in
+  `nod_config` only tells clients where to connect.
 - **One fixed socket for all instances** — prevents multiple repositories or
   scopes from running on one host; explicit socket addressing is required.
 

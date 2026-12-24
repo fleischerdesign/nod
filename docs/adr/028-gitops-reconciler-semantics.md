@@ -1,6 +1,8 @@
 # ADR-028: GitOps Reconciler Semantics (`nod sync`, `nod daemon`)
 
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
+>
+> **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` is the node runtime with an optional GitOps worker; GitOps settings live in strict node config `[gitops]` (module `options.nod.node.gitops`) with CLI flags overriding per invocation (ADR-075), not only systemd flags. Placement includes the `[gitops.build]` builder pool with ordered fallbacks (ADR-077); previews emit the deterministic `GitOpsPlan`/`plan_hash` and never build (ADR-076, superseding the `--plan` realization note in ADR-071); rollouts persist state and validate federation (ADR-078); pull-executed targets use signed permits (ADR-079). Details below describe the original ADR-028 decision where not superseded.
 
 - **Status:** Accepted
 - **Date:** 2026-10-19
@@ -120,13 +122,16 @@ election mechanism is needed: under `--strategy canary` the first host in
 deployment order is logged as the canary, so the journal states the order
 instead of leaving it to inference.
 
-Build placement uses the same cascade as every build path (ADR-071):
+Build placement uses the same cascade as every build path (ADR-071, extended
+by ADR-077):
 
 ```
-CLI --builder  >  .nod.toml build_host  >  flake config.nod.build.buildHost  >  local
+CLI --builder  >  .nod.toml build_host  >  flake config.nod.build.buildHost
+  >  [gitops.build].pool selectors (ordered fallbacks)
+  >  target self-build (allow_self_build)  >  local fallback (allow_local_fallback)
 ```
 
-so `nod sync` and `nod daemon` honor a host's configured builder. A per-host
+so `nod sync` and `nod daemon` honor a host's configured builder and pool. A per-host
 resolve or build failure is reported as that host's `Failed` and does not stop
 healthy hosts from deploying; `--fail-fast` aborts before the first activation.
 A failure before activation never rolls back, because nothing on the host was
@@ -201,6 +206,12 @@ repository. A lock whose owner is gone is reclaimed; without a process probe
 
 ### 9. Configuration
 
+> **Superseded by ADR-075:** GitOps settings now live in the strict node config
+> `[gitops]` section (module `options.nod.node.gitops`, camelCase 1:1) and are
+> the runtime source; CLI sync flags override node-config values per
+> invocation. No `.nod.toml [sync]` tier exists. The original decision below is
+> retained as historical context.
+
 Every knob is a CLI flag. The daemon's persistent configuration is its systemd
 unit — in a NixOS fleet the module options that render that unit — and not a
 second `.nod.toml [sync]` tier:
@@ -228,14 +239,16 @@ NixOS module in the consuming fleet owns it.
 ### 10. CLI
 
 ```
-nod sync   [--once] [--dry-run] [--target T | --all] [--tag TAG] [--role ROLE]
+nod sync   [--once] [--dry-run] [--plan] [--node-config PATH]
+           [--target T | --all] [--tag TAG] [--role ROLE] [--builder B]
            [--interval S] [--gate-interval S] [--jitter P] [--state-dir PATH]
            [--offline-backoff S] [--offline-backoff-max S] [--gone-after S]
            [--strategy S] [--batch-size N] [--concurrency N] [--fail-fast]
            [--no-auto-rollback] [--allow-downgrade] [--require-signature]
            [--last-host HOST] [--notify COMMAND] [--json]
 nod sync status [TARGET | --all] [--tag TAG] [--role ROLE] [--drift] [--json]
-nod daemon [same flags as sync, without --once]
+nod sync pull-status [--node-config PATH] [--json]
+nod daemon [same flags as sync, without --once] [--node-config PATH]
 ```
 
 Read-only views are subcommands of the verb they describe (`nod sync status`),

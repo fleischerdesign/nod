@@ -1,6 +1,8 @@
 # ADR-057: Real NixOS VM Verification
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The verification matrix now includes `vm-artifacts` and covers Iroh/coordinator/TLS/harness paths (ADR-070 and `docs/verification-matrix.md`).
+>
+> **Historical note (GitOps 2.0 / I10):** this ADR records the P2 four-check SSH-era matrix. The current matrix in `flake.nix`/`docs/verification-matrix.md` has `providers`, `module-eval`, `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`. `module-eval` now asserts the split `options.nod.daemon` runtime unit (`--node-config /etc/nod/node.toml`, optional `--flake`/`--config`, no GitOps sync flags), `options.nod.node.gitops`/`providers.reconcile` rendering, runtime-only assertions and `desired.gitops` append; the unit PATH has bash/coreutils/gawk/git/nix (no SSH); `vm-daemon`/`vm-fleet` run without SSH. See ADRs 070, 075–079 and `docs/verification-matrix.md`.
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
@@ -128,6 +130,9 @@ out cursor. Those paths remain covered by in-process tests.
   and a minimal flake; the limits are explicit and covered by cheaper tests.
 - `nix flake check` requires KVM and is run on a capable build host, not on
   every developer machine.
+- The current check list and module/VM details are maintained in
+  `docs/verification-matrix.md` and [nixos-vm-verification.spec.md](../spec/nixos-vm-verification.spec.md);
+  the SSH-era details above are retained as historical context.
 
 ## Rejected alternatives
 

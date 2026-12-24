@@ -1,0 +1,270 @@
+# ADR-079: Signed Pull Permits and Target-Side Pull Execution (`gitops-permit-v1`)
+
+- **Status:** Accepted
+- **Date:** 2026-12-24
+- **Deciders:** maintainers
+- **Refines:** ADR-047 (machine interface contract), ADR-064 (node protocol and identity), ADR-067 (SSH-free execution and target lock), ADR-068 (remote trust, policy, authority and audit), ADR-076 (deterministic plan and hash), ADR-078 (rollout state and authority)
+- **Related:** ADR-066 (artifacts), ADR-075 (optional workers), ADR-077 (distribution), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [daemon-control.spec.md](../spec/daemon-control.spec.md)
+
+## Context
+
+GitOps rollouts activated targets by pushing capability requests (`exec.activate`,
+`exec.health`) from the coordinator. That requires the coordinator to be able
+to reach and observe every target at activation time, gives the target no
+cryptographically bounded authorization for a specific closure/action, and
+provides no target-side offline queue/retry semantics. Pull/offline targets,
+self-scoped nodes and federated scopes need a signed, verifiable, idempotent
+target-side execution path with local policy/trust enforcement and an
+observable result.
+
+## Decision
+
+### 1. Target pull configuration and validation
+
+`[gitops.pull]` (`GitOpsPullConfig`):
+
+- `enabled` (default false) runs the target-side permit worker.
+- `actions` (default `["switch"]`) is a non-empty unique subset of
+  `switch`|`test`|`boot`|`rollback` accepted from permits.
+
+Validation requires `desired.gitops` in `[capabilities].enabled` for any
+GitOps scope or enabled pull; enabled pull additionally requires
+`[authority]`, `[artifacts].enabled = true`, `store.pull`, `exec.health`,
+`exec.status`, `exec.activate` when any non-rollback action is allowed, and
+`exec.rollback` when `rollback` is allowed. A pull-only node needs no flake,
+GitOps scope, sync lock or ownership preflight (ADR-075); it accepts permits
+only from the configured authority.
+
+### 2. Protocol messages and optional feature
+
+A new optional `nod-node/1` feature `gitops-permit-v1` is advertised alongside
+`cache-peer-v1`; `capabilities-v1` remains required. Sessions negotiate the
+feature at hello; peers without it remain `nod-node/1`-compatible but can
+neither send nor receive permits:
+
+- `Message::GitOpsPermit(Box<GitOpsPermit>)` and
+  `Message::GitOpsPermitAck(GitOpsPermitAck)` are new signed/ack message pair
+  with JSON Schema snapshots under `docs/reference/schemas/protocol/`.
+- `GitOpsPermit` fields: `permit_id`, `plan_hash`, `revision`, `target_host`,
+  `action` (`switch`|`test`|`boot`|`rollback`), `expected_closure` (required
+  valid Nix store path for non-rollback; empty or valid store path for
+  rollback), `artifact_sources` (ordered, max 8, each `PullArtifactSource
+  { node_id, source_ticket (1..=8192), manifest_hash (1..=256) }`, required
+  non-empty for activation actions), `authority_epoch` (> 0), `sequence`
+  (> 0), optional `tenant`/`trust_domain`, `issued_at`, `expires_at`
+  (after `issued_at`), `nonce`, `signer` node id and Ed25519 `signature` over
+  canonical JSON excluding `signature`. Text fields are trimmed, bounded
+  (<= 256) and control-free; no secret material is carried.
+- `GitOpsPermitAck`: `permit_id`, `accepted`, `queued` (queued implies
+  accepted), echoed `authority_epoch`/`sequence`, optional `code`/`message`.
+  It confirms queueing or rejection, never execution completion.
+- Sending over a session that did not negotiate `gitops-permit-v1` is rejected
+  with `capability.version_mismatch`; the client checks the negotiated features
+  before sending and refuses before side effects. A direct `GitOpsPermit` over
+  an unnegotiated stream returns a protocol error and closes the stream.
+
+### 3. Target verification and private queue
+
+`RemoteSecurityService::accept_gitops_permit(permit, authenticated_peer, now)`
+verifies before any state change:
+
+1. a pull runtime is configured (`gitops.pull_not_configured`);
+2. local `gitops.pull.actions` allows the action
+   (`gitops.permit_action_not_allowed`);
+3. structural fields, signature, expiry and clock skew (60 s)
+
+   (`gitops.permit_invalid` / `gitops.permit_signature` /
+   `gitops.permit_expired`);
+4. tenant/trust-domain binding through identity state
+   (`gitops.permit_binding`);
+5. the authenticated peer equals `permit.signer` and the signer is authorized
+   by `[authority]` and the identity lifecycle (`gitops.permit_signer`:
+   `coordinator` requires the configured coordinator node id; `platform`
+   requires a trust anchor and matching tenant; `local_gitops` requires a
+   trust anchor; no authority requires a trust anchor);
+6. `target_host` equals the local target runtime hostname
+   (`gitops.permit_target_mismatch`);
+7. duplicate permit id against latest/pending/executed/results history
+   (`gitops.permit_duplicate`), authority epoch not older than accepted
+   (`gitops.permit_stale_epoch`) and sequence strictly greater than accepted
+   (`gitops.permit_stale_sequence`);
+8. nonce not replayed within expiry (`policy.replay` via replay guard).
+
+Accepted permits are persisted in target-private
+`<state-dir>/private/pull-permits.json` (schema version 1, mode `0600`, atomic
+rename) with `target_host`, `authority_epoch`, `last_sequence`,
+`latest_permit`, sequence-ordered `pending`, bounded `executed_permit_ids`
+(max 512) and `results` (max 256), and `updated_at`. Accepting a higher
+authority epoch drops older-epoch pending permits into executed ids; the
+acknowledgement is `accepted`/`queued`, the runtime is notified, and
+`gitops_permit_accepted` plus an audit entry operation `pull` are recorded.
+Rejected permits never enter the queue and emit `gitops_permit_rejected`.
+Corrupt/version-invalid/mismatched state fails closed with
+`gitops.pull_state_invalid`; state is validated on load/save.
+
+### 4. Target pull worker execution
+
+`PullPermitWorker` runs in the daemon (independent of GitOps scope) and drains
+the queue in sequence under `PullPermitRuntime` state locking:
+
+1. Check the action is still locally allowed and the permit still verifies.
+2. For `rollback`: execute the local capability handler's `exec.rollback` with
+   the permit actor context, observe health via `exec.health`, record
+   `rollback`/`health`/`completed` stages.
+3. For activation actions: acquire the closure by iterating the permit's
+   ordered `artifact_sources`. Sources whose node id is not in local
+   `[artifacts].trusted_nodes` are skipped. Each permitted source executes the
+   local `store.pull` capability with its `source_ticket`, `manifest_hash` and
+   a bounded idempotency key (`gitops-permit-pull:<permit>:<index>`), verifies
+   the imported path equals `expected_closure`, and falls back to the next
+   source for transport/artifact failures. A local policy denial fails the
+   permit immediately (`stage: policy`, no later source); no source delivering
+   the closure fails `gitops.pull_closure_unavailable`. The target never
+   activates without a verified closure.
+4. If the action is `switch` or `boot` and the current closure already equals
+   `expected_closure`, activation is skipped (idempotent); otherwise execute
+   `exec.activate` with `{host, closure, action, verbose:false}`. Activation
+   runs under the existing target deployment lock `/run/nod/deploy.lock`.
+5. Observe health through `exec.health`; failure records a health stage.
+
+Every capability call goes through the local capability handler with actor
+chain `[node:<signer> (tenant)]`, `plan_hash`, `authority_epoch`, operation id
+`gitops-permit:<id>:<operation>` and a distinct capability journal key
+(`<key>:request`) from the artifact journal key, so local policy, approvals,
+capability preconditions, artifact trust/signature checks, deploy lock and
+health verification are the same as pushed operations. Results are recorded
+with `permit_id`, sequence, action, epoch, plan hash, target host, expected
+closure, status (`succeeded`|`failed`), terminal `stage`
+(`authorization`|`policy`|`pull`|`activation`|`health`|`rollback`|`completed`;
+successful activation/verification completes as `completed`, successful
+rollback records `rollback`), optional detail/health verdict, finish time and
+duration. The worker emits `gitops_permit_executed` and records a signed audit
+entry (`deploy` for activation actions, `rollback` for rollback) with actor
+chain, plan hash, capability `gitops.pull` and stage detail.
+
+### 5. Coordinator planning, permits, polling and rollback
+
+- The planner marks a target execution kind `pull` when the target's
+  `node.gitops.pull.enabled` is true (visible in `GitOpsPlan.targets[].execution`
+  and the rollout state).
+- `prepare_pull_artifact_sources` builds ordered permit sources: local build →
+  executor source(s); remote builder artifact → direct builder source when
+  the target trusts the builder, plus executor pull-and-serve source when the
+  target trusts the executor and the executor trusts the builder (direct
+  source first when both apply); typed failure when no permitted source
+  exists. This happens before issuing the permit.
+- The coordinator reserves a monotonic per-target sequence from the persisted
+  rollout recorder, drafts a `GitOpsPermitDraft` with plan hash, revision,
+  action, expected closure, sources, authority epoch and sequence, signs it
+  with the executing node keypair (`gitops.permit_signer_unavailable` if
+  unavailable; default validity 300 s; fresh UUID permit id/nonce; tenant/
+  trust-domain copied from node config), persists it as pending permit in
+  rollout state, emits `gitops_permit_sent`, and sends it through
+  `RemoteNodePort::send_gitops_permit` over the negotiated feature.
+- Ack handling: rejected non-duplicate ack (`code`/`message`) fails the host
+  and clears pending; `gitops.permit_duplicate` is treated as already
+  queued so polling continues (idempotent retry); a prior pending permit with
+  the same action/closure/plan/epoch that is unexpired is reused.
+- Polling: `exec.status { kind: "gitops_pull" }` on the target reports
+  `PullPermitStatus` (pending permits, latest result). The coordinator polls
+  every 500 ms up to 120 s (configurable in tests): success requires the
+  latest result for this permit id to be `succeeded`, health to be `Healthy` or
+  `DegradedPreExisting`, and for `switch` a `current_closure` equal to the
+  expected closure (polled via `exec.status { kind: "current_closure" }`);
+  `test`/`boot`/rollback do not wait for current closure. A failed result maps
+  pre-activation stages (`pull`, `policy`, `authorization`) to a failed host
+  with **no** rollback, and activation/health stages to the activation-failure
+  path. Timeout fails the host (no silent success).
+- Auto-rollback for a pull target sends a signed rollback permit (next
+  sequence, empty closure/sources, same plan hash/revision/epoch) when enabled,
+  persists it as pending, and polls to completion/health. Pre-activation
+  failures never send rollback.
+- Offline/unreachable targets fail permit delivery without silent success;
+  pending is cleared and a later cycle retries with a new epoch/sequence
+  (rollout state advancement). Push-configured targets continue to use the
+  existing capability route.
+- Errors are typed `NodError::GitOps` (kind `refused`, exit 3) such as
+  `gitops.pull_failed`, `gitops.pull_coordinator_missing`,
+  `gitops.pull_closure_unavailable`, `gitops.pull_health_failed`, permit
+  validation/rejection codes and `gitops.permit_signer_unavailable`.
+
+### 6. CLI, catalog, status and observability
+
+- New catalog operation `pull_status` (`PullStatusInput {}` →
+  `PullPermitStatus { enabled, target_host, authority_epoch, last_sequence,
+  pending[], latest_result, executed_count, updated_at }`), read-only, scope
+  `none`, pure, `open_world: false`, MCP-exposed and available in read-only
+  mode. CLI: `nod sync pull-status [--node-config PATH] [--flake PATH]`
+  (`nod sync pull-status --json` returns the `pull_status` envelope). Its local
+  authorization uses capability `pull_status`.
+- `exec.status` accepts `kind: "gitops_pull"` (returns `{ host, pull:
+  PullPermitStatus }`) alongside `current_closure`, `info` and default status.
+- `sync_status` includes optional `rollout`, `rollout_error` and local `pull`
+  status; `nod sync status` human output renders rollout phase/wave/epoch/plan
+  and pending permit summary, and pull status/result when present.
+- `RuntimeSnapshot.pull` is the target pull worker snapshot (`status`,
+  `processed_this_run`); `workers.pull` reports enablement.
+- Events: `gitops_permit_sent`, `gitops_permit_accepted`,
+  `gitops_permit_rejected`, `gitops_permit_executed`. Metrics:
+  `permits_sent`, `permits_accepted`, `permits_rejected`,
+  `permits_executed` (success), `permits_failed` (failed execution), plus
+  rollout counters (ADR-078). The daemon JSON metrics/status expose these;
+  Prometheus text renders the base runtime counters/gauges (see verification
+  notes for the current JSON-only permit/rollout counters).
+- VM `vm-gitops-pull` exercises real target policy denial before activation,
+  offline failure without silent success, later retry with newer epoch/sequence,
+  artifact transfer/verification, local activation lock, health polling,
+  persisted rollout and target pull-permit state, and daemon worker status.
+
+## Consequences
+
+- Pull/offline targets execute a specific signed closure/action sequence
+  locally, verifying authority/tenant/epoch/sequence/nonce and local policy/
+  trust before transfer or activation; the coordinator gets explicit status/
+  health polling instead of assuming delivery equals success.
+- Push and pull targets coexist; target configuration decides execution
+  modality and the plan records it.
+- Permit replay, duplicate ids, stale epochs/sequences, expired permits,
+  wrong targets/signers and unnegotiated peers fail closed with typed codes.
+- No secrets are carried in permits/events/audit; private permit state stays
+  under `private/` at 0600; rollout/coordinator state stays shared at 0660.
+- Polling and permit TTLs add bounded latency/failure semantics for pull
+  targets; offline/partitioned targets fail explicitly and retry later.
+
+## Rejected alternatives
+
+- **Reuse `OperationRequest`/`SignedRequest` as the pull protocol** — permit
+  acceptance is decoupled from immediate execution and must be queued/
+  sequenced/acked separately; a dedicated message pair and private queue keep
+  acceptance vs execution explicit.
+- **Let the coordinator poll/actuate the target with push calls** — defeats
+  offline/pull isolation and gives targets no target-bound signed authorization
+  for a closure; push remains available for push-configured targets.
+- **Require online permit delivery for success** — would fake success or
+  block rollouts indefinitely; offline targets fail and retry on a later
+  cycle with newer epoch/sequence.
+- **Activate before verifying the pulled closure/health** — a malformed or
+  untrusted artifact could activate; expected closure verification precedes
+  activation and health discovery follows it.
+- **Trust permit artifact sources from the message alone** — target local
+  `[artifacts].trusted_nodes` is authoritative; untrusted sources are skipped
+  and no path fails closed.
+- **Carry secrets/credentials in permits** — artifacts use signed manifests/
+  tickets and node identity; permits stay secret-free.
+- **Require `gitops-permit-v1` for all peers** — would break `nod-node/1`
+  compatibility; negotiated optional feature keeps older peers functional.
+
+## Implementation
+
+`nod-domain/src/{permit.rs,node_config.rs,event.rs,audit.rs,control.rs,
+ports/{capability_executor,pull_permit}.rs}`, `nod-application/src/{pull.rs,
+remote_security.rs,execution.rs,rollout.rs,use_cases/deploy_fleet.rs,
+operations/sync.rs,governance.rs}`, `nod-protocol/src/{lib,messages,schemas}.rs`,
+`nod-infrastructure/src/{node_protocol.rs,execution.rs,state/pull_permit.rs}`,
+`nod-node/src/daemon/{runtime.rs,event_bus.rs}`, `src/{commands/daemon.rs,
+commands/sync_status.rs,config/options.rs,main.rs}`, `modules/nixos/default.nix`,
+protocol/catalog schema snapshots, VM `tests/nixos/vm-gitops-pull.nix`, and
+tests in `permit.rs`, `pull.rs`, `remote_security.rs`, `deploy_fleet.rs`,
+`node_protocol.rs`, `messages.rs`, `cli_contract.rs`, `runtime.rs` and
+`event_bus.rs`. See
+[gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md).
