@@ -212,6 +212,78 @@ Feature: The fleet use case bounds in-flight hosts and applies a rollout strateg
 
 ---
 
+## Feature: Pull-executed targets and rollout persistence
+
+```gherkin
+@pipeline @pull-permit
+Feature: Pull targets execute signed permits locally and report through polling
+
+  Scenario: coordinator sends a permit and completes only after closure and health
+    Given a pull-enabled target in the fleet plan
+    When the coordinator executes the target
+    Then it signs a permit with plan hash, authority epoch and monotonic sequence
+    And it sends the permit over gitops-permit-v1 and waits for an acknowledged queue
+    And it polls exec.status gitops_pull and current_closure (for switch) plus exec.health
+    And the target completes only when the expected closure matches and health is healthy
+
+  Scenario: activation or health failure rolls back through a rollback permit
+    Given auto-rollback is enabled for a pull target
+    When the target reports activation or health failure after activation
+    Then the coordinator sends a rollback permit with the next sequence
+    And the target executes local rollback and health verification
+
+  Scenario: pre-activation failure and offline target never roll back or fake success
+    Given a pull target is offline or its permit fails before activation
+    When the coordinator executes it
+    Then the host ends Failed without a rollback permit
+    And a later cycle retries it with a new authority epoch and monotonic sequence
+
+  Scenario: pull target artifact sources follow trust fallback order
+    Given a built closure with provenance
+    When pull artifact sources are prepared
+    Then a trusted builder direct source is first
+    And an executor pull-and-serve source is an ordered fallback when both executor and target trust permit it
+    And no permitted source fails typed before activation
+
+  Scenario: target policy denies the permit signer before activation
+    Given the target local policy denies store_pull for actor node:<control-id>
+    When the worker processes an accepted permit
+    Then it records a failed result at stage policy with policy.denied
+    And no activation occurs
+```
+
+---
+
+## Feature: Persistent rollout resume and plan refusal
+
+```gherkin
+@pipeline @rollout-state
+Feature: GitOps rollout state survives restart without mixing plans
+
+  Scenario: matching interrupted rollout resumes from persisted state
+    Given a saved incomplete rollout with one host Deployed and one Pending
+    When the same revision and semantically matching plan is recomputed
+    Then RolloutResumed is emitted
+    And the completed host is skipped
+    And persisted successful build results are reused
+    And remaining hosts deploy and the rollout completes
+
+  Scenario: changed plan aborts instead of mixing revisions
+    Given a saved incomplete rollout
+    When the recomputed plan differs semantically
+    Then RolloutReset with code gitops.plan_changed is emitted
+    And the saved state is marked aborted
+    And the operation returns typed gitops.plan_changed
+
+  Scenario: corrupt state is reset
+    Given an unreadable or inconsistent rollout state document
+    When a new rollout begins
+    Then RolloutReset with code gitops.rollout_state_invalid is emitted
+    And the store is reset and the cycle continues
+```
+
+---
+
 ## Feature: Fleet Error Modes
 
 ```gherkin

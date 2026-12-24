@@ -30,6 +30,42 @@ Provide developers with live change previews (`nod watch`) and automated pull-ba
 - `--once` must perform a single reconciliation run and exit.
 - `nod daemon` must run continuous reconciliation at the configured interval and use the same placement and failure policy as `nod sync`.
 
+### AC2b: Rollout state, federation and pull permits (GitOps 2.0)
+- GitOps rollouts persist `<state-dir>/shared/gitops-rollout.json` (schema
+  version, revision, plan hash, normalized scope, authority epoch, phase,
+  wave index, build groups/results, per-host state/closures, pending permits,
+  last error, timestamps). A matching interrupted rollout resumes after a
+  restart: completed hosts are skipped, successful build results are reused,
+  authority epoch and per-host permit sequence watermarks carry forward, and
+  `RolloutResumed` is emitted. A changed source/plan emits `RolloutReset` with
+  `gitops.plan_changed`, marks the saved state `aborted` and refuses to mix
+  revisions. Corrupt/inconsistent state emits `gitops.rollout_state_invalid`
+  and resets (preview returns the error without mutating).
+- Multiple GitOps workers are allowed only with disjoint normalized scopes;
+  a `dependsOn` target outside (or equal to) the selected scope fails plan
+  creation with typed `gitops.cross_scope_dependency`. A node with
+  `node.gitops` scope `[self]` runs the same pull-based worker without a
+  coordinator.
+- A target with `[gitops.pull] enabled = true` receives signed
+  `GitOpsPermit` messages over optional protocol feature `gitops-permit-v1`
+  (new signed request/ack pair), verifies signature/tenant/domain/authority
+  signer/peer/target/action/duplicate/epoch/sequence/expiry/replay, persists
+  the private queue and executes accepted permits in sequence through the local
+  capability handler with actor `node:<signer>`, plan hash and authority epoch.
+  The worker enforces local policy, source artifact trust, `store.pull`
+  idempotency, expected closure verification, deploy lock, activation,
+  rollback and health, and records results/events/audit. The coordinator sends
+  the permit, polls target `exec.status` (`gitops_pull`, plus
+  `current_closure` for switch) and `exec.health` until healthy or
+  timeout/failure; pre-activation failures never roll back, activation/health
+  failures send a rollback permit, and offline targets fail without silent
+  success and retry with the next epoch/sequence.
+- `nod sync status`/`sync_status` includes rollout phase/wave/epoch and host
+  states plus target pull status; `nod sync pull-status` (catalog
+  `pull_status`) reads the local target queue/latest result; daemon
+  status/events/metrics expose `workers.pull`, the pull worker snapshot,
+  `gitops_permit_*`/`rollout_*` events and permit/rollout counters.
+
 ### AC3: Quality Gate
 - 100% test pass on `cargo test`.
 - Zero warnings under `cargo clippy --all-targets -- -D warnings`.

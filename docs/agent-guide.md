@@ -269,9 +269,9 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **51 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **52 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
-`sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
+`sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
 `daemon_pause`, `daemon_resume`, `daemon_reload`, `daemon_drain`,
 `coordinator_status`, `coordinator_nodes`, `coordinator_queue`,
@@ -595,8 +595,9 @@ observation contract; deleting it costs one drift check.
    `daemon_status`, `daemon_metrics`, `daemon_ownership`, `audit_list`,
    `coordinator_status`.
 2. **Plan, diff or drift** (read-only, no activation):
-   `fleet_plan`, `fleet_diff`, `fleet_drift`, `sync_plan` (`nod sync --once
-   --dry-run` / `--plan`), `provider_plan` (`nod reconcile <provider>`).
+   `fleet_plan`, `fleet_diff`, `fleet_drift`, `pull_status` (`nod sync
+   pull-status`), `sync_plan` (`nod sync --once --dry-run` / `--plan`),
+   `provider_plan` (`nod reconcile <provider>`).
 3. **Apply** only after the preview matches intent:
    `deploy_apply` (`nod switch|test|boot`), `rollback_apply` (`nod rollback`),
    `sync_apply` (`nod sync --once`), `provider_apply` (`nod reconcile
@@ -652,6 +653,48 @@ Deployment realizes only the drifted set (one batch per builder group) before
 the first activation. Resolution/build/placement/distribution failures end
 `Failed` without rollback; `--fail-fast` aborts before the first activation
 on any pre-deployment failure.
+
+Each GitOps rollout persists `<state-dir>/shared/gitops-rollout.json`
+(schema version, revision, plan hash, scope, authority epoch, phase/wave,
+build groups/results, per-host state/closures, pending pull permits and last
+error). An interrupted rollout resumes after a daemon restart only when the
+recomputed plan matches the saved plan snapshot semantically: completed hosts
+are skipped, successful build results are reused and the authority epoch and
+per-target permit sequence watermarks carry forward. A changed source/plan
+emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout
+`aborted` and refuses to mix revisions; corrupt/inconsistent state emits
+`gitops.rollout_state_invalid`, resets the store and continues. `dependsOn`
+targets outside the selected scope fail plan creation with
+`gitops.cross_scope_dependency`. Multiple GitOps workers are allowed when
+their scopes are disjoint; a scope of `[self]` is the pull-based
+self-reconciler.
+
+Pull-executed targets (`[gitops.pull] enabled = true`, `[authority]`
+configured, `desired.gitops`, `store.pull`, `exec.activate` when any
+non-rollback action is allowed, `exec.rollback` when rollback is allowed,
+`exec.health`, `exec.status` and artifacts enabled) receive signed
+`GitOpsPermit` messages over the optional `gitops-permit-v1` protocol feature
+rather than pushed activation requests. A permit binds permit id, plan hash,
+revision, target host, action, expected closure store path, ordered artifact
+sources (node id, source ticket, manifest hash), authority epoch, per-target
+sequence, validity window, nonce, signer and signature; `GitOpsPermitAck`
+confirms queueing or rejection, not execution. The target verifies signature,
+tenant/trust-domain, authority signer, authenticated peer, target binding,
+action subset, duplicate id, epoch/sequence monotonicity and nonce replay,
+persists the private queue at `<state-dir>/private/pull-permits.json` and runs
+accepted permits in sequence through the local capability handler with actor
+`node:<signer>`, plan hash and authority epoch. The worker checks source trust,
+pulls and verifies the expected closure, activates under `/run/nod/deploy.lock`,
+verifies health and records results/events/audit; rollback permits execute
+local rollback. The coordinator sends a permit and polls target
+`exec.status` (`gitops_pull` and, for `switch`, `current_closure`) plus
+`exec.health` until healthy or timeout/failure; pre-activation failures never
+roll back, activation/health failures send a rollback permit when
+auto-rollback is enabled, and an offline target fails without silent success
+and retries on a later cycle with the next epoch/sequence. Target policy must
+grant `store_pull`, `exec.activate`/`deploy_apply`,
+`exec.rollback`/`rollback_apply`, `exec.health`/`exec.status`/`fleet_status`
+to the permit signer actor `node:<control-node-id>`.
 
 Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
@@ -893,15 +936,18 @@ state dir is refused.
   `{ "snapshot": RuntimeSnapshot }` with instance id, pid, version, lifecycle
   (`starting|running|draining`), `paused`, current `activity`, `schedule`,
   `providers`, `last_cycle`, `pending_trigger`, `last_gate`, `metrics`,
-  `state_dir`, `workers` (`gitops`, `providers`, `pull`), `rollout` summary
-  and `node_descriptor` (node id, labels/tags/roles, effective capabilities,
+  `state_dir`, `workers` (`gitops`, `providers`, `pull`), `rollout` summary,
+  optional `pull` worker snapshot (queue/last result/processed count) and
+  `node_descriptor` (node id, labels/tags/roles, effective capabilities,
   limits, transport readiness/tickets/relay state). GitOps fields (`schedule`,
   `scope`, `repo`, `branch`, `flake_path`, `last_cycle`, `last_gate`) are
   nullable/absent on runtime-only nodes.
 - **Metrics**: `nod daemon metrics [--host HOST] [--socket PATH] [--format
   prometheus|json]` returns `{ "metrics": RuntimeMetrics }`. Metrics include
   cycle, host, provider, gate and event counters plus
-  `last_cycle_duration_ms` and `uptime_secs`. Prometheus text uses
+  `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
+  (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
+  `permits_failed`, `rollout_resumes`, `rollout_resets`). Prometheus text uses
   `nod_<name>_total` counters and gauges `nod_last_cycle_duration_ms` and
   `nod_uptime_seconds`; `--format json` or global `--json` emits the envelope.
 - **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
@@ -916,7 +962,9 @@ state dir is refused.
   rotated cursor returns `daemon.cursor_expired` with available cursor bounds.
   Event kinds include `daemon_*`, `cycle_*`, `cycle_deferred`,
   `gate_head_changed`, `gate_evaluated`, `deployment_*`, `host_state_changed`,
-  `provider_*`, `operation_started`, `operation_progress` and
+  `provider_*`, `gitops_permit_sent`, `gitops_permit_accepted`,
+  `gitops_permit_rejected`, `gitops_permit_executed`, `rollout_resumed`,
+  `rollout_reset`, `operation_started`, `operation_progress` and
   `operation_finished`. `--follow` is CLI-only and is not an MCP tool; the
   catalog operation `daemon_events` has `streaming_events: false` and MCP never
   follows. `--json` and `--tail`/`--limit` with `--follow` are rejected as
@@ -1012,7 +1060,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (50 tools; 23
+- **Tools**: all catalog operations except `capabilities_list` (51 tools; 24
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match

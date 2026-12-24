@@ -175,7 +175,7 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 23 tools
+    And there are 24 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
       `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
       `cache_serve`, `cache_push`, `cache_gc`, `cache_pin`, `cache_unpin`,
@@ -184,7 +184,7 @@ Feature: --read-only restricts the server to observation tools
       `cache_key_revoke`, `cache_repair`, `daemon_trigger`, `daemon_pause`,
       `daemon_resume`, `daemon_reload` and `daemon_drain` are absent
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
-      `sync_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
+      `sync_status`, `pull_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
       `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
       `provider_status`, `provider_plan`, `audit_list`, `coordinator_status`,
       `coordinator_nodes`, `coordinator_queue`, `coordinator_leases`,

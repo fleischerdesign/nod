@@ -121,6 +121,49 @@ Feature: Peers prove NodeId possession and bind the session transcript
 
 ---
 
+## Feature: Signed GitOps pull permits (gitops-permit-v1)
+
+```gherkin
+@protocol @gitops-permit @adr-064
+Feature: Optional signed pull-permit messages are negotiated and target-verified
+
+  Scenario: gitops-permit-v1 is an optional feature
+    Given the protocol advertises capabilities-v1 as required plus cache-peer-v1
+      and gitops-permit-v1 as optional features
+    When an older peer offers only capabilities-v1
+    Then negotiation succeeds with capabilities-v1 only
+    And a newer peer negotiating gitops-permit-v1 may receive GitOpsPermit messages
+
+  Scenario: unnegotiated permits are rejected with a typed error
+    Given a session that did not negotiate gitops-permit-v1
+    When GitOpsPermit is sent over it
+    Then the server rejects it with capability.version_mismatch
+    And the client refuses to send before messaging when its ack lacks the feature
+
+  Scenario: GitOpsPermit and GitOpsPermitAck round-trip and validate
+    Then GitOpsPermit carries permit_id, plan_hash, revision, target_host,
+      action, expected_closure, artifact_sources (node_id, source_ticket,
+      manifest_hash), authority_epoch, sequence, tenant/trust_domain,
+      issued_at/expires_at, nonce, signer and signature
+    And artifact sources are ordered and bounded
+    And GitOpsPermitAck carries permit_id, accepted, queued, authority_epoch,
+      sequence and optional rejection code/message
+    And tampering with signed fields fails verification
+    And JSON Schemas are generated for both messages and included in the
+      envelope/message schema snapshots
+
+  Scenario: target verifies permits before queueing
+    Given a configured pull runtime and authority
+    When a permit arrives from an authenticated peer
+    Then the target verifies signature, tenant/trust-domain, authorized signer,
+      peer binding, target host, allowed action, duplicate id, monotonic
+      epoch/sequence, expiry and nonce replay
+    And rejected permits never enter the private queue
+    And accepted permits are persisted atomically and acknowledged as queued
+```
+
+---
+
 ## Feature: Principal identity and signed requests
 
 ```gherkin

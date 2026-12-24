@@ -1,7 +1,7 @@
 # nod — Real NixOS VM Verification Specification
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
-> `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-artifacts`, `vm-cache`,
+> `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`,
 > `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`.
 > VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
@@ -46,6 +46,14 @@
   stopped, and typed pre-activation refusal when no artifact trust path exists.
   Wrong-output and malformed-artifact verification are covered by the mock
   executor tests in `nod-application`.
+- `vm-gitops-pull`: boots a controller CLI node and a runtime-only target over
+  direct Iroh. It verifies signed `gitops-permit-v1` delivery, target policy
+  denial before activation, offline target failure without silent success and
+  retry on a later run with a newer authority epoch and monotonic permit
+  sequence, artifact transfer and verification through the controller's
+  artifact service, local activation under the target deployment lock, health
+  polling, persisted rollout and target pull-permit state, and target daemon
+  status/worker snapshot.
 - `vm-cache`: boots cache, builder and target VMs with separate Nix store roots.
   The cache VM runs `nod daemon` with the opt-in HTTP binary-cache listener,
   mapped `[cache]` config, server Nix signing key, hashed basic/bearer auth and

@@ -87,6 +87,15 @@ trusts the executor, and fails typed before activation when no trust path
 exists. Policies on the executor/target must grant catalog `store_pull` /
 `store_serve` (and node `store.pull` / `store.serve`); `[artifacts]
 trusted_nodes` on each receiver must list the serving node id.
+Pull-executed targets receive signed `GitOpsPermit` messages over the optional
+`gitops-permit-v1` feature instead of pushed activation requests; the target
+worker runs under the permit signer actor `node:<node-id>` (target policy
+example: allow `store_pull`, `exec.activate`/`deploy_apply`,
+`exec.rollback`/`rollback_apply`, `exec.health`/`exec.status`/`fleet_status`
+for that actor and the coordinator peer). A `dependsOn` host outside the
+selected GitOps scope fails plan creation with
+`gitops.cross_scope_dependency`; multiple controllers must declare disjoint
+scopes.
 
 ## Node configuration (`node.toml` / `options.nod.node`)
 
@@ -110,7 +119,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
 | `[providers]` | optional `reconcile` (bool, default false), `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
-| `[gitops]` | optional coordinator/pull configuration: `remote`/`branch` (default `origin`/`main`), `flake_path`, `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400), `jitter_percent` (0..=50, default 10), normalized scope selectors `targets`/`all`/`tag`/`role` (`targets=["all"]` normalizes to `all=true`; `all`+`targets` and mixed `"all"` are rejected), `strategy` (`all`\|`canary`\|`batch`), `batch_size` >=1, `concurrency`->=1, `fail_fast`, `auto_rollback` (true), `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts`, `build {pool, allow_self_build=true, allow_local_fallback=true, max_parallel=4}` (pool selectors are exact host, `tag:<tag>`, `role:<role>`, `local`, `target`), `pull {enabled=false, actions=["switch"]}` (actions subset `switch`\|`test`\|`boot`\|`rollback`). A GitOps scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; enabled pull requires `[authority]`; an empty `[gitops]` (neither scope nor pull) is invalid. |
+| `[gitops]` | optional coordinator/pull configuration: `remote`/`branch` (default `origin`/`main`), `flake_path`, `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400), `jitter_percent` (0..=50, default 10), normalized scope selectors `targets`/`all`/`tag`/`role` (`targets=["all"]` normalizes to `all=true`; `all`+`targets` and mixed `"all"` are rejected), `strategy` (`all`\|`canary`\|`batch`), `batch_size` >=1, `concurrency`->=1, `fail_fast`, `auto_rollback` (true), `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts`, `build {pool, allow_self_build=true, allow_local_fallback=true, max_parallel=4}` (pool selectors are exact host, `tag:<tag>`, `role:<role>`, `local`, `target`), `pull {enabled=false, actions=["switch"]}` (actions subset `switch`\|`test`\|`boot`\|`rollback`). A GitOps scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; enabled pull additionally requires `[authority]`, `[artifacts].enabled = true`, `store.pull`, `exec.health`, `exec.status`, `exec.activate` for any non-rollback action and `exec.rollback` when rollback is allowed; an empty `[gitops]` (neither scope nor pull) is invalid. Coordinator rollout state is persisted at `<state>/shared/gitops-rollout.json`; target pull-permit state at `<state>/private/pull-permits.json`. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |

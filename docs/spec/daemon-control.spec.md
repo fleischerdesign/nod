@@ -47,8 +47,10 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `providers` lists each configured provider with `name`, `order`,
       `apply`, `interval_secs`, `next_run_at` and `failures`
     And `scope` has `targets`, `all`, `tag` and `role`
-    And `metrics` has cycle, host, provider, gate, event and uptime counters
-    And it has `repo`, `branch`, `flake_path` and `state_dir`
+    And `metrics` has cycle, host, provider, gate, event, permit and rollout
+      counters and uptime
+    And it has `repo`, `branch`, `flake_path`, optional `rollout` summary,
+      optional `pull` worker snapshot and `state_dir`
     And `node_descriptor` carries the secret-free node id, labels/tags/roles,
       protocol versions, effective capabilities, limits and transport
       readiness (Iroh ticket/relay state, optional TLS fallback)
@@ -694,6 +696,33 @@ Feature: Per-host deployment locks serialize activation and protect health verdi
     Given a daemon holds the state-dir PID lock
     When a second daemon starts for the same repository
     Then it refuses to start
+```
+
+---
+
+## Feature: Target pull-permit worker
+
+```gherkin
+@daemon @pull @adr-048
+Feature: A pull-only runtime runs the permit worker without GitOps scope
+
+  Scenario: pull-only daemon starts and exposes status
+    Given `[gitops.pull] enabled = true`, `[authority]` and required capabilities
+    And no GitOps scope
+    When the daemon starts
+    Then it runs without flake path, sync lock or ownership preflight
+    And `workers.pull` is true while `workers.gitops` is false
+    And the snapshot `pull` carries the private queue status, latest result and
+      processed count
+    And the worker executes queued permits through the local capability handler
+      and emits `gitops_permit_executed` plus audit entries
+
+  Scenario: daemon metrics and events reflect permit and rollout activity
+    When `gitops_permit_sent`, `gitops_permit_accepted`,
+      `gitops_permit_rejected`, `gitops_permit_executed`, `rollout_resumed`
+      or `rollout_reset` are emitted
+    Then the runtime snapshot metrics update the matching permit/rollout
+      counters and event count
 ```
 
 ---

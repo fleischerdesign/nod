@@ -40,6 +40,7 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | sync --dry-run      | catalog_operation  |
       | sync                | catalog_operation  |
       | sync status         | catalog_operation  |
+      | sync pull-status    | catalog_operation  |
       | store pull          | catalog_operation  |
       | store serve         | catalog_operation  |
       | cache serve         | catalog_operation  |

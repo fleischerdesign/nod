@@ -317,7 +317,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 51 operations
+    And the data contains 52 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags
@@ -338,6 +338,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | deploy_apply       | destructive    | required    | non_idempotent  | true       | true      |
       | rollback_apply     | destructive    | single_host | non_idempotent  | true       | true      |
       | sync_status        | read_only      | optional    | pure            | true       | false     |
+      | pull_status        | read_only      | none        | pure            | false      | false     |
       | sync_plan          | read_only      | required    | pure            | true       | true      |
       | sync_apply         | destructive    | required    | idempotent      | true       | true      |
       | daemon_status      | read_only      | none        | pure            | true       | false     |
