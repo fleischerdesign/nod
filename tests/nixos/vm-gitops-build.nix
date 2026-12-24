@@ -90,8 +90,8 @@ in
     bash_bin = "${bashBin}"
     coreutils_path = "${coreutilsPath}"
     closure_builder = r"""
-${closureBuilder}
-"""
+    ${closureBuilder}
+    """
 
     def parse_json(out):
         lines = [line for line in out.strip().splitlines() if line.strip()]
@@ -269,7 +269,7 @@ ${closureBuilder}
         )
 
     start_all()
-    machines = (control, builder_a, builder_b, target_a, target_b)
+    machines = [control, builder_a, builder_b, target_a, target_b]
     for machine in machines:
         machine.wait_for_unit("network.target")
         machine.wait_until_succeeds(
