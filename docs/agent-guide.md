@@ -32,7 +32,8 @@ A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `coordinate.provider`, `peer.connect`, `transport.tls`, `transport.iroh`,
 `sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
 `cache.push`, `cache.verify`, `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`,
-`cache.delete`, `cache.rebuild`, `cache.fetch`, `cache.peers`, plus
+`cache.delete`, `cache.rebuild`, `cache.fetch`, `cache.peers`, `cache.peer`,
+`cache.prefetch`, plus
 plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
 declares version, protocol features, requirements (nix, systemd, root,
 network, architecture, provider binary/plugin version, open transport and
@@ -106,6 +107,10 @@ rejected:
   FastCDC/compression/quota/limits, `[cache.trust]` keys/builders/precise
   conflict/PoP policy, `[cache.stage]` bounded Tier 1 staging quota/TTL/caps,
   `[cache.fetch]` client source-selection bounds/timeouts/quarantine,
+  `[cache.peer]` optional Tier 1b bounded evictable peer cache (hard quota,
+  namespaces, rate/concurrency caps, LRU/FIFO, no pins), `[cache.seeding]`
+  wave-aware source preference/rollback/availability hints,
+  `[cache.prefetch]` explicit policy-gated prefetch targets,
   `[cache.http]` opt-in HTTP listener/auth/limits, optional server signing key
   paths and explicit upstream HTTP cache URLs for read-through fallback);
   `[store.serve]` Tier 0 on-demand local-store serving (`enabled`, namespace
@@ -168,10 +173,20 @@ rejected:
   by export/rate/bandwidth/concurrency limits and cached manifest metadata is
   bounded. Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch under
   `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
-  successful import; it is not a retention tier. Clients skip paths already
-  present locally, resume staged chunks, use authorized Tier 0/Tier 2 peers
-  and explicit upstream HTTP caches for read-through fallback, and quarantine
-  failed/corrupt sources with backoff.
+  successful import; it is not a retention tier. Optional Tier 1b
+  (`[cache.peer]`, `cache.peer`) is a default-off, hard-quota, namespace-scoped
+  bounded peer cache under `<cache>/peer-cache` with deterministic LRU/FIFO
+  eviction, no pins and in-flight read safety; nodes serve it over the same
+  Iroh chunk-mesh protocol only after explicit peer grants, and content enters
+  only through authorized prefetch/admission. Clients skip paths already
+  present locally, resume staged chunks, use authorized Tier 0/Tier 1b/Tier 2
+  peers and explicit upstream HTTP caches for read-through fallback, prefer
+  earlier-wave or previous-generation authorized Tier 0 peers from TTL-bound
+  coordinator/configured hints (bounded per-peer chunks/concurrency and
+  deterministic fallback), publish Tier 0 availability after import/activation
+  and quarantine failed/corrupt sources with backoff. `nod cache prefetch`
+  (catalog `cache_prefetch`, policy/approval/audit/event/usage gated) fills the
+  local store or configured Tier 1b peer cache explicitly, never fleet-wide.
 - **No SSH**: there is no SSH deployer/health/store adapter, no SSH bridge,
   no `ssh_args`, no remote script path, no `nod ssh`/`nod repl`, no
   `nix copy --to ssh://`, no Git-over-SSH inside nod, and no
@@ -205,7 +220,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, `tmp/` and `tier0-gc-root-leases/` temporary export roots |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `tmp/` and `tier0-gc-root-leases/` temporary export roots |
 
 ## Discovery
 
@@ -222,7 +237,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **44 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **45 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -232,8 +247,8 @@ The v1 catalog contains **44 operations**: `capabilities_list`, `fleet_status`,
 `provider_rollback`, `audit_list`, `approval_request`, `store_pull`,
 `store_serve`, `cache_serve`, `cache_status`, `cache_push`, `cache_verify`,
 `cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete`,
-`cache_rebuild_index`, `cache_peers` and `cache_fetch`. They are also the MCP
-tool names.
+`cache_rebuild_index`, `cache_peers`, `cache_fetch` and `cache_prefetch`. They
+are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -329,11 +344,11 @@ not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the fifteen streaming operations
+- `--json-stream` prints NDJSON for the sixteen streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
   `provider_apply`, `store_pull`, `store_serve`, `cache_push`, `cache_verify`,
-  `cache_gc`, `cache_fetch`) and for the CLI-only
+  `cache_gc`, `cache_fetch`, `cache_prefetch`) and for the CLI-only
   `nod daemon events --follow` mode; `daemon_events` itself has
   `streaming_events: false` and MCP never follows. Event lines are
   `{"type":"event","record":<EventRecord>}` and normally the final line is
@@ -576,7 +591,7 @@ Remote execution is capability-routed, not SSH: local node capabilities
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
 `git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
 `cache.serve`, `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
-`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, optional
+`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, optional
 `exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
 capability/transport errors and never fall back to a weaker executor.
@@ -786,7 +801,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (43 tools; 21
+- **Tools**: all catalog operations except `capabilities_list` (44 tools; 21
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -906,7 +921,13 @@ nod cache export --destination /var/backups/nod-cache --node-config /etc/nod/nod
 nod cache rebuild-index --reset --node-config /etc/nod/node.toml --json
 nod cache peers --node-config /etc/nod/node.toml --json
 nod cache fetch --path /nix/store/...-toplevel --node-config /etc/nod/node.toml --json
+nod cache prefetch --path /nix/store/...-toplevel --target tier1b --node-config /etc/nod/node.toml --json
 ```
+
+`cache status` and `cache peers` include Tier 1b quota/used/chunks/manifests/
+evictions/quota rejections/hits and rollout seeding state (rollout wave,
+rollback, wave-seeding hits/misses/hit-ratio basis points, availability hints,
+prefetch policy, per-peer bounded load and safe fallback-reason counters).
 
 ## Intentionally not exposed
 

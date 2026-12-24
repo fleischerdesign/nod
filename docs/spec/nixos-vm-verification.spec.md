@@ -1,7 +1,8 @@
 # nod — Real NixOS VM Verification Specification
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
-> `vm-daemon`, `vm-fleet`, `vm-artifacts` and `vm-cache`. VM checks use
+> `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer` and
+> `vm-cache-rollout`. VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
 
@@ -35,6 +36,19 @@
   local realization is blocked (builder marker absent). It also checks
   HEAD/Range/404/401/403/409 errors, staging/tmp cleanup, permissions, and CLI
   status/verify/pin/unpin/gc dry-run/push against the same store.
+- `vm-cache-peer`: boots source, peer and target VMs over direct Iroh and
+  verifies real `/nix/store` Tier 0 serving with GC-root lease/GC safety and
+  zero persistent duplication, Tier 1 staging cleanup, corrupt Tier 2 peer
+  rejection with explicit upstream HTTP fallback, default-deny peer grants,
+  stock HTTP frontend coexistence and persisted peer metrics/CLI.
+- `vm-cache-rollout`: boots canary, cache, Tier 2 and target VMs over direct
+  Iroh and verifies coordinator-snapshot presence hints drive earlier-wave
+  Tier 0 preference for wave-2 targets and previous-generation rollback Tier 0
+  then Tier 2 fallback after `nix-store --gc`; optional hard-quota Tier 1b
+  `cache.peer` prefetch serves without importing on the cache node, eviction
+  under quota falls back to Tier 2, oversize admission fails closed, no pins
+  or duplicate storage appear, and the stock opt-in HTTP frontend remains
+  unaffected.
 - `vm-artifacts`: boots source and target VMs with separate Nix store roots and
   verifies real Nix store path export, `iroh-blobs` transfer, BLAKE3/Nix
   signature verification, import, GC root creation and idempotent replay over

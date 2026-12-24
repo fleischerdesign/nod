@@ -197,8 +197,8 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 42 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 43 tools (all except
+- 45 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 44 tools (all except
   `capabilities_list`), 21 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport.
 - CLI-only leaves are classified exhaustively under `cli_*` capabilities
@@ -218,3 +218,30 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 - [Iroh performance baseline](../performance/iroh-baseline.md)
 - [NixOS VM verification spec](../spec/nixos-vm-verification.spec.md)
 - [Agent guide](../agent-guide.md)
+
+## Cache peer, rollout and prefetch configuration
+
+The strict `[cache]` section also mirrors the I10b2 rollout/peer-cache
+controls. Defaults keep all optional caching opt-in and fail-closed:
+
+- `[cache.peer]`: optional Tier 1b bounded, evictable peer cache (`enabled`
+  default false; hard `max_bytes`/`max_disk_percent`; explicit `namespaces`;
+  `ttl_secs`; per-peer `max_concurrent_requests`, `max_requests_per_sec`,
+  `max_bytes_per_sec`; `max_manifests`; deterministic `eviction_policy`
+  `lru`/`fifo`; no pins ever). Content only arrives through authorized
+  prefetch/admission flows, and serving requires explicit peer namespace grants.
+- `[cache.seeding]`: advisory rollout source preference (`wave_preference`
+  default true, `rollout_wave`, `rollback`, `max_chunks_per_peer`,
+  `max_parallel_chunks_per_peer`, `publish_availability`). Coordinator
+  availability hints are TTL-bound and fail-closed (expired/invalid/unknown
+  peers ignored; far-future hints clamped); authorization is still checked at
+  request time against explicit grants.
+- `[cache.prefetch]`: explicit policy-gated `cache_prefetch` operation and
+  `nod cache prefetch` CLI (`enabled` default false, allowed `namespaces`,
+  `allow_store`/`allow_tier1b`, `max_paths`). Prefetch is audited, emits events
+  and usage metering, and never forces fleet-wide replication.
+
+The generated node-config schema is `docs/reference/schemas/node-config.schema.json`;
+the NixOS module mirrors these options and enforces the same non-empty
+namespace/target assertions. The four-VM verification check is
+`vm-cache-rollout` (also `vm-cache-peer` for Tier 0/Tier 1/Tier 2/HTTP).

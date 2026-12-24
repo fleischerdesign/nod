@@ -51,9 +51,10 @@
   `iroh-blobs` transfer with bounded parallel pulls, resume after partial
   failure, `nix-store` export/import adapters, closure/Nix-signature
   verification, GC roots, disk-space preflight and optional HTTP cache source.
-- `store.pull`, `store.serve`, `cache.serve` catalog operations and node
-  capabilities. Local cache is implemented; peer-caching tiers (I10) remain
-  planned and not shipped.
+- `store.pull`, `store.serve`, `cache.serve`, `cache.peer` and
+  `cache.prefetch` catalog/capability surfaces. Cache engine, Tier 0/1/1b/2
+  peer tiers, rollout-aware seeding and explicit prefetch are implemented;
+  I10c hardening items above remain deferred.
 
 ### Security, policy, approvals, authority and audit
 - Ed25519 node identity/enrollment/rotation/revocation lifecycle, trust
@@ -122,13 +123,16 @@
 
 ## Deferred / future roadmap
 
-- **I10b2/I10c peer caching tiers** (remaining future work): I10b1 Tier 0
-  local Nix-store serving with GC-root leases, bounded Tier 1 staging,
-  explicit trusted peer grants, multi-source fetch with peer/upstream HTTP
-  fallback and availability hints is implemented. Still deferred: Tier 1b
-  bounded peer cache, rollout-aware wave seeding, S3 backend, build-through,
-  key rotation, cache TLS termination, xz/bzip2 codecs and fuzz/performance
-  campaigns. Do not treat deferred tiers as shipped.
+- **I10c peer caching hardening** (remaining future work): I10b1 Tier 0
+  local Nix-store serving/GC-root leases, Tier 1 staging, explicit grants and
+  multi-source fallback plus I10b2 optional hard-quota evictable Tier 1b
+  `cache.peer` cache (no pins), coordinator/configured TTL availability hints,
+  earlier-wave/previous-generation preference with per-peer load caps,
+  `cache_prefetch`/`nod cache prefetch`, and `vm-cache-rollout` verification
+  are implemented. Still deferred: S3 backend, build-through via `exec.build`,
+  key rotation/revocation overlap, cache TLS termination, xz/bzip2 codecs,
+  failure-injection/fuzz and performance campaigns. Do not treat deferred
+  items as shipped.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,
   hosted artifact/build service, secret vault, policy-signing service,
