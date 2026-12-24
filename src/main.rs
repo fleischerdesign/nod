@@ -1002,6 +1002,36 @@ async fn run(
                 )
                 .await?;
             }
+            nod::config::options::CacheCommands::Scrub { args } => {
+                let parsed = nod::commands::cache::parse_scrub_cli_args(&args)?;
+                let flake_path = effective_flake(Path::new(&parsed.flake), Path::new("."))?;
+                nod::commands::cache::execute_scrub(
+                    governance,
+                    &flake_path,
+                    parsed.store_paths,
+                    parsed.skip_variants,
+                    parsed.namespace,
+                    parsed.node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
+            nod::config::options::CacheCommands::Repair { args } => {
+                let parsed = nod::commands::cache::parse_repair_cli_args(&args)?;
+                let flake_path = effective_flake(Path::new(&parsed.flake), Path::new("."))?;
+                nod::commands::cache::execute_repair(
+                    governance,
+                    &flake_path,
+                    parsed.store_paths,
+                    parsed.skip_variants,
+                    parsed.dry_run,
+                    parsed.namespace,
+                    parsed.approval_id,
+                    parsed.node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
             nod::config::options::CacheCommands::Gc {
                 dry_run,
                 grace_secs,

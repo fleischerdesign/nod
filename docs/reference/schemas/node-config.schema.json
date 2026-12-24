@@ -594,6 +594,16 @@
           },
           "description": "Namespace quota."
         },
+        "scrub": {
+          "$ref": "#/$defs/CacheScrubConfig",
+          "default": {
+            "auto_repair": false,
+            "enabled": false,
+            "interval_secs": 86400,
+            "verify_variants": true
+          },
+          "description": "Periodic scrub/self-heal schedule."
+        },
         "seeding": {
           "$ref": "#/$defs/CacheSeedingConfig",
           "default": {
@@ -632,6 +642,31 @@
             "ttl_secs": 3600
           },
           "description": "Bounded Tier 1 ephemeral staging configuration."
+        },
+        "storage": {
+          "$ref": "#/$defs/CacheStorageConfig",
+          "default": {
+            "backend": "local",
+            "s3": {
+              "access_key_id_env": null,
+              "access_key_id_file": null,
+              "bucket": null,
+              "connect_timeout_secs": 5,
+              "endpoint": null,
+              "max_retries": 3,
+              "multipart_part_size_bytes": 8388608,
+              "multipart_threshold_bytes": 8388608,
+              "path_style": false,
+              "prefix": "",
+              "read_your_writes": true,
+              "region": "us-east-1",
+              "retry_backoff_ms": 200,
+              "secret_access_key_env": null,
+              "secret_access_key_file": null,
+              "timeout_secs": 30
+            }
+          },
+          "description": "Object-storage backend selection (`local` default, optional `s3`)."
         },
         "trust": {
           "$ref": "#/$defs/CacheTrustConfig",
@@ -1015,6 +1050,152 @@
       },
       "type": "object"
     },
+    "CacheS3Config": {
+      "additionalProperties": false,
+      "description": "`[cache.storage.s3]` S3-compatible object-store settings.\n\nCredentials are only accepted as file references (absolute 0600 files) or\nenvironment variable references (`<...>_env`). No inline credential fields\nexist and `deny_unknown_fields` rejects attempts to add them.",
+      "properties": {
+        "access_key_id_env": {
+          "default": null,
+          "description": "Environment variable name containing the access key id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "access_key_id_file": {
+          "default": null,
+          "description": "Absolute path to a 0600 file containing the access key id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bucket": {
+          "default": null,
+          "description": "Target bucket name (3..=63 lowercase S3-safe characters).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connect_timeout_secs": {
+          "default": 5,
+          "description": "Connection timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoint": {
+          "default": null,
+          "description": "S3-compatible HTTP(S) endpoint origin (no path, query, fragment or\nembedded userinfo).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_retries": {
+          "default": 3,
+          "description": "Retry attempts for transient transport errors/408/429/5xx.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "multipart_part_size_bytes": {
+          "default": 8388608,
+          "description": "Multipart part size (at least 5 MiB, and at most the threshold).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "multipart_threshold_bytes": {
+          "default": 8388608,
+          "description": "Objects at or above this size use multipart upload.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path_style": {
+          "default": false,
+          "description": "Use path-style addressing (`endpoint/bucket/key`) instead of virtual\nhost style (`bucket.endpoint/key`).",
+          "type": "boolean"
+        },
+        "prefix": {
+          "default": "",
+          "description": "Optional object key prefix without leading/trailing slash.",
+          "type": "string"
+        },
+        "read_your_writes": {
+          "default": true,
+          "description": "Confirm every successful write with a bounded HEAD/visibility check so\ncallers observe read-your-writes semantics on eventually consistent\nS3-compatible systems.",
+          "type": "boolean"
+        },
+        "region": {
+          "default": "us-east-1",
+          "description": "Signing region (SigV4 scope).",
+          "type": "string"
+        },
+        "retry_backoff_ms": {
+          "default": 200,
+          "description": "Base exponential backoff in milliseconds between retries.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "secret_access_key_env": {
+          "default": null,
+          "description": "Environment variable name containing the secret access key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_access_key_file": {
+          "default": null,
+          "description": "Absolute path to a 0600 file containing the secret access key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "default": 30,
+          "description": "Per-request total timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheScrubConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.scrub]` periodic integrity scrub / self-heal schedule.",
+      "properties": {
+        "auto_repair": {
+          "default": false,
+          "description": "Automatically repair detected issues after a periodic scrub.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable periodic background scrub runs.",
+          "type": "boolean"
+        },
+        "interval_secs": {
+          "default": 86400,
+          "description": "Seconds between periodic scrub runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verify_variants": {
+          "default": true,
+          "description": "Verify cached HTTP variants as well as manifests/chunks.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "CacheSeedingConfig": {
       "additionalProperties": false,
       "description": "`[cache.seeding]` rollout-aware source preference hints.",
@@ -1126,6 +1307,55 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheStorageBackend": {
+      "description": "Selected cache object-storage backend.",
+      "oneOf": [
+        {
+          "const": "local",
+          "description": "Local content-addressed filesystem storage (default).",
+          "type": "string"
+        },
+        {
+          "const": "s3",
+          "description": "Optional S3-compatible object storage.",
+          "type": "string"
+        }
+      ]
+    },
+    "CacheStorageConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.storage]` backend selection and S3 settings.",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/CacheStorageBackend",
+          "default": "local",
+          "description": "Backend selection (`local` default, optional `s3`)."
+        },
+        "s3": {
+          "$ref": "#/$defs/CacheS3Config",
+          "default": {
+            "access_key_id_env": null,
+            "access_key_id_file": null,
+            "bucket": null,
+            "connect_timeout_secs": 5,
+            "endpoint": null,
+            "max_retries": 3,
+            "multipart_part_size_bytes": 8388608,
+            "multipart_threshold_bytes": 8388608,
+            "path_style": false,
+            "prefix": "",
+            "read_your_writes": true,
+            "region": "us-east-1",
+            "retry_backoff_ms": 200,
+            "secret_access_key_env": null,
+            "secret_access_key_file": null,
+            "timeout_secs": 30
+          },
+          "description": "S3-compatible backend settings; required when `backend = \"s3\"` and must\nstay default when `backend = \"local\"`."
         }
       },
       "type": "object"
@@ -2394,6 +2624,12 @@
           "max_manifests": 100000,
           "max_pins": 10000
         },
+        "scrub": {
+          "auto_repair": false,
+          "enabled": false,
+          "interval_secs": 86400,
+          "verify_variants": true
+        },
         "seeding": {
           "max_chunks_per_peer": 64,
           "max_parallel_chunks_per_peer": 4,
@@ -2413,6 +2649,27 @@
           "max_concurrent_transfers": 4,
           "max_disk_percent": null,
           "ttl_secs": 3600
+        },
+        "storage": {
+          "backend": "local",
+          "s3": {
+            "access_key_id_env": null,
+            "access_key_id_file": null,
+            "bucket": null,
+            "connect_timeout_secs": 5,
+            "endpoint": null,
+            "max_retries": 3,
+            "multipart_part_size_bytes": 8388608,
+            "multipart_threshold_bytes": 8388608,
+            "path_style": false,
+            "prefix": "",
+            "read_your_writes": true,
+            "region": "us-east-1",
+            "retry_backoff_ms": 200,
+            "secret_access_key_env": null,
+            "secret_access_key_file": null,
+            "timeout_secs": 30
+          }
         },
         "trust": {
           "allow_unsigned": false,

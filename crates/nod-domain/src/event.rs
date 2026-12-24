@@ -460,6 +460,40 @@ pub enum Event {
         /// Safe reason label.
         reason: String,
     },
+    /// A cache scrub scan finished.
+    CacheScrubCompleted {
+        /// Namespace.
+        namespace: String,
+        /// Whether all checks passed.
+        ok: bool,
+        /// Manifests checked.
+        manifests_checked: u64,
+        /// Chunks checked.
+        chunks_checked: u64,
+        /// Variants checked.
+        variants_checked: u64,
+        /// Issues detected.
+        issues: u64,
+    },
+    /// A cache repair run finished.
+    CacheRepairCompleted {
+        /// Namespace.
+        namespace: String,
+        /// Whether this was a dry-run.
+        dry_run: bool,
+        /// Findings before repair.
+        issues: u64,
+        /// Manifest objects rewritten.
+        repaired_manifests: u64,
+        /// Corrupt variants removed.
+        removed_variants: u64,
+        /// Objects quarantined/deleted.
+        quarantined_objects: u64,
+        /// Paths marked unavailable.
+        unavailable_paths: u64,
+        /// Bytes reclaimed.
+        bytes_reclaimed: u64,
+    },
 }
 
 impl Event {
@@ -505,6 +539,8 @@ impl Event {
             Event::CacheKeysRotated { .. } => "cache_keys_rotated",
             Event::CacheKeysRetired { .. } => "cache_keys_retired",
             Event::CacheKeyRevoked { .. } => "cache_key_revoked",
+            Event::CacheScrubCompleted { .. } => "cache_scrub_completed",
+            Event::CacheRepairCompleted { .. } => "cache_repair_completed",
         }
     }
 }

@@ -107,6 +107,10 @@ pub mod builtin {
     pub const CACHE_PREFETCH: &str = "cache.prefetch";
     /// Administer cache signing-key lifecycle/revocations.
     pub const CACHE_KEYS: &str = "cache.keys";
+    /// Run non-destructive cache scrub/integrity scans.
+    pub const CACHE_SCRUB: &str = "cache.scrub";
+    /// Repair/quarantine corrupt cache objects and mark affected paths unavailable.
+    pub const CACHE_REPAIR: &str = "cache.repair";
 }
 
 /// A validated, namespaced node capability identifier (`exec.build`,
@@ -1459,6 +1463,34 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &[],
             "cache-keys.schema.json",
             "cache-keys-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_SCRUB,
+            "1",
+            "Scrub cache manifests, chunks, variants and object/index consistency.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(1), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-scrub.schema.json",
+            "cache-scrub-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_REPAIR,
+            "1",
+            "Repair/quarantine corrupt cache objects and mark affected paths unavailable.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(1), None, Some(3600), None),
+            &[],
+            &[],
+            "cache-repair.schema.json",
+            "cache-repair-result.schema.json",
         ),
     ];
     descriptors.sort_by(|left, right| left.id.cmp(&right.id));

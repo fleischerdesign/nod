@@ -25,6 +25,7 @@ use nod_domain::cache::keys::{
 use nod_domain::cache::model::*;
 pub use nod_domain::cache::model::{CachePinKind, CachePushOutcome};
 use nod_domain::cache::nix::{store_path_hash, NarInfo, NixSha256};
+use nod_domain::cache::scrub::{CacheRepairReport, CacheScrubReport};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::identity::NodeKeypair;
@@ -259,6 +260,44 @@ pub struct CacheVerifyRequest {
     pub verify_variants: bool,
     /// Actor/correlation context.
     pub context: CacheOperationContext,
+}
+
+/// Non-destructive scrub request.
+#[derive(Debug, Clone)]
+pub struct CacheScrubRequest {
+    /// Namespace.
+    pub namespace: CacheNamespace,
+    /// Optional subset of store paths (empty = all).
+    pub store_paths: Vec<String>,
+    /// Whether to verify cached HTTP variants too.
+    pub verify_variants: bool,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
+/// Repair/self-heal request.
+#[derive(Debug, Clone)]
+pub struct CacheRepairRequest {
+    /// Namespace.
+    pub namespace: CacheNamespace,
+    /// Optional subset of store paths (empty = all).
+    pub store_paths: Vec<String>,
+    /// Whether to verify cached HTTP variants too.
+    pub verify_variants: bool,
+    /// Report actions without mutating storage/index.
+    pub dry_run: bool,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScrubScan {
+    manifests_checked: u64,
+    chunks_checked: u64,
+    variants_checked: u64,
+    issues: Vec<CacheVerifyIssue>,
+    orphan_manifest_hashes: Vec<ArtifactHash>,
+    orphan_chunk_records: Vec<ChunkRecord>,
 }
 
 /// Export request.
@@ -2396,33 +2435,90 @@ impl CacheService {
         request: CacheVerifyRequest,
     ) -> Result<CacheVerifyReport, NodError> {
         let namespace = request.namespace.clone();
-        let record = self.require_namespace(&namespace).await?;
+        let scan = self
+            .scan_namespace(
+                &namespace,
+                &request.store_paths,
+                request.verify_variants,
+                false,
+                false,
+            )
+            .await?;
+        if !scan.issues.is_empty() {
+            self.ports
+                .index
+                .add_metrics(
+                    &namespace,
+                    &CacheMetrics {
+                        verify_failures: scan.issues.len() as u64,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        self.emit_usage(CacheUsageEvent {
+            namespace,
+            operation: CacheUsageOperation::Verify,
+            bytes_in: 0,
+            bytes_out: 0,
+            bytes_deduplicated: 0,
+            bytes_reclaimed: 0,
+            requests: 1,
+            manifests: scan.manifests_checked,
+            chunks: scan.chunks_checked,
+            chunks_written: 0,
+            chunks_deduplicated: 0,
+            correlation_id: request.context.correlation_id.clone(),
+            actor: request.context.label(),
+            at: self.now(),
+        });
+        Ok(CacheVerifyReport {
+            namespace: request.namespace,
+            ok: scan.issues.is_empty(),
+            manifests_checked: scan.manifests_checked,
+            chunks_checked: scan.chunks_checked,
+            variants_checked: scan.variants_checked,
+            issues: scan.issues,
+        })
+    }
+
+    async fn scan_namespace(
+        &self,
+        namespace: &CacheNamespace,
+        store_paths: &[String],
+        verify_variants: bool,
+        check_manifest_objects: bool,
+        include_orphans: bool,
+    ) -> Result<ScrubScan, NodError> {
+        let record = self.require_namespace(namespace).await?;
         let pool = record.chunk_pool;
-        let selected_paths: BTreeSet<String> = request.store_paths.into_iter().collect();
+        let selected_paths: BTreeSet<String> = store_paths.iter().cloned().collect();
         for path in &selected_paths {
             validate_nix_store_path(path)?;
         }
-        let entries = self.ports.index.list_manifests(&namespace).await?;
-        let chunks = self.ports.index.list_chunks(&namespace).await?;
+        let entries = self.ports.index.list_manifests(namespace).await?;
+        let chunks = self.ports.index.list_chunks(namespace).await?;
         let chunk_map: BTreeMap<ArtifactHash, ChunkRecord> = chunks
             .iter()
             .map(|record| (record.content_hash, record.clone()))
             .collect();
-        let variants = self.ports.index.list_variants(&namespace).await?;
-        let mut issues = Vec::new();
-        let mut manifests_checked = 0u64;
+        let variants = self.ports.index.list_variants(namespace).await?;
+        let mut scan = ScrubScan::default();
         let mut checked_chunk_hashes = BTreeSet::new();
-        let mut variants_checked = 0u64;
+        let mut index_manifest_hashes = BTreeSet::new();
+        for entry in &entries {
+            index_manifest_hashes.insert(entry.manifest_hash);
+        }
         for entry in entries {
             if !selected_paths.is_empty() && !selected_paths.contains(&entry.manifest.store_path) {
                 continue;
             }
-            manifests_checked += 1;
+            scan.manifests_checked += 1;
             let manifest = &entry.manifest;
             let canonical = match manifest.canonical_bytes() {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    issues.push(CacheVerifyIssue {
+                    scan.issues.push(CacheVerifyIssue {
                         store_path: Some(manifest.store_path.clone()),
                         chunk_hash: None,
                         kind: "bad_manifest".into(),
@@ -2432,7 +2528,7 @@ impl CacheService {
                 }
             };
             if ArtifactHash::of_bytes(&canonical) != entry.manifest_hash {
-                issues.push(CacheVerifyIssue {
+                scan.issues.push(CacheVerifyIssue {
                     store_path: Some(manifest.store_path.clone()),
                     chunk_hash: None,
                     kind: "bad_manifest".into(),
@@ -2440,7 +2536,7 @@ impl CacheService {
                 });
             }
             if let Err(error) = manifest.validate(&self.options.limits) {
-                issues.push(CacheVerifyIssue {
+                scan.issues.push(CacheVerifyIssue {
                     store_path: Some(manifest.store_path.clone()),
                     chunk_hash: None,
                     kind: "bad_manifest".into(),
@@ -2449,7 +2545,7 @@ impl CacheService {
             }
             if manifest.manifest_sig.is_some() {
                 if let Err(error) = manifest.verify_signature() {
-                    issues.push(CacheVerifyIssue {
+                    scan.issues.push(CacheVerifyIssue {
                         store_path: Some(manifest.store_path.clone()),
                         chunk_hash: None,
                         kind: "bad_manifest".into(),
@@ -2457,11 +2553,31 @@ impl CacheService {
                     });
                 }
             }
+            if check_manifest_objects {
+                match self
+                    .ports
+                    .storage
+                    .get_manifest_object(
+                        namespace,
+                        &entry.manifest_hash,
+                        self.options.limits.max_manifest_bytes as u64,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => scan.issues.push(CacheVerifyIssue {
+                        store_path: Some(manifest.store_path.clone()),
+                        chunk_hash: None,
+                        kind: "bad_manifest_object".into(),
+                        detail: error.to_string(),
+                    }),
+                }
+            }
             let mut records = Vec::new();
             for chunk in &manifest.chunks {
                 let already_checked = !checked_chunk_hashes.insert(chunk.content_hash);
                 let Some(chunk_record) = chunk_map.get(&chunk.content_hash).cloned() else {
-                    issues.push(CacheVerifyIssue {
+                    scan.issues.push(CacheVerifyIssue {
                         store_path: Some(manifest.store_path.clone()),
                         chunk_hash: Some(chunk.content_hash),
                         kind: "missing_chunk".into(),
@@ -2474,10 +2590,10 @@ impl CacheService {
                         if let Err(error) = self
                             .ports
                             .data
-                            .verify_chunk(&namespace, pool, &chunk_record, encoding)
+                            .verify_chunk(namespace, pool, &chunk_record, encoding)
                             .await
                         {
-                            issues.push(CacheVerifyIssue {
+                            scan.issues.push(CacheVerifyIssue {
                                 store_path: Some(manifest.store_path.clone()),
                                 chunk_hash: Some(chunk.content_hash),
                                 kind: "chunk_verify".into(),
@@ -2489,19 +2605,19 @@ impl CacheService {
                 records.push(chunk_record);
             }
             if !records.is_empty() {
-                issues.extend(
+                scan.issues.extend(
                     self.ports
                         .data
-                        .verify_manifest(&namespace, pool, manifest, &records)
+                        .verify_manifest(namespace, pool, manifest, &records)
                         .await,
                 );
             }
         }
-        if request.verify_variants {
+        if verify_variants {
             for variant in &variants {
-                variants_checked += 1;
-                if !self.ports.data.verify_variant(&namespace, variant).await {
-                    issues.push(CacheVerifyIssue {
+                scan.variants_checked += 1;
+                if !self.ports.data.verify_variant(namespace, variant).await {
+                    scan.issues.push(CacheVerifyIssue {
                         store_path: None,
                         chunk_hash: None,
                         kind: "bad_variant".into(),
@@ -2510,43 +2626,501 @@ impl CacheService {
                 }
             }
         }
-        let chunks_checked = checked_chunk_hashes.len() as u64;
-        if !issues.is_empty() {
-            self.ports
-                .index
-                .add_metrics(
+        scan.chunks_checked = checked_chunk_hashes.len() as u64;
+        if include_orphans {
+            let conflicts = self.ports.index.list_conflicts(namespace).await?;
+            let mut known_manifests = index_manifest_hashes.clone();
+            for conflict in &conflicts {
+                known_manifests.insert(conflict.existing_manifest_hash);
+                if let Some(hash) = conflict.incoming_manifest_hash {
+                    known_manifests.insert(hash);
+                }
+            }
+            let stored_manifests = self.ports.storage.list_manifest_objects(namespace).await?;
+            for hash in stored_manifests {
+                if !known_manifests.contains(&hash) {
+                    scan.orphan_manifest_hashes.push(hash);
+                }
+            }
+            let stored_chunks = self
+                .ports
+                .storage
+                .scan_chunks(namespace, pool, &self.options.limits)
+                .await?;
+            let uploads = self.ports.index.list_uploads(namespace).await?;
+            let mut protected: BTreeSet<ArtifactHash> = BTreeSet::new();
+            for upload in &uploads {
+                for hash in &upload.staged_chunks {
+                    protected.insert(*hash);
+                }
+            }
+            for chunk in stored_chunks {
+                if !chunk_map.contains_key(&chunk.content_hash)
+                    && !protected.contains(&chunk.content_hash)
+                {
+                    scan.orphan_chunk_records.push(chunk);
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Non-destructive scrub: verifies manifests, chunks, variants and
+    /// object/index consistency and records metrics/events/audit.
+    pub async fn scrub(&self, request: CacheScrubRequest) -> Result<CacheScrubReport, NodError> {
+        let started = Instant::now();
+        let namespace = request.namespace.clone();
+        let audit_context = request.context.clone();
+        let _guard = self.lock_namespace(&namespace).await;
+        let result = async {
+            let scan = self
+                .scan_namespace(
                     &namespace,
-                    &CacheMetrics {
-                        verify_failures: issues.len() as u64,
-                        ..Default::default()
-                    },
+                    &request.store_paths,
+                    request.verify_variants,
+                    true,
+                    true,
                 )
                 .await?;
+            let delta = CacheMetrics {
+                scrub_runs: 1,
+                scrub_issues: scan.issues.len() as u64,
+                ..Default::default()
+            };
+            self.ports.index.add_metrics(&namespace, &delta).await?;
+            self.emit_usage(CacheUsageEvent {
+                namespace: namespace.clone(),
+                operation: CacheUsageOperation::Scrub,
+                bytes_in: 0,
+                bytes_out: 0,
+                bytes_deduplicated: 0,
+                bytes_reclaimed: 0,
+                requests: 1,
+                manifests: scan.manifests_checked,
+                chunks: scan.chunks_checked,
+                chunks_written: 0,
+                chunks_deduplicated: 0,
+                correlation_id: request.context.correlation_id.clone(),
+                actor: request.context.label(),
+                at: self.now(),
+            });
+            self.emit_event(Event::CacheScrubCompleted {
+                namespace: namespace.to_string(),
+                ok: scan.issues.is_empty(),
+                manifests_checked: scan.manifests_checked,
+                chunks_checked: scan.chunks_checked,
+                variants_checked: scan.variants_checked,
+                issues: scan.issues.len() as u64,
+            });
+            Ok(CacheScrubReport {
+                namespace: namespace.clone(),
+                ok: scan.issues.is_empty(),
+                manifests_checked: scan.manifests_checked,
+                chunks_checked: scan.chunks_checked,
+                variants_checked: scan.variants_checked,
+                orphan_manifest_objects: scan.orphan_manifest_hashes.len() as u64,
+                orphan_chunk_objects: scan.orphan_chunk_records.len() as u64,
+                issues: scan.issues,
+            })
         }
+        .await;
+        match &result {
+            Ok(report) => {
+                self.record_audit(
+                    &audit_context,
+                    "cache.scrub",
+                    "scrub",
+                    if report.ok { "completed" } else { "issues" },
+                    format!(
+                        "namespace={} manifests={} chunks={} variants={} issues={} orphans={}/{}",
+                        namespace,
+                        report.manifests_checked,
+                        report.chunks_checked,
+                        report.variants_checked,
+                        report.issues.len(),
+                        report.orphan_manifest_objects,
+                        report.orphan_chunk_objects
+                    ),
+                    started,
+                )
+                .await
+                .ok();
+                Ok(report.clone())
+            }
+            Err(error) => {
+                self.audit_failure(&audit_context, "cache.scrub", "scrub", error, started)
+                    .await;
+                Err(error.clone())
+            }
+        }
+    }
+
+    /// Policy-gated repair/self-heal: rewrites missing manifest objects from
+    /// the embedded index, removes corrupt variants, deletes orphan objects,
+    /// quarantines corrupt chunk objects and marks unrecoverable paths
+    /// unavailable with tombstones.
+    pub async fn repair(&self, request: CacheRepairRequest) -> Result<CacheRepairReport, NodError> {
+        let started = Instant::now();
+        let namespace = request.namespace.clone();
+        let audit_context = request.context.clone();
+        let _guard = self.lock_namespace(&namespace).await;
+        let result = self.repair_locked(request).await;
+        match &result {
+            Ok(report) => {
+                self.record_audit(
+                    &audit_context,
+                    "cache.repair",
+                    "repair",
+                    if report.dry_run { "planned" } else { "completed" },
+                    format!(
+                        "namespace={} dry_run={} issues={} manifests_repaired={} variants_removed={} quarantined={} deleted={} unavailable={} bytes={}",
+                        namespace,
+                        report.dry_run,
+                        report.issues.len(),
+                        report.repaired_manifests,
+                        report.removed_variants,
+                        report.quarantined_objects,
+                        report.deleted_objects,
+                        report.unavailable_paths.len(),
+                        report.bytes_reclaimed
+                    ),
+                    started,
+                )
+                .await
+                .ok();
+                Ok(report.clone())
+            }
+            Err(error) => {
+                self.audit_failure(&audit_context, "cache.repair", "repair", error, started)
+                    .await;
+                Err(error.clone())
+            }
+        }
+    }
+
+    async fn repair_locked(
+        &self,
+        request: CacheRepairRequest,
+    ) -> Result<CacheRepairReport, NodError> {
+        let namespace = request.namespace.clone();
+        let record = self.require_namespace(&namespace).await?;
+        let pool = record.chunk_pool;
+        let scan = self
+            .scan_namespace(
+                &namespace,
+                &request.store_paths,
+                request.verify_variants,
+                true,
+                true,
+            )
+            .await?;
+        let initial_issues = scan.issues.clone();
+        let entries = self.ports.index.list_manifests(&namespace).await?;
+        let variants = self.ports.index.list_variants(&namespace).await?;
+        let chunk_map: BTreeMap<ArtifactHash, ChunkRecord> = self
+            .ports
+            .index
+            .list_chunks(&namespace)
+            .await?
+            .into_iter()
+            .map(|record| (record.content_hash, record))
+            .collect();
+
+        // Plan manifest rewrites from the embedded index.
+        let mut rewrite_hashes: Vec<ArtifactHash> = Vec::new();
+        for entry in &entries {
+            if !request.store_paths.is_empty()
+                && !request.store_paths.contains(&entry.manifest.store_path)
+            {
+                continue;
+            }
+            let object_ok = self
+                .ports
+                .storage
+                .get_manifest_object(
+                    &namespace,
+                    &entry.manifest_hash,
+                    self.options.limits.max_manifest_bytes as u64,
+                )
+                .await
+                .is_ok();
+            if object_ok {
+                continue;
+            }
+            if let Ok(bytes) = entry.manifest.canonical_bytes() {
+                if ArtifactHash::of_bytes(&bytes) == entry.manifest_hash {
+                    rewrite_hashes.push(entry.manifest_hash);
+                }
+            }
+        }
+        let rewrite_set: BTreeSet<ArtifactHash> = rewrite_hashes.iter().copied().collect();
+
+        let mut bad_variants: Vec<NarVariant> = Vec::new();
+        if request.verify_variants {
+            for variant in &variants {
+                if !self.ports.data.verify_variant(&namespace, variant).await {
+                    bad_variants.push(variant.clone());
+                }
+            }
+        }
+
+        let mut unavailable: BTreeSet<String> = BTreeSet::new();
+        let mut affected_chunk_hashes: BTreeSet<ArtifactHash> = BTreeSet::new();
+        for issue in &initial_issues {
+            match issue.kind.as_str() {
+                "bad_variant" => {}
+                "bad_manifest_object" => {
+                    if let (Some(path), Some(entry)) = (
+                        issue.store_path.as_deref(),
+                        entries.iter().find(|entry| {
+                            Some(entry.manifest.store_path.as_str()) == issue.store_path.as_deref()
+                        }),
+                    ) {
+                        if !rewrite_set.contains(&entry.manifest_hash) {
+                            unavailable.insert(path.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(path) = &issue.store_path {
+                        unavailable.insert(path.clone());
+                    }
+                    if let Some(hash) = issue.chunk_hash {
+                        affected_chunk_hashes.insert(hash);
+                    }
+                }
+            }
+        }
+        // Corrupt encodings for affected chunk records.
+        let mut corrupt_encodings: Vec<ChunkEncoding> = Vec::new();
+        for hash in &affected_chunk_hashes {
+            if let Some(record) = chunk_map.get(hash) {
+                for encoding in &record.encodings {
+                    if self
+                        .ports
+                        .data
+                        .verify_chunk(&namespace, pool, record, encoding)
+                        .await
+                        .is_err()
+                    {
+                        corrupt_encodings.push(encoding.clone());
+                    }
+                }
+            }
+        }
+
+        if request.dry_run {
+            let planned_deleted = scan.orphan_manifest_hashes.len() as u64
+                + if pool == ChunkPoolMode::Isolated {
+                    scan.orphan_chunk_records
+                        .iter()
+                        .map(|record| record.encodings.len() as u64)
+                        .sum::<u64>()
+                } else {
+                    0
+                };
+            let bytes_reclaimed = bad_variants
+                .iter()
+                .map(|variant| variant.file_size)
+                .chain(
+                    corrupt_encodings
+                        .iter()
+                        .map(|encoding| encoding.encoded_len),
+                )
+                .chain(
+                    scan.orphan_chunk_records
+                        .iter()
+                        .map(ChunkRecord::stored_bytes),
+                )
+                .fold(0u64, u64::saturating_add);
+            return Ok(CacheRepairReport {
+                namespace: namespace.clone(),
+                ok: initial_issues.is_empty(),
+                dry_run: true,
+                manifests_checked: scan.manifests_checked,
+                chunks_checked: scan.chunks_checked,
+                variants_checked: scan.variants_checked,
+                issues: initial_issues,
+                repaired_manifests: rewrite_hashes.len() as u64,
+                removed_variants: bad_variants.len() as u64,
+                quarantined_objects: corrupt_encodings.len() as u64,
+                deleted_objects: planned_deleted,
+                unavailable_paths: unavailable.into_iter().collect(),
+                bytes_reclaimed,
+            });
+        }
+
+        let mut repaired_manifests = 0u64;
+        let mut removed_variants = 0u64;
+        let mut quarantined_objects = 0u64;
+        let mut deleted_objects = 0u64;
+        let mut bytes_reclaimed = 0u64;
+
+        // Rewrite missing/corrupt manifest objects from verified index bytes.
+        for entry in &entries {
+            if !rewrite_set.contains(&entry.manifest_hash) {
+                continue;
+            }
+            let canonical = entry.manifest.canonical_bytes().map_err(NodError::from)?;
+            let _ = self
+                .ports
+                .storage
+                .remove_manifest_object(&namespace, &entry.manifest_hash)
+                .await;
+            match self
+                .ports
+                .storage
+                .put_manifest_object(&namespace, &entry.manifest_hash, &canonical)
+                .await
+            {
+                Ok(()) => repaired_manifests += 1,
+                Err(_) => {
+                    unavailable.insert(entry.manifest.store_path.clone());
+                }
+            }
+        }
+
+        // Remove corrupt/missing variants and index metadata; regenerate lazily.
+        for variant in bad_variants {
+            if let Ok(removed) = self.ports.data.remove_variant(&namespace, &variant).await {
+                if removed {
+                    bytes_reclaimed = bytes_reclaimed.saturating_add(variant.file_size);
+                }
+            }
+            if self
+                .ports
+                .index
+                .remove_variant(&namespace, &variant)
+                .await
+                .unwrap_or(false)
+            {
+                removed_variants += 1;
+            }
+        }
+
+        // Remove orphan manifest objects (never conflict/quarantined evidence).
+        for hash in &scan.orphan_manifest_hashes {
+            if self
+                .ports
+                .storage
+                .remove_manifest_object(&namespace, hash)
+                .await
+                .unwrap_or(false)
+            {
+                deleted_objects += 1;
+            }
+        }
+
+        // Remove orphan valid chunk objects in isolated pools.
+        if pool == ChunkPoolMode::Isolated {
+            for record in &scan.orphan_chunk_records {
+                for encoding in &record.encodings {
+                    if self
+                        .ports
+                        .storage
+                        .remove_encoded_chunk(&namespace, pool, encoding)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        deleted_objects += 1;
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(encoding.encoded_len);
+                    }
+                }
+            }
+        }
+
+        // Quarantine/delete corrupt chunk encoding objects for affected chunks.
+        for encoding in &corrupt_encodings {
+            if self
+                .ports
+                .storage
+                .remove_encoded_chunk(&namespace, pool, encoding)
+                .await
+                .unwrap_or(false)
+            {
+                quarantined_objects += 1;
+                bytes_reclaimed = bytes_reclaimed.saturating_add(encoding.encoded_len);
+            }
+        }
+
+        // Mark unrecoverable paths unavailable through atomic delete+tombstone.
+        let unavailable_list: Vec<String> = unavailable.iter().cloned().collect();
+        if !unavailable_list.is_empty() {
+            let deleted = self
+                .delete_locked(CacheDeleteRequest {
+                    namespace: namespace.clone(),
+                    store_paths: unavailable_list.clone(),
+                    delete_namespace: false,
+                    reason: "scrub_repair".into(),
+                    context: request.context.clone(),
+                })
+                .await?;
+            bytes_reclaimed = bytes_reclaimed.saturating_add(deleted.bytes_reclaimed);
+            deleted_objects = deleted_objects.saturating_add(deleted.physical_objects_deleted);
+        }
+
+        let final_scan = self
+            .scan_namespace(
+                &namespace,
+                &request.store_paths,
+                request.verify_variants,
+                true,
+                false,
+            )
+            .await?;
+        let actions = repaired_manifests
+            .saturating_add(removed_variants)
+            .saturating_add(quarantined_objects)
+            .saturating_add(deleted_objects);
+        let delta = CacheMetrics {
+            scrub_runs: 1,
+            scrub_issues: initial_issues.len() as u64,
+            scrub_repairs: actions,
+            scrub_quarantined: quarantined_objects,
+            bytes_reclaimed,
+            ..Default::default()
+        };
+        self.ports.index.add_metrics(&namespace, &delta).await?;
         self.emit_usage(CacheUsageEvent {
             namespace: namespace.clone(),
-            operation: CacheUsageOperation::Verify,
+            operation: CacheUsageOperation::Repair,
             bytes_in: 0,
             bytes_out: 0,
             bytes_deduplicated: 0,
-            bytes_reclaimed: 0,
+            bytes_reclaimed,
             requests: 1,
-            manifests: manifests_checked,
-            chunks: chunks_checked,
+            manifests: repaired_manifests,
+            chunks: quarantined_objects,
             chunks_written: 0,
             chunks_deduplicated: 0,
             correlation_id: request.context.correlation_id.clone(),
             actor: request.context.label(),
             at: self.now(),
         });
-        let _ = selected_paths;
-        Ok(CacheVerifyReport {
+        self.emit_event(Event::CacheRepairCompleted {
+            namespace: namespace.to_string(),
+            dry_run: false,
+            issues: initial_issues.len() as u64,
+            repaired_manifests,
+            removed_variants,
+            quarantined_objects,
+            unavailable_paths: unavailable_list.len() as u64,
+            bytes_reclaimed,
+        });
+        Ok(CacheRepairReport {
             namespace,
-            ok: issues.is_empty(),
-            manifests_checked,
-            chunks_checked,
-            variants_checked,
-            issues,
+            ok: final_scan.issues.is_empty(),
+            dry_run: false,
+            manifests_checked: scan.manifests_checked,
+            chunks_checked: scan.chunks_checked,
+            variants_checked: scan.variants_checked,
+            issues: initial_issues,
+            repaired_manifests,
+            removed_variants,
+            quarantined_objects,
+            deleted_objects,
+            unavailable_paths: unavailable_list,
+            bytes_reclaimed,
         })
     }
 

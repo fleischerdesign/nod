@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_scrub`.",
+  "properties": {
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "store_paths": {
+      "default": [],
+      "description": "Optional subset of store paths (empty = all).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "verify_variants": {
+      "default": true,
+      "description": "Whether to verify cached HTTP variants too (default true).",
+      "type": "boolean"
+    }
+  },
+  "title": "CacheScrubInput",
+  "type": "object"
+}

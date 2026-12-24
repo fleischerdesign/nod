@@ -1566,6 +1566,18 @@ pub struct CacheMetrics {
     /// Verification failures/corruption detections.
     #[serde(default)]
     pub verify_failures: u64,
+    /// Scrub runs (periodic or on-demand).
+    #[serde(default)]
+    pub scrub_runs: u64,
+    /// Issues detected by scrub.
+    #[serde(default)]
+    pub scrub_issues: u64,
+    /// Repair actions executed.
+    #[serde(default)]
+    pub scrub_repairs: u64,
+    /// Corrupt objects quarantined/deleted by repair.
+    #[serde(default)]
+    pub scrub_quarantined: u64,
     /// Manifests currently active.
     #[serde(default)]
     pub manifests: u64,
@@ -1680,6 +1692,10 @@ pub enum CacheUsageOperation {
     Prefetch,
     /// Policy-gated build-through via `exec.build`.
     BuildThrough,
+    /// Non-destructive scrub/integrity scan.
+    Scrub,
+    /// Policy-gated repair/self-heal operation.
+    Repair,
 }
 
 /// One marked/retained manifest in a GC plan.

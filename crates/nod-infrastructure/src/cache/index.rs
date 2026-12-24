@@ -399,6 +399,12 @@ impl RedbCacheIndex {
         current.verify_failures = current
             .verify_failures
             .saturating_add(delta.verify_failures);
+        current.scrub_runs = current.scrub_runs.saturating_add(delta.scrub_runs);
+        current.scrub_issues = current.scrub_issues.saturating_add(delta.scrub_issues);
+        current.scrub_repairs = current.scrub_repairs.saturating_add(delta.scrub_repairs);
+        current.scrub_quarantined = current
+            .scrub_quarantined
+            .saturating_add(delta.scrub_quarantined);
         current.peer.merge(&delta.peer);
         current.build_through.merge(&delta.build_through);
         let bytes = encode(&current)?;
@@ -875,6 +881,41 @@ impl CacheIndexPort for RedbCacheIndex {
 
     async fn list_variants(&self, namespace: &CacheNamespace) -> Result<Vec<NarVariant>, NodError> {
         list_values(&self.db, TABLE_VARIANTS, Some(&prefix(namespace)))
+    }
+
+    async fn remove_variant(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+    ) -> Result<bool, NodError> {
+        let key = variant_key(
+            namespace,
+            &variant.nar_hash,
+            variant.compression,
+            variant.level,
+        );
+        let url_key = key2(namespace, &variant.url);
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|error| index_error("cannot start variant removal transaction", error))?;
+        let removed = {
+            let mut variants = txn
+                .open_table(TABLE_VARIANTS)
+                .map_err(|error| index_error("cannot open variants table", error))?;
+            let mut urls = txn
+                .open_table(TABLE_VARIANT_URLS)
+                .map_err(|error| index_error("cannot open variant URLs table", error))?;
+            let removed = variants
+                .remove(key.as_str())
+                .map_err(|error| index_error("cannot remove variant", error))?
+                .is_some();
+            let _ = urls.remove(url_key.as_str());
+            removed
+        };
+        txn.commit()
+            .map_err(|error| index_error("cannot commit variant removal", error))?;
+        Ok(removed)
     }
 
     async fn put_variant(

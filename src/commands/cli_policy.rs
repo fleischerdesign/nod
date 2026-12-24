@@ -203,6 +203,8 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             CacheCommands::Status { .. } => already_catalog(CapabilityId::CacheStatus),
             CacheCommands::Push { .. } => already_catalog(CapabilityId::CachePush),
             CacheCommands::Verify { .. } => already_catalog(CapabilityId::CacheVerify),
+            CacheCommands::Scrub { .. } => already_catalog(CapabilityId::CacheScrub),
+            CacheCommands::Repair { .. } => already_catalog(CapabilityId::CacheRepair),
             CacheCommands::Gc { .. } => already_catalog(CapabilityId::CacheGc),
             CacheCommands::Pin { .. } => already_catalog(CapabilityId::CachePin),
             CacheCommands::Unpin { .. } => already_catalog(CapabilityId::CacheUnpin),
@@ -624,6 +626,9 @@ mod tests {
                 enforced("cache_push"),
             ),
             (&["cache", "verify"], enforced("cache_verify")),
+            (&["cache", "scrub"], enforced("cache_scrub")),
+            (&["cache", "repair", "--dry-run"], enforced("cache_repair")),
+            (&["cache", "repair"], enforced("cache_repair")),
             (&["cache", "gc", "--dry-run"], enforced("cache_gc")),
             (
                 &[

@@ -14,6 +14,8 @@ pub mod keys;
 pub mod model;
 pub mod nix;
 pub mod peer;
+pub mod scrub;
+pub mod storage;
 
 pub use build_through::*;
 pub use config::*;

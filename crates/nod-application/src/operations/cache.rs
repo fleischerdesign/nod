@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::cache::{
     CacheDeleteRequest, CacheExportRequest, CacheGcRequest, CacheKeyRetireRequest,
     CacheKeyRevokeRequest, CacheKeyRotateRequest, CacheNixPushRequest, CacheOperationContext,
-    CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest, CacheUnpinRequest,
-    CacheVerifyRequest,
+    CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest, CacheRepairRequest,
+    CacheScrubRequest, CacheUnpinRequest, CacheVerifyRequest,
 };
 use crate::cache_peer::{CacheFetchRequest, CachePeersRequest, CachePrefetchRequest};
 use crate::catalog::CapabilityId;
@@ -27,6 +27,7 @@ use nod_domain::cache::model::{
 use nod_domain::cache::peer::{
     CacheFetchReport, CachePeersReport, CachePrefetchReport, CachePrefetchTarget,
 };
+use nod_domain::cache::scrub::{CacheRepairReport, CacheScrubReport};
 use nod_domain::cache::CacheNamespace;
 use nod_domain::time::now;
 
@@ -197,6 +198,42 @@ pub struct CacheVerifyInput {
 
 fn default_true() -> bool {
     true
+}
+
+/// Input for `cache_scrub`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheScrubInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional subset of store paths (empty = all).
+    #[serde(default)]
+    pub store_paths: Vec<String>,
+    /// Whether to verify cached HTTP variants too (default true).
+    #[serde(default = "default_true")]
+    pub verify_variants: bool,
+}
+
+/// Input for `cache_repair`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRepairInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional subset of store paths (empty = all).
+    #[serde(default)]
+    pub store_paths: Vec<String>,
+    /// Whether to verify cached HTTP variants too (default true).
+    #[serde(default = "default_true")]
+    pub verify_variants: bool,
+    /// Report planned actions without mutating storage/index.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 /// Input for `cache_gc`.
@@ -701,6 +738,65 @@ pub async fn cache_verify(
     result.map_err(ApiError::from)
 }
 
+/// Runs a non-destructive cache scrub/integrity scan.
+pub async fn cache_scrub(
+    ctx: &OperationsContext,
+    input: CacheScrubInput,
+) -> Result<CacheScrubReport, ApiError> {
+    authorize_cache(ctx, CapabilityId::CacheScrub, None, false).await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheScrub.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .scrub(CacheScrubRequest {
+            namespace,
+            store_paths: input.store_paths,
+            verify_variants: input.verify_variants,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(report.ok, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Plans or executes cache repair/self-heal.
+pub async fn cache_repair(
+    ctx: &OperationsContext,
+    input: CacheRepairInput,
+) -> Result<CacheRepairReport, ApiError> {
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheRepair,
+        input.approval_id.clone(),
+        !input.dry_run,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheRepair.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .repair(CacheRepairRequest {
+            namespace,
+            store_paths: input.store_paths,
+            verify_variants: input.verify_variants,
+            dry_run: input.dry_run,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(report.dry_run || report.ok, None),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
 /// Plans or executes closure-aware cache GC.
 pub async fn cache_gc(
     ctx: &OperationsContext,
@@ -1032,7 +1128,7 @@ mod tests {
         .with_actor(actor())
         .with_policy(Some(Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str(
-                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"prefetch\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_prefetch\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"rotate\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_rotate\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"revoke\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_revoke\"]\neffect = \"require_approval\"\n",
+                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"prefetch\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_prefetch\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"rotate\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_rotate\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"revoke\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_revoke\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"repair\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_repair\"]\neffect = \"require_approval\"\n",
             )
             .unwrap(),
         ))));
@@ -1109,5 +1205,22 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.body.code, "policy.denied");
+        let error = cache_scrub(&deny, CacheScrubInput::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.body.code, "policy.denied");
+        let error = cache_repair(
+            &require,
+            CacheRepairInput {
+                namespace: None,
+                store_paths: Vec::new(),
+                verify_variants: true,
+                dry_run: false,
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
     }
 }

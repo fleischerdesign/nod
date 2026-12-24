@@ -15,8 +15,8 @@ use crate::operations::audit::{AuditListInput, AuditListOutput};
 use crate::operations::cache::{
     CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CacheKeyRetireInput,
     CacheKeyRevokeInput, CacheKeyRotateInput, CacheKeysInput, CachePeersInput, CachePinInput,
-    CachePrefetchInput, CachePushInput, CachePushOutput, CacheRebuildInput, CacheStatusInput,
-    CacheUnpinInput, CacheVerifyInput,
+    CachePrefetchInput, CachePushInput, CachePushOutput, CacheRebuildInput, CacheRepairInput,
+    CacheScrubInput, CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::coordinator::{
@@ -918,6 +918,40 @@ define_catalog! {
         input_schema: || schema_of::<CacheKeyRevokeInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
     }, handler: crate::operations::cache::cache_key_revoke, input: CacheKeyRevokeInput, output: nod_domain::cache::keys::CacheKeysReport;
+    CacheScrub => "cache_scrub", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Cache scrub",
+        description:
+        "Run a non-destructive integrity scrub over cache manifests, chunks, variants and object/index consistency, reporting typed issues, orphan objects and scrub metrics.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.scrub"],
+        input_schema: || schema_of::<CacheScrubInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::scrub::CacheScrubReport>(),
+    }, handler: crate::operations::cache::cache_scrub, input: CacheScrubInput, output: nod_domain::cache::scrub::CacheScrubReport;
+    CacheRepair => "cache_repair", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache repair",
+        description:
+        "Repair cache integrity issues: rewrite missing manifest objects from the index, remove corrupt variants, quarantine corrupt chunks and mark unrecoverable paths unavailable with tombstones; supports dry-run.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.repair"],
+        input_schema: || schema_of::<CacheRepairInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::scrub::CacheRepairReport>(),
+    }, handler: crate::operations::cache::cache_repair, input: CacheRepairInput, output: nod_domain::cache::scrub::CacheRepairReport;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1620,14 +1654,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 49);
+        assert_eq!(entries.len(), 51);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 49);
+        assert_eq!(unique.len(), 51);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1663,7 +1697,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            48
+            50
         );
     }
 
@@ -1723,6 +1757,8 @@ mod tests {
             CapabilityId::CacheKeyRotate,
             CapabilityId::CacheKeyRetire,
             CapabilityId::CacheKeyRevoke,
+            CapabilityId::CacheScrub,
+            CapabilityId::CacheRepair,
         ]
         .into_iter()
         .collect();

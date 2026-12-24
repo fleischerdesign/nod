@@ -247,6 +247,13 @@ pub trait CacheIndexPort: Send + Sync {
     /// Lists variants in a namespace.
     async fn list_variants(&self, namespace: &CacheNamespace) -> Result<Vec<NarVariant>, NodError>;
 
+    /// Removes one variant metadata record and its URL mapping.
+    async fn remove_variant(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+    ) -> Result<bool, NodError>;
+
     /// Persists variant metadata and updates metric/used-byte counters.
     async fn put_variant(
         &self,
@@ -398,6 +405,34 @@ pub trait CacheStoragePort: Send + Sync {
         namespace: &CacheNamespace,
         manifest_hash: &ArtifactHash,
     ) -> Result<bool, NodError>;
+
+    /// Optional local filesystem path of a stored HTTP variant (local
+    /// filesystem backend only). Remote backends return `None` and serve via
+    /// [`Self::read_variant_range`].
+    fn variant_local_path(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &crate::cache::model::NarVariant,
+    ) -> Option<PathBuf> {
+        let _ = (namespace, variant);
+        None
+    }
+
+    /// Returns the stored size of a variant object, or `None` when missing.
+    async fn variant_size(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &crate::cache::model::NarVariant,
+    ) -> Result<Option<u64>, NodError>;
+
+    /// Reads a byte range of a stored variant object.
+    async fn read_variant_range(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &crate::cache::model::NarVariant,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, NodError>;
 
     /// Lists manifest object hashes stored for a namespace.
     async fn list_manifest_objects(

@@ -465,6 +465,34 @@
           "minimum": 0,
           "type": "integer"
         },
+        "scrub_issues": {
+          "default": 0,
+          "description": "Issues detected by scrub.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scrub_quarantined": {
+          "default": 0,
+          "description": "Corrupt objects quarantined/deleted by repair.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scrub_repairs": {
+          "default": 0,
+          "description": "Repair actions executed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scrub_runs": {
+          "default": 0,
+          "description": "Scrub runs (periodic or on-demand).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "used_bytes": {
           "default": 0,
           "description": "Used storage bytes.",

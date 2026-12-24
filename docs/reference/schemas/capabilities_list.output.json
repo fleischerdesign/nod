@@ -251,7 +251,9 @@
         "cache_keys",
         "cache_key_rotate",
         "cache_key_retire",
-        "cache_key_revoke"
+        "cache_key_revoke",
+        "cache_scrub",
+        "cache_repair"
       ],
       "type": "string"
     },

@@ -1305,6 +1305,26 @@ pub enum CacheCommands {
         #[arg(long, value_name = "PATH")]
         node_config: Option<PathBuf>,
     },
+    /// Non-destructively scrub cache manifests, chunks, variants and object/index consistency
+    Scrub {
+        /// Scrub arguments (--path PATH repeatable, --skip-variants, --namespace NAME, --flake PATH, --node-config PATH)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    /// Repair cache integrity issues, quarantining corrupt objects or marking paths unavailable
+    Repair {
+        /// Repair arguments (--path PATH repeatable, --skip-variants, --dry-run, --namespace NAME, --approval-id ID, --flake PATH, --node-config PATH)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
     /// Plan or execute closure-aware cache garbage collection
     Gc {
         /// Compute the GC plan without deleting metadata/objects

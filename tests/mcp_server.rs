@@ -383,7 +383,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     assert!(info.capabilities.resources.is_some());
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 48);
+    assert_eq!(tools.tools.len(), 50);
     assert!(!tools
         .tools
         .iter()
@@ -558,7 +558,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 49);
+    assert_eq!(catalog.as_array().unwrap().len(), 51);
     assert_eq!(catalog[0]["id"], "capabilities_list");
 
     let error = client
@@ -794,7 +794,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
     let client = spawn_client(&flake, true).await;
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 22);
+    assert_eq!(tools.tools.len(), 23);
     assert!(tools
         .tools
         .iter()
@@ -940,7 +940,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 50);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));
@@ -1047,7 +1047,7 @@ async fn mcp_supports_2026_discover_lifecycle() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 48);
+    assert_eq!(tools.tools.len(), 50);
     let result = client
         .call_tool(
             CallToolRequestParams::new("daemon_status").with_arguments(args_map(&[(

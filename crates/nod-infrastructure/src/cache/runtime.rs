@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nod_application::cache::{CacheOperationContext, CacheService, CacheServiceOptions};
+use nod_application::cache::{
+    CacheOperationContext, CacheRepairRequest, CacheScrubRequest, CacheService, CacheServiceOptions,
+};
 use nod_application::cache_peer::{CachePeerService, CachePeerServiceOptions};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
@@ -32,6 +34,7 @@ use crate::cache::key_state::FileCacheKeyStateStore;
 use crate::cache::nix_export::LocalCacheNixExport;
 use crate::cache::peer_cache::LocalPeerCache;
 use crate::cache::peer_directory::ConfiguredCachePeerDiscovery;
+use crate::cache::s3_backend::S3ObjectBackend;
 use crate::cache::signer::FileCacheSigner;
 use crate::cache::staging::LocalCacheStaging;
 use crate::cache::storage::LocalCacheStorage;
@@ -53,6 +56,7 @@ pub struct RuntimeCache {
     namespace: nod_domain::cache::CacheNamespace,
     cleanup_shutdown: watch::Sender<bool>,
     cleanup_join: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    scrub_join: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RuntimeCache {
@@ -81,7 +85,15 @@ impl RuntimeCache {
             ))
         })?;
         let cache_dir = config.cache.resolved_cache_dir(&config.state);
-        let storage = Arc::new(LocalCacheStorage::open(&cache_dir)?);
+        let storage = match config.cache.storage.backend {
+            nod_domain::cache::storage::CacheStorageBackend::Local => {
+                Arc::new(LocalCacheStorage::open(&cache_dir)?)
+            }
+            nod_domain::cache::storage::CacheStorageBackend::S3 => {
+                let backend = S3ObjectBackend::from_config(&config.cache.storage.s3)?;
+                Arc::new(LocalCacheStorage::open_with_backend(&cache_dir, backend)?)
+            }
+        };
         let index = Arc::new(RedbCacheIndex::open(cache_dir.join("metadata.redb"))?);
         let clock: Arc<dyn CacheClockPort> = Arc::new(SystemCacheClock);
         let staging = Arc::new(LocalCacheStaging::open(
@@ -206,6 +218,7 @@ impl RuntimeCache {
         peer_service = peer_service.with_availability_hints(snapshot_hints);
         let peer_service = Arc::new(peer_service);
         let (cleanup_shutdown, mut cleanup_rx) = watch::channel(false);
+        let mut scrub_rx = cleanup_rx.clone();
         let cleanup_peer = peer_service.clone();
         let cleanup_interval = config.cache.stage.cleanup_interval_secs.max(1);
         let cleanup_join = tokio::spawn(async move {
@@ -224,6 +237,52 @@ impl RuntimeCache {
                 }
             }
         });
+
+        let scrub_join = if config.cache.scrub.enabled {
+            let scrub_service = service.clone();
+            let scrub_namespace = namespace.clone();
+            let scrub_config = config.cache.scrub.clone();
+            Some(tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs(scrub_config.interval_secs.max(1)));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            let context = CacheOperationContext::system(None);
+                            let report = scrub_service
+                                .scrub(CacheScrubRequest {
+                                    namespace: scrub_namespace.clone(),
+                                    store_paths: Vec::new(),
+                                    verify_variants: scrub_config.verify_variants,
+                                    context: context.clone(),
+                                })
+                                .await;
+                            if let Ok(report) = report {
+                                if scrub_config.auto_repair && !report.ok {
+                                    let _ = scrub_service
+                                        .repair(CacheRepairRequest {
+                                            namespace: scrub_namespace.clone(),
+                                            store_paths: Vec::new(),
+                                            verify_variants: scrub_config.verify_variants,
+                                            dry_run: false,
+                                            context,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        changed = scrub_rx.changed() => {
+                            if changed.is_err() || *scrub_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let mut http_server = None;
         let mut http_addr = None;
@@ -263,6 +322,7 @@ impl RuntimeCache {
             namespace,
             cleanup_shutdown,
             cleanup_join: tokio::sync::Mutex::new(Some(cleanup_join)),
+            scrub_join: tokio::sync::Mutex::new(scrub_join),
         })
     }
 
@@ -316,6 +376,9 @@ impl RuntimeCache {
     pub async fn shutdown(&self) {
         let _ = self.cleanup_shutdown.send(true);
         if let Some(join) = self.cleanup_join.lock().await.take() {
+            let _ = join.await;
+        }
+        if let Some(join) = self.scrub_join.lock().await.take() {
             let _ = join.await;
         }
         if let Some(server) = self.http.lock().await.take() {

@@ -1786,6 +1786,138 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "A cache scrub scan finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "chunks_checked": {
+                  "description": "Chunks checked.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "issues": {
+                  "description": "Issues detected.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "manifests_checked": {
+                  "description": "Manifests checked.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "ok": {
+                  "description": "Whether all checks passed.",
+                  "type": "boolean"
+                },
+                "variants_checked": {
+                  "description": "Variants checked.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "namespace",
+                "ok",
+                "manifests_checked",
+                "chunks_checked",
+                "variants_checked",
+                "issues"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_scrub_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A cache repair run finished.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_reclaimed": {
+                  "description": "Bytes reclaimed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "dry_run": {
+                  "description": "Whether this was a dry-run.",
+                  "type": "boolean"
+                },
+                "issues": {
+                  "description": "Findings before repair.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "quarantined_objects": {
+                  "description": "Objects quarantined/deleted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "removed_variants": {
+                  "description": "Corrupt variants removed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "repaired_manifests": {
+                  "description": "Manifest objects rewritten.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "unavailable_paths": {
+                  "description": "Paths marked unavailable.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "namespace",
+                "dry_run",
+                "issues",
+                "repaired_manifests",
+                "removed_variants",
+                "quarantined_objects",
+                "unavailable_paths",
+                "bytes_reclaimed"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_repair_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

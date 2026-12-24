@@ -42,8 +42,6 @@ use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::agent_store::AgentCredentialStorePort;
 use nod_domain::ports::cache::CacheStoragePort;
 
-use crate::cache::storage::LocalCacheStorage;
-
 const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const STREAM_BLOCK: usize = 64 * 1024;
 
@@ -435,7 +433,7 @@ impl RateLimiter {
 struct HttpState {
     config: HttpCacheServerConfig,
     service: Arc<CacheService>,
-    storage: Arc<LocalCacheStorage>,
+    storage: Arc<dyn CacheStoragePort>,
     auth: HttpAuthConfig,
     semaphore: Arc<Semaphore>,
     rate_limiter: RateLimiter,
@@ -1065,14 +1063,24 @@ async fn handle_nar(
                 }
                 Err(error) => return error_response(&error),
             };
-            let path = state
+            let local_path = state
                 .storage
-                .variant_file_path(&state.config.namespace, &variant);
-            let metadata = match tokio::fs::metadata(&path).await {
-                Ok(metadata) => metadata,
-                Err(_) => return plain_response(StatusCode::NOT_FOUND, "not found"),
+                .variant_local_path(&state.config.namespace, &variant);
+            let total = match &local_path {
+                Some(path) => match tokio::fs::metadata(path).await {
+                    Ok(metadata) => metadata.len(),
+                    Err(_) => return plain_response(StatusCode::NOT_FOUND, "not found"),
+                },
+                None => match state
+                    .storage
+                    .variant_size(&state.config.namespace, &variant)
+                    .await
+                {
+                    Ok(Some(size)) if size > 0 => size,
+                    Ok(_) => return plain_response(StatusCode::NOT_FOUND, "not found"),
+                    Err(error) => return error_response(&error),
+                },
             };
-            let total = metadata.len();
             let range_header = headers.get(RANGE).and_then(|value| value.to_str().ok());
             let (status, start, len, content_range) = if let Some(range_header) = range_header {
                 match parse_range(range_header, total) {
@@ -1113,8 +1121,8 @@ async fn handle_nar(
             }
             let response_body = if method == Method::HEAD {
                 Body::empty()
-            } else {
-                match tokio::fs::File::open(&path).await {
+            } else if let Some(path) = &local_path {
+                match tokio::fs::File::open(path).await {
                     Ok(mut file) => {
                         if file.seek(SeekFrom::Start(start)).await.is_err() {
                             return plain_response(StatusCode::NOT_FOUND, "not found");
@@ -1125,6 +1133,37 @@ async fn handle_nar(
                         return plain_response(StatusCode::NOT_FOUND, "not found");
                     }
                 }
+            } else {
+                let storage = state.storage.clone();
+                let namespace = state.config.namespace.clone();
+                let stream_variant = variant.clone();
+                let stream = futures_util::stream::unfold(
+                    (storage, namespace, stream_variant, start, len),
+                    |(storage, namespace, variant, offset, remaining)| async move {
+                        if remaining == 0 {
+                            return None;
+                        }
+                        let want = remaining.min(STREAM_BLOCK as u64);
+                        match storage
+                            .read_variant_range(&namespace, &variant, offset, want)
+                            .await
+                        {
+                            Ok(bytes) => {
+                                let next_offset = offset.saturating_add(bytes.len() as u64);
+                                let next_remaining = remaining.saturating_sub(bytes.len() as u64);
+                                Some((
+                                    Ok::<Bytes, std::io::Error>(Bytes::from(bytes)),
+                                    (storage, namespace, variant, next_offset, next_remaining),
+                                ))
+                            }
+                            Err(error) => Some((
+                                Err(std::io::Error::other(error.to_string())),
+                                (storage, namespace, variant, offset, 0),
+                            )),
+                        }
+                    },
+                );
+                Body::from_stream(stream)
             };
             let _ = state
                 .service
@@ -1202,7 +1241,7 @@ impl HttpBinaryCacheServer {
     pub async fn start(
         config: HttpCacheServerConfig,
         service: Arc<CacheService>,
-        storage: Arc<LocalCacheStorage>,
+        storage: Arc<dyn CacheStoragePort>,
         auth: HttpAuthConfig,
     ) -> Result<Self, NodError> {
         let listener = tokio::net::TcpListener::bind(config.listen)

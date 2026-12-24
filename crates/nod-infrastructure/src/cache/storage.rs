@@ -1,12 +1,12 @@
-//! Local filesystem cache storage: sharded content-addressed chunks,
-//! manifest objects, seekable HTTP variants, staging/temporary files and
+//! Content-addressed cache storage: chunk/manifest/variant objects through an
+//! injectable object backend (local filesystem default or optional
+//! S3-compatible), plus local temporary/staging files, seekable variants and
 //! atomic writes with shared state permissions (`2770` dirs, `0660` files).
 //!
-//! All paths are derived from validated hashes/namespaces; client-provided
-//! file names never become filesystem components. Chunk objects are written
-//! temp+fsync+atomic-rename and verified on read.
+//! All keys are derived from validated hashes/namespaces; client-provided file
+//! names never become filesystem components. Objects are verified on read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,12 +29,18 @@ use crate::cache::compression::{
 };
 use crate::cache::fastcdc::FastCdcReader;
 use crate::cache::nar::validate_nar_file;
+use crate::cache::object_backend::{CacheObjectBackend, LocalObjectBackend};
 use crate::state::shared::ensure_shared_dir;
 
 const SHARED_FILE_MODE: u32 = 0o660;
 
-fn storage_error(context: &str, error: impl std::fmt::Display) -> NodError {
+pub(crate) fn storage_error(context: &str, error: impl std::fmt::Display) -> NodError {
     NodError::artifact("cache.io", format!("{context}: {error}"))
+}
+
+pub(crate) fn ensure_shared_parent(path: &Path) -> Result<(), NodError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_shared_dir(parent).map_err(|error| storage_error("cannot create directory", error))
 }
 
 pub(crate) fn write_atomic_shared_bytes(path: &Path, bytes: &[u8]) -> Result<(), NodError> {
@@ -93,7 +99,6 @@ pub(crate) fn set_shared_permissions(path: &Path) -> Result<(), NodError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(SHARED_FILE_MODE))
             .map_err(|error| storage_error("cannot set shared permissions", error))?;
-        // Best effort group inheritance from parent directory.
         if let Some(parent) = path.parent() {
             if let Ok(metadata) = fs::metadata(parent) {
                 use std::os::unix::ffi::OsStrExt;
@@ -193,24 +198,30 @@ fn cleanup_temp_markers(dir: &Path) -> Result<(), NodError> {
     Ok(())
 }
 
-/// Local content-addressed cache storage adapter.
+/// Content-addressed cache storage adapter (local FS or S3-compatible object
+/// backend plus local temporary/staging files).
 pub struct LocalCacheStorage {
     root: PathBuf,
     tmp_dir: PathBuf,
     staging_dir: PathBuf,
+    backend: Arc<dyn CacheObjectBackend>,
     variant_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
+
+/// Single storage adapter type; the selected object backend is injected.
+pub type CacheStorage = LocalCacheStorage;
 
 impl std::fmt::Debug for LocalCacheStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalCacheStorage")
             .field("root", &self.root)
+            .field("backend", &self.backend)
             .finish()
     }
 }
 
 impl LocalCacheStorage {
-    /// Opens or creates the local cache storage under `root` and cleans stale
+    /// Opens local filesystem object storage under `root` and cleans stale
     /// temporary/staging files.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, NodError> {
         let root = root.into();
@@ -229,10 +240,35 @@ impl LocalCacheStorage {
                 )
             })?;
         }
+        let backend: Arc<dyn CacheObjectBackend> = Arc::new(LocalObjectBackend::new(&root));
+        Self::build(root, backend)
+    }
+
+    /// Opens cache storage with a caller-supplied immutable object backend
+    /// (for example [`crate::cache::s3_backend::S3ObjectBackend`]). Local
+    /// directories hold only scratch staging/temp files.
+    pub fn open_with_backend(
+        root: impl Into<PathBuf>,
+        backend: Arc<dyn CacheObjectBackend>,
+    ) -> Result<Self, NodError> {
+        let root = root.into();
+        for dir in [root.clone(), root.join("tmp"), root.join("staging")] {
+            ensure_shared_dir(&dir).map_err(|error| {
+                storage_error(
+                    &format!("cannot create cache directory {}", dir.display()),
+                    error,
+                )
+            })?;
+        }
+        Self::build(root, backend)
+    }
+
+    fn build(root: PathBuf, backend: Arc<dyn CacheObjectBackend>) -> Result<Self, NodError> {
         let storage = Self {
             tmp_dir: root.join("tmp"),
             staging_dir: root.join("staging"),
             root,
+            backend,
             variant_locks: Mutex::new(HashMap::new()),
         };
         storage.cleanup_tmp_sync()?;
@@ -240,9 +276,14 @@ impl LocalCacheStorage {
         Ok(storage)
     }
 
-    /// Root directory.
+    /// Root directory (local scratch/index location).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Injected object backend.
+    pub fn object_backend(&self) -> Arc<dyn CacheObjectBackend> {
+        self.backend.clone()
     }
 
     fn scope_key(pool: ChunkPoolMode, namespace: &CacheNamespace) -> String {
@@ -253,36 +294,35 @@ impl LocalCacheStorage {
         format!("ns-{}", namespace.as_str())
     }
 
-    fn chunk_path(
-        &self,
+    fn chunk_key(
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
         encoding: &ChunkEncoding,
-    ) -> PathBuf {
+    ) -> String {
         let hash = encoding.encoded_hash.to_hex();
-        self.root
-            .join("chunks")
-            .join(Self::scope_key(pool, namespace))
-            .join(&hash[..2])
-            .join(format!("{hash}.{}", encoding.codec_tag()))
+        format!(
+            "chunks/{}/{}/{}.{}",
+            Self::scope_key(pool, namespace),
+            &hash[..2],
+            hash,
+            encoding.codec_tag()
+        )
     }
 
-    fn manifest_path(&self, namespace: &CacheNamespace, manifest_hash: &ArtifactHash) -> PathBuf {
+    fn manifest_key(namespace: &CacheNamespace, manifest_hash: &ArtifactHash) -> String {
         let hash = manifest_hash.to_hex();
-        self.root
-            .join("manifests")
-            .join(Self::ns_scope(namespace))
-            .join(&hash[..2])
-            .join(format!("{hash}.json"))
+        format!(
+            "manifests/{}/{}/{}.json",
+            Self::ns_scope(namespace),
+            &hash[..2],
+            hash
+        )
     }
 
-    fn variant_dir(&self, namespace: &CacheNamespace, nar_hash: &NixSha256) -> PathBuf {
+    fn variant_base(namespace: &CacheNamespace, nar_hash: &NixSha256) -> String {
         let encoded = nar_hash.to_narinfo();
         let base = encoded.strip_prefix("sha256:").unwrap_or(&encoded);
-        self.root
-            .join("variants")
-            .join(Self::ns_scope(namespace))
-            .join(base)
+        format!("variants/{}/{base}", Self::ns_scope(namespace))
     }
 
     fn variant_stem(compression: CacheCompression, level: Option<i32>) -> String {
@@ -293,25 +333,34 @@ impl LocalCacheStorage {
         }
     }
 
-    fn variant_paths(
-        &self,
-        namespace: &CacheNamespace,
-        variant: &NarVariant,
-    ) -> (PathBuf, PathBuf) {
-        let dir = self.variant_dir(namespace, &variant.nar_hash);
+    fn variant_keys(namespace: &CacheNamespace, variant: &NarVariant) -> (String, String) {
+        let dir = Self::variant_base(namespace, &variant.nar_hash);
         let stem = Self::variant_stem(variant.compression, variant.level);
         (
-            dir.join(format!("{stem}.variant")),
-            dir.join(format!("{stem}.variant.json")),
+            format!("{dir}/{stem}.variant"),
+            format!("{dir}/{stem}.variant.json"),
         )
     }
 
-    /// Path of a variant file for HTTP streaming/Range serving.
-    pub fn variant_file_path(&self, namespace: &CacheNamespace, variant: &NarVariant) -> PathBuf {
-        self.variant_paths(namespace, variant).0
+    /// Local filesystem path of a variant object (local backend only).
+    pub fn variant_local_path(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+    ) -> Option<PathBuf> {
+        let (data_key, _) = Self::variant_keys(namespace, variant);
+        self.backend.local_path(&data_key)
     }
 
-    fn put_encoded_chunk_sync(
+    /// Local path helper retained for local-backend callers/tests.
+    pub fn variant_file_path(&self, namespace: &CacheNamespace, variant: &NarVariant) -> PathBuf {
+        let (data_key, _) = Self::variant_keys(namespace, variant);
+        self.backend
+            .local_path(&data_key)
+            .unwrap_or_else(|| self.root.join(&data_key))
+    }
+
+    async fn put_encoded_chunk_inner(
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
@@ -333,32 +382,29 @@ impl LocalCacheStorage {
             }
             .into());
         }
-        let path = self.chunk_path(namespace, pool, encoding);
-        if path.is_file() {
-            return Ok(false);
-        }
-        write_atomic_shared_bytes(&path, data)?;
-        Ok(true)
+        let key = Self::chunk_key(namespace, pool, encoding);
+        let outcome = self.backend.put_bytes(&key, data).await?;
+        Ok(outcome.created)
     }
 
-    fn get_encoded_chunk_sync(
+    async fn get_encoded_chunk_inner(
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
         encoding: &ChunkEncoding,
         max_bytes: u64,
     ) -> Result<Vec<u8>, NodError> {
-        let path = self.chunk_path(namespace, pool, encoding);
-        let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        let key = Self::chunk_key(namespace, pool, encoding);
+        let bytes = self
+            .backend
+            .get_bytes(&key, max_bytes)
+            .await?
+            .ok_or_else(|| {
                 NodError::artifact(
                     "cache.missing_chunk",
                     format!("chunk object {} is missing", encoding.encoded_hash),
                 )
-            } else {
-                storage_error("cannot read chunk object", error)
-            }
-        })?;
+            })?;
         if bytes.len() as u64 > max_bytes || bytes.len() as u64 != encoding.encoded_len {
             return Err(ArtifactError::HashMismatch {
                 expected: format!("{} bytes", encoding.encoded_len),
@@ -377,17 +423,29 @@ impl LocalCacheStorage {
         Ok(bytes)
     }
 
-    fn read_chunk_raw_sync(
+    async fn read_chunk_raw_inner(
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
         record: &ChunkRecord,
     ) -> Result<Vec<u8>, NodError> {
-        let encoding = record.encodings.first().ok_or_else(|| {
-            NodError::artifact("cache.missing_chunk", "chunk record has no encodings")
-        })?;
-        let encoded =
-            self.get_encoded_chunk_sync(namespace, pool, encoding, encoding.encoded_len)?;
+        record.validate()?;
+        let encoding = record
+            .encodings
+            .iter()
+            .find(|encoding| encoding.codec == CacheCompression::None)
+            .or_else(|| record.encodings.first())
+            .ok_or_else(|| {
+                NodError::artifact("cache.missing_chunk", "chunk record has no encodings")
+            })?;
+        let encoded = self
+            .get_encoded_chunk_inner(
+                namespace,
+                pool,
+                encoding,
+                encoding.encoded_len.saturating_add(1),
+            )
+            .await?;
         let raw = decompress_bytes(encoding.codec, &encoded, record.raw_len.saturating_add(1))?;
         if raw.len() as u64 != record.raw_len {
             return Err(ArtifactError::HashMismatch {
@@ -413,7 +471,7 @@ impl LocalCacheStorage {
         Ok(())
     }
 
-    fn ingest_nar_sync(
+    async fn ingest_nar_inner(
         &self,
         request: &CacheNarIngestRequest,
     ) -> Result<CacheIngestResult, NodError> {
@@ -463,194 +521,239 @@ impl LocalCacheStorage {
                 .into());
             }
         }
-        let mut created: Vec<ChunkEncoding> = Vec::new();
-        let result = (|| -> Result<CacheIngestResult, NodError> {
-            let (raw_path, raw_hash, raw_size, is_temp) = match request.source_compression {
-                CacheCompression::None => {
-                    if source_size > request.limits.max_nar_bytes {
-                        return Err(ArtifactError::LimitExceeded(format!(
-                            "NAR size {source_size} exceeds {}",
-                            request.limits.max_nar_bytes
-                        ))
-                        .into());
-                    }
-                    (request.source_path.clone(), source_hash, source_size, false)
-                }
-                CacheCompression::Zstd => {
-                    let temp = self
-                        .tmp_dir
-                        .join(format!("raw-ingest-{}.nar", Uuid::new_v4()));
-                    let _ = ensure_shared_dir(&self.tmp_dir);
-                    let decompressed = decompress_file_to_path(
-                        CacheCompression::Zstd,
-                        &request.source_path,
-                        &temp,
-                        request.limits.max_nar_bytes,
-                    )?;
-                    let (hash, size) = sha256_file(&temp)?;
-                    if size != decompressed {
-                        let _ = fs::remove_file(&temp);
-                        return Err(NodError::artifact(
-                            "cache.io",
-                            "decompressed NAR size mismatch",
-                        ));
-                    }
-                    (temp, hash, size, true)
-                }
-            };
-            let outcome = (|| -> Result<CacheIngestResult, NodError> {
-                if raw_size == 0 {
-                    return Err(NodError::artifact("cache.invalid_nar", "raw NAR is empty"));
-                }
-                if raw_size > request.limits.max_nar_bytes {
+        let (raw_path, raw_hash, raw_size, is_temp) = match request.source_compression {
+            CacheCompression::None => {
+                if source_size > request.limits.max_nar_bytes {
                     return Err(ArtifactError::LimitExceeded(format!(
-                        "NAR size {raw_size} exceeds {}",
+                        "NAR size {source_size} exceeds {}",
                         request.limits.max_nar_bytes
                     ))
                     .into());
                 }
-                if let Some(expected) = request.expected_nar_hash {
-                    if expected != raw_hash {
-                        return Err(ArtifactError::HashMismatch {
-                            expected: expected.to_narinfo(),
-                            actual: raw_hash.to_narinfo(),
-                        }
-                        .into());
-                    }
-                }
-                if let Some(expected) = request.expected_nar_size {
-                    if expected != raw_size {
-                        return Err(ArtifactError::HashMismatch {
-                            expected: format!("{expected} bytes"),
-                            actual: format!("{raw_size} bytes"),
-                        }
-                        .into());
-                    }
-                }
-                validate_nar_file(&raw_path)?;
-                let level = validate_level(request.store_compression, request.store_level)?;
-                let file = File::open(&raw_path).map_err(|error| {
-                    storage_error(&format!("cannot open NAR {}", raw_path.display()), error)
-                })?;
-                let mut reader =
-                    FastCdcReader::new(std::io::BufReader::new(file), request.chunking);
-                let mut chunks = Vec::new();
-                let mut records: BTreeMap<ArtifactHash, ChunkRecord> = BTreeMap::new();
-                let mut new_encodings = Vec::new();
-                let mut offset = 0u64;
-                let mut chunks_written = 0u64;
-                let mut chunks_deduplicated = 0u64;
-                let mut bytes_stored = 0u64;
-                let mut bytes_deduplicated = 0u64;
-                while let Some(raw) = reader
-                    .next_chunk()
-                    .map_err(|error| storage_error("cannot read raw NAR", error))?
-                {
-                    if chunks.len() >= request.limits.max_chunks {
-                        return Err(ArtifactError::LimitExceeded(format!(
-                            "NAR chunk count exceeds {}",
-                            request.limits.max_chunks
-                        ))
-                        .into());
-                    }
-                    let raw_len = raw.len() as u64;
-                    if raw_len > request.limits.max_chunk_bytes {
-                        return Err(ArtifactError::LimitExceeded(format!(
-                            "chunk {raw_len} bytes exceeds {}",
-                            request.limits.max_chunk_bytes
-                        ))
-                        .into());
-                    }
-                    let content_hash = ArtifactHash::of_bytes(&raw);
-                    let encoded = compress_bytes(request.store_compression, level, &raw)?;
-                    let encoded_hash = ArtifactHash::of_bytes(&encoded);
-                    let encoding = ChunkEncoding {
-                        codec: request.store_compression,
-                        level,
-                        encoded_hash,
-                        raw_len,
-                        encoded_len: encoded.len() as u64,
-                    };
-                    let is_new = self.put_encoded_chunk_sync(
-                        &request.namespace,
-                        request.pool,
-                        &encoding,
-                        &encoded,
-                    )?;
-                    if is_new {
-                        chunks_written += 1;
-                        bytes_stored = bytes_stored.saturating_add(encoding.encoded_len);
-                        created.push(encoding.clone());
-                        new_encodings.push(encoded_hash);
-                    } else {
-                        chunks_deduplicated += 1;
-                        bytes_deduplicated =
-                            bytes_deduplicated.saturating_add(encoding.encoded_len);
-                    }
-                    chunks.push(NarChunk {
-                        content_hash,
-                        offset,
-                        raw_len,
-                    });
-                    offset = offset.saturating_add(raw_len);
-                    let record = records.entry(content_hash).or_insert_with(|| ChunkRecord {
-                        content_hash,
-                        raw_len,
-                        encodings: Vec::new(),
-                    });
-                    if !record
-                        .encodings
-                        .iter()
-                        .any(|item| item.encoded_hash == encoded_hash)
-                    {
-                        if record.encodings.len() >= 4 {
-                            return Err(ArtifactError::LimitExceeded(
-                                "chunk encoding variants exceed 4".into(),
-                            )
-                            .into());
-                        }
-                        record.encodings.push(encoding);
-                    }
-                }
-                if offset != raw_size {
+                (request.source_path.clone(), source_hash, source_size, false)
+            }
+            CacheCompression::Zstd => {
+                ensure_shared_dir(&self.tmp_dir)
+                    .map_err(|error| storage_error("cannot create temp dir", error))?;
+                let temp = self
+                    .tmp_dir
+                    .join(format!("raw-ingest-{}.nar", Uuid::new_v4()));
+                let decompressed = decompress_file_to_path(
+                    CacheCompression::Zstd,
+                    &request.source_path,
+                    &temp,
+                    request.limits.max_nar_bytes,
+                )?;
+                let (hash, size) = sha256_file(&temp)?;
+                if size != decompressed {
+                    let _ = fs::remove_file(&temp);
                     return Err(NodError::artifact(
                         "cache.io",
-                        "chunked NAR size does not match raw size",
+                        "decompressed NAR size mismatch",
                     ));
                 }
-                let chunks_total = chunks.len() as u64;
-                Ok(CacheIngestResult {
-                    transaction_id: request.transaction_id,
-                    nar_hash: raw_hash,
-                    nar_size: raw_size,
-                    chunks,
-                    chunk_records: records.into_values().collect(),
-                    manifest_bytes: 0,
-                    chunks_total,
-                    chunks_written,
-                    chunks_deduplicated,
-                    bytes_stored,
-                    bytes_deduplicated,
-                    new_encodings,
-                    full_nar_verified: true,
-                })
-            })();
-            if is_temp {
-                let _ = fs::remove_file(&raw_path);
+                (temp, hash, size, true)
             }
-            outcome
-        })();
-        if result.is_err() {
-            for encoding in &created {
-                let path = self.chunk_path(&request.namespace, request.pool, encoding);
-                let _ = fs::remove_file(path);
-            }
+        };
+        let result = self
+            .ingest_raw_nar(request, &raw_path, raw_hash, raw_size)
+            .await;
+        if is_temp {
+            let _ = fs::remove_file(&raw_path);
         }
         result
     }
 
+    async fn ingest_raw_nar(
+        &self,
+        request: &CacheNarIngestRequest,
+        raw_path: &Path,
+        raw_hash: NixSha256,
+        raw_size: u64,
+    ) -> Result<CacheIngestResult, NodError> {
+        if raw_size == 0 {
+            return Err(NodError::artifact("cache.invalid_nar", "raw NAR is empty"));
+        }
+        if raw_size > request.limits.max_nar_bytes {
+            return Err(ArtifactError::LimitExceeded(format!(
+                "NAR size {raw_size} exceeds {}",
+                request.limits.max_nar_bytes
+            ))
+            .into());
+        }
+        if let Some(expected) = request.expected_nar_hash {
+            if expected != raw_hash {
+                return Err(ArtifactError::HashMismatch {
+                    expected: expected.to_narinfo(),
+                    actual: raw_hash.to_narinfo(),
+                }
+                .into());
+            }
+        }
+        if let Some(expected) = request.expected_nar_size {
+            if expected != raw_size {
+                return Err(ArtifactError::HashMismatch {
+                    expected: format!("{expected} bytes"),
+                    actual: format!("{raw_size} bytes"),
+                }
+                .into());
+            }
+        }
+        validate_nar_file(raw_path)?;
+        let level = validate_level(request.store_compression, request.store_level)?;
+        let file = File::open(raw_path).map_err(|error| {
+            storage_error(&format!("cannot open NAR {}", raw_path.display()), error)
+        })?;
+        let mut reader = FastCdcReader::new(std::io::BufReader::new(file), request.chunking);
+        let mut chunks = Vec::new();
+        let mut records: BTreeMap<ArtifactHash, ChunkRecord> = BTreeMap::new();
+        let mut new_encodings = Vec::new();
+        let mut created: Vec<ChunkEncoding> = Vec::new();
+        let mut offset = 0u64;
+        let mut chunks_written = 0u64;
+        let mut chunks_deduplicated = 0u64;
+        let mut bytes_stored = 0u64;
+        let mut bytes_deduplicated = 0u64;
+        let outcome: Result<(), NodError> = async {
+            while let Some(raw) = reader
+                .next_chunk()
+                .map_err(|error| storage_error("cannot read raw NAR", error))?
+            {
+                if chunks.len() >= request.limits.max_chunks {
+                    return Err(ArtifactError::LimitExceeded(format!(
+                        "NAR chunk count exceeds {}",
+                        request.limits.max_chunks
+                    ))
+                    .into());
+                }
+                let raw_len = raw.len() as u64;
+                if raw_len > request.limits.max_chunk_bytes {
+                    return Err(ArtifactError::LimitExceeded(format!(
+                        "chunk {raw_len} bytes exceeds {}",
+                        request.limits.max_chunk_bytes
+                    ))
+                    .into());
+                }
+                let content_hash = ArtifactHash::of_bytes(&raw);
+                let encoded = compress_bytes(request.store_compression, level, &raw)?;
+                let encoded_hash = ArtifactHash::of_bytes(&encoded);
+                let encoding = ChunkEncoding {
+                    codec: request.store_compression,
+                    level,
+                    encoded_hash,
+                    raw_len,
+                    encoded_len: encoded.len() as u64,
+                };
+                let is_new = self
+                    .put_encoded_chunk_inner(&request.namespace, request.pool, &encoding, &encoded)
+                    .await?;
+                if is_new {
+                    chunks_written += 1;
+                    bytes_stored = bytes_stored.saturating_add(encoding.encoded_len);
+                    created.push(encoding.clone());
+                    new_encodings.push(encoded_hash);
+                } else {
+                    chunks_deduplicated += 1;
+                    bytes_deduplicated = bytes_deduplicated.saturating_add(encoding.encoded_len);
+                }
+                chunks.push(NarChunk {
+                    content_hash,
+                    offset,
+                    raw_len,
+                });
+                offset = offset.saturating_add(raw_len);
+                let record = records.entry(content_hash).or_insert_with(|| ChunkRecord {
+                    content_hash,
+                    raw_len,
+                    encodings: Vec::new(),
+                });
+                if !record
+                    .encodings
+                    .iter()
+                    .any(|item| item.encoded_hash == encoded_hash)
+                {
+                    if record.encodings.len() >= 4 {
+                        return Err(ArtifactError::LimitExceeded(
+                            "chunk encoding variants exceed 4".into(),
+                        )
+                        .into());
+                    }
+                    record.encodings.push(encoding);
+                }
+            }
+            if offset != raw_size {
+                return Err(NodError::artifact(
+                    "cache.io",
+                    "chunked NAR size does not match raw size",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            for encoding in &created {
+                let key = Self::chunk_key(&request.namespace, request.pool, encoding);
+                let _ = self.backend.delete(&key).await;
+            }
+            return Err(error);
+        }
+        let chunks_total = chunks.len() as u64;
+        Ok(CacheIngestResult {
+            transaction_id: request.transaction_id,
+            nar_hash: raw_hash,
+            nar_size: raw_size,
+            chunks,
+            chunk_records: records.into_values().collect(),
+            manifest_bytes: 0,
+            chunks_total,
+            chunks_written,
+            chunks_deduplicated,
+            bytes_stored,
+            bytes_deduplicated,
+            new_encodings,
+            full_nar_verified: true,
+        })
+    }
+
+    async fn load_existing_variant(
+        &self,
+        namespace: &CacheNamespace,
+        manifest: &CacheManifest,
+        compression: CacheCompression,
+        level: Option<i32>,
+    ) -> Result<Option<NarVariant>, NodError> {
+        let placeholder = NarVariant {
+            nar_hash: manifest.nar_hash,
+            compression,
+            level,
+            file_hash: manifest.nar_hash,
+            file_size: manifest.nar_size,
+            chunks: Vec::new(),
+            url: "nar/placeholder".into(),
+            created_at: manifest.created_at,
+        };
+        let (data_key, meta_key) = Self::variant_keys(namespace, &placeholder);
+        let Some(raw) = self.backend.get_bytes(&meta_key, 1024 * 1024).await? else {
+            return Ok(None);
+        };
+        let variant: NarVariant = match serde_json::from_slice(&raw) {
+            Ok(variant) => variant,
+            Err(_) => return Ok(None),
+        };
+        if variant.validate(manifest).is_err() {
+            return Ok(None);
+        }
+        let Some((file_hash, file_size)) = self.backend.hash_object(&data_key).await? else {
+            return Ok(None);
+        };
+        if file_hash != variant.file_hash || file_size != variant.file_size {
+            return Ok(None);
+        }
+        Ok(Some(variant))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn generate_variant_sync(
+    async fn generate_variant(
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
@@ -666,24 +769,10 @@ impl LocalCacheStorage {
             .iter()
             .map(|record| (record.content_hash, record))
             .collect();
-        let dir = self.variant_dir(namespace, &manifest.nar_hash);
-        ensure_shared_dir(&dir)
-            .map_err(|error| storage_error("cannot create variant dir", error))?;
-        let (path, sidecar) = self.variant_paths(
-            namespace,
-            &NarVariant {
-                nar_hash: manifest.nar_hash,
-                compression,
-                level,
-                file_hash: manifest.nar_hash,
-                file_size: manifest.nar_size,
-                chunks: Vec::new(),
-                url: "nar/placeholder".into(),
-                created_at: manifest.created_at,
-            },
-        );
+        ensure_shared_dir(&self.tmp_dir)
+            .map_err(|error| storage_error("cannot create temp dir", error))?;
         let temp = self.tmp_dir.join(format!("variant-{}.tmp", Uuid::new_v4()));
-        let result = (|| -> Result<NarVariant, NodError> {
+        let result: Result<NarVariant, NodError> = async {
             let mut file = File::create(&temp)
                 .map_err(|error| storage_error("cannot create variant temp", error))?;
             let mut hasher = Sha256::new();
@@ -704,7 +793,7 @@ impl LocalCacheStorage {
                     }
                     .into());
                 }
-                let raw = self.read_chunk_raw_sync(namespace, pool, record)?;
+                let raw = self.read_chunk_raw_inner(namespace, pool, record).await?;
                 let bytes = match compression {
                     CacheCompression::None => raw,
                     CacheCompression::Zstd => compress_bytes(
@@ -734,9 +823,6 @@ impl LocalCacheStorage {
             if raw_offset != manifest.nar_size {
                 return Err(NodError::artifact("cache.io", "variant raw size mismatch"));
             }
-            set_shared_permissions(&temp)?;
-            fs::rename(&temp, &path)
-                .map_err(|error| storage_error("cannot install variant file", error))?;
             let digest = hasher.finalize();
             let mut hash_bytes = [0u8; 32];
             hash_bytes.copy_from_slice(&digest);
@@ -757,61 +843,24 @@ impl LocalCacheStorage {
                 created_at: nod_domain::time::now(),
             };
             variant.validate(manifest)?;
+            let (data_key, meta_key) = Self::variant_keys(namespace, &variant);
+            let put_data = self
+                .backend
+                .put_file(&data_key, &temp, variant.file_size)
+                .await?;
             let sidecar_bytes = serde_json::to_vec_pretty(&variant)
                 .map_err(|error| storage_error("cannot serialize variant metadata", error))?;
-            write_atomic_shared_bytes(&sidecar, &sidecar_bytes)?;
+            if let Err(error) = self.backend.put_bytes(&meta_key, &sidecar_bytes).await {
+                if put_data.created {
+                    let _ = self.backend.delete(&data_key).await;
+                }
+                return Err(error);
+            }
             Ok(variant)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
         }
+        .await;
+        let _ = fs::remove_file(&temp);
         result
-    }
-
-    async fn load_existing_variant(
-        &self,
-        namespace: &CacheNamespace,
-        manifest: &CacheManifest,
-        compression: CacheCompression,
-        level: Option<i32>,
-    ) -> Result<Option<NarVariant>, NodError> {
-        let placeholder = NarVariant {
-            nar_hash: manifest.nar_hash,
-            compression,
-            level,
-            file_hash: manifest.nar_hash,
-            file_size: manifest.nar_size,
-            chunks: Vec::new(),
-            url: "nar/placeholder".into(),
-            created_at: manifest.created_at,
-        };
-        let (path, sidecar) = self.variant_paths(namespace, &placeholder);
-        if !path.is_file() || !sidecar.is_file() {
-            return Ok(None);
-        }
-        let raw = match fs::read(&sidecar) {
-            Ok(raw) => raw,
-            Err(_) => return Ok(None),
-        };
-        let variant: NarVariant = match serde_json::from_slice(&raw) {
-            Ok(variant) => variant,
-            Err(_) => return Ok(None),
-        };
-        if variant.validate(manifest).is_err() {
-            return Ok(None);
-        }
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(_) => return Ok(None),
-        };
-        if metadata.len() != variant.file_size {
-            return Ok(None);
-        }
-        let (file_hash, file_size) = sha256_file(&path)?;
-        if file_hash != variant.file_hash || file_size != variant.file_size {
-            return Ok(None);
-        }
-        Ok(Some(variant))
     }
 
     async fn variant_lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -820,89 +869,6 @@ impl LocalCacheStorage {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
-    }
-
-    fn scan_chunk_scope(
-        &self,
-        scope: &Path,
-        limits: &CacheLimits,
-    ) -> Result<Vec<ChunkRecord>, NodError> {
-        if !scope.exists() {
-            return Ok(Vec::new());
-        }
-        let mut records: BTreeMap<ArtifactHash, ChunkRecord> = BTreeMap::new();
-        let mut stack = vec![scope.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(_) => continue,
-                };
-                if metadata.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let Some((hash_part, tag)) = name.split_once('.') else {
-                    continue;
-                };
-                let Ok(encoded_hash) = ArtifactHash::parse_hex(hash_part) else {
-                    continue;
-                };
-                let Some((codec, level)) = parse_codec_tag(tag) else {
-                    continue;
-                };
-                let bytes = match fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                };
-                if bytes.len() as u64 > limits.max_nar_bytes {
-                    continue;
-                }
-                if ArtifactHash::of_bytes(&bytes) != encoded_hash {
-                    continue;
-                }
-                let raw =
-                    match decompress_bytes(codec, &bytes, limits.max_chunk_bytes.saturating_add(1))
-                    {
-                        Ok(raw) => raw,
-                        Err(_) => continue,
-                    };
-                let raw_len = raw.len() as u64;
-                if raw_len == 0 || raw_len > limits.max_chunk_bytes {
-                    continue;
-                }
-                let content_hash = ArtifactHash::of_bytes(&raw);
-                let encoding = ChunkEncoding {
-                    codec,
-                    level,
-                    encoded_hash,
-                    raw_len,
-                    encoded_len: bytes.len() as u64,
-                };
-                let record = records.entry(content_hash).or_insert_with(|| ChunkRecord {
-                    content_hash,
-                    raw_len,
-                    encodings: Vec::new(),
-                });
-                if record.raw_len == raw_len
-                    && !record
-                        .encodings
-                        .iter()
-                        .any(|item| item.encoded_hash == encoded_hash)
-                {
-                    record.encodings.push(encoding);
-                }
-            }
-        }
-        Ok(records.into_values().collect())
     }
 }
 
@@ -915,7 +881,8 @@ impl CacheStoragePort for LocalCacheStorage {
         encoding: &ChunkEncoding,
         data: &[u8],
     ) -> Result<bool, NodError> {
-        self.put_encoded_chunk_sync(namespace, pool, encoding, data)
+        self.put_encoded_chunk_inner(namespace, pool, encoding, data)
+            .await
     }
 
     async fn get_encoded_chunk(
@@ -925,7 +892,8 @@ impl CacheStoragePort for LocalCacheStorage {
         encoding: &ChunkEncoding,
         max_bytes: u64,
     ) -> Result<Vec<u8>, NodError> {
-        self.get_encoded_chunk_sync(namespace, pool, encoding, max_bytes)
+        self.get_encoded_chunk_inner(namespace, pool, encoding, max_bytes)
+            .await
     }
 
     async fn has_encoded_chunk(
@@ -934,7 +902,8 @@ impl CacheStoragePort for LocalCacheStorage {
         pool: ChunkPoolMode,
         encoding: &ChunkEncoding,
     ) -> Result<bool, NodError> {
-        Ok(self.chunk_path(namespace, pool, encoding).is_file())
+        let key = Self::chunk_key(namespace, pool, encoding);
+        Ok(self.backend.head(&key).await?.is_some())
     }
 
     async fn remove_encoded_chunk(
@@ -943,12 +912,8 @@ impl CacheStoragePort for LocalCacheStorage {
         pool: ChunkPoolMode,
         encoding: &ChunkEncoding,
     ) -> Result<bool, NodError> {
-        let path = self.chunk_path(namespace, pool, encoding);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(storage_error("cannot remove chunk object", error)),
-        }
+        let key = Self::chunk_key(namespace, pool, encoding);
+        self.backend.delete(&key).await
     }
 
     async fn put_manifest_object(
@@ -964,7 +929,9 @@ impl CacheStoragePort for LocalCacheStorage {
             }
             .into());
         }
-        write_atomic_shared_bytes(&self.manifest_path(namespace, manifest_hash), bytes)
+        let key = Self::manifest_key(namespace, manifest_hash);
+        self.backend.put_bytes(&key, bytes).await?;
+        Ok(())
     }
 
     async fn get_manifest_object(
@@ -973,14 +940,12 @@ impl CacheStoragePort for LocalCacheStorage {
         manifest_hash: &ArtifactHash,
         max_bytes: u64,
     ) -> Result<Vec<u8>, NodError> {
-        let path = self.manifest_path(namespace, manifest_hash);
-        let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                NodError::artifact("cache.not_found", "manifest object is missing")
-            } else {
-                storage_error("cannot read manifest object", error)
-            }
-        })?;
+        let key = Self::manifest_key(namespace, manifest_hash);
+        let bytes = self
+            .backend
+            .get_bytes(&key, max_bytes)
+            .await?
+            .ok_or_else(|| NodError::artifact("cache.not_found", "manifest object is missing"))?;
         if bytes.len() as u64 > max_bytes {
             return Err(ArtifactError::LimitExceeded(format!(
                 "manifest object {} exceeds {max_bytes} bytes",
@@ -1003,46 +968,54 @@ impl CacheStoragePort for LocalCacheStorage {
         namespace: &CacheNamespace,
         manifest_hash: &ArtifactHash,
     ) -> Result<bool, NodError> {
-        match fs::remove_file(self.manifest_path(namespace, manifest_hash)) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(storage_error("cannot remove manifest object", error)),
-        }
+        let key = Self::manifest_key(namespace, manifest_hash);
+        self.backend.delete(&key).await
+    }
+
+    fn variant_local_path(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+    ) -> Option<PathBuf> {
+        LocalCacheStorage::variant_local_path(self, namespace, variant)
+    }
+
+    async fn variant_size(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+    ) -> Result<Option<u64>, NodError> {
+        let (data_key, _) = Self::variant_keys(namespace, variant);
+        Ok(self.backend.head(&data_key).await?.map(|meta| meta.size))
+    }
+
+    async fn read_variant_range(
+        &self,
+        namespace: &CacheNamespace,
+        variant: &NarVariant,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, NodError> {
+        let (data_key, _) = Self::variant_keys(namespace, variant);
+        self.backend.get_range(&data_key, offset, len).await
     }
 
     async fn list_manifest_objects(
         &self,
         namespace: &CacheNamespace,
     ) -> Result<Vec<ArtifactHash>, NodError> {
-        let scope = self.root.join("manifests").join(Self::ns_scope(namespace));
-        if !scope.exists() {
-            return Ok(Vec::new());
-        }
-        let mut hashes = BTreeSet::new();
-        let mut stack = vec![scope];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
+        let prefix = format!("manifests/{}/", Self::ns_scope(namespace));
+        let keys = self.backend.list(&prefix).await?;
+        let mut hashes = std::collections::BTreeSet::new();
+        for key in keys {
+            let Some(name) = key.rsplit('/').next() else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(_) => continue,
-                };
-                if metadata.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                let Some(hash_part) = name.strip_suffix(".json") else {
-                    continue;
-                };
-                if let Ok(hash) = ArtifactHash::parse_hex(hash_part) {
-                    hashes.insert(hash);
-                }
+            let Some(hash_part) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if let Ok(hash) = ArtifactHash::parse_hex(hash_part) {
+                hashes.insert(hash);
             }
         }
         Ok(hashes.into_iter().collect())
@@ -1054,11 +1027,60 @@ impl CacheStoragePort for LocalCacheStorage {
         pool: ChunkPoolMode,
         limits: &CacheLimits,
     ) -> Result<Vec<ChunkRecord>, NodError> {
-        let scope = self
-            .root
-            .join("chunks")
-            .join(Self::scope_key(pool, namespace));
-        self.scan_chunk_scope(&scope, limits)
+        let prefix = format!("chunks/{}/", Self::scope_key(pool, namespace));
+        let keys = self.backend.list(&prefix).await?;
+        let max_encoded = limits.max_chunk_bytes.saturating_add(1024 * 1024);
+        let mut records: BTreeMap<ArtifactHash, ChunkRecord> = BTreeMap::new();
+        for key in keys {
+            let Some(name) = key.rsplit('/').next() else {
+                continue;
+            };
+            let Some((hash_part, tag)) = name.split_once('.') else {
+                continue;
+            };
+            let Ok(encoded_hash) = ArtifactHash::parse_hex(hash_part) else {
+                continue;
+            };
+            let Some((codec, level)) = parse_codec_tag(tag) else {
+                continue;
+            };
+            let Some(bytes) = self.backend.get_bytes(&key, max_encoded).await? else {
+                continue;
+            };
+            if bytes.len() as u64 > max_encoded || ArtifactHash::of_bytes(&bytes) != encoded_hash {
+                continue;
+            }
+            let Ok(raw) = decompress_bytes(codec, &bytes, limits.max_chunk_bytes.saturating_add(1))
+            else {
+                continue;
+            };
+            let raw_len = raw.len() as u64;
+            if raw_len == 0 || raw_len > limits.max_chunk_bytes {
+                continue;
+            }
+            let content_hash = ArtifactHash::of_bytes(&raw);
+            let encoding = ChunkEncoding {
+                codec,
+                level,
+                encoded_hash,
+                raw_len,
+                encoded_len: bytes.len() as u64,
+            };
+            let record = records.entry(content_hash).or_insert_with(|| ChunkRecord {
+                content_hash,
+                raw_len,
+                encodings: Vec::new(),
+            });
+            if record.raw_len == raw_len
+                && !record
+                    .encodings
+                    .iter()
+                    .any(|item| item.encoded_hash == encoded_hash)
+            {
+                record.encodings.push(encoding);
+            }
+        }
+        Ok(records.into_values().collect())
     }
 
     async fn available_bytes(&self) -> Result<u64, NodError> {
@@ -1105,7 +1127,6 @@ impl CacheStoragePort for LocalCacheStorage {
             ))
             .into());
         }
-        use std::io::{Seek, SeekFrom, Write};
         let mut file = OpenOptions::new()
             .write(true)
             .open(path)
@@ -1172,7 +1193,7 @@ impl CacheDataPort for LocalCacheStorage {
         &self,
         request: CacheNarIngestRequest,
     ) -> Result<CacheIngestResult, NodError> {
-        self.ingest_nar_sync(&request)
+        self.ingest_nar_inner(&request).await
     }
 
     async fn ensure_variant(
@@ -1209,7 +1230,7 @@ impl CacheDataPort for LocalCacheStorage {
         {
             return Ok(existing);
         }
-        self.generate_variant_sync(
+        self.generate_variant(
             namespace,
             pool,
             manifest,
@@ -1218,6 +1239,7 @@ impl CacheDataPort for LocalCacheStorage {
             level,
             limits,
         )
+        .await
     }
 
     async fn remove_variant(
@@ -1225,13 +1247,9 @@ impl CacheDataPort for LocalCacheStorage {
         namespace: &CacheNamespace,
         variant: &NarVariant,
     ) -> Result<bool, NodError> {
-        let (path, sidecar) = self.variant_paths(namespace, variant);
-        let removed = match fs::remove_file(&path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(storage_error("cannot remove variant file", error)),
-        };
-        let _ = fs::remove_file(&sidecar);
+        let (data_key, meta_key) = Self::variant_keys(namespace, variant);
+        let removed = self.backend.delete(&data_key).await?;
+        let _ = self.backend.delete(&meta_key).await;
         Ok(removed)
     }
 
@@ -1331,33 +1349,7 @@ impl CacheDataPort for LocalCacheStorage {
         pool: ChunkPoolMode,
         record: &ChunkRecord,
     ) -> Result<Vec<u8>, NodError> {
-        record.validate()?;
-        let encoding = record
-            .encodings
-            .iter()
-            .find(|encoding| encoding.codec == CacheCompression::None)
-            .or_else(|| record.encodings.first())
-            .ok_or_else(|| NodError::artifact("cache.io", "chunk record has no stored encoding"))?;
-        let encoded = self
-            .get_encoded_chunk(namespace, pool, encoding, encoding.encoded_len)
-            .await?;
-        let raw = decompress_bytes(encoding.codec, &encoded, record.raw_len.saturating_add(1))?;
-        if raw.len() as u64 != record.raw_len {
-            return Err(ArtifactError::HashMismatch {
-                expected: format!("{} raw bytes", record.raw_len),
-                actual: format!("{} raw bytes", raw.len()),
-            }
-            .into());
-        }
-        let actual = ArtifactHash::of_bytes(&raw);
-        if actual != record.content_hash {
-            return Err(ArtifactError::HashMismatch {
-                expected: record.content_hash.to_hex(),
-                actual: actual.to_hex(),
-            }
-            .into());
-        }
-        Ok(raw)
+        self.read_chunk_raw_inner(namespace, pool, record).await
     }
 
     async fn verify_chunk(
@@ -1368,8 +1360,14 @@ impl CacheDataPort for LocalCacheStorage {
         encoding: &ChunkEncoding,
     ) -> Result<(), NodError> {
         encoding.validate(record.raw_len)?;
-        let encoded =
-            self.get_encoded_chunk_sync(namespace, pool, encoding, encoding.encoded_len)?;
+        let encoded = self
+            .get_encoded_chunk_inner(
+                namespace,
+                pool,
+                encoding,
+                encoding.encoded_len.saturating_add(1),
+            )
+            .await?;
         let raw = decompress_bytes(encoding.codec, &encoded, record.raw_len.saturating_add(1))?;
         if raw.len() as u64 != record.raw_len {
             return Err(ArtifactError::HashMismatch {
@@ -1425,7 +1423,7 @@ impl CacheDataPort for LocalCacheStorage {
                 });
                 continue;
             }
-            match self.read_chunk_raw_sync(namespace, pool, record) {
+            match self.read_chunk_raw_inner(namespace, pool, record).await {
                 Ok(raw) => {
                     hasher.update(&raw);
                     total = total.saturating_add(raw.len() as u64);
@@ -1461,16 +1459,10 @@ impl CacheDataPort for LocalCacheStorage {
     }
 
     async fn verify_variant(&self, namespace: &CacheNamespace, variant: &NarVariant) -> bool {
-        let path = self.variant_file_path(namespace, variant);
-        let Ok(metadata) = fs::metadata(&path) else {
-            return false;
-        };
-        if metadata.len() != variant.file_size {
-            return false;
-        }
-        match sha256_file(&path) {
-            Ok((hash, size)) => hash == variant.file_hash && size == variant.file_size,
-            Err(_) => false,
+        let (data_key, _) = Self::variant_keys(namespace, variant);
+        match self.backend.hash_object(&data_key).await {
+            Ok(Some((hash, size))) => hash == variant.file_hash && size == variant.file_size,
+            _ => false,
         }
     }
 
@@ -1499,34 +1491,43 @@ impl CacheDataPort for LocalCacheStorage {
         let mut bytes = request.document.len() as u64;
         let mut manifests = 0u64;
         for hash in &request.manifest_hashes {
-            let source = self.manifest_path(&request.namespace, hash);
+            let data = self
+                .get_manifest_object(&request.namespace, hash, self.max_manifest_export_bytes())
+                .await?;
             let target = manifest_dir.join(format!("{}.json", hash.to_hex()));
-            let size = fs::copy(&source, &target).map_err(|error| {
-                storage_error(&format!("cannot copy manifest {hash} into export"), error)
-            })?;
-            bytes = bytes.saturating_add(size);
+            write_atomic_shared_bytes(&target, &data)?;
+            bytes = bytes.saturating_add(data.len() as u64);
             manifests += 1;
         }
         let mut chunks = 0u64;
         for encoding in &request.chunk_encodings {
-            let source = self.chunk_path(&request.namespace, request.chunk_pool, encoding);
+            let data = self
+                .get_encoded_chunk_inner(
+                    &request.namespace,
+                    request.chunk_pool,
+                    encoding,
+                    encoding.encoded_len.saturating_add(1),
+                )
+                .await?;
             let target = chunk_dir.join(format!(
                 "{}.{}",
                 encoding.encoded_hash.to_hex(),
                 encoding.codec_tag()
             ));
-            let size = fs::copy(&source, &target).map_err(|error| {
-                storage_error(
-                    &format!("cannot copy chunk {} into export", encoding.encoded_hash),
-                    error,
-                )
-            })?;
-            bytes = bytes.saturating_add(size);
+            write_atomic_shared_bytes(&target, &data)?;
+            bytes = bytes.saturating_add(data.len() as u64);
             chunks += 1;
         }
         let mut variants = 0u64;
         for variant in &request.variants {
-            let source = self.variant_file_path(&request.namespace, variant);
+            let (data_key, _) = Self::variant_keys(&request.namespace, variant);
+            let data = self
+                .backend
+                .get_bytes(&data_key, variant.file_size)
+                .await?
+                .ok_or_else(|| {
+                    NodError::artifact("cache.not_found", "variant object is missing during export")
+                })?;
             let target = variant_dir.join(format!(
                 "{}-{}-{}.variant",
                 variant.nar_hash.to_narinfo().replace(':', "_"),
@@ -1536,9 +1537,8 @@ impl CacheDataPort for LocalCacheStorage {
                     .map(|level| level.to_string())
                     .unwrap_or_else(|| "-".into())
             ));
-            let size = fs::copy(&source, &target)
-                .map_err(|error| storage_error("cannot copy variant into export", error))?;
-            bytes = bytes.saturating_add(size);
+            write_atomic_shared_bytes(&target, &data)?;
+            bytes = bytes.saturating_add(data.len() as u64);
             variants += 1;
         }
         Ok(CacheBackupExportOutcome {
@@ -1550,13 +1550,21 @@ impl CacheDataPort for LocalCacheStorage {
     }
 }
 
-/// Reads a byte range from a variant file (helper for the HTTP adapter).
+impl LocalCacheStorage {
+    fn max_manifest_export_bytes(&self) -> u64 {
+        64 * 1024 * 1024
+    }
+}
+
+/// Reads a byte range from a variant file (helper for local callers/tests).
 pub fn read_file_range(path: &Path, start: u64, len: u64) -> Result<Vec<u8>, NodError> {
     let mut file = File::open(path)
         .map_err(|error| storage_error(&format!("cannot open {}", path.display()), error))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| storage_error("cannot seek variant file", error))?;
-    let mut out = vec![0u8; len as usize];
+    let len = usize::try_from(len)
+        .map_err(|_| NodError::artifact("cache.io", "range length exceeds usize"))?;
+    let mut out = vec![0u8; len];
     file.read_exact(&mut out)
         .map_err(|error| storage_error("cannot read variant range", error))?;
     Ok(out)

@@ -257,6 +257,33 @@ let
         sign_outputs = node.cache.buildThrough.signOutputs;
       };
       signing_key_paths = node.cache.signingKeyPaths;
+      storage = {
+        backend = node.cache.storage.backend;
+        s3 = {
+          endpoint = node.cache.storage.s3.endpoint;
+          bucket = node.cache.storage.s3.bucket;
+          prefix = node.cache.storage.s3.prefix;
+          region = node.cache.storage.s3.region;
+          path_style = node.cache.storage.s3.pathStyle;
+          access_key_id_file = node.cache.storage.s3.accessKeyIdFile;
+          secret_access_key_file = node.cache.storage.s3.secretAccessKeyFile;
+          access_key_id_env = node.cache.storage.s3.accessKeyIdEnv;
+          secret_access_key_env = node.cache.storage.s3.secretAccessKeyEnv;
+          timeout_secs = node.cache.storage.s3.timeoutSecs;
+          connect_timeout_secs = node.cache.storage.s3.connectTimeoutSecs;
+          max_retries = node.cache.storage.s3.maxRetries;
+          retry_backoff_ms = node.cache.storage.s3.retryBackoffMs;
+          multipart_threshold_bytes = node.cache.storage.s3.multipartThresholdBytes;
+          multipart_part_size_bytes = node.cache.storage.s3.multipartPartSizeBytes;
+          read_your_writes = node.cache.storage.s3.readYourWrites;
+        };
+      };
+      scrub = {
+        enabled = node.cache.scrub.enabled;
+        interval_secs = node.cache.scrub.intervalSecs;
+        verify_variants = node.cache.scrub.verifyVariants;
+        auto_repair = node.cache.scrub.autoRepair;
+      };
       upstream_http_caches = map (entry: {
         base_url = entry.baseUrl;
         timeout_secs = entry.timeoutSecs;
@@ -2039,6 +2066,135 @@ in
                     output, logs or schemas.
                   '';
                 };
+                storage = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      backend = lib.mkOption {
+                        type = lib.types.enum [ "local" "s3" ];
+                        default = "local";
+                        description = "Cache object-storage backend (`local` default or optional S3-compatible).";
+                      };
+                      s3 = lib.mkOption {
+                        type = lib.types.submodule {
+                          options = {
+                            endpoint = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "S3-compatible HTTP(S) origin (no path, query, fragment or userinfo).";
+                            };
+                            bucket = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "S3-compatible bucket name.";
+                            };
+                            prefix = lib.mkOption {
+                              type = lib.types.str;
+                              default = "";
+                              description = "Optional object key prefix without leading/trailing slash.";
+                            };
+                            region = lib.mkOption {
+                              type = lib.types.str;
+                              default = "us-east-1";
+                              description = "SigV4 region.";
+                            };
+                            pathStyle = lib.mkOption {
+                              type = lib.types.bool;
+                              default = false;
+                              description = "Use path-style S3 addressing (`endpoint/bucket/key`).";
+                            };
+                            accessKeyIdFile = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "Absolute path to a 0600 file containing the S3 access key id.";
+                            };
+                            secretAccessKeyFile = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "Absolute path to a 0600 file containing the S3 secret access key.";
+                            };
+                            accessKeyIdEnv = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "Environment variable name containing the S3 access key id.";
+                            };
+                            secretAccessKeyEnv = lib.mkOption {
+                              type = lib.types.nullOr lib.types.str;
+                              default = null;
+                              description = "Environment variable name containing the S3 secret access key.";
+                            };
+                            timeoutSecs = lib.mkOption {
+                              type = lib.types.ints.between 1 3600;
+                              default = 30;
+                              description = "S3 request timeout in seconds.";
+                            };
+                            connectTimeoutSecs = lib.mkOption {
+                              type = lib.types.ints.between 1 3600;
+                              default = 5;
+                              description = "S3 connection timeout in seconds.";
+                            };
+                            maxRetries = lib.mkOption {
+                              type = lib.types.ints.between 0 10;
+                              default = 3;
+                              description = "S3 retry count for transient failures.";
+                            };
+                            retryBackoffMs = lib.mkOption {
+                              type = lib.types.ints.between 0 60000;
+                              default = 200;
+                              description = "Base S3 retry backoff in milliseconds.";
+                            };
+                            multipartThresholdBytes = lib.mkOption {
+                              type = lib.types.ints.positive;
+                              default = 8388608;
+                              description = "Object size threshold for S3 multipart upload.";
+                            };
+                            multipartPartSizeBytes = lib.mkOption {
+                              type = lib.types.ints.positive;
+                              default = 8388608;
+                              description = "S3 multipart part size (at least 5 MiB).";
+                            };
+                            readYourWrites = lib.mkOption {
+                              type = lib.types.bool;
+                              default = true;
+                              description = "Confirm each S3 write with a bounded HEAD visibility/ETag check.";
+                            };
+                          };
+                        };
+                        default = { };
+                        description = "S3-compatible backend settings (`[cache.storage.s3]`).";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Optional S3-compatible object storage backend (`[cache.storage]`).";
+                };
+                scrub = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Enable periodic background cache scrub.";
+                      };
+                      intervalSecs = lib.mkOption {
+                        type = lib.types.ints.between 1 2592000;
+                        default = 86400;
+                        description = "Seconds between periodic scrub runs.";
+                      };
+                      verifyVariants = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Verify cached HTTP variants during scrub.";
+                      };
+                      autoRepair = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Automatically repair detected issues after a periodic scrub.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Periodic cache scrub/self-heal schedule (`[cache.scrub]`).";
+                };
                 upstreamHttpCaches = lib.mkOption {
                   type = lib.types.listOf (
                     lib.types.submodule {
@@ -2705,6 +2861,33 @@ in
       {
         assertion = !node.cache.prefetch.enabled || node.cache.prefetch.allowStore || node.cache.prefetch.allowTier1b;
         message = "options.nod.node.cache.prefetch must allow store or tier1b when enabled";
+      }
+      {
+        assertion = node.cache.storage.backend != "s3"
+          || (node.cache.storage.s3.endpoint != null && node.cache.storage.s3.bucket != null);
+        message = "options.nod.node.cache.storage.s3 endpoint and bucket are required when backend = s3";
+      }
+      {
+        assertion = node.cache.storage.backend != "s3"
+          || ((node.cache.storage.s3.accessKeyIdFile != null && node.cache.storage.s3.secretAccessKeyFile != null
+               && node.cache.storage.s3.accessKeyIdEnv == null && node.cache.storage.s3.secretAccessKeyEnv == null)
+              || (node.cache.storage.s3.accessKeyIdEnv != null && node.cache.storage.s3.secretAccessKeyEnv != null
+               && node.cache.storage.s3.accessKeyIdFile == null && node.cache.storage.s3.secretAccessKeyFile == null));
+        message = "options.nod.node.cache.storage.s3 must configure exactly one credential reference mode (file pair or env pair)";
+      }
+      {
+        assertion = node.cache.storage.backend != "local"
+          || (node.cache.storage.s3.endpoint == null && node.cache.storage.s3.bucket == null
+              && node.cache.storage.s3.prefix == "" && node.cache.storage.s3.region == "us-east-1"
+              && node.cache.storage.s3.pathStyle == false
+              && node.cache.storage.s3.accessKeyIdFile == null && node.cache.storage.s3.secretAccessKeyFile == null
+              && node.cache.storage.s3.accessKeyIdEnv == null && node.cache.storage.s3.secretAccessKeyEnv == null
+              && node.cache.storage.s3.timeoutSecs == 30 && node.cache.storage.s3.connectTimeoutSecs == 5
+              && node.cache.storage.s3.maxRetries == 3 && node.cache.storage.s3.retryBackoffMs == 200
+              && node.cache.storage.s3.multipartThresholdBytes == 8388608
+              && node.cache.storage.s3.multipartPartSizeBytes == 8388608
+              && node.cache.storage.s3.readYourWrites == true);
+        message = "options.nod.node.cache.storage.s3 must stay default when backend = local";
       }
       {
         assertion = !node.cache.buildThrough.enabled || node.cache.buildThrough.namespaces != [ ];

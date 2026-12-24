@@ -954,6 +954,251 @@ pub async fn execute_verify(
     }
 }
 
+/// Parsed arguments for the raw `nod cache scrub` leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrubCliArgs {
+    pub store_paths: Vec<String>,
+    pub skip_variants: bool,
+    pub namespace: Option<String>,
+    pub flake: String,
+    pub node_config: Option<std::path::PathBuf>,
+}
+
+/// Parses the raw argument tail of `nod cache scrub` (kept out of the top
+/// Clap enum to keep CLI parsing stack usage bounded).
+pub fn parse_scrub_cli_args(args: &[String]) -> Result<ScrubCliArgs, ApiError> {
+    let mut parsed = ScrubCliArgs {
+        store_paths: Vec::new(),
+        skip_variants: false,
+        namespace: None,
+        flake: ".".to_string(),
+        node_config: None,
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = &args[index];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, ApiError> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).cloned().ok_or_else(|| {
+                ApiError::invalid_input(format!("cache scrub {name} requires a value"))
+            })
+        };
+        match flag {
+            "--path" => parsed.store_paths.push(take_value("--path")?),
+            "--skip-variants" => parsed.skip_variants = true,
+            "--namespace" => parsed.namespace = Some(take_value("--namespace")?),
+            "--flake" => parsed.flake = take_value("--flake")?,
+            "--node-config" => {
+                parsed.node_config = Some(std::path::PathBuf::from(take_value("--node-config")?))
+            }
+            "--help" | "-h" => {
+                return Err(ApiError::invalid_input(
+                    "usage: nod cache scrub [--path PATH ...] [--skip-variants] [--namespace NAME] [--flake PATH] [--node-config PATH]",
+                ))
+            }
+            other => {
+                return Err(ApiError::invalid_input(format!(
+                    "unknown cache scrub argument `{other}`"
+                )))
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// Parsed arguments for the raw `nod cache repair` leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairCliArgs {
+    pub store_paths: Vec<String>,
+    pub skip_variants: bool,
+    pub dry_run: bool,
+    pub namespace: Option<String>,
+    pub approval_id: Option<String>,
+    pub flake: String,
+    pub node_config: Option<std::path::PathBuf>,
+}
+
+/// Parses the raw argument tail of `nod cache repair` (kept out of the top
+/// Clap enum to keep CLI parsing stack usage bounded).
+pub fn parse_repair_cli_args(args: &[String]) -> Result<RepairCliArgs, ApiError> {
+    let mut parsed = RepairCliArgs {
+        store_paths: Vec::new(),
+        skip_variants: false,
+        dry_run: false,
+        namespace: None,
+        approval_id: None,
+        flake: ".".to_string(),
+        node_config: None,
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = &args[index];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, ApiError> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).cloned().ok_or_else(|| {
+                ApiError::invalid_input(format!("cache repair {name} requires a value"))
+            })
+        };
+        match flag {
+            "--path" => parsed.store_paths.push(take_value("--path")?),
+            "--skip-variants" => parsed.skip_variants = true,
+            "--dry-run" => parsed.dry_run = true,
+            "--namespace" => parsed.namespace = Some(take_value("--namespace")?),
+            "--approval-id" => parsed.approval_id = Some(take_value("--approval-id")?),
+            "--flake" => parsed.flake = take_value("--flake")?,
+            "--node-config" => {
+                parsed.node_config = Some(std::path::PathBuf::from(take_value("--node-config")?))
+            }
+            "--help" | "-h" => {
+                return Err(ApiError::invalid_input(
+                    "usage: nod cache repair [--path PATH ...] [--skip-variants] [--dry-run] [--namespace NAME] [--approval-id ID] [--flake PATH] [--node-config PATH]",
+                ))
+            }
+            other => {
+                return Err(ApiError::invalid_input(format!(
+                    "unknown cache repair argument `{other}`"
+                )))
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// Executes `nod cache scrub`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_scrub(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_paths: Vec<String>,
+    skip_variants: bool,
+    namespace: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_scrub, CacheScrubInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_scrub(
+        &ctx,
+        CacheScrubInput {
+            namespace,
+            store_paths,
+            verify_variants: !skip_variants,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheScrub.as_str(), &report)?;
+    } else {
+        println!(
+            "scrub {}: {} (manifests={}, chunks={}, variants={}, issues={}, orphan_manifests={}, orphan_chunks={})",
+            if report.ok { "ok" } else { "issues" },
+            report.namespace,
+            report.manifests_checked,
+            report.chunks_checked,
+            report.variants_checked,
+            report.issues.len(),
+            report.orphan_manifest_objects,
+            report.orphan_chunk_objects
+        );
+        for issue in &report.issues {
+            println!("  {}: {}", issue.kind, issue.detail);
+        }
+    }
+    if report.ok {
+        Ok(())
+    } else {
+        let failed = report.issues.len();
+        Err(crate::domain::errors::NodError::artifact(
+            "cache.scrub_failed",
+            format!("{failed} cache scrub issue(s) found"),
+        )
+        .into())
+    }
+}
+
+/// Executes `nod cache repair`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_repair(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    store_paths: Vec<String>,
+    skip_variants: bool,
+    dry_run: bool,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_repair, CacheRepairInput};
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_repair(
+        &ctx,
+        CacheRepairInput {
+            namespace,
+            store_paths,
+            verify_variants: !skip_variants,
+            dry_run,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CacheRepair.as_str(), &report)?;
+    } else {
+        println!(
+            "repair {} {}: {} (issues={}, manifests_rewritten={}, variants_removed={}, quarantined={}, deleted={}, unavailable={}, bytes={})",
+            if report.dry_run { "plan" } else { "executed" },
+            report.namespace,
+            if report.ok { "ok" } else { "issues-remain" },
+            report.issues.len(),
+            report.repaired_manifests,
+            report.removed_variants,
+            report.quarantined_objects,
+            report.deleted_objects,
+            report.unavailable_paths.len(),
+            report.bytes_reclaimed
+        );
+        for issue in &report.issues {
+            println!("  {}: {}", issue.kind, issue.detail);
+        }
+    }
+    if report.dry_run || report.ok {
+        Ok(())
+    } else {
+        Err(crate::domain::errors::NodError::artifact(
+            "cache.repair_failed",
+            "cache repair completed with unresolved issues",
+        )
+        .into())
+    }
+}
+
 /// Executes `nod cache gc`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_gc(
@@ -1308,6 +1553,44 @@ mod tests {
         assert!(parse_fetch_cli_args(&[]).is_err());
         assert!(parse_fetch_cli_args(&["--path".into()]).is_err());
         assert!(parse_fetch_cli_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn scrub_and_repair_cli_parsers_handle_flags_and_validation() {
+        let scrub = parse_scrub_cli_args(&[
+            "--path=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            "--path".into(),
+            "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-other".into(),
+            "--skip-variants".into(),
+            "--namespace".into(),
+            "acme".into(),
+            "--flake=/tmp/flake".into(),
+            "--node-config".into(),
+            "/tmp/node.toml".into(),
+        ])
+        .unwrap();
+        assert_eq!(scrub.store_paths.len(), 2);
+        assert!(scrub.skip_variants);
+        assert_eq!(scrub.namespace.as_deref(), Some("acme"));
+        assert_eq!(scrub.flake, "/tmp/flake");
+        assert_eq!(scrub.node_config, Some(PathBuf::from("/tmp/node.toml")));
+        assert!(parse_scrub_cli_args(&["--bogus".into()]).is_err());
+        assert!(parse_scrub_cli_args(&["--namespace".into()]).is_err());
+
+        let repair = parse_repair_cli_args(&[
+            "--path".into(),
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            "--dry-run".into(),
+            "--skip-variants".into(),
+            "--approval-id=appr-1".into(),
+        ])
+        .unwrap();
+        assert_eq!(repair.store_paths.len(), 1);
+        assert!(repair.dry_run);
+        assert!(repair.skip_variants);
+        assert_eq!(repair.approval_id.as_deref(), Some("appr-1"));
+        assert!(parse_repair_cli_args(&["--bogus".into()]).is_err());
+        assert!(parse_repair_cli_args(&["--approval-id".into()]).is_err());
     }
 
     #[test]

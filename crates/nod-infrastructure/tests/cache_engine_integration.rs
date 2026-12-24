@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use nod_application::cache::{
     CacheDeleteRequest, CacheExportRequest, CacheGcRequest, CacheMetadataPushRequest,
     CacheOperationContext, CachePinKind, CachePinRequest, CachePushRequest, CacheRebuildRequest,
-    CacheService, CacheServiceOptions, CacheVerifyRequest,
+    CacheRepairRequest, CacheScrubRequest, CacheService, CacheServiceOptions, CacheVerifyRequest,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::{
@@ -1141,4 +1141,347 @@ async fn concurrent_variant_and_push_requests_preserve_consistency() {
         .await
         .unwrap();
     assert!(report.ok, "{:?}", report.issues);
+}
+#[tokio::test]
+async fn scrub_and_repair_quarantine_corrupt_chunks_and_mark_paths_unavailable() {
+    let fixture = make_fixture(
+        CacheTrustPolicy {
+            require_manifest_signature: false,
+            require_nix_signatures: false,
+            allow_unsigned: true,
+            ..Default::default()
+        },
+        small_quota(),
+    )
+    .await;
+    let nar = nar_with_file("data.txt", &b"scrub payload ".repeat(128));
+    let path = write_nar_file(&fixture._temp, "scrub.nar", &nar).await;
+    fixture
+        .service
+        .push_nar(push_request(
+            &fixture.namespace,
+            STORE_PATH,
+            path,
+            &nar,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    let (_, variant) = fixture
+        .service
+        .resolve_narinfo(
+            &fixture.namespace,
+            STORE_HASH,
+            None,
+            &CacheOperationContext::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let variant_path = fixture
+        .storage
+        .variant_local_path(&fixture.namespace, &variant)
+        .unwrap();
+    assert!(variant_path.is_file());
+
+    let clean = fixture
+        .service
+        .scrub(CacheScrubRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(clean.ok, "{:?}", clean.issues);
+    assert_eq!(clean.manifests_checked, 1);
+    assert!(clean.chunks_checked >= 1);
+
+    // Corrupt one chunk encoding object.
+    let chunk_files: Vec<PathBuf> = walk_files(&fixture._temp.path().join("cache/chunks"));
+    assert!(!chunk_files.is_empty());
+    std::fs::write(&chunk_files[0], b"corrupted scrub chunk").unwrap();
+    let scrub = fixture
+        .service
+        .scrub(CacheScrubRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!scrub.ok);
+    assert!(scrub
+        .issues
+        .iter()
+        .any(|issue| issue.store_path.as_deref() == Some(STORE_PATH)));
+    assert!(scrub
+        .issues
+        .iter()
+        .any(|issue| issue.kind == "chunk_verify" || issue.kind == "corrupt_nar"));
+
+    // Dry-run computes the plan without mutating anything.
+    let dry = fixture
+        .service
+        .repair(CacheRepairRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            dry_run: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.unavailable_paths, vec![STORE_PATH.to_string()]);
+    assert!(dry.quarantined_objects >= 1);
+    assert!(chunk_files[0].is_file());
+    assert!(fixture
+        .index
+        .get_store_path(&fixture.namespace, STORE_PATH)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Executed repair quarantines the corrupt object and marks the path
+    // unavailable with a tombstone; subsequent scrub is clean and no stale
+    // metadata is served.
+    let repaired = fixture
+        .service
+        .repair(CacheRepairRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            dry_run: false,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(repaired.ok, "{:?}", repaired.issues);
+    assert_eq!(repaired.unavailable_paths, vec![STORE_PATH.to_string()]);
+    assert!(repaired.quarantined_objects >= 1, "{repaired:?}");
+    assert!(repaired.bytes_reclaimed > 0);
+    assert!(!chunk_files[0].is_file());
+    assert!(fixture
+        .index
+        .get_store_path(&fixture.namespace, STORE_PATH)
+        .await
+        .unwrap()
+        .is_none());
+    let tombstones = fixture
+        .index
+        .list_tombstones(&fixture.namespace)
+        .await
+        .unwrap();
+    assert!(tombstones.iter().any(
+        |tombstone| tombstone.store_path.as_deref() == Some(STORE_PATH)
+            && tombstone.reason == "scrub_repair"
+    ));
+    let after = fixture
+        .service
+        .scrub(CacheScrubRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(after.ok, "{:?}", after.issues);
+    let usage = fixture.usage.0.lock().unwrap().clone();
+    assert!(usage
+        .iter()
+        .any(|event| event.operation == CacheUsageOperation::Scrub));
+    assert!(usage
+        .iter()
+        .any(|event| event.operation == CacheUsageOperation::Repair));
+    let metrics = fixture.index.metrics(&fixture.namespace).await.unwrap();
+    assert!(metrics.scrub_runs >= 3);
+    assert!(metrics.scrub_issues >= 1);
+    assert!(metrics.scrub_repairs >= 1);
+    assert!(metrics.scrub_quarantined >= 1);
+}
+
+#[tokio::test]
+async fn scrub_repair_rewrites_missing_manifest_removes_bad_variant_and_orphans() {
+    let fixture = make_fixture(
+        CacheTrustPolicy {
+            require_manifest_signature: false,
+            require_nix_signatures: false,
+            allow_unsigned: true,
+            ..Default::default()
+        },
+        small_quota(),
+    )
+    .await;
+    let nar = nar_with_file("data.txt", &b"repair payload ".repeat(96));
+    let path = write_nar_file(&fixture._temp, "repair.nar", &nar).await;
+    fixture
+        .service
+        .push_nar(push_request(
+            &fixture.namespace,
+            STORE_PATH,
+            path,
+            &nar,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    let (_, variant) = fixture
+        .service
+        .resolve_narinfo(
+            &fixture.namespace,
+            STORE_HASH,
+            None,
+            &CacheOperationContext::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Delete the manifest object while the index still knows it.
+    let manifest_files: Vec<PathBuf> = walk_files(&fixture._temp.path().join("cache/manifests"));
+    assert_eq!(manifest_files.len(), 1);
+    std::fs::remove_file(&manifest_files[0]).unwrap();
+    // Add one orphan manifest object and one orphan chunk object.
+    let orphan_manifest_bytes = b"{\"orphan\":true}".to_vec();
+    let orphan_hash = nod_domain::artifact::ArtifactHash::of_bytes(&orphan_manifest_bytes);
+    fixture
+        .storage
+        .put_manifest_object(&fixture.namespace, &orphan_hash, &orphan_manifest_bytes)
+        .await
+        .unwrap();
+    let orphan_chunk = b"orphan chunk bytes".to_vec();
+    let orphan_encoding = ChunkEncoding {
+        codec: CacheCompression::None,
+        level: None,
+        encoded_hash: nod_domain::artifact::ArtifactHash::of_bytes(&orphan_chunk),
+        raw_len: orphan_chunk.len() as u64,
+        encoded_len: orphan_chunk.len() as u64,
+    };
+    fixture
+        .storage
+        .put_encoded_chunk(
+            &fixture.namespace,
+            ChunkPoolMode::Isolated,
+            &orphan_encoding,
+            &orphan_chunk,
+        )
+        .await
+        .unwrap();
+
+    // Corrupt the cached variant object.
+    let variant_path = fixture
+        .storage
+        .variant_local_path(&fixture.namespace, &variant)
+        .unwrap();
+    std::fs::write(&variant_path, b"broken variant").unwrap();
+
+    let scrub = fixture
+        .service
+        .scrub(CacheScrubRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!scrub.ok);
+    assert!(scrub.orphan_manifest_objects >= 1, "{scrub:?}");
+    assert!(scrub.orphan_chunk_objects >= 1, "{scrub:?}");
+    assert!(scrub
+        .issues
+        .iter()
+        .any(|issue| issue.kind == "bad_manifest_object"));
+    assert!(scrub.issues.iter().any(|issue| issue.kind == "bad_variant"));
+
+    let dry = fixture
+        .service
+        .repair(CacheRepairRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            dry_run: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dry.repaired_manifests, 1, "{dry:?}");
+    assert_eq!(dry.removed_variants, 1, "{dry:?}");
+    assert!(dry.unavailable_paths.is_empty(), "{dry:?}");
+    assert!(!manifest_files[0].is_file());
+    assert!(variant_path.is_file());
+
+    let repaired = fixture
+        .service
+        .repair(CacheRepairRequest {
+            namespace: fixture.namespace.clone(),
+            store_paths: Vec::new(),
+            verify_variants: true,
+            dry_run: false,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(repaired.ok, "{repaired:?}");
+    assert_eq!(repaired.repaired_manifests, 1, "{repaired:?}");
+    assert_eq!(repaired.removed_variants, 1, "{repaired:?}");
+    assert!(repaired.unavailable_paths.is_empty(), "{repaired:?}");
+    assert!(repaired.deleted_objects >= 2, "{repaired:?}");
+    assert!(manifest_files[0].is_file());
+    assert!(!variant_path.is_file());
+    assert!(!fixture
+        .storage
+        .has_encoded_chunk(
+            &fixture.namespace,
+            ChunkPoolMode::Isolated,
+            &orphan_encoding,
+        )
+        .await
+        .unwrap());
+    assert!(!fixture
+        .storage
+        .list_manifest_objects(&fixture.namespace)
+        .await
+        .unwrap()
+        .contains(&orphan_hash));
+    // Index entry for the removed variant is gone and the variant regenerates.
+    assert!(fixture
+        .index
+        .list_variants(&fixture.namespace)
+        .await
+        .unwrap()
+        .is_empty());
+    let (_, regenerated) = fixture
+        .service
+        .resolve_narinfo(
+            &fixture.namespace,
+            STORE_HASH,
+            None,
+            &CacheOperationContext::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .storage
+        .variant_local_path(&fixture.namespace, &regenerated)
+        .unwrap()
+        .is_file());
+    assert!(
+        fixture
+            .service
+            .scrub(CacheScrubRequest {
+                namespace: fixture.namespace.clone(),
+                store_paths: Vec::new(),
+                verify_variants: true,
+                context: CacheOperationContext::default(),
+            })
+            .await
+            .unwrap()
+            .ok
+    );
 }

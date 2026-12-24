@@ -18,6 +18,7 @@ use crate::cache::model::{
     DEFAULT_MAX_CACHE_MANIFEST_BYTES, DEFAULT_MAX_NARINFO_BYTES, DEFAULT_MAX_NAR_BYTES,
 };
 use crate::cache::peer::CachePeerCacheEvictionPolicy;
+use crate::cache::storage::CacheStorageConfig;
 use crate::capability::NodeCapabilityId;
 use crate::errors::NodError;
 use crate::identity::NodeId;
@@ -147,6 +148,12 @@ pub struct CacheConfig {
     /// Opt-in HTTP binary-cache listener.
     #[serde(default)]
     pub http: CacheHttpConfig,
+    /// Object-storage backend selection (`local` default, optional `s3`).
+    #[serde(default)]
+    pub storage: CacheStorageConfig,
+    /// Periodic scrub/self-heal schedule.
+    #[serde(default)]
+    pub scrub: CacheScrubConfig,
 }
 
 fn default_namespace() -> String {
@@ -191,6 +198,8 @@ impl Default for CacheConfig {
             limits: CacheLimitsConfig::default(),
             trust: CacheTrustConfig::default(),
             http: CacheHttpConfig::default(),
+            storage: CacheStorageConfig::default(),
+            scrub: CacheScrubConfig::default(),
         }
     }
 }
@@ -252,6 +261,8 @@ impl CacheConfig {
         self.signing.validate()?;
         self.build_through.validate()?;
         self.http.validate()?;
+        self.storage.validate()?;
+        self.scrub.validate()?;
         Ok(())
     }
 
@@ -1600,6 +1611,54 @@ impl CacheHttpConfig {
     }
 }
 
+/// Default periodic scrub interval (24 hours).
+pub const DEFAULT_CACHE_SCRUB_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// `[cache.scrub]` periodic integrity scrub / self-heal schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheScrubConfig {
+    /// Enable periodic background scrub runs.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Seconds between periodic scrub runs.
+    #[serde(default = "default_scrub_interval")]
+    pub interval_secs: u64,
+    /// Verify cached HTTP variants as well as manifests/chunks.
+    #[serde(default = "default_true")]
+    pub verify_variants: bool,
+    /// Automatically repair detected issues after a periodic scrub.
+    #[serde(default)]
+    pub auto_repair: bool,
+}
+
+fn default_scrub_interval() -> u64 {
+    DEFAULT_CACHE_SCRUB_INTERVAL_SECS
+}
+
+impl Default for CacheScrubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_scrub_interval(),
+            verify_variants: true,
+            auto_repair: false,
+        }
+    }
+}
+
+impl CacheScrubConfig {
+    /// Validates scrub schedule bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.interval_secs == 0 || self.interval_secs > 30 * 24 * 60 * 60 {
+            return Err(NodError::config(
+                "cache.scrub.interval_secs must be 1..=2592000",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// HTTP read authentication policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1877,6 +1936,45 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = CacheConfig::default();
         bad.build_through.negative_cache_max_entries = 0;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn storage_and_scrub_config_validate_strictly() {
+        let defaults = CacheConfig::default();
+        assert_eq!(
+            defaults.storage.backend,
+            crate::cache::storage::CacheStorageBackend::Local
+        );
+        assert!(!defaults.scrub.enabled);
+        assert_eq!(
+            defaults.scrub.interval_secs,
+            DEFAULT_CACHE_SCRUB_INTERVAL_SECS
+        );
+        defaults.validate().unwrap();
+        let parsed = toml::from_str::<CacheConfig>(
+            "[enabled]\n", // invalid TOML value type for enabled
+        );
+        assert!(parsed.is_err());
+        let parsed = toml::from_str::<CacheConfig>(
+            "enabled = true\n[storage]\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"nod-cache\"\nprefix = \"cache\"\npath_style = true\naccess_key_id_env = \"AWS_ACCESS_KEY_ID\"\nsecret_access_key_env = \"AWS_SECRET_ACCESS_KEY\"\n[scrub]\nenabled = true\ninterval_secs = 60\nauto_repair = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.storage.backend,
+            crate::cache::storage::CacheStorageBackend::S3
+        );
+        assert!(parsed.scrub.enabled && parsed.scrub.auto_repair);
+        parsed.validate().unwrap();
+        assert!(toml::from_str::<CacheConfig>(
+            "enabled = true\n[storage]\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"nod-cache\"\naccess_key_id_env = \"AWS_ACCESS_KEY_ID\"\nsecret_access_key_env = \"AWS_SECRET_ACCESS_KEY\"\ninline_secret = \"nope\"\n"
+        )
+        .is_err());
+        let mut bad = CacheConfig::default();
+        bad.storage.s3.endpoint = Some("http://127.0.0.1:9000".into());
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.scrub.interval_secs = 0;
         assert!(bad.validate().is_err());
     }
 

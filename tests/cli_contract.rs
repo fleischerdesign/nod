@@ -140,7 +140,7 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 49);
+    assert_eq!(operations.len(), 51);
     assert_eq!(operations[0]["id"], "capabilities_list");
     assert_eq!(operations[27]["id"], "provider_rollback");
     assert_eq!(operations[27]["effect"], "destructive");
