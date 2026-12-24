@@ -49,7 +49,8 @@ Feature: Capabilities are validated, described and registered
   Scenario: built-in registry lists all core capabilities
     Then `NodeCapabilitySet::builtin()` contains the built-in capability ids
       for exec, store, git/source, provider, coordinate, peer/transport,
-      audit/approval/desired/cache
+      audit/approval/desired and cache (cache.serve/status/push/verify/gc/pin/
+      unpin/export/delete/rebuild/fetch/peers/peer/prefetch/keys/scrub/repair)
     And `validate()` succeeds
 
   Scenario: plugin descriptors extend the registry without shadowing built-ins

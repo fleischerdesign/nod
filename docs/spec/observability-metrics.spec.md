@@ -189,7 +189,8 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
   Scenario: no metrics listener is opened
     Given the daemon runs
     Then metrics are served only through the daemon client transport
-    And no TCP listener is created
+    And no metrics TCP listener is created (the only opt-in inbound listener in
+      nod is the separate HTTP cache frontend, `[cache.http]`, ADR-072)
 ```
 
 ---

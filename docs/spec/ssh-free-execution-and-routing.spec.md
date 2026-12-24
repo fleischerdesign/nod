@@ -136,6 +136,15 @@ Feature: The engine routes operations to local or remote node capability executo
     Otherwise the local build provider builds and deployment transfers the
       closure through the artifact data plane
 
+  Scenario: cache build-through reuses exec.build on trusted builders
+    Given `[cache.build_through]` explicitly configured with trusted builders
+    When an authorized cache miss carries a derivation hint
+    Then the cache node dispatches the existing `exec.build` capability over
+      Iroh to a configured trusted builder (ADR-074), fetches the builder's
+      authorized Tier 0 output and ingests it into Tier 2
+    And it does not introduce a local implicit build, a new transport, SSH
+      fallback or fleet-wide replication
+
   Scenario: no silent downgrade or SSH fallback
     Then missing capability/version/transport errors surface instead of using
       a weaker executor or SSH

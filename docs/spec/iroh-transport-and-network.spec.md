@@ -88,7 +88,9 @@ Feature: Relay use is explicit, failover-capable and never reads payload
   Scenario: no relay payload visibility and no inbound TCP listener
     Then relays carry encrypted QUIC packets and cannot read payload
     And the transport opens UDP sockets only
-    And no inbound TCP listener is created
+    And the transport creates no inbound TCP listener (the separate opt-in
+      Nix HTTP binary-cache frontend `[cache.http]`, default off, is the only
+      opt-in inbound TCP listener in nod; ADR-072)
     And public relays are never used unless relay_mode is explicitly `default`
 ```
 

@@ -204,7 +204,13 @@ Feature: The state directory has one enforced private/shared layout
 
   Scenario: shared operational state lives under shared
     Then the layout holds `state.json`, `sync.lock`, `events.jsonl` (rotated),
-      `providers/`, `coordinator-state.json` and the default artifact cache
+      `providers/`, `coordinator-state.json`, the default artifact cache
+      (`artifacts/`) and the default namespace cache under `cache/`
+      (`chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral
+      `stage/`, optional `peer-cache/`, `keys/`, `gc-roots/`,
+      `tier0-gc-root-leases/`, scratch `tmp/` and `staging/`; with S3 storage
+      the immutable objects live in the bucket and local state keeps
+      index/staging/temp/keys)
 
   Scenario: legacy layouts are rejected
     Given any of state.json, sync.lock, events.jsonl, approvals.json,

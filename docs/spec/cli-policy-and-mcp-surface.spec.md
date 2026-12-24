@@ -43,6 +43,24 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | store pull          | catalog_operation  |
       | store serve         | catalog_operation  |
       | cache serve         | catalog_operation  |
+      | cache status        | catalog_operation  |
+      | cache push          | catalog_operation  |
+      | cache verify        | catalog_operation  |
+      | cache scrub         | catalog_operation  |
+      | cache repair        | catalog_operation  |
+      | cache gc            | catalog_operation  |
+      | cache pin           | catalog_operation  |
+      | cache unpin         | catalog_operation  |
+      | cache export        | catalog_operation  |
+      | cache delete        | catalog_operation  |
+      | cache rebuild-index | catalog_operation  |
+      | cache peers         | catalog_operation  |
+      | cache fetch         | catalog_operation  |
+      | cache prefetch      | catalog_operation  |
+      | cache keys          | catalog_operation  |
+      | cache keys rotate   | catalog_operation  |
+      | cache keys retire   | catalog_operation  |
+      | cache keys revoke   | catalog_operation  |
       | reconcile           | catalog_operation  |
       | reconcile --apply   | catalog_operation  |
       | reconcile --rollback| catalog_operation  |
@@ -95,8 +113,7 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | provider adopt --apply        | cli_provider  | state_changing |
       | config                        | cli_config    | read_only      |
       | store optimize                | cli_store     | state_changing |
-      | cache push                    | cli_cache     | state_changing |
-      | cache push --dry-run          | cli_cache     | read_only      |
+      | store push                    | cli_store     | state_changing |
       | graph                         | cli_graph     | read_only      |
       | export json                   | cli_export    | read_only      |
       | init                          | cli_init      | state_changing |

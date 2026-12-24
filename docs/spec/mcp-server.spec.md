@@ -178,14 +178,18 @@ Feature: --read-only restricts the server to observation tools
     And there are 23 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
       `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
-      `cache_serve`, `daemon_trigger`, `daemon_pause`, `daemon_resume`,
-      `daemon_reload` and `daemon_drain` are absent
+      `cache_serve`, `cache_push`, `cache_gc`, `cache_pin`, `cache_unpin`,
+      `cache_export`, `cache_delete`, `cache_rebuild_index`, `cache_fetch`,
+      `cache_prefetch`, `cache_key_rotate`, `cache_key_retire`,
+      `cache_key_revoke`, `cache_repair`, `daemon_trigger`, `daemon_pause`,
+      `daemon_resume`, `daemon_reload` and `daemon_drain` are absent
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `sync_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
       `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
       `provider_status`, `provider_plan`, `audit_list`, `coordinator_status`,
-      `coordinator_nodes`, `coordinator_queue` and `coordinator_leases`
-      are present
+      `coordinator_nodes`, `coordinator_queue`, `coordinator_leases`,
+      `cache_status`, `cache_verify`, `cache_peers`, `cache_keys` and
+      `cache_scrub` are present
 
   Scenario: read-only mode rejects a call to a filtered tool
     Given `nod mcp --read-only`

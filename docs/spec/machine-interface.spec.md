@@ -287,12 +287,14 @@ Feature: Global output flags replace per-command JSON flags
     And `rollback` is internal/event-only and not accepted by CLI `--action` parsing
     And CLI `--action` accepts only `switch`, `test` and `boot`
 
-  Scenario: streaming operations include query, provider and store operations
+  Scenario: streaming operations include query, provider, store and cache operations
     Given the catalog entries `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `deploy_apply`, `rollback_apply`, `sync_plan`, `sync_apply`,
-      `provider_plan`, `provider_apply`, `store_pull` and `store_serve`
-    Then all eleven declare `streaming_events: true`
-    And query/provider/store operations emit operation_started,
+      `provider_plan`, `provider_apply`, `store_pull`, `store_serve`,
+      `cache_push`, `cache_verify`, `cache_gc`, `cache_fetch` and
+      `cache_prefetch`
+    Then all sixteen declare `streaming_events: true`
+    And query/provider/store/cache operations emit operation_started,
       operation_progress and operation_finished events
     And deploy/rollback/sync keep their deployment/cycle events
     And `daemon_events` declares `streaming_events: false`
@@ -361,6 +363,24 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | store_pull         | state_changing | none        | idempotent      | true       | true      |
       | store_serve        | state_changing | none        | idempotent      | true       | true      |
       | cache_serve        | state_changing | none        | idempotent      | true       | false     |
+      | cache_status       | read_only      | none        | pure            | false      | false     |
+      | cache_push         | state_changing | none        | idempotent      | true       | true      |
+      | cache_verify       | read_only      | none        | idempotent      | false      | true      |
+      | cache_gc           | destructive    | none        | idempotent      | false      | true      |
+      | cache_pin          | state_changing | none        | non_idempotent  | false      | false     |
+      | cache_unpin        | state_changing | none        | idempotent      | false      | false     |
+      | cache_export       | state_changing | none        | idempotent      | false      | false     |
+      | cache_delete       | destructive    | none        | non_idempotent  | false      | false     |
+      | cache_rebuild_index| destructive    | none        | idempotent      | false      | false     |
+      | cache_peers        | read_only      | none        | pure            | false      | false     |
+      | cache_fetch        | state_changing | none        | idempotent      | true       | true      |
+      | cache_prefetch     | state_changing | none        | idempotent      | true       | true      |
+      | cache_keys         | read_only      | none        | pure            | false      | false     |
+      | cache_key_rotate   | state_changing | none        | idempotent      | false      | false     |
+      | cache_key_retire   | state_changing | none        | idempotent      | false      | false     |
+      | cache_key_revoke   | destructive    | none        | idempotent      | false      | false     |
+      | cache_scrub        | read_only      | none        | pure            | false      | false     |
+      | cache_repair       | destructive    | none        | idempotent      | false      | false     |
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
     Given the schema for `SyncRunInput` is generated with `schemars`

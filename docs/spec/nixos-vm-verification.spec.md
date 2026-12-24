@@ -5,6 +5,13 @@
 > `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`. VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
+> Cache contract details live in
+> [cache-engine-and-http.spec.md](cache-engine-and-http.spec.md),
+> [cache-peer-serving-and-tiers.spec.md](cache-peer-serving-and-tiers.spec.md)
+> and
+> [cache-trust-build-through-and-keys.spec.md](cache-trust-build-through-and-keys.spec.md)
+> (ADR-072–074). S3-compatible storage is verified by offline conformance/
+> integration tests, not a VM or real cloud service.
 
 ## Flake checks
 
@@ -74,3 +81,6 @@
   (`nod-test-harness`) rather than a production gateway service.
 - Canary promotion gates, full sync cycles and 8 MiB journal rotation remain
   covered by in-process tests; cursor expiry uses an unknown cursor.
+- Cache TLS/mTLS termination is not in core (plain opt-in HTTP listener behind
+  a reverse proxy); xz/bzip2 codecs, real cloud S3 services, public discovery/
+  WAN relays and multi-writer S3 coordination are explicit deferrals.

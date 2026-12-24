@@ -89,6 +89,13 @@ Feature: The worker tracks node presence and capabilities with tenant binding
   Scenario: lease tracking
     Then renew/revoke requests record tracked lease records with states
       active/expired/revoked/conflict/stale_epoch/offline/failed and errors
+
+  Scenario: cache availability hints
+    Then the worker records TTL-bound `cache_availability` hints only for
+      online registered nodes with valid tenant/trust binding, clamps TTL to
+      3600 s, bounds the table and purges hints on offline/revocation/expiry
+    And snapshots expose `cache_availability`; hints are advisory and never
+      grant access (ADR-073, cache-peer-serving-and-tiers.spec.md)
 ```
 
 ---
@@ -173,6 +180,7 @@ Feature: Self-hosted nod works without SaaS and the SaaS product stays out of co
     And per-tenant quotas/rate limits, hosted gateways/services and
       production TLS gateway deployment are deferred to a separate future
       service consuming the generic ports/worker library
-    And documentation does not present planned SaaS or I10 cache features as
-      shipped
+    And documentation does not present future SaaS features or explicitly
+      deferred cache limits as shipped (I10 cache scope and deferrals are
+      recorded in ADR-072–074 and docs/architecture/cache-positioning.md)
 ```
