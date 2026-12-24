@@ -92,6 +92,9 @@ in
     closure_builder = r"""
     ${closureBuilder}
     """
+    closure_builder = closure_builder.replace(
+        "mkdir -p /run/nod-test", f"{coreutils_path}/mkdir -p /run/nod-test"
+    )
 
     def parse_json(out):
         lines = [line for line in out.strip().splitlines() if line.strip()]

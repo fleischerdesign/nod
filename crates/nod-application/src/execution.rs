@@ -558,7 +558,10 @@ impl ExecutionRouter {
                     "source": source_ticket,
                     "transport": "iroh",
                     "manifest_hash": served.manifest_hash,
-                    "idempotency_key": format!("source:{}:{source_path}", builder.name),
+                    "idempotency_key": format!(
+                        "source:{}:{}:{}",
+                        builder.name, source_path, served.manifest_hash
+                    ),
                 }),
                 None,
             )
@@ -2005,6 +2008,10 @@ mod tests {
             assert_eq!(caps, vec!["store.pull", "exec.build"]);
             assert_eq!(remote_calls[1].1["flake_path"], source);
             assert_eq!(remote_calls[0].1["source"], "source-ticket");
+            assert!(remote_calls[0].1["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .contains("source-manifest"));
         }
 
         // Wrong declared output path fails that target.
