@@ -73,12 +73,26 @@ impl ProcessProvider {
             builder.env(name, value);
         }
 
-        let mut child = builder.spawn().map_err(|error| {
-            NodError::provider(format!(
-                "cannot start provider {}: {error}",
-                command.display()
-            ))
-        })?;
+        // On Unix a concurrent fork can inherit a freshly written script's
+        // open write descriptor briefly, making exec fail with ETXTBSY even
+        // though the write is closed. Retry only that transient error before
+        // reporting a broken provider command.
+        let mut attempts = 0u8;
+        let mut child = loop {
+            match builder.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.raw_os_error() == Some(26 /* ETXTBSY */) && attempts < 25 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => {
+                    return Err(NodError::provider(format!(
+                        "cannot start provider {}: {error}",
+                        command.display()
+                    )))
+                }
+            }
+        };
 
         let stdin = child
             .stdin
