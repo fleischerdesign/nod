@@ -183,7 +183,7 @@ in
                 f'            expectedCapabilities = [ {expected} ];\n'
                 f'            build = {{ }};\n'
                 f'            rollout = {{ }};\n'
-                f'            healthChecks = {{ }};\n'
+                f'            healthChecks = {{ systemd = {{ }}; }};\n'
                 f'            hooks = {{ }};\n'
                 f'            daemon = {{ enable = false; }};\n'
                 f'            node = {{\n'
