@@ -23,6 +23,8 @@ pub mod operations;
 pub mod pipeline;
 pub mod protocol_error;
 pub mod provider_settings;
+pub mod pull;
 pub mod remote_security;
+pub mod rollout;
 pub mod selection;
 pub mod use_cases;

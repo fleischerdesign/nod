@@ -21,10 +21,12 @@ use nod_domain::capability::{
     CapabilityDescriptor, EffectiveCapability, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
 use nod_domain::errors::NodError;
+use nod_domain::event::Event;
 use nod_domain::governance::SignedPolicyLayer;
 use nod_domain::host::NodePeer;
 use nod_domain::identity::{NodeId, NodeKeypair, TrustAnchors};
 use nod_domain::node_config::NodeConfig;
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
 use nod_domain::ports::cache_peer::CachePeerServePort;
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
@@ -45,6 +47,7 @@ use nod_protocol::messages::{
     LeaseRevoke, Message, OperationAccepted, OperationError, OperationProgress, OperationRequest,
     OperationResult,
 };
+use nod_protocol::GIT_OPS_PERMIT_FEATURE;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -54,15 +57,39 @@ use crate::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport, TlsFa
 
 /// Protocol feature for authorization-gated cache peer manifest/chunk messages.
 pub const CACHE_PEER_FEATURE: &str = "cache-peer-v1";
-const NODE_FEATURES: &[&str] = &["capabilities-v1", CACHE_PEER_FEATURE];
+/// Baseline features every `nod-node/1` peer must negotiate.
+const NODE_REQUIRED_FEATURES: &[&str] = &["capabilities-v1"];
+/// Optional features advertised by this implementation.
+const NODE_OPTIONAL_FEATURES: &[&str] = &[CACHE_PEER_FEATURE, GIT_OPS_PERMIT_FEATURE];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
 const OPERATION_DEADLINE_SECS: u64 = 300;
 
 pub(crate) fn node_features() -> Vec<String> {
-    NODE_FEATURES
+    NODE_REQUIRED_FEATURES
+        .iter()
+        .chain(NODE_OPTIONAL_FEATURES.iter())
+        .map(|feature| (*feature).to_string())
+        .collect()
+}
+
+pub(crate) fn required_node_features() -> Vec<String> {
+    NODE_REQUIRED_FEATURES
         .iter()
         .map(|feature| (*feature).to_string())
         .collect()
+}
+
+fn require_gitops_permit_feature(features: &[String], peer_host: &str) -> Result<(), NodError> {
+    if features
+        .iter()
+        .any(|feature| feature == GIT_OPS_PERMIT_FEATURE)
+    {
+        return Ok(());
+    }
+    Err(NodError::capability(
+        "capability.version_mismatch",
+        format!("peer `{peer_host}` did not negotiate protocol feature `{GIT_OPS_PERMIT_FEATURE}`"),
+    ))
 }
 
 fn envelope(message: Message, correlation_id: Option<String>) -> Envelope {
@@ -231,7 +258,7 @@ impl NodeProtocolServer {
             anchors: config.peer_trust_anchors()?,
             tenant: config.trust.tenant.clone(),
             trust_domain: config.trust.trust_domain.clone(),
-            required_features: node_features(),
+            required_features: required_node_features(),
         };
         let capabilities = descriptors_from_descriptor(&descriptor);
         let limits = descriptor.limits.clone();
@@ -686,6 +713,89 @@ async fn handle_server_stream(
                     }
                 }
             }
+            Message::GitOpsPermit(permit) => {
+                let permit = *permit;
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == GIT_OPS_PERMIT_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "gitops.permit",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!(
+                                "protocol feature `{GIT_OPS_PERMIT_FEATURE}` was not negotiated"
+                            ),
+                        ),
+                    )
+                    .await;
+                    let _ = stream.close().await;
+                    break;
+                }
+                match security
+                    .service
+                    .accept_gitops_permit(&permit, Some(session.peer_node_id), now())
+                    .await
+                {
+                    Ok(ack) => {
+                        if let Some(sink) = &security.event_sink {
+                            if ack.accepted {
+                                sink.emit(Event::GitOpsPermitAccepted {
+                                    permit_id: permit.permit_id.clone(),
+                                    target: permit.target_host.clone(),
+                                    action: permit.action.as_str().to_string(),
+                                    sequence: permit.sequence,
+                                    authority_epoch: permit.authority_epoch,
+                                    plan_hash: permit.plan_hash.clone(),
+                                });
+                            } else {
+                                sink.emit(Event::GitOpsPermitRejected {
+                                    permit_id: permit.permit_id.clone(),
+                                    target: Some(permit.target_host.clone()),
+                                    code: ack
+                                        .code
+                                        .clone()
+                                        .unwrap_or_else(|| "gitops.permit_rejected".into()),
+                                    detail: ack
+                                        .message
+                                        .clone()
+                                        .unwrap_or_else(|| "permit rejected".into()),
+                                });
+                            }
+                        }
+                        send_message(
+                            &mut stream,
+                            Message::GitOpsPermitAck(ack),
+                            Some(permit.permit_id.clone()),
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        let api = ApiError::from(error);
+                        let ack = GitOpsPermitAck::rejected(
+                            &permit,
+                            api.body.code.clone(),
+                            api.body.message.clone(),
+                        );
+                        if let Some(sink) = &security.event_sink {
+                            sink.emit(Event::GitOpsPermitRejected {
+                                permit_id: permit.permit_id.clone(),
+                                target: Some(permit.target_host.clone()),
+                                code: api.body.code,
+                                detail: api.body.message,
+                            });
+                        }
+                        send_message(
+                            &mut stream,
+                            Message::GitOpsPermitAck(ack),
+                            Some(permit.permit_id.clone()),
+                        )
+                        .await?;
+                    }
+                }
+            }
             Message::CacheManifestRequest(request) => {
                 let Some(handler) = &peer_cache else {
                     send_cache_capability_error(&mut stream, &request.request_id).await;
@@ -1097,7 +1207,7 @@ impl IrohRemoteNodePort {
             anchors: TrustAnchors::new([target]),
             tenant: self.config.trust.tenant.clone(),
             trust_domain: self.config.trust.trust_domain.clone(),
-            required_features: node_features(),
+            required_features: required_node_features(),
         }
     }
 
@@ -1310,6 +1420,46 @@ impl IrohRemoteNodePort {
             }
         }
     }
+    /// Sends a signed pull permit and waits for the target acknowledgement.
+    pub async fn send_gitops_permit(
+        &self,
+        peer: &NodePeer,
+        permit: &GitOpsPermit,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        let (mut stream, ack) = self.open_session(peer).await?;
+        if let Err(error) = require_gitops_permit_feature(&ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::GitOpsPermit(Box::new(permit.clone())),
+            Some(permit.permit_id.clone()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the pull-permit stream before acknowledgement",
+            ));
+        };
+        match message {
+            Message::GitOpsPermitAck(ack) => {
+                if ack.permit_id != permit.permit_id {
+                    return Err(NodError::transport(
+                        "transport.protocol",
+                        "pull-permit acknowledgement id mismatch",
+                    ));
+                }
+                Ok(ack)
+            }
+            Message::OperationError(error) => Err(protocol_error_to_nod(&error.error)),
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during permit acknowledgement",
+            )),
+        }
+    }
 }
 
 #[async_trait]
@@ -1470,6 +1620,14 @@ impl RemoteNodePort for IrohRemoteNodePort {
     async fn descriptor(&self, peer: &NodePeer) -> Result<NodeDescriptor, NodError> {
         let (_stream, ack) = self.open_session(peer).await?;
         Ok(descriptor_from_ack(&ack))
+    }
+
+    async fn send_gitops_permit(
+        &self,
+        peer: &NodePeer,
+        permit: GitOpsPermit,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        IrohRemoteNodePort::send_gitops_permit(self, peer, &permit).await
     }
 }
 
@@ -2097,6 +2255,177 @@ mod tests {
         }
 
         server.shutdown().await;
+        transport.close().await.unwrap();
+    }
+
+    #[test]
+    fn client_rejects_peer_without_gitops_permit_feature_before_sending() {
+        let old_peer = vec!["capabilities-v1".to_string()];
+        let error = require_gitops_permit_feature(&old_peer, "target").unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.version_mismatch"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(GIT_OPS_PERMIT_FEATURE));
+        let new_peer = vec![
+            "capabilities-v1".to_string(),
+            GIT_OPS_PERMIT_FEATURE.to_string(),
+        ];
+        require_gitops_permit_feature(&new_peer, "target").unwrap();
+    }
+
+    #[tokio::test]
+    async fn unnegotiated_gitops_permit_is_rejected_with_typed_protocol_error() {
+        use nod_domain::node_config::GitOpsPullAction;
+        use nod_domain::permit::{GitOpsPermit, PullArtifactSource};
+        use nod_domain::ports::transport::TransportEndpoint;
+        use nod_protocol::handshake::create_hello;
+
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([91; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([92; 32]));
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![client_key.node_id().to_hex()];
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let server_descriptor = descriptor(&server_config, &server_key);
+        let executor = Arc::new(EchoExecutor {
+            descriptor: server_descriptor.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            dir.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([client_key.node_id()]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(dir.path()));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(dir.path()));
+        let policy_slot = Arc::new(std::sync::RwLock::new(None));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform,
+                None,
+                &server_config,
+            )
+            .unwrap(),
+        );
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context(
+            service,
+            policy_slot,
+            None,
+            None,
+        );
+        let server = NodeProtocolServer::start(
+            transport.clone(),
+            server_config,
+            server_key.clone(),
+            server_descriptor,
+            executor,
+            security,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let client_transport = IrohTransport::bind(&client_config.transport.iroh, &client_key)
+            .await
+            .unwrap();
+        let connection = client_transport
+            .connect(&TransportEndpoint::new(ticket.clone()))
+            .await
+            .unwrap();
+        let mut stream = connection.open_stream().await.unwrap();
+        let hello = create_hello(
+            &client_key,
+            vec![NODE_PROTOCOL_VERSION],
+            Some("acme".into()),
+            Some("default".into()),
+            BTreeMap::new(),
+            Vec::new(),
+            vec!["capabilities-v1".into()],
+            NodeLimits::default(),
+            crate::crypto::random_nonce().unwrap(),
+            now() + chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        send_message(&mut stream, Message::Hello(hello.clone()), None)
+            .await
+            .unwrap();
+        let ack = match recv_message(&mut stream).await.unwrap().unwrap() {
+            Message::HelloAck(ack) => ack,
+            other => panic!("expected HelloAck, got {other:?}"),
+        };
+        let expectation = HandshakeExpectation {
+            anchors: TrustAnchors::new([server_key.node_id()]),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            required_features: required_node_features(),
+        };
+        ack.verify(&hello, &expectation, now()).unwrap();
+        assert!(
+            !ack.features
+                .iter()
+                .any(|feature| feature == GIT_OPS_PERMIT_FEATURE),
+            "old peer must not negotiate the optional feature: {:?}",
+            ack.features
+        );
+        let finish = create_finish(&client_key, &hello, &ack).unwrap();
+        send_message(&mut stream, Message::HandshakeFinish(finish), None)
+            .await
+            .unwrap();
+
+        let mut permit = GitOpsPermit {
+            permit_id: "permit-1".into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: "target".into(),
+            action: GitOpsPullAction::Switch,
+            expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
+            artifact_sources: vec![PullArtifactSource {
+                node_id: client_key.node_id(),
+                source_ticket: "nod-iroh:v1:ticket".into(),
+                manifest_hash: "b".repeat(64),
+            }],
+            authority_epoch: 1,
+            sequence: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            expires_at: now() + chrono::Duration::seconds(60),
+            nonce: nod_domain::identity::Nonce::from_bytes([7; 32]),
+            signer: client_key.node_id(),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        permit.sign(&client_key).unwrap();
+        send_message(&mut stream, Message::GitOpsPermit(Box::new(permit)), None)
+            .await
+            .unwrap();
+        let reply = recv_message(&mut stream).await.unwrap().unwrap();
+        match reply {
+            Message::OperationError(error) => {
+                assert_eq!(error.error.code, "capability.version_mismatch");
+                assert!(error.error.message.contains(GIT_OPS_PERMIT_FEATURE));
+            }
+            other => panic!("expected typed OperationError, got {other:?}"),
+        }
+        server.shutdown().await;
+        let _ = client_transport.close().await;
         transport.close().await.unwrap();
     }
 }

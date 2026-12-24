@@ -37,6 +37,7 @@ use nod_domain::governance::PolicySet;
 use nod_domain::host::HostEntity;
 use nod_domain::idempotency::{JournalOutcome, JournalState};
 use nod_domain::node_config::NodeConfig;
+use nod_domain::permit::PullPermitStatus;
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     NodeEventQueryPort,
@@ -714,6 +715,33 @@ impl LocalCapabilityHandler {
                     "current_closure": closure.map(|path| path.display().to_string()),
                 }))
             }
+            "gitops_pull" => {
+                let enabled = self
+                    .node_config
+                    .gitops
+                    .as_ref()
+                    .is_some_and(|gitops| gitops.pull.enabled);
+                let status = if let Some(store) = self.ctx.pull_permit_state() {
+                    match store.load().await? {
+                        Some(state) => state.status(enabled),
+                        None => PullPermitStatus {
+                            enabled,
+                            target_host: Some(host.name.clone()),
+                            ..Default::default()
+                        },
+                    }
+                } else {
+                    PullPermitStatus {
+                        enabled,
+                        target_host: Some(host.name.clone()),
+                        ..Default::default()
+                    }
+                };
+                Ok(json!({
+                    "host": host.name,
+                    "pull": status,
+                }))
+            }
             "info" => {
                 let closure = self.ctx.local_deployer().current_closure(&host).await?;
                 let booted = std::fs::canonicalize("/run/booted-system").ok();
@@ -1111,6 +1139,7 @@ fn error_code(error: &NodError) -> &str {
         NodError::Transport { code, .. } => code,
         NodError::Artifact { code, .. } => code,
         NodError::Policy { code, .. } => code,
+        NodError::GitOps { code, .. } => code,
         NodError::Busy { .. } => "host.busy",
         _ => "internal",
     }
@@ -1342,6 +1371,156 @@ mod tests {
             *deployer.calls.lock().unwrap(),
             vec!["activate:target:switch", "rollback:target"]
         );
+    }
+
+    #[tokio::test]
+    async fn pull_worker_uses_local_policy_and_refuses_denied_permit_before_activation() {
+        use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
+        use nod_domain::identity::NodeKeypair;
+        use nod_domain::node_config::{
+            ArtifactsConfig, AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullConfig,
+        };
+        use nod_domain::permit::{
+            GitOpsPermit, PullArtifactSource, PullPermitExecutionStatus, PullPermitState,
+        };
+        use nod_domain::ports::pull_permit::PullPermitStatePort;
+
+        struct MemoryPullStore {
+            state: std::sync::Mutex<PullPermitState>,
+        }
+        #[async_trait]
+        impl PullPermitStatePort for MemoryPullStore {
+            async fn load(&self) -> Result<Option<PullPermitState>, NodError> {
+                Ok(Some(self.state.lock().unwrap().clone()))
+            }
+            async fn save(&self, state: &PullPermitState) -> Result<(), NodError> {
+                *self.state.lock().unwrap() = state.clone();
+                Ok(())
+            }
+        }
+
+        let authority = NodeKeypair::from_secret_bytes([101; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([102; 32]);
+        let expected = format!("/nix/store/{}", "0".repeat(32) + "-target");
+        let mut permit = GitOpsPermit {
+            permit_id: "p-policy".into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: "target".into(),
+            action: nod_domain::node_config::GitOpsPullAction::Switch,
+            expected_closure: expected.clone(),
+            artifact_sources: vec![PullArtifactSource {
+                node_id: publisher.node_id(),
+                source_ticket: "nod-iroh:v1:publisher".into(),
+                manifest_hash: "b".repeat(64),
+            }],
+            authority_epoch: 1,
+            sequence: 1,
+            tenant: Some("vm".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            expires_at: now() + chrono::Duration::seconds(300),
+            nonce: nod_domain::identity::Nonce::from_bytes([9; 32]),
+            signer: authority.node_id(),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        permit.sign(&authority).unwrap();
+        let mut state = PullPermitState::new("target");
+        state.accept(permit, now());
+
+        let mut config = NodeConfig::default();
+        config.capabilities.enabled = [
+            builtin::STORE_PULL,
+            builtin::EXEC_ACTIVATE,
+            builtin::EXEC_ROLLBACK,
+            builtin::EXEC_HEALTH,
+            builtin::EXEC_STATUS,
+        ]
+        .iter()
+        .map(|capability| NodeCapabilityId::parse(capability).unwrap())
+        .collect();
+        config.artifacts = ArtifactsConfig {
+            enabled: true,
+            trusted_nodes: vec![publisher.node_id().to_hex()],
+            ..Default::default()
+        };
+        config.gitops = Some(GitOpsConfig {
+            pull: GitOpsPullConfig {
+                enabled: true,
+                actions: vec![nod_domain::node_config::GitOpsPullAction::Switch],
+            },
+            ..Default::default()
+        });
+        config.authority = Some(AuthorityConfig {
+            kind: AuthorityKind::LocalGitops,
+            coordinator_node_id: None,
+            tenant: None,
+        });
+        let capabilities = NodeCapabilitySet::builtin();
+        let mut environment = CapabilityEnvironment {
+            nix: true,
+            systemd: true,
+            root: true,
+            network: true,
+            arch: "x86_64".into(),
+            ..Default::default()
+        };
+        environment.features.insert("artifacts".into());
+        let mut node_descriptor = config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec!["nod-node/1".into()],
+            &capabilities,
+            &environment,
+        );
+        node_descriptor.node_id = "d".repeat(64);
+
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let app = Arc::new(
+            AppContext::new(Arc::new(NoEvaluator), deployer.clone(), deployer.clone())
+                .with_state_dir(path.clone())
+                .with_node_config(config.clone()),
+        );
+        let policy = PolicySet::from_document(
+            nod_domain::governance::PolicyDocument::from_toml_str(
+                "version = 1\ndefault = \"deny\"\n",
+            )
+            .unwrap(),
+        );
+        let policy_slot = Arc::new(std::sync::RwLock::new(Some(Arc::new(policy))));
+        let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(
+            LocalCapabilityHandler::new(app.clone(), &path, &path, config, node_descriptor)
+                .with_enforce_capabilities(true)
+                .with_enforce_policy(true)
+                .with_policy_slot(policy_slot)
+                .with_journal(false),
+        );
+        let store = Arc::new(MemoryPullStore {
+            state: std::sync::Mutex::new(state),
+        });
+        let runtime = PullPermitRuntime::new(
+            store.clone(),
+            "target",
+            vec![nod_domain::node_config::GitOpsPullAction::Switch],
+        );
+        let worker = PullPermitWorker::new(app, runtime, handler);
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert!(
+            deployer.calls.lock().unwrap().is_empty(),
+            "denied permit must never activate"
+        );
+        let stored = store.load().await.unwrap().unwrap();
+        assert!(stored.pending.is_empty());
+        assert_eq!(stored.results[0].status, PullPermitExecutionStatus::Failed);
+        assert_eq!(stored.results[0].stage, "policy");
+        assert!(stored.results[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy.denied"));
     }
 
     #[tokio::test]

@@ -630,6 +630,7 @@ impl From<NodError> for ApiError {
                 Self::new(ErrorKind::Conflict, "conflict", detail, true)
             }
             NodError::Timeout { detail } => Self::new(ErrorKind::Timeout, "timeout", detail, true),
+            NodError::GitOps { code, detail } => Self::new(ErrorKind::Refused, code, detail, false),
             NodError::CursorExpired {
                 detail,
                 earliest_cursor,

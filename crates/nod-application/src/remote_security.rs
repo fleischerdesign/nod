@@ -19,10 +19,12 @@ use nod_domain::identity::{
     IdentityState, NodeId, Nonce, RevocationList, RotationStatement, TrustAnchors,
 };
 use nod_domain::node_config::{AuthorityConfig, AuthorityKind, NodeConfig};
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
 use nod_domain::ports::approval_store::{
     ApprovalAssertionPort, ApprovalError, AssertionConsumption,
 };
 use nod_domain::ports::authority::AuthorityStateStorePort;
+use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PlatformPolicyStorePort;
 use nod_domain::time::Timestamp;
@@ -37,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audit::AuditService;
 use crate::governance::policy_capability_for_node;
+use crate::pull::PullPermitRuntime;
 
 /// Security context shared with the node protocol server.
 pub struct NodeProtocolSecurity {
@@ -48,6 +51,8 @@ pub struct NodeProtocolSecurity {
     pub audit: Option<Arc<AuditService>>,
     /// Offline audit forwarding service.
     pub audit_forwarder: Option<Arc<AuditForwardService>>,
+    /// Optional daemon event sink for permit lifecycle events.
+    pub event_sink: Option<Arc<dyn EventSink>>,
 }
 
 impl std::fmt::Debug for NodeProtocolSecurity {
@@ -71,6 +76,7 @@ pub struct RemoteSecurityService {
     node_tags: Vec<String>,
     node_roles: Vec<String>,
     authority: Option<AuthorityConfig>,
+    pull_permits: Option<Arc<PullPermitRuntime>>,
     replay: Mutex<ReplayGuard>,
     grants: Mutex<ConsumedGrantSet>,
 }
@@ -110,9 +116,21 @@ impl RemoteSecurityService {
             node_tags: node_config.tags.clone(),
             node_roles: node_config.roles.clone(),
             authority: node_config.authority.clone(),
+            pull_permits: None,
             replay: Mutex::new(ReplayGuard::new(DEFAULT_REPLAY_CAPACITY)),
             grants: Mutex::new(ConsumedGrantSet::new(DEFAULT_REPLAY_CAPACITY)),
         })
+    }
+
+    /// Binds the target pull-permit runtime used to verify and queue permits.
+    pub fn with_pull_permits(mut self, runtime: Arc<PullPermitRuntime>) -> Self {
+        self.pull_permits = Some(runtime);
+        self
+    }
+
+    /// The bound target pull-permit runtime, when configured.
+    pub fn pull_permits(&self) -> Option<Arc<PullPermitRuntime>> {
+        self.pull_permits.clone()
     }
 
     /// Builds the protocol security context with a shared policy slot.
@@ -122,11 +140,23 @@ impl RemoteSecurityService {
         audit: Option<Arc<AuditService>>,
         audit_forwarder: Option<Arc<AuditForwardService>>,
     ) -> Arc<NodeProtocolSecurity> {
+        Self::protocol_context_with_events(service, policy_slot, audit, audit_forwarder, None)
+    }
+
+    /// Builds the protocol security context including an optional event sink.
+    pub fn protocol_context_with_events(
+        service: Arc<Self>,
+        policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+        audit: Option<Arc<AuditService>>,
+        audit_forwarder: Option<Arc<AuditForwardService>>,
+        event_sink: Option<Arc<dyn EventSink>>,
+    ) -> Arc<NodeProtocolSecurity> {
         Arc::new(NodeProtocolSecurity {
             service,
             policy_slot,
             audit,
             audit_forwarder,
+            event_sink,
         })
     }
 
@@ -483,6 +513,96 @@ impl RemoteSecurityService {
             self.consume_assertion(acting, assertion, now).await?;
         }
         Ok(verified)
+    }
+
+    /// Verifies and queues one signed target-side pull permit.
+    ///
+    /// Signature, tenant/trust-domain binding, authority signer, target
+    /// binding, expiry, nonce replay, duplicate permit id and epoch/sequence
+    /// monotonicity are enforced before the permit is persisted in the private
+    /// queue. The acknowledgement confirms queueing, not execution.
+    pub async fn accept_gitops_permit(
+        &self,
+        permit: &GitOpsPermit,
+        peer: Option<NodeId>,
+        now: Timestamp,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        let runtime = self.pull_permits.clone().ok_or_else(|| {
+            NodError::gitops(
+                "gitops.pull_not_configured",
+                "target pull permit executor is not configured on this node",
+            )
+        })?;
+        if !runtime.action_allowed(permit.action) {
+            return Err(NodError::gitops(
+                "gitops.permit_action_not_allowed",
+                format!(
+                    "action `{}` is not enabled in local gitops.pull.actions",
+                    permit.action.as_str()
+                ),
+            ));
+        }
+        permit.verify(now)?;
+        let state = self.identity_store.load()?;
+        self.check_binding(
+            &state,
+            permit.tenant.as_deref(),
+            permit.trust_domain.as_deref(),
+        )
+        .map_err(|error| {
+            NodError::gitops(
+                "gitops.permit_binding",
+                format!("permit tenant/trust-domain binding failed: {error}"),
+            )
+        })?;
+        if let Some(peer) = peer {
+            if permit.signer != peer {
+                return Err(NodError::gitops(
+                    "gitops.permit_signer",
+                    "permit signer does not match the authenticated peer",
+                ));
+            }
+        }
+        self.check_authority_signer(&state, permit.signer, now)
+            .map_err(|error| {
+                NodError::gitops(
+                    "gitops.permit_signer",
+                    format!("permit signer is not authorized: {error}"),
+                )
+            })?;
+        if permit.target_host != runtime.target_host() {
+            return Err(NodError::gitops(
+                "gitops.permit_target_mismatch",
+                format!(
+                    "permit targets host `{}`, this node is `{}`",
+                    permit.target_host,
+                    runtime.target_host()
+                ),
+            ));
+        }
+        let _guard = runtime.lock().await;
+        let mut permit_state = runtime.load_for_target().await?;
+        permit_state.check_acceptance(permit)?;
+        self.check_control_nonce(permit.nonce, permit.expires_at, now)?;
+        permit_state.accept(permit.clone(), now);
+        runtime.store().save(&permit_state).await?;
+        runtime.notify();
+        let signer = Principal::node(permit.signer, permit.tenant.clone());
+        self.audit_event(
+            AuditOperation::pull(),
+            Some(&signer),
+            format!(
+                "pull permit accepted id={} target={} action={} sequence={} epoch={} plan_hash={}",
+                permit.permit_id,
+                permit.target_host,
+                permit.action.as_str(),
+                permit.sequence,
+                permit.authority_epoch,
+                permit.plan_hash
+            ),
+        )
+        .await?;
+        Ok(GitOpsPermitAck::accepted(permit))
     }
 
     /// Applies a signed platform policy update after verifying anchor,
@@ -1251,13 +1371,16 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::pull::PullPermitRuntime;
     use async_trait::async_trait;
     use nod_domain::authority::AuthorityState;
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, SignedPolicyLayer};
     use nod_domain::identity::{EnrollmentRegistry, NodeKeypair, Nonce, Signature, TrustState};
-    use nod_domain::node_config::NodeConfig;
+    use nod_domain::node_config::{AuthorityKind, GitOpsPullAction, NodeConfig};
+    use nod_domain::permit::{GitOpsPermit, PullArtifactSource, PullPermitState};
     use nod_domain::ports::approval_store::ApprovalError;
     use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
+    use nod_domain::ports::pull_permit::PullPermitStatePort;
     use nod_domain::time::from_unix_secs;
     use nod_domain::trust::{DelegationGrant, Principal, RequestScope, SignedRequest};
 
@@ -2305,5 +2428,325 @@ mod tests {
         drain_join.await.unwrap();
         assert_eq!(drain_service.outbox_len(), 0);
         assert_eq!(drain_sender.calls.lock().unwrap().len(), 2);
+    }
+
+    struct MemoryPermitStore {
+        state: Mutex<Option<PullPermitState>>,
+    }
+
+    impl MemoryPermitStore {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PullPermitStatePort for MemoryPermitStore {
+        async fn load(&self) -> Result<Option<PullPermitState>, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        async fn save(&self, state: &PullPermitState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    fn permit_by(
+        authority: &NodeKeypair,
+        permit_id: &str,
+        sequence: u64,
+        authority_epoch: u64,
+        nonce: u8,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> GitOpsPermit {
+        let mut permit = GitOpsPermit {
+            permit_id: permit_id.into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: "web-1".into(),
+            action: GitOpsPullAction::Switch,
+            expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-test"),
+            artifact_sources: vec![PullArtifactSource {
+                node_id: authority.node_id(),
+                source_ticket: "nod-iroh:v1:ticket".into(),
+                manifest_hash: "b".repeat(64),
+            }],
+            authority_epoch,
+            sequence,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(issued_at),
+            expires_at: from_unix_secs(expires_at),
+            nonce: Nonce::from_bytes([nonce; 32]),
+            signer: authority.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        permit.sign(authority).unwrap();
+        permit
+    }
+
+    fn pull_service(
+        anchors: Vec<NodeId>,
+        actions: Vec<GitOpsPullAction>,
+    ) -> (
+        RemoteSecurityService,
+        Arc<MemoryPermitStore>,
+        Arc<RecordingAudit>,
+    ) {
+        let authority = AuthorityConfig {
+            kind: AuthorityKind::LocalGitops,
+            coordinator_node_id: None,
+            tenant: None,
+        };
+        let (service, _, audit) = service(anchors, Some(authority));
+        let store = Arc::new(MemoryPermitStore::new());
+        let runtime = PullPermitRuntime::new(store.clone(), "web-1", actions);
+        (service.with_pull_permits(runtime), store, audit)
+    }
+
+    #[tokio::test]
+    async fn pull_permit_is_verified_queued_and_duplicate_nonce_stale_rejected() {
+        let authority = NodeKeypair::from_secret_bytes([60; 32]);
+        let (service, store, audit) = pull_service(
+            vec![authority.node_id()],
+            vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
+        );
+        let now = from_unix_secs(1_700_000_010);
+        let permit = permit_by(&authority, "p-1", 1, 1, 1, 1_700_000_000, 1_700_000_300);
+        let ack = service
+            .accept_gitops_permit(&permit, Some(authority.node_id()), now)
+            .await
+            .unwrap();
+        assert!(ack.accepted && ack.queued);
+        assert_eq!(ack.permit_id, "p-1");
+        {
+            let state = store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.authority_epoch, 1);
+            assert_eq!(state.last_sequence, 1);
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[0].permit_id, "p-1");
+        }
+        assert!(audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::pull()));
+
+        // Exact duplicate is rejected without mutating the queue.
+        let duplicate = service
+            .accept_gitops_permit(&permit, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(duplicate, NodError::GitOps { ref code, .. } if code == "gitops.permit_duplicate"),
+            "{duplicate:?}"
+        );
+        assert_eq!(
+            store.state.lock().unwrap().as_ref().unwrap().pending.len(),
+            1
+        );
+
+        // A new permit reusing the nonce is a replay and is not queued.
+        let replay = permit_by(&authority, "p-2", 2, 1, 1, 1_700_000_000, 1_700_000_300);
+        let error = service
+            .accept_gitops_permit(&replay, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Policy { ref code, .. } if code == "policy.replay"),
+            "{error:?}"
+        );
+        assert_eq!(
+            store.state.lock().unwrap().as_ref().unwrap().pending.len(),
+            1
+        );
+
+        // Sequence and epoch are monotonic; stale permits are refused.
+        let next = permit_by(&authority, "p-3", 2, 1, 2, 1_700_000_000, 1_700_000_300);
+        service
+            .accept_gitops_permit(&next, Some(authority.node_id()), now)
+            .await
+            .unwrap();
+        let epoch_two = permit_by(&authority, "p-4", 3, 2, 3, 1_700_000_000, 1_700_000_300);
+        service
+            .accept_gitops_permit(&epoch_two, Some(authority.node_id()), now)
+            .await
+            .unwrap();
+        {
+            let state = store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.authority_epoch, 2);
+            assert_eq!(state.last_sequence, 3);
+            assert_eq!(
+                state.pending.len(),
+                1,
+                "older epoch pending permits are superseded"
+            );
+            assert_eq!(state.pending[0].permit_id, "p-4");
+        }
+        let stale_epoch = permit_by(&authority, "p-5", 4, 1, 4, 1_700_000_000, 1_700_000_300);
+        let error = service
+            .accept_gitops_permit(&stale_epoch, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_stale_epoch")
+        );
+        let stale_sequence = permit_by(&authority, "p-6", 3, 2, 5, 1_700_000_000, 1_700_000_300);
+        let error = service
+            .accept_gitops_permit(&stale_sequence, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_stale_sequence")
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_permit_rejects_bad_signature_binding_target_expiry_and_signer() {
+        let authority = NodeKeypair::from_secret_bytes([61; 32]);
+        let other = NodeKeypair::from_secret_bytes([62; 32]);
+        let (service, store, _) = pull_service(
+            vec![authority.node_id(), other.node_id()],
+            vec![GitOpsPullAction::Switch],
+        );
+        let now = from_unix_secs(1_700_000_010);
+
+        let mut bad = permit_by(&authority, "p-bad", 1, 1, 1, 1_700_000_000, 1_700_000_300);
+        bad.signature = Signature::from_bytes([9; 64]);
+        let error = service
+            .accept_gitops_permit(&bad, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_signature")
+        );
+
+        let mut expired = permit_by(&authority, "p-exp", 1, 1, 2, 1_700_000_000, 1_700_000_005);
+        expired.expires_at = from_unix_secs(1_700_000_005);
+        // Re-sign after changing expiry.
+        expired.sign(&authority).unwrap();
+        let error = service
+            .accept_gitops_permit(&expired, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_expired")
+        );
+
+        let mut wrong_target = permit_by(
+            &authority,
+            "p-target",
+            1,
+            1,
+            3,
+            1_700_000_000,
+            1_700_000_300,
+        );
+        wrong_target.target_host = "web-2".into();
+        wrong_target.sign(&authority).unwrap();
+        let error = service
+            .accept_gitops_permit(&wrong_target, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_target_mismatch")
+        );
+
+        let mut wrong_tenant = permit_by(
+            &authority,
+            "p-tenant",
+            1,
+            1,
+            4,
+            1_700_000_000,
+            1_700_000_300,
+        );
+        wrong_tenant.tenant = Some("other".into());
+        wrong_tenant.sign(&authority).unwrap();
+        let error = service
+            .accept_gitops_permit(&wrong_tenant, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_binding")
+        );
+
+        let unauthorized = permit_by(&other, "p-signer", 1, 1, 5, 1_700_000_000, 1_700_000_300);
+        // Restrict anchors so `other` is not a valid authority signer.
+        let (restricted, _, _) =
+            pull_service(vec![authority.node_id()], vec![GitOpsPullAction::Switch]);
+        let error = restricted
+            .accept_gitops_permit(&unauthorized, None, now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_signer")
+        );
+
+        let mut rollback = permit_by(
+            &authority,
+            "p-action",
+            1,
+            1,
+            6,
+            1_700_000_000,
+            1_700_000_300,
+        );
+        rollback.action = GitOpsPullAction::Rollback;
+        rollback.expected_closure = String::new();
+        rollback.artifact_sources.clear();
+        rollback.sign(&authority).unwrap();
+        let error = service
+            .accept_gitops_permit(&rollback, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_action_not_allowed")
+        );
+
+        assert!(
+            store.state.lock().unwrap().is_none(),
+            "rejected permits never enter the queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_permit_requires_configured_runtime_and_authenticated_peer() {
+        let authority = NodeKeypair::from_secret_bytes([63; 32]);
+        let peer = NodeKeypair::from_secret_bytes([64; 32]);
+        let authority_config = AuthorityConfig {
+            kind: AuthorityKind::LocalGitops,
+            coordinator_node_id: None,
+            tenant: None,
+        };
+        let (service, _, _) = service(
+            vec![authority.node_id(), peer.node_id()],
+            Some(authority_config),
+        );
+        let permit = permit_by(&authority, "p-1", 1, 1, 1, 1_700_000_000, 1_700_000_300);
+        let now = from_unix_secs(1_700_000_010);
+        let error = service
+            .accept_gitops_permit(&permit, Some(authority.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.pull_not_configured")
+        );
+
+        let (service, _, _) = pull_service(
+            vec![authority.node_id(), peer.node_id()],
+            vec![GitOpsPullAction::Switch],
+        );
+        let error = service
+            .accept_gitops_permit(&permit, Some(peer.node_id()), now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.permit_signer")
+        );
     }
 }
