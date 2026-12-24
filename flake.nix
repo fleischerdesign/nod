@@ -699,6 +699,10 @@
           inherit pkgs nod;
         });
 
+        vm-gitops-pull = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-pull.nix {
+          inherit pkgs nod;
+        });
+
         vm-artifacts = pkgs.testers.nixosTest (import ./tests/nixos/vm-artifacts.nix {
           inherit pkgs nod;
         });
