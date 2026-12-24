@@ -33,15 +33,27 @@ pub fn check_declared(
 ) -> Result<(), NodError> {
     let declared: Vec<DeclaredDaemon> = hosts.iter().map(DeclaredDaemon::from_host).collect();
 
-    if let Some(self_daemon) = declared
+    let self_scope = declared
         .iter()
-        .find(|daemon| daemon.enable && daemon.host == self_host)
-    {
-        if !scope_equals(&self_daemon.scope, actual_scope) {
+        .find(|daemon| daemon.host == self_host)
+        .and_then(|daemon| daemon.scope.as_ref());
+    match self_scope {
+        Some(scope) if scope_equals(scope, actual_scope) => {}
+        Some(_) => {
             return Err(NodError::ownership(
                 "ownership.scope_mismatch",
                 format!(
-                    "declared daemon scope on self host '{}' differs from the runtime scope",
+                    "declared GitOps scope on self host '{}' differs from the runtime scope",
+                    self_host
+                ),
+                Vec::new(),
+            ));
+        }
+        None => {
+            return Err(NodError::ownership(
+                "ownership.scope_mismatch",
+                format!(
+                    "self host '{}' does not declare a GitOps scope for this worker",
                     self_host
                 ),
                 Vec::new(),
@@ -61,7 +73,7 @@ pub fn check_declared(
         return Err(NodError::ownership(
             "ownership.overlap",
             format!(
-                "daemon scope on '{}' may overlap declared daemon(s): {}",
+                "GitOps scope on '{}' may overlap declared GitOps scope(s): {}",
                 self_host,
                 hosts.join(", ")
             ),
@@ -118,10 +130,22 @@ mod tests {
     ) -> HostEntity {
         let mut host = HostEntity::new(name, "10.0.0.1", false);
         host.nod_config.daemon.enable = enable;
-        host.nod_config.daemon.targets = targets.iter().map(|value| value.to_string()).collect();
-        host.nod_config.daemon.all = all;
-        host.nod_config.daemon.tag = tag.map(str::to_string);
-        host.nod_config.daemon.role = role.map(str::to_string);
+        host.nod_config.node = Some(nod_domain::node_config::NodeConfig {
+            gitops: Some(nod_domain::node_config::GitOpsConfig {
+                targets: targets.iter().map(|value| value.to_string()).collect(),
+                all,
+                tag: tag.map(str::to_string),
+                role: role.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        host
+    }
+
+    fn runtime_only_host(name: &str, enable: bool) -> HostEntity {
+        let mut host = HostEntity::new(name, "10.0.0.1", false);
+        host.nod_config.daemon.enable = enable;
         host
     }
 
@@ -149,11 +173,11 @@ mod tests {
     }
 
     #[test]
-    fn matching_self_scope_and_disjoint_or_disabled_others_pass() {
+    fn matching_self_scope_and_disjoint_or_runtime_only_others_pass() {
         let hosts = vec![
             host("self", true, &["web-01"], false, Some("prod"), None),
             host("other", true, &["db-01"], false, None, None),
-            host("disabled", false, &["web-01"], false, None, None),
+            runtime_only_host("builder", true),
         ];
         check_declared(
             &hosts,
@@ -161,6 +185,16 @@ mod tests {
             &scope(&["web-01"], false, Some("prod"), None),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn undeclared_self_is_refused_for_a_gitops_worker() {
+        let hosts = vec![runtime_only_host("self", true)];
+        let error =
+            check_declared(&hosts, "self", &scope(&["web-01"], false, None, None)).unwrap_err();
+        assert!(
+            matches!(error, NodError::Refused { code, .. } if code == "ownership.scope_mismatch")
+        );
     }
 
     #[test]
@@ -182,11 +216,13 @@ mod tests {
     }
 
     #[test]
-    fn overlap_is_checked_even_when_self_is_not_declared() {
+    fn undeclared_self_is_refused_before_overlap_checks() {
         let hosts = vec![host("other", true, &["web-01"], false, None, None)];
         let error =
             check_declared(&hosts, "self", &scope(&["web-01"], false, None, None)).unwrap_err();
-        assert!(matches!(error, NodError::Refused { code, .. } if code == "ownership.overlap"));
+        assert!(
+            matches!(error, NodError::Refused { code, .. } if code == "ownership.scope_mismatch")
+        );
     }
 
     #[test]

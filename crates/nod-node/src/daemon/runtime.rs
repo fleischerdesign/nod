@@ -35,9 +35,9 @@ use nod_domain::agent::{AgentAuthError, AgentCredentialMetadata, IssuedAgentCred
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{CapabilityEnvironment, NodeCapabilitySet};
 use nod_domain::control::{
-    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
-    RuntimeSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind, TriggerOutcome,
-    SNAPSHOT_SCHEMA_VERSION,
+    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot, RolloutSummary,
+    RuntimeSnapshot, RuntimeWorkersSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind,
+    TriggerOutcome, SNAPSHOT_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
@@ -164,6 +164,29 @@ impl DaemonConfig {
     pub fn with_reconcile_providers(mut self, enabled: bool) -> Self {
         self.reconcile_providers = enabled;
         self
+    }
+
+    /// Whether the GitOps worker is enabled by node-config or CLI scope.
+    pub fn gitops_enabled(&self) -> bool {
+        self.options.has_scope()
+            || self
+                .node_config
+                .gitops
+                .as_ref()
+                .is_some_and(|gitops| gitops.has_scope())
+    }
+
+    /// Whether the provider reconciliation loop is enabled.
+    pub fn providers_enabled(&self) -> bool {
+        self.reconcile_providers || self.node_config.providers.reconcile
+    }
+
+    /// Whether the pull permit worker is configured.
+    pub fn pull_enabled(&self) -> bool {
+        self.node_config
+            .gitops
+            .as_ref()
+            .is_some_and(|gitops| gitops.pull.enabled)
     }
 
     /// Sets an explicit configuration file path.
@@ -767,10 +790,28 @@ impl DaemonRuntime {
     /// use case runs.
     pub fn new(
         ctx: AppContext,
-        config: DaemonConfig,
+        mut config: DaemonConfig,
         event_log: Arc<dyn EventLogPort>,
         event_broadcast: Arc<dyn EventBroadcastPort>,
     ) -> Self {
+        // When constructed directly with node config GitOps defaults (tests or
+        // embedders), fill an empty CLI option set from `[gitops]` once.
+        if !config.options.has_scope() {
+            if let Some(gitops) = config.node_config.gitops.as_ref() {
+                config.options.apply_gitops_defaults(gitops);
+            }
+        }
+        let gitops_enabled = config.gitops_enabled();
+        let providers_enabled = config.providers_enabled();
+        let pull_enabled = config.pull_enabled();
+        let mut normalized_options = config.options.clone();
+        let _ = normalized_options.normalize_scope();
+        let normalized_scope = normalized_options.has_scope().then(|| ScopeSummary {
+            targets: normalized_options.targets.clone(),
+            all: normalized_options.all,
+            tag: normalized_options.tag.clone(),
+            role: normalized_options.role.clone(),
+        });
         let instance_id = new_instance_id();
         let started_at = now();
         let initial_policy = config.policy.clone().or_else(|| ctx.policy());
@@ -809,29 +850,32 @@ impl DaemonRuntime {
             lifecycle: Lifecycle::Starting,
             paused: false,
             activity: Activity::Idle,
-            schedule: ScheduleSnapshot {
+            schedule: gitops_enabled.then(|| ScheduleSnapshot {
                 next_sweep_at: Some(started_at),
                 next_gate_at: (config.options.gate_interval_secs > 0).then_some(started_at),
                 interval_secs: config.options.interval_secs,
                 gate_interval_secs: config.options.gate_interval_secs,
                 backoff_until: None,
                 backoff_rev: None,
-            },
+            }),
             providers: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
             metrics: nod_domain::control::RuntimeMetrics::default(),
-            scope: ScopeSummary {
-                targets: config.options.targets.clone(),
-                all: config.options.all,
-                tag: config.options.tag.clone(),
-                role: config.options.role.clone(),
-            },
-            repo: format!("{}/{}", config.options.remote, config.options.branch),
-            branch: config.options.branch.clone(),
-            flake_path: config.flake_path.display().to_string(),
+            scope: normalized_scope,
+            repo: gitops_enabled
+                .then(|| format!("{}/{}", config.options.remote, config.options.branch)),
+            branch: gitops_enabled.then(|| config.options.branch.clone()),
+            flake_path: (!config.flake_path.as_os_str().is_empty())
+                .then(|| config.flake_path.display().to_string()),
             state_dir: config.options.state_dir.display().to_string(),
+            workers: RuntimeWorkersSnapshot {
+                gitops: gitops_enabled,
+                providers: providers_enabled,
+                pull: pull_enabled,
+            },
+            rollout: None,
             node_descriptor,
         }));
         let event_bus = EventBus::new(instance_id, event_log, event_broadcast, snapshot.clone());
@@ -877,20 +921,30 @@ impl DaemonRuntime {
         self.handle.clone()
     }
 
-    /// Validates options, acquires the sync lock and runs the daemon.
+    /// Validates options, acquires the runtime lock (and GitOps lock when a
+    /// GitOps worker is enabled) and runs the daemon.
     pub async fn run(self) -> Result<(), NodError> {
-        sync_cycle::validate_options(&self.config.options)?;
-        let lock = self
-            .ctx
-            .sync_lock()?
-            .acquire(&self.config.options.state_dir)?;
-        self.run_prepared(&lock).await
+        let mut options = self.config.options.clone();
+        options.normalize_scope()?;
+        sync_cycle::validate_options(&options)?;
+        let runtime_lock = self.ctx.runtime_lock()?.acquire(&options.state_dir)?;
+        let sync_lock = if self.config.gitops_enabled() {
+            Some(self.ctx.sync_lock()?.acquire(&options.state_dir)?)
+        } else {
+            None
+        };
+        self.run_prepared(&runtime_lock, sync_lock.as_ref()).await
     }
 
-    /// Runs startup and the event loop with the sync lock already held and
-    /// options already validated (ADR-048 startup order: the composition root
-    /// validates, locks and binds the control socket before this runs).
-    pub async fn run_prepared(self, _lock: &LockGuard) -> Result<(), NodError> {
+    /// Runs startup and the event loop with the runtime lock (and optional
+    /// GitOps lock) already held and options already validated (ADR-048 startup
+    /// order: the composition root validates, locks and binds the control
+    /// socket before this runs).
+    pub async fn run_prepared(
+        self,
+        _runtime_lock: &LockGuard,
+        _gitops_lock: Option<&LockGuard>,
+    ) -> Result<(), NodError> {
         let DaemonRuntime {
             ctx,
             config,
@@ -901,6 +955,10 @@ impl DaemonRuntime {
             policy_slot,
             capability_executor: _capability_slot,
         } = self;
+        let gitops_enabled = config.gitops_enabled();
+        let mut options = config.options.clone();
+        options.normalize_scope()?;
+        let config = DaemonConfig { options, ..config };
 
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
         let (startup_tx, mut startup_rx) =
@@ -909,20 +967,38 @@ impl DaemonRuntime {
             let startup_ctx = ctx.clone();
             let flake_path = config.flake_path.clone();
             let options = config.options.clone();
-            let reconcile_providers = config.reconcile_providers;
+            let providers_enabled = config.providers_enabled();
             let config_path = config.config_path.clone();
             tokio::spawn(async move {
                 let result = async {
-                    crate::daemon::ownership::preflight(&startup_ctx, &flake_path, &options)
-                        .await?;
-                    match self_check::execute(&startup_ctx, &flake_path, options.gone_after_secs)
+                    if gitops_enabled {
+                        if flake_path.as_os_str().is_empty() {
+                            return Err(NodError::config(
+                                "GitOps worker requires a flake path (--flake or gitops.flake_path)",
+                            ));
+                        }
+                        crate::daemon::ownership::preflight(&startup_ctx, &flake_path, &options)
+                            .await?;
+                        match self_check::execute(
+                            &startup_ctx,
+                            &flake_path,
+                            options.gone_after_secs,
+                        )
                         .await
-                    {
-                        Ok(Some(verdict)) => tracing::info!(?verdict, "local self-check recorded"),
-                        Ok(None) => {}
-                        Err(error) => tracing::warn!(%error, "local self-check failed"),
+                        {
+                            Ok(Some(verdict)) => {
+                                tracing::info!(?verdict, "local self-check recorded")
+                            }
+                            Ok(None) => {}
+                            Err(error) => tracing::warn!(%error, "local self-check failed"),
+                        }
                     }
-                    if reconcile_providers {
+                    if providers_enabled {
+                        if flake_path.as_os_str().is_empty() && config_path.is_none() {
+                            return Err(NodError::config(
+                                "provider reconciliation requires a flake path or --config for declarations",
+                            ));
+                        }
                         load_provider_entries(&startup_ctx, &flake_path, config_path.as_deref())
                             .await
                     } else {
@@ -938,10 +1014,11 @@ impl DaemonRuntime {
         let mut draining = false;
         let mut reload_pending = false;
         let mut pending_trigger: Option<TriggerKind> = None;
+        let mut pending_provider_trigger = false;
         let mut observed_head: Option<String> = None;
         let mut providers: Vec<ProviderEntry> = Vec::new();
         let mut next_sweep_trigger = TriggerKind::Schedule;
-        let mut after_hosts_pending = false;
+        let mut after_hosts_pending = !gitops_enabled;
         let mut backoff_until_wall: Option<Timestamp> = None;
         let mut backoff_rev: Option<String> = None;
         let mut active: Option<ActiveActivity> = None;
@@ -1089,20 +1166,29 @@ impl DaemonRuntime {
         handle.set_live_transports(transports.clone());
         let transport_descriptors = transports.descriptors(&config.node_config);
 
-        let mut next_sweep = Instant::now();
-        let mut next_gate = (config.options.gate_interval_secs > 0).then(Instant::now);
+        let mut next_sweep = if gitops_enabled {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(24 * 60 * 60)
+        };
+        let mut next_gate =
+            (gitops_enabled && config.options.gate_interval_secs > 0).then(Instant::now);
         let mut lifecycle = Lifecycle::Running;
         update_snapshot_runtime(&snapshot, |current| {
             current.lifecycle = Lifecycle::Running;
             current.paused = paused;
             current.pending_trigger = pending_trigger;
-            current.schedule = schedule_snapshot(
-                &config.options,
-                next_sweep,
-                next_gate,
-                backoff_until_wall,
-                backoff_rev.clone(),
-            );
+            if gitops_enabled {
+                current.schedule = Some(schedule_snapshot(
+                    &config.options,
+                    next_sweep,
+                    next_gate,
+                    backoff_until_wall,
+                    backoff_rev.clone(),
+                ));
+            } else {
+                current.schedule = None;
+            }
             current.providers = provider_snapshots(&providers);
             current.node_descriptor.transports = transport_descriptors;
         });
@@ -1277,6 +1363,22 @@ impl DaemonRuntime {
                     continue;
                 }
                 if !paused {
+                    if pending_provider_trigger
+                        && !providers.is_empty()
+                        && (active.is_none() || active.is_some())
+                    {
+                        pending_provider_trigger = false;
+                        let provider = providers[0].clone();
+                        active = Some(spawn_provider(
+                            &ctx,
+                            &config,
+                            &snapshot,
+                            &event_bus,
+                            &activity_tx,
+                            provider,
+                        ));
+                        continue;
+                    }
                     if let Some(trigger) = pending_trigger.take() {
                         pending_trigger = None;
                         update_snapshot_runtime(&snapshot, |current| {
@@ -1292,13 +1394,13 @@ impl DaemonRuntime {
                             next_sweep = Instant::now() + deferral.delay;
                             next_sweep_trigger = TriggerKind::Schedule;
                             update_snapshot_runtime(&snapshot, |current| {
-                                current.schedule = schedule_snapshot(
+                                current.schedule = Some(schedule_snapshot(
                                     &config.options,
                                     next_sweep,
                                     next_gate,
                                     backoff_until_wall,
                                     backoff_rev.clone(),
-                                );
+                                ));
                             });
                             event_bus.emit(Event::CycleDeferred {
                                 reason: deferral.reason,
@@ -1434,7 +1536,7 @@ impl DaemonRuntime {
                         ));
                         continue;
                     }
-                    if next_sweep <= now_instant {
+                    if gitops_enabled && next_sweep <= now_instant {
                         if let Some(deferral) = daemon_policy_deferral_current(
                             &ctx,
                             &config,
@@ -1445,13 +1547,13 @@ impl DaemonRuntime {
                             next_sweep = Instant::now() + deferral.delay;
                             next_sweep_trigger = TriggerKind::Schedule;
                             update_snapshot_runtime(&snapshot, |current| {
-                                current.schedule = schedule_snapshot(
+                                current.schedule = Some(schedule_snapshot(
                                     &config.options,
                                     next_sweep,
                                     next_gate,
                                     backoff_until_wall,
                                     backoff_rev.clone(),
-                                );
+                                ));
                             });
                             event_bus.emit(Event::CycleDeferred {
                                 reason: deferral.reason,
@@ -1496,6 +1598,7 @@ impl DaemonRuntime {
                 &providers,
                 paused,
                 after_hosts_pending,
+                gitops_enabled,
             ) {
                 if control_open {
                     tokio::select! {
@@ -1534,6 +1637,8 @@ impl DaemonRuntime {
                         &mut draining,
                         &mut reload_pending,
                         &mut pending_trigger,
+                        &mut pending_provider_trigger,
+                        &providers,
                         &mut active,
                         &mut next_sweep_trigger,
                         &policy_slot,
@@ -1604,13 +1709,36 @@ impl DaemonRuntime {
                                                 finished_at,
                                                 report: report.clone(),
                                             });
-                                        current.schedule = schedule_snapshot(
+                                        current.rollout = Some(RolloutSummary {
+                                            revision: report.revision.clone(),
+                                            plan_hash: report.plan_hash.clone(),
+                                            applied: report.applied,
+                                            verified: report.verified,
+                                            hosts_total: report.hosts.len() as u32,
+                                            hosts_deployed: report
+                                                .hosts
+                                                .iter()
+                                                .filter(|host| {
+                                                    host.result
+                                                        == nod_domain::sync::SyncHostResult::Deployed
+                                                })
+                                                .count()
+                                                as u32,
+                                            hosts_failed: report
+                                                .hosts
+                                                .iter()
+                                                .filter(|host| host.result.is_failure())
+                                                .count()
+                                                as u32,
+                                            finished_at: Some(finished_at),
+                                        });
+                                        current.schedule = Some(schedule_snapshot(
                                             &config.options,
                                             next_sweep,
                                             next_gate,
                                             backoff_until_wall,
                                             backoff_rev.clone(),
-                                        );
+                                        ));
                                         current.providers = provider_snapshots(&providers);
                                         current.metrics.last_cycle_duration_ms = Some(duration_ms);
                                     });
@@ -1628,13 +1756,13 @@ impl DaemonRuntime {
                                     backoff_rev = None;
                                     update_snapshot_runtime(&snapshot, |current| {
                                         current.activity = Activity::Idle;
-                                        current.schedule = schedule_snapshot(
+                                        current.schedule = Some(schedule_snapshot(
                                             &config.options,
                                             next_sweep,
                                             next_gate,
                                             backoff_until_wall,
                                             backoff_rev.clone(),
-                                        );
+                                        ));
                                         current.metrics.last_cycle_duration_ms = Some(duration_ms);
                                     });
                                 }
@@ -1749,13 +1877,13 @@ impl DaemonRuntime {
                             );
                             update_snapshot_runtime(&snapshot, |current| {
                                 current.activity = Activity::Idle;
-                                current.schedule = schedule_snapshot(
+                                current.schedule = Some(schedule_snapshot(
                                     &config.options,
                                     next_sweep,
                                     next_gate,
                                     backoff_until_wall,
                                     backoff_rev.clone(),
-                                );
+                                ));
                             });
                         }
                         ActivityResult::Reload { result } => {
@@ -2060,6 +2188,8 @@ fn handle_control(
     draining: &mut bool,
     reload_pending: &mut bool,
     pending_trigger: &mut Option<TriggerKind>,
+    pending_provider_trigger: &mut bool,
+    providers: &[ProviderEntry],
     active: &mut Option<ActiveActivity>,
     next_sweep_trigger: &mut TriggerKind,
     policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
@@ -2072,13 +2202,22 @@ fn handle_control(
                 let _ = respond.send(Err(DaemonControlError::Starting));
             } else if *paused {
                 let _ = respond.send(Err(DaemonControlError::Paused));
+            } else if !config.gitops_enabled() && !config.providers_enabled() {
+                let _ = respond.send(Err(DaemonControlError::InvalidInput(
+                    "daemon has no GitOps or provider worker configured".to_string(),
+                )));
             } else if active.is_some() {
-                *pending_trigger = Some(TriggerKind::Manual);
-                update_snapshot_runtime(snapshot, |current| {
-                    current.pending_trigger = Some(TriggerKind::Manual);
-                });
+                if config.gitops_enabled() {
+                    *pending_trigger = Some(TriggerKind::Manual);
+                    update_snapshot_runtime(snapshot, |current| {
+                        current.pending_trigger = Some(TriggerKind::Manual);
+                    });
+                }
+                if config.providers_enabled() {
+                    *pending_provider_trigger = true;
+                }
                 let _ = respond.send(Ok(TriggerOutcome::Queued));
-            } else {
+            } else if config.gitops_enabled() {
                 *pending_trigger = None;
                 update_snapshot_runtime(snapshot, |current| {
                     current.pending_trigger = None;
@@ -2093,6 +2232,21 @@ fn handle_control(
                     read_policy(policy_slot),
                 ));
                 let _ = respond.send(Ok(TriggerOutcome::Started));
+            } else if let Some(provider) = providers.first().cloned() {
+                *pending_provider_trigger = false;
+                *active = Some(spawn_provider(
+                    ctx,
+                    config,
+                    snapshot,
+                    event_bus,
+                    activity_tx,
+                    provider,
+                ));
+                let _ = respond.send(Ok(TriggerOutcome::Started));
+            } else {
+                let _ = respond.send(Err(DaemonControlError::Config(
+                    "daemon has no provider declarations to reconcile".to_string(),
+                )));
             }
         }
         ControlCommand::Pause { respond } => {
@@ -2258,7 +2412,7 @@ fn spawn_reload(
     let ctx = ctx.clone();
     let flake_path = config.flake_path.clone();
     let config_path = config.config_path.clone();
-    let reconcile_providers = config.reconcile_providers;
+    let reconcile_providers = config.providers_enabled();
     let policy_loader = config.policy_loader.clone();
     let remote_security = config.remote_security.clone();
     let current_policy = read_policy(policy_slot);
@@ -2372,7 +2526,7 @@ async fn run_provider_task(
             };
         }
     };
-    let record = match state_port.load_ownership(&state_dir, &spec.name) {
+    let mut record = match state_port.load_ownership(&state_dir, &spec.name) {
         Ok(record) => record,
         Err(error) => {
             tracing::warn!(
@@ -2383,6 +2537,7 @@ async fn run_provider_task(
             Ownership::default()
         }
     };
+    record.provider = spec.name.clone();
     let sink = PortOwnershipSink {
         state: state_port.clone(),
         state_dir: state_dir.clone(),
@@ -2606,6 +2761,7 @@ fn next_wake(
     providers: &[ProviderEntry],
     paused: bool,
     after_hosts_pending: bool,
+    gitops_enabled: bool,
 ) -> Option<Instant> {
     let mut wake: Option<Instant> = None;
     let mut consider = |instant: Instant| {
@@ -2618,7 +2774,9 @@ fn next_wake(
         consider(gate);
     }
     if !paused {
-        consider(next_sweep);
+        if gitops_enabled {
+            consider(next_sweep);
+        }
         for entry in providers {
             let include = match entry.order {
                 ProviderOrder::AfterHosts => after_hosts_pending,
@@ -2675,7 +2833,7 @@ mod tests {
     use nod_domain::ports::provider_runtime::{
         ProviderDeclaration, ProviderDeclarationPort, ProviderStatePort,
     };
-    use nod_domain::ports::sync_lock::{LockGuard, SyncLockPort};
+    use nod_domain::ports::sync_lock::{LockGuard, RuntimeLockPort, SyncLockPort};
     use nod_domain::ports::sync_state::SyncStatePort;
     use nod_domain::sync::SyncState;
     use tokio::sync::Notify;
@@ -2827,6 +2985,16 @@ mod tests {
 
         fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
             self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(()))
+        }
+    }
+
+    impl RuntimeLockPort for TestLock {
+        fn is_held(&self, _state_dir: &Path) -> bool {
+            false
+        }
+
+        fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
             Ok(Box::new(()))
         }
     }
@@ -3155,6 +3323,7 @@ mod tests {
         log: Arc<TestLog>,
         broadcast: Arc<TestBroadcast>,
         lock: Arc<TestLock>,
+        runtime_lock: Arc<TestLock>,
         git: Arc<TestGit>,
         sync_state: Arc<TestSyncState>,
         evaluator: Arc<TestEvaluator>,
@@ -3177,9 +3346,15 @@ mod tests {
             log: Arc::new(TestLog::new()),
             broadcast: Arc::new(TestBroadcast::new(64)),
             lock: Arc::new(TestLock::new()),
+            runtime_lock: Arc::new(TestLock::new()),
             git: Arc::new(TestGit::new("aaa")),
             sync_state: Arc::new(TestSyncState::new(Some(idle_state("aaa")))),
-            evaluator: Arc::new(TestEvaluator::new(Vec::new())),
+            evaluator: Arc::new(TestEvaluator::new(vec![gitops_scope_host(
+                "self",
+                true,
+                true,
+                &["self"],
+            )])),
             deployer: Arc::new(TestDeployer),
             declarations: Arc::new(TestDeclarations::new(Vec::new())),
             provider_state: Arc::new(TestProviderState::new()),
@@ -3193,6 +3368,7 @@ mod tests {
             jitter_percent: 0,
             concurrency: 1,
             strategy: nod_domain::plan::RolloutStrategy::All,
+            targets: vec!["self".to_string()],
             state_dir: PathBuf::from("/tmp/nod-runtime-test-state"),
             ..Default::default()
         }
@@ -3252,12 +3428,39 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         .with_git_port(ports.git.clone())
         .with_sync_state(ports.sync_state.clone())
         .with_sync_lock(ports.lock.clone())
+        .with_runtime_lock(ports.runtime_lock.clone())
         .with_provider_declarations(ports.declarations.clone())
         .with_provider_state(ports.provider_state.clone());
         let config = DaemonConfig::new("/flake", options)
             .with_reconcile_providers(reconcile_providers)
             .with_policy(policy)
             .with_policy_loader(policy_loader);
+        let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
+        let handle = runtime.handle();
+        (runtime, handle)
+    }
+
+    fn runtime_for_with_node_config(
+        ports: &Ports,
+        options: SyncOptions,
+        reconcile_providers: bool,
+        node_config: NodeConfig,
+        flake_path: &str,
+    ) -> (DaemonRuntime, RuntimeHandle) {
+        let ctx = AppContext::new(
+            ports.evaluator.clone(),
+            ports.deployer.clone(),
+            ports.deployer.clone(),
+        )
+        .with_git_port(ports.git.clone())
+        .with_sync_state(ports.sync_state.clone())
+        .with_sync_lock(ports.lock.clone())
+        .with_runtime_lock(ports.runtime_lock.clone())
+        .with_provider_declarations(ports.declarations.clone())
+        .with_provider_state(ports.provider_state.clone());
+        let config = DaemonConfig::new(flake_path, options)
+            .with_reconcile_providers(reconcile_providers)
+            .with_node_config(node_config);
         let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
         let handle = runtime.handle();
         (runtime, handle)
@@ -3362,9 +3565,10 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         let snapshot = handle.snapshot();
         assert_eq!(snapshot.schema_version, 1);
         assert_eq!(snapshot.version, env!("CARGO_PKG_VERSION"));
-        assert!(snapshot.schedule.next_sweep_at.is_some());
-        assert_eq!(snapshot.schedule.interval_secs, 60);
-        assert_eq!(snapshot.schedule.gate_interval_secs, 0);
+        let schedule = snapshot.schedule.as_ref().expect("gitops schedule");
+        assert!(schedule.next_sweep_at.is_some());
+        assert_eq!(schedule.interval_secs, 60);
+        assert_eq!(schedule.gate_interval_secs, 0);
         let started = ports
             .log
             .records()
@@ -3381,16 +3585,26 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         assert!(kinds.contains(&"daemon_stopped"));
     }
 
+    fn gitops_scope_host(name: &str, is_self: bool, enable: bool, targets: &[&str]) -> HostEntity {
+        let mut host = HostEntity::new(name, "127.0.0.1", is_self);
+        host.nod_config.daemon.enable = enable;
+        host.nod_config.node = Some(NodeConfig {
+            gitops: Some(nod_domain::node_config::GitOpsConfig {
+                targets: targets.iter().map(|value| value.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        host
+    }
+
     fn declared_daemon_host(
         name: &str,
         is_self: bool,
         enable: bool,
         targets: &[&str],
     ) -> HostEntity {
-        let mut host = HostEntity::new(name, "127.0.0.1", is_self);
-        host.nod_config.daemon.enable = enable;
-        host.nod_config.daemon.targets = targets.iter().map(|value| value.to_string()).collect();
-        host
+        gitops_scope_host(name, is_self, enable, targets)
     }
 
     #[tokio::test]
@@ -3403,6 +3617,7 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
             &["declared"],
         )]));
         let mut opts = options();
+        opts.all = false;
         opts.targets = vec!["runtime".to_string()];
         let (runtime, _handle) = runtime_for(&ports, opts, false);
         let error = runtime.run().await.unwrap_err();
@@ -3421,13 +3636,12 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
     #[tokio::test]
     async fn startup_refuses_overlapping_declared_scope_and_emits_daemon_stopped() {
         let mut ports = ports();
-        ports.evaluator = Arc::new(TestEvaluator::new(vec![declared_daemon_host(
-            "other",
-            false,
-            true,
-            &["web-01"],
-        )]));
+        ports.evaluator = Arc::new(TestEvaluator::new(vec![
+            declared_daemon_host("self", true, true, &["web-01"]),
+            declared_daemon_host("other", false, true, &["web-01"]),
+        ]));
         let mut opts = options();
+        opts.all = false;
         opts.targets = vec!["web-01".to_string()];
         let (runtime, _handle) = runtime_for(&ports, opts, false);
         let error = runtime.run().await.unwrap_err();
@@ -3632,7 +3846,11 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
         )
         .await;
         assert_eq!(ports.log.count("cycle_started"), 1);
-        assert!(handle.snapshot().schedule.backoff_until.is_some());
+        assert!(handle
+            .snapshot()
+            .schedule
+            .as_ref()
+            .is_some_and(|schedule| schedule.backoff_until.is_some()));
 
         handle.pause().await.unwrap();
         handle.resume().await.unwrap();
@@ -4017,6 +4235,7 @@ effect = "deny"
         .with_git_port(ports.git.clone())
         .with_sync_state(ports.sync_state.clone())
         .with_sync_lock(ports.lock.clone())
+        .with_runtime_lock(ports.runtime_lock.clone())
         .with_provider_declarations(ports.declarations.clone())
         .with_provider_state(ports.provider_state.clone());
         let runtime = DaemonRuntime::new(
@@ -4109,6 +4328,8 @@ effect = "deny"
         let snapshot = handle.snapshot();
         let next_sweep = snapshot
             .schedule
+            .as_ref()
+            .expect("schedule")
             .next_sweep_at
             .expect("next_sweep_at is set");
         assert!(next_sweep > snapshot.started_at);
@@ -4218,6 +4439,7 @@ effect = "deny"
         .with_git_port(ports.git.clone())
         .with_sync_state(ports.sync_state.clone())
         .with_sync_lock(ports.lock.clone())
+        .with_runtime_lock(ports.runtime_lock.clone())
         .with_provider_declarations(ports.declarations.clone())
         .with_provider_state(ports.provider_state.clone());
         let node_config = NodeConfig::parse(
@@ -4338,6 +4560,133 @@ effect = "require_approval"
         assert!(deferral.reason.contains("policy.window_closed"));
         assert_eq!(deferral.until, expected);
         assert!(deferral.delay > Duration::ZERO);
+    }
+    #[tokio::test]
+    async fn runtime_only_daemon_starts_without_flake_preflight_or_gitops_lock() {
+        let ports = ports();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) =
+            runtime_for_with_node_config(&ports, opts, false, NodeConfig::default(), "");
+        let task = tokio::spawn(runtime.run());
+        wait_running_idle(&handle, &ports.log).await;
+
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.lifecycle, Lifecycle::Running);
+        assert!(snapshot.schedule.is_none());
+        assert!(snapshot.scope.is_none());
+        assert!(snapshot.repo.is_none());
+        assert!(snapshot.branch.is_none());
+        assert!(snapshot.flake_path.is_none());
+        assert!(!snapshot.workers.gitops);
+        assert!(!snapshot.workers.providers);
+        assert!(!snapshot.workers.pull);
+        assert!(snapshot.last_cycle.is_none());
+        assert_eq!(ports.evaluator.discover_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ports.lock.acquire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ports.log.count("daemon_started"), 1);
+
+        let error = handle.trigger().await.unwrap_err();
+        assert!(matches!(error, DaemonControlError::InvalidInput(_)));
+        handle.pause().await.unwrap();
+        handle.resume().await.unwrap();
+        assert_eq!(handle.reload().await.unwrap(), 0);
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "daemon reloaded",
+        )
+        .await;
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+        let kinds = ports.log.kinds();
+        assert!(kinds.contains(&"daemon_paused"));
+        assert!(kinds.contains(&"daemon_resumed"));
+        assert!(kinds.contains(&"daemon_draining"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn gitops_worker_without_flake_fails_closed() {
+        let ports = ports();
+        let (runtime, _handle) =
+            runtime_for_with_node_config(&ports, options(), false, NodeConfig::default(), "");
+        let error = runtime.run().await.unwrap_err();
+        assert!(
+            error.to_string().contains("requires a flake path"),
+            "{error}"
+        );
+        let kinds = ports.log.kinds();
+        assert!(!kinds.contains(&"daemon_started"));
+        assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn provider_only_daemon_starts_without_gitops_and_triggers_provider_pass() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "example",
+            ProviderOrder::Independent,
+        )]));
+        let mut opts = options();
+        opts.clear_scope();
+        let mut node_config = NodeConfig::default();
+        node_config.providers.reconcile = true;
+        let (runtime, handle) =
+            runtime_for_with_node_config(&ports, opts, false, node_config, "/flake");
+        let task = tokio::spawn(runtime.run());
+        wait_until(
+            || ports.log.count("provider_finished") >= 1,
+            "initial provider run",
+        )
+        .await;
+        wait_until(
+            || handle.snapshot().activity == Activity::Idle,
+            "idle after provider",
+        )
+        .await;
+        let snapshot = handle.snapshot();
+        assert!(!snapshot.workers.gitops);
+        assert!(snapshot.workers.providers);
+        assert!(snapshot.schedule.is_none());
+        assert_eq!(ports.evaluator.discover_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ports.lock.acquire_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(handle.trigger().await.unwrap(), TriggerOutcome::Started);
+        wait_until(
+            || ports.log.count("provider_finished") >= 2,
+            "manual provider pass",
+        )
+        .await;
+        assert_eq!(handle.reload().await.unwrap(), 1);
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "provider reload",
+        )
+        .await;
+        handle.pause().await.unwrap();
+        handle.resume().await.unwrap();
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_loop_without_flake_or_config_fails_closed() {
+        let ports = ports();
+        let mut opts = options();
+        opts.clear_scope();
+        let mut node_config = NodeConfig::default();
+        node_config.providers.reconcile = true;
+        let (runtime, _handle) = runtime_for_with_node_config(&ports, opts, false, node_config, "");
+        let error = runtime.run().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a flake path or --config"),
+            "{error}"
+        );
+        let kinds = ports.log.kinds();
+        assert!(!kinds.contains(&"daemon_started"));
+        assert!(kinds.contains(&"daemon_stopped"));
     }
 }
 

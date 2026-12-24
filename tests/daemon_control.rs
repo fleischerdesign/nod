@@ -24,7 +24,7 @@ use nod::domain::event::EventCursor;
 use nod::domain::governance::{PolicyDocument, PolicySet};
 use nod::domain::health::DeploymentReport;
 use nod::domain::host::{BuilderHost, HostEntity};
-use nod::domain::node_config::NodeConfig;
+use nod::domain::node_config::{GitOpsConfig, NodeConfig};
 use nod::domain::ports::approval_store::{
     ApprovalAdminPort, ApprovalRequestStatus, ApprovalStorePort,
 };
@@ -32,7 +32,7 @@ use nod::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod::domain::ports::deployer::DeployerPort;
 use nod::domain::ports::evaluator::EvaluatorPort;
 use nod::domain::ports::git::GitPort;
-use nod::domain::ports::sync_lock::{LockGuard, SyncLockPort};
+use nod::domain::ports::sync_lock::{LockGuard, RuntimeLockPort, SyncLockPort};
 use nod::domain::ports::sync_state::SyncStatePort;
 use nod::domain::sync::SyncState;
 use nod::domain::watch::SyncOptions;
@@ -217,6 +217,36 @@ impl SyncLockPort for TestLock {
     }
 }
 
+impl RuntimeLockPort for TestLock {
+    fn is_held(&self, _state_dir: &Path) -> bool {
+        false
+    }
+    fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
+        Ok(Box::new(()))
+    }
+}
+
+fn gitops_host(name: &str, is_self: bool, targets: &[&str]) -> HostEntity {
+    let mut host = HostEntity::new(name, "127.0.0.1", is_self);
+    host.nod_config.daemon.enable = true;
+    host.nod_config.node = Some(NodeConfig {
+        gitops: Some(GitOpsConfig {
+            targets: targets.iter().map(|value| value.to_string()).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    host
+}
+
+fn default_evaluator() -> Arc<TestEvaluator> {
+    Arc::new(TestEvaluator::new(vec![gitops_host(
+        "self",
+        true,
+        &["self"],
+    )]))
+}
+
 fn test_options(dir: &Path) -> SyncOptions {
     SyncOptions {
         interval_secs: 60,
@@ -224,6 +254,7 @@ fn test_options(dir: &Path) -> SyncOptions {
         jitter_percent: 0,
         concurrency: 1,
         strategy: nod_domain::plan::RolloutStrategy::All,
+        targets: vec!["self".to_string()],
         state_dir: dir.to_path_buf(),
         ..Default::default()
     }
@@ -271,6 +302,7 @@ fn build_runtime_with_node_config(
         .with_git_port(git)
         .with_sync_state(Arc::new(TestSyncState))
         .with_sync_lock(lock_port.clone())
+        .with_runtime_lock(lock_port.clone())
         .with_audit_store(audit_store);
     let lock = ctx.sync_lock().unwrap().acquire(dir).unwrap();
     let options = test_options(dir);
@@ -317,23 +349,35 @@ impl RunningDaemon {
         Self::start_with_node_config(None).await
     }
 
+    async fn start_runtime_only() -> Self {
+        Self::start_inner(None, true).await
+    }
+
     async fn start_with_node_config(node_config: Option<NodeConfig>) -> Self {
+        Self::start_inner(node_config, false).await
+    }
+
+    async fn start_inner(node_config: Option<NodeConfig>, runtime_only: bool) -> Self {
         let dir = tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let lock_port = Arc::new(TestLock::new());
         let audit_store = Arc::new(PrivateAuditStore::open(dir.path()).unwrap());
         let audit_service = Arc::new(AuditService::new(audit_store.clone()));
         let ctx = AppContext::new(
-            Arc::new(TestEvaluator::new(Vec::new())),
+            default_evaluator(),
             Arc::new(NoDeployer),
             Arc::new(NoDeployer),
         )
         .with_git_port(Arc::new(TestGit::new()))
         .with_sync_state(Arc::new(TestSyncState))
-        .with_sync_lock(lock_port)
+        .with_sync_lock(lock_port.clone())
+        .with_runtime_lock(lock_port)
         .with_audit_store(audit_store);
         let lock = ctx.sync_lock().unwrap().acquire(dir.path()).unwrap();
-        let options = test_options(dir.path());
+        let mut options = test_options(dir.path());
+        if runtime_only {
+            options.clear_scope();
+        }
         sync_cycle::validate_options(&options).unwrap();
         let mut config = DaemonConfig::new("/flake", options)
             .with_agent_service(Arc::new(AgentService::new(Arc::new(
@@ -354,7 +398,7 @@ impl RunningDaemon {
         );
         let handle = runtime.handle();
         let server = DaemonServer::bind(&socket, handle.clone()).await.unwrap();
-        let task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+        let task = tokio::spawn(async move { runtime.run_prepared(&lock, Some(&lock)).await });
         let daemon = Self {
             _dir: dir,
             socket,
@@ -612,13 +656,13 @@ effect = "allow"
     ));
     let (runtime, handle, lock, _) = build_runtime_full(
         dir.path(),
-        Arc::new(TestEvaluator::new(Vec::new())),
+        default_evaluator(),
         Arc::new(TestGit::new()),
         64,
         Some(policy),
     );
     let server = DaemonServer::bind(&socket, handle).await.unwrap();
-    let mut task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let mut task = tokio::spawn(async move { runtime.run_prepared(&lock, Some(&lock)).await });
     let target = ResolvedDaemonTarget::Local {
         socket: socket.display().to_string(),
     };
@@ -762,7 +806,7 @@ effect = "allow"
 
 #[tokio::test]
 async fn audit_record_list_verify_agent_and_actor_override_over_control_socket() {
-    let daemon = RunningDaemon::start().await;
+    let daemon = RunningDaemon::start_runtime_only().await;
     let client = DaemonClient::new();
     let target = daemon.target();
     let base_actor = client.auth_resolve(&target).await.unwrap();
@@ -969,8 +1013,8 @@ async fn status_events_controls_follow_and_drain_roundtrip() {
     assert_eq!(snapshot.schema_version, 1);
     assert_eq!(snapshot.lifecycle, Lifecycle::Running);
     assert_eq!(snapshot.activity, Activity::Idle);
-    assert_eq!(snapshot.branch, "main");
-    assert_eq!(snapshot.repo, "origin/main");
+    assert_eq!(snapshot.branch.as_deref(), Some("main"));
+    assert_eq!(snapshot.repo.as_deref(), Some("origin/main"));
 
     let page = client
         .events_read(&target, None, Some(100), Some(100))
@@ -1145,7 +1189,7 @@ async fn unsubscribe_stops_notifications() {
 async fn startup_serves_starting_before_self_check_and_socket_lifecycle() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let evaluator = Arc::new(TestEvaluator::new(Vec::new()));
+    let evaluator = default_evaluator();
     evaluator.block_discover.store(true, Ordering::SeqCst);
     let (runtime, handle, lock, lock_port) = build_runtime(dir.path(), evaluator.clone(), 64);
     assert_eq!(lock_port.acquires.load(Ordering::SeqCst), 1);
@@ -1153,7 +1197,7 @@ async fn startup_serves_starting_before_self_check_and_socket_lifecycle() {
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o660);
 
-    let task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let task = tokio::spawn(async move { runtime.run_prepared(&lock, Some(&lock)).await });
     evaluator.entered.notified().await;
 
     let client = DaemonClient::new();
@@ -1208,8 +1252,7 @@ async fn startup_serves_starting_before_self_check_and_socket_lifecycle() {
         drop(listener);
     }
     assert!(stale.exists());
-    let (runtime, handle, _lock, _) =
-        build_runtime(dir.path(), Arc::new(TestEvaluator::new(Vec::new())), 64);
+    let (runtime, handle, _lock, _) = build_runtime(dir.path(), default_evaluator(), 64);
     let server = DaemonServer::bind(&stale, handle).await.unwrap();
     assert!(stale.exists());
     server.shutdown().await;
@@ -1222,14 +1265,10 @@ async fn trigger_queue_reload_busy_and_draining_over_uds() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
     let git = Arc::new(TestGit::blocking());
-    let (runtime, handle, lock, _) = build_runtime_with_git(
-        dir.path(),
-        Arc::new(TestEvaluator::new(Vec::new())),
-        git.clone(),
-        64,
-    );
+    let (runtime, handle, lock, _) =
+        build_runtime_with_git(dir.path(), default_evaluator(), git.clone(), 64);
     let server = DaemonServer::bind(&socket, handle).await.unwrap();
-    let mut task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let mut task = tokio::spawn(async move { runtime.run_prepared(&lock, Some(&lock)).await });
     let client = DaemonClient::new();
     let target = ResolvedDaemonTarget::Local {
         socket: socket.display().to_string(),
@@ -1280,15 +1319,15 @@ async fn trigger_queue_reload_busy_and_draining_over_uds() {
 async fn startup_refusal_emits_daemon_stopped_and_removes_socket() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let mut host = HostEntity::new("other", "10.0.0.1", false);
-    host.nod_config.daemon.enable = true;
-    host.nod_config.daemon.targets = vec!["web-01".to_string()];
-    let evaluator = Arc::new(TestEvaluator::new(vec![host]));
+    let self_host = gitops_host("self", true, &["web-01"]);
+    let other = gitops_host("other", false, &["web-01"]);
+    let evaluator = Arc::new(TestEvaluator::new(vec![self_host, other]));
     let lock_port = Arc::new(TestLock::new());
     let ctx = AppContext::new(evaluator, Arc::new(NoDeployer), Arc::new(NoDeployer))
         .with_git_port(Arc::new(TestGit::new()))
         .with_sync_state(Arc::new(TestSyncState))
-        .with_sync_lock(lock_port);
+        .with_sync_lock(lock_port.clone())
+        .with_runtime_lock(lock_port);
     let lock = ctx.sync_lock().unwrap().acquire(dir.path()).unwrap();
     let mut options = test_options(dir.path());
     options.targets = vec!["web-01".to_string()];
@@ -1301,7 +1340,7 @@ async fn startup_refusal_emits_daemon_stopped_and_removes_socket() {
     );
     let handle = runtime.handle();
     let server = DaemonServer::bind(&socket, handle).await.unwrap();
-    let task = tokio::spawn(async move { runtime.run_prepared(&lock).await });
+    let task = tokio::spawn(async move { runtime.run_prepared(&lock, Some(&lock)).await });
     let result = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()

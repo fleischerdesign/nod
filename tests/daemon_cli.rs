@@ -1056,8 +1056,12 @@ async fn cli_daemon_ownership_reports_declarations_and_conflicts() {
             "hooks": {},
             "daemon": {
                 "enable": enable,
-                "socket": "/run/nod/daemon.sock",
-                "targets": targets
+                "socket": "/run/nod/daemon.sock"
+            },
+            "node": {
+                "gitops": {
+                    "targets": targets
+                }
             }
         })
     };
@@ -1181,8 +1185,12 @@ async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
         "hooks": {},
         "daemon": {
             "enable": true,
-            "socket": "/run/nod/daemon.sock",
-            "targets": ["declared"]
+            "socket": "/run/nod/daemon.sock"
+        },
+        "node": {
+            "gitops": {
+                "targets": ["declared"]
+            }
         }
     });
     let mut hosts = serde_json::Map::new();
@@ -1245,7 +1253,7 @@ async fn cli_run_mode_refuses_scope_mismatch_and_cleans_up_socket() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("declared daemon scope"), "stderr: {stderr}");
+    assert!(stderr.contains("declared GitOps scope"), "stderr: {stderr}");
     assert!(!socket.exists(), "socket must be removed after refusal");
     let journal = std::fs::read_to_string(state_dir.join("shared/events.jsonl")).unwrap();
     assert!(journal.contains("\"daemon_stopped\""), "journal: {journal}");

@@ -11,6 +11,7 @@ use nod::config::options::{
     Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
     SyncArgs, SyncCommand, TargetArgs,
 };
+use nod::domain::node_config::NodeConfig;
 use nod::domain::watch::SyncOptions;
 use nod::infrastructure::config::toml_config::effective_flake;
 
@@ -1297,25 +1298,23 @@ async fn run(
             command,
             plan_hash,
             approval_id,
+            node_config,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let loaded_node_config =
+                nod::commands::wiring::load_node_config(node_config.as_deref())?;
             match command {
                 Some(SyncCommand::Status {
                     target_args,
                     drift,
                     offline,
                 }) => {
-                    let mut options = SyncOptions {
-                        remote: sync.remote.clone(),
-                        branch: sync.branch.clone(),
-                        state_dir: sync.state_dir.clone(),
-                        verbose,
-                        ..Default::default()
-                    };
+                    let mut options = sync_options(sync, true, &loaded_node_config)?;
                     options.targets.clear();
                     options.all = false;
                     options.tag = None;
                     options.role = None;
+                    options.verbose = verbose;
                     let ctx = governance.production(&flake_path)?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     let scope = if target_args.target.is_some()
@@ -1344,7 +1343,7 @@ async fn run(
                     .await?;
                 }
                 None => {
-                    let mut options = sync_options(sync, once)?;
+                    let mut options = sync_options(sync, once, &loaded_node_config)?;
                     options.verbose = verbose;
                     let ctx = governance.production(&flake_path)?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
@@ -1379,14 +1378,20 @@ async fn run(
                     .await?;
             }
             None => {
-                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-                let ctx =
-                    governance.production_with_node_config(&flake_path, node_config.as_deref())?;
-                let mut options = sync_options(sync, false)?;
+                let loaded_node_config =
+                    nod::commands::wiring::load_node_config(node_config.as_deref())?;
+                let explicit_flake = match flake {
+                    Some(path) => Some(effective_flake(Path::new(&path), Path::new("."))?),
+                    None => None,
+                };
+                let default_flake = explicit_flake.clone().unwrap_or_else(PathBuf::new);
+                let ctx = governance
+                    .production_with_node_config(&default_flake, node_config.as_deref())?;
+                let mut options = sync_options(sync, false, &loaded_node_config)?;
                 options.verbose = verbose;
                 nod::commands::daemon::execute(
                     ctx,
-                    &flake_path,
+                    explicit_flake,
                     options,
                     reconcile_providers,
                     config.as_deref(),
@@ -1404,45 +1409,105 @@ async fn run(
     Ok(())
 }
 
-/// Builds the reconciler options from the CLI surface.
-fn sync_options(args: SyncArgs, once: bool) -> Result<SyncOptions, ApiError> {
-    let strategy = nod::domain::plan::RolloutStrategy::parse(&args.strategy).ok_or_else(|| {
-        ApiError::invalid_input(format!(
-            "unknown rollout strategy '{}' (expected all, canary or batch)",
-            args.strategy
-        ))
-    })?;
-    Ok(SyncOptions {
-        remote: args.remote,
-        branch: args.branch,
-        interval_secs: args.interval,
-        gate_interval_secs: args.gate_interval,
-        offline_backoff_secs: args.offline_backoff,
-        offline_backoff_max_secs: args.offline_backoff_max,
-        gone_after_secs: args.gone_after,
-        jitter_percent: args.jitter,
-        targets: args.targets,
-        all: args.all,
-        tag: args.tag,
-        role: args.role,
-        state_dir: args.state_dir,
-        strategy,
-        batch_size: args.batch_size,
-        concurrency: args.concurrency,
-        fail_fast: args.fail_fast,
-        auto_rollback: !args.no_auto_rollback,
-        canary_hold_secs: args.canary_hold_secs,
-        require_canary_healthy: args.require_canary_healthy,
-        allow_downgrade: args.allow_downgrade,
-        require_signature: args.require_signature,
-        last_hosts: args.last_hosts,
-        notify: args.notify,
-        json: false,
-        verbose: false,
-        dry_run: args.dry_run || args.plan,
-        plan: args.plan,
-        once,
-    })
+/// Builds the reconciler options by overlaying CLI overrides on node-config
+/// `[gitops]` defaults and compiled defaults.
+fn sync_options(
+    args: SyncArgs,
+    once: bool,
+    node_config: &NodeConfig,
+) -> Result<SyncOptions, ApiError> {
+    let mut options = SyncOptions::default();
+    if let Some(gitops) = &node_config.gitops {
+        options.apply_gitops_defaults(gitops);
+    }
+    let cli_scope =
+        args.all || !args.targets.is_empty() || args.tag.is_some() || args.role.is_some();
+    if cli_scope {
+        options.clear_scope();
+        options.targets = args.targets.clone();
+        options.all = args.all;
+        options.tag = args.tag.clone();
+        options.role = args.role.clone();
+    }
+    options.normalize_scope().map_err(ApiError::from)?;
+
+    if let Some(remote) = args.remote {
+        options.remote = remote;
+    }
+    if let Some(branch) = args.branch {
+        options.branch = branch;
+    }
+    if let Some(interval) = args.interval {
+        options.interval_secs = interval;
+    }
+    if let Some(gate) = args.gate_interval {
+        options.gate_interval_secs = gate;
+    }
+    if let Some(backoff) = args.offline_backoff {
+        options.offline_backoff_secs = backoff;
+    }
+    if let Some(backoff_max) = args.offline_backoff_max {
+        options.offline_backoff_max_secs = backoff_max;
+    }
+    if let Some(gone_after) = args.gone_after {
+        options.gone_after_secs = gone_after;
+    }
+    if let Some(jitter) = args.jitter {
+        options.jitter_percent = jitter;
+    }
+    if let Some(state_dir) = args.state_dir {
+        options.state_dir = state_dir;
+    } else {
+        options.state_dir = node_config.state.root.clone();
+    }
+    if let Some(strategy) = &args.strategy {
+        let parsed = nod::domain::plan::RolloutStrategy::parse(strategy).ok_or_else(|| {
+            ApiError::invalid_input(format!(
+                "unknown rollout strategy '{}' (expected all, canary or batch)",
+                strategy
+            ))
+        })?;
+        options.strategy = parsed;
+    }
+    if let Some(batch_size) = args.batch_size {
+        options.batch_size = batch_size;
+    }
+    if let Some(concurrency) = args.concurrency {
+        options.concurrency = concurrency;
+    }
+    if let Some(builder) = args.builder {
+        options.builder = Some(builder);
+    }
+    if let Some(fail_fast) = args.fail_fast {
+        options.fail_fast = fail_fast;
+    }
+    if let Some(no_auto_rollback) = args.no_auto_rollback {
+        if no_auto_rollback {
+            options.auto_rollback = false;
+        }
+    }
+    if let Some(canary_hold_secs) = args.canary_hold_secs {
+        options.canary_hold_secs = canary_hold_secs;
+    }
+    if let Some(require_canary_healthy) = args.require_canary_healthy {
+        options.require_canary_healthy = require_canary_healthy;
+    }
+    if let Some(allow_downgrade) = args.allow_downgrade {
+        options.allow_downgrade = allow_downgrade;
+    }
+    if let Some(require_signature) = args.require_signature {
+        options.require_signature = require_signature;
+    }
+    if !args.last_hosts.is_empty() {
+        options.last_hosts = args.last_hosts;
+    }
+    options.notify = args.notify;
+    options.json = false;
+    options.verbose = false;
+    options.dry_run = args.dry_run || args.plan;
+    options.plan = args.plan;
+    options.once = once;
+    Ok(options)
 }
 
 #[cfg(test)]
@@ -1463,9 +1528,78 @@ mod tests {
         let Commands::Sync { sync, .. } = cli.command else {
             panic!("expected sync");
         };
-        let options = sync_options(sync, true).unwrap();
+        let options = sync_options(sync, true, &NodeConfig::default()).unwrap();
         assert_eq!(options.canary_hold_secs, 12);
         assert!(options.require_canary_healthy);
         assert!(options.once);
+    }
+    #[test]
+    fn sync_options_merges_node_gitops_defaults_and_cli_overrides() {
+        use nod::domain::node_config::NodeConfig;
+        let node = NodeConfig::parse(
+            r#"
+[state]
+root = "/srv/nod-state"
+[capabilities]
+enabled = ["desired.gitops"]
+[gitops]
+remote = "upstream"
+branch = "prod"
+interval_secs = 30
+gate_interval_secs = 10
+targets = ["web-01"]
+concurrency = 6
+auto_rollback = true
+[gitops.build]
+pool = ["tag:builder", "local"]
+max_parallel = 2
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "nod",
+            "sync",
+            "--branch",
+            "override",
+            "--tag",
+            "prod",
+            "--no-auto-rollback",
+            "--builder",
+            "buildy",
+            "--once",
+        ])
+        .expect("sync flags parse");
+        let Commands::Sync { sync, .. } = cli.command else {
+            panic!("expected sync");
+        };
+        let options = sync_options(sync, true, &node).unwrap();
+        assert_eq!(options.remote, "upstream");
+        assert_eq!(options.branch, "override");
+        assert_eq!(options.interval_secs, 30);
+        assert_eq!(options.gate_interval_secs, 10);
+        assert_eq!(options.concurrency, 6);
+        assert_eq!(options.state_dir, PathBuf::from("/srv/nod-state"));
+        assert_eq!(
+            options.build_pool,
+            vec!["tag:builder".to_string(), "local".to_string()]
+        );
+        assert_eq!(options.build_max_parallel, 2);
+        assert_eq!(options.builder.as_deref(), Some("buildy"));
+        assert!(!options.auto_rollback);
+        // A CLI scope selector replaces the node-config scope.
+        assert!(options.targets.is_empty());
+        assert!(!options.all);
+        assert_eq!(options.tag.as_deref(), Some("prod"));
+        assert!(options.once);
+    }
+
+    #[test]
+    fn daemon_flake_is_optional_for_runtime_only_startup() {
+        let cli = Cli::try_parse_from(["nod", "daemon", "--node-config", "/etc/nod/node.toml"])
+            .expect("daemon parses without flake");
+        let Commands::Daemon { flake, .. } = cli.command else {
+            panic!("expected daemon");
+        };
+        assert!(flake.is_none());
     }
 }

@@ -46,15 +46,17 @@ pub struct TargetArgs {
 }
 
 /// Reconciliation knobs shared by `nod sync` and `nod daemon` (ADR-028).
+/// All fields are optional/value-source so CLI flags override node-config
+/// `[gitops]` values while unset flags fall back to node config then defaults.
 #[derive(clap::Args, Debug, Default)]
 pub struct SyncArgs {
     /// Upstream Git remote name
-    #[arg(long, default_value = "origin")]
-    pub remote: String,
+    #[arg(long)]
+    pub remote: Option<String>,
 
     /// Target Git branch
-    #[arg(long, default_value = "main")]
-    pub branch: String,
+    #[arg(long)]
+    pub branch: Option<String>,
 
     /// Target host (repeatable); the selection is the union of every scope
     #[arg(long = "target", value_name = "HOST")]
@@ -73,69 +75,73 @@ pub struct SyncArgs {
     pub role: Option<String>,
 
     /// Reconciliation interval in seconds (minimum 15)
-    #[arg(long, default_value_t = 60)]
-    pub interval: u64,
+    #[arg(long)]
+    pub interval: Option<u64>,
 
     /// Remote-head check interval in seconds; 0 disables the gate
-    #[arg(long, default_value_t = 15)]
-    pub gate_interval: u64,
+    #[arg(long)]
+    pub gate_interval: Option<u64>,
 
     /// First retry delay in seconds for a host that does not answer
-    #[arg(long, default_value_t = 60)]
-    pub offline_backoff: u64,
+    #[arg(long)]
+    pub offline_backoff: Option<u64>,
 
     /// Ceiling in seconds for the offline retry delay
-    #[arg(long, default_value_t = 1800)]
-    pub offline_backoff_max: u64,
+    #[arg(long)]
+    pub offline_backoff_max: Option<u64>,
 
     /// Seconds offline after which a host is reported as gone; 0 disables it
-    #[arg(long, default_value_t = 86400)]
-    pub gone_after: u64,
+    #[arg(long)]
+    pub gone_after: Option<u64>,
 
     /// Random spread applied to the interval, in percent (0-50)
-    #[arg(long, default_value_t = 10)]
-    pub jitter: u8,
+    #[arg(long)]
+    pub jitter: Option<u8>,
 
     /// Directory holding the reconciler state document and lock.
     /// `NOD_STATE_DIR` is the environment fallback when the flag is omitted.
-    #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
-    pub state_dir: PathBuf,
+    #[arg(long, env = "NOD_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
 
     /// Rollout strategy: all, canary or batch
-    #[arg(long, default_value = "batch")]
-    pub strategy: String,
+    #[arg(long)]
+    pub strategy: Option<String>,
 
     /// Wave size for the batch strategy
-    #[arg(long, default_value_t = 1)]
-    pub batch_size: usize,
+    #[arg(long)]
+    pub batch_size: Option<usize>,
 
     /// Maximum in-flight hosts
-    #[arg(long, default_value_t = 4)]
-    pub concurrency: usize,
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+
+    /// Build this target on a specific builder (`local` or a host name)
+    #[arg(long, value_name = "BUILDER")]
+    pub builder: Option<String>,
 
     /// Abort the rollout on the first failed host
-    #[arg(long)]
-    pub fail_fast: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub fail_fast: Option<bool>,
 
     /// Leave an unhealthy host on its failed generation instead of rolling back
-    #[arg(long)]
-    pub no_auto_rollback: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub no_auto_rollback: Option<bool>,
 
     /// Seconds to hold the canary before promoting remaining waves
-    #[arg(long, value_name = "SECS", default_value_t = 0)]
-    pub canary_hold_secs: u64,
+    #[arg(long, value_name = "SECS")]
+    pub canary_hold_secs: Option<u64>,
 
     /// Require the canary host to be healthy before promoting remaining waves
-    #[arg(long)]
-    pub require_canary_healthy: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub require_canary_healthy: Option<bool>,
 
     /// Allow integrating a revision that is not a descendant of the applied one
-    #[arg(long)]
-    pub allow_downgrade: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub allow_downgrade: Option<bool>,
 
     /// Require a verified signature on the integrated revision
-    #[arg(long)]
-    pub require_signature: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub require_signature: Option<bool>,
 
     /// Build and compare without activating
     #[arg(long)]
@@ -893,6 +899,10 @@ pub enum Commands {
         #[arg(long, value_name = "ID")]
         approval_id: Option<String>,
 
+        /// Strict node configuration TOML file for GitOps defaults
+        #[arg(long, value_name = "PATH")]
+        node_config: Option<PathBuf>,
+
         #[command(subcommand)]
         command: Option<SyncCommand>,
     },
@@ -902,9 +912,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<DaemonCommands>,
 
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
+        /// Custom path to flake root directory (optional for runtime-only nodes)
+        #[arg(long)]
+        flake: Option<String>,
 
         #[command(flatten)]
         sync: SyncArgs,
@@ -2548,8 +2558,8 @@ mod tests {
         .expect("sync canary flags parse");
         match cli.command {
             Commands::Sync { sync, .. } => {
-                assert_eq!(sync.canary_hold_secs, 12);
-                assert!(sync.require_canary_healthy);
+                assert_eq!(sync.canary_hold_secs, Some(12));
+                assert_eq!(sync.require_canary_healthy, Some(true));
             }
             _ => panic!("expected sync"),
         }
@@ -2564,8 +2574,8 @@ mod tests {
         .expect("daemon canary flags parse");
         match cli.command {
             Commands::Daemon { sync, .. } => {
-                assert_eq!(sync.canary_hold_secs, 9);
-                assert!(sync.require_canary_healthy);
+                assert_eq!(sync.canary_hold_secs, Some(9));
+                assert_eq!(sync.require_canary_healthy, Some(true));
             }
             _ => panic!("expected daemon"),
         }

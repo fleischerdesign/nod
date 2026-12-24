@@ -47,8 +47,9 @@ pub struct DeclaredDaemonInfo {
     pub enable: bool,
     /// Socket the declared daemon binds.
     pub socket: String,
-    /// Declared ownership scope.
-    pub scope: ScopeSummary,
+    /// Declared GitOps scope, when this host runs a GitOps worker.
+    #[serde(default)]
+    pub scope: Option<ScopeSummary>,
     /// Whether this declaration is the local machine.
     #[serde(default)]
     pub is_self: bool,
@@ -312,13 +313,18 @@ pub async fn daemon_fleet_status(
         .collect();
     for (index, (left_host, left)) in snapshots.iter().enumerate() {
         for (right_host, right) in snapshots.iter().skip(index + 1) {
-            if left.repo == right.repo
-                && left.branch == right.branch
-                && scopes_overlap(&left.scope, &right.scope)
-            {
-                warnings.push(format!(
-                    "daemons on {left_host} and {right_host} reconcile the same repo/branch with overlapping scopes"
-                ));
+            let same_target = left.repo.is_some()
+                && left.repo == right.repo
+                && left.branch.is_some()
+                && left.branch == right.branch;
+            if same_target {
+                if let (Some(left_scope), Some(right_scope)) = (&left.scope, &right.scope) {
+                    if scopes_overlap(left_scope, right_scope) {
+                        warnings.push(format!(
+                            "daemons on {left_host} and {right_host} reconcile the same repo/branch with overlapping scopes"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -716,27 +722,29 @@ mod operation_tests {
             lifecycle: Lifecycle::Running,
             paused: false,
             activity: Activity::Idle,
-            schedule: ScheduleSnapshot {
+            schedule: Some(ScheduleSnapshot {
                 next_sweep_at: None,
                 next_gate_at: None,
                 interval_secs: 60,
                 gate_interval_secs: 15,
                 backoff_until: None,
                 backoff_rev: None,
-            },
+            }),
             providers: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
             metrics: nod_domain::control::RuntimeMetrics::default(),
-            scope: ScopeSummary {
+            scope: Some(ScopeSummary {
                 all: true,
                 ..Default::default()
-            },
-            repo: "origin/main".to_string(),
-            branch: "main".to_string(),
-            flake_path: "/flake".to_string(),
+            }),
+            repo: Some("origin/main".to_string()),
+            branch: Some("main".to_string()),
+            flake_path: Some("/flake".to_string()),
             state_dir: "/var/lib/nod".to_string(),
+            workers: Default::default(),
+            rollout: None,
             node_descriptor: Default::default(),
         }
     }
@@ -927,6 +935,17 @@ mod operation_tests {
         host
     }
 
+    fn set_gitops_scope(host: &mut HostEntity, targets: &[&str], all: bool) {
+        host.nod_config.node = Some(nod_domain::node_config::NodeConfig {
+            gitops: Some(nod_domain::node_config::GitOpsConfig {
+                targets: targets.iter().map(|value| value.to_string()).collect(),
+                all,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
     #[tokio::test]
     async fn daemon_fleet_status_collects_per_host_results_and_overlap_warnings() {
         let mut atlas = daemon_host("atlas", "10.0.0.8", "/run/nod/daemon.sock");
@@ -1018,12 +1037,12 @@ mod operation_tests {
     #[tokio::test]
     async fn daemon_ownership_reports_declarations_and_conservative_conflicts() {
         let mut alpha = daemon_host("alpha", "10.0.0.8", "/run/nod/alpha.sock");
-        alpha.nod_config.daemon.targets = vec!["web-01".to_string()];
+        set_gitops_scope(&mut alpha, &["web-01"], false);
         let mut beta = daemon_host("beta", "10.0.0.9", "/run/nod/beta.sock");
-        beta.nod_config.daemon.targets = vec!["web-*".to_string()];
+        set_gitops_scope(&mut beta, &["web-*"], false);
         let mut gamma = daemon_host("gamma", "10.0.0.10", "/run/nod/gamma.sock");
         gamma.nod_config.daemon.enable = false;
-        gamma.nod_config.daemon.targets = vec!["web-01".to_string()];
+        set_gitops_scope(&mut gamma, &["web-01"], false);
         let app = AppContext::new(
             Arc::new(FakeEvaluator {
                 hosts: vec![beta, gamma, alpha],
@@ -1038,7 +1057,10 @@ mod operation_tests {
         let names: Vec<&str> = output.daemons.iter().map(|d| d.host.as_str()).collect();
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
         assert!(output.daemons[0].enable);
-        assert_eq!(output.daemons[0].scope.targets, vec!["web-01".to_string()]);
+        assert_eq!(
+            output.daemons[0].scope.as_ref().unwrap().targets,
+            vec!["web-01".to_string()]
+        );
         assert!(!output.daemons[2].enable);
         assert_eq!(output.conflicts.len(), 1);
         assert_eq!(output.conflicts[0].hosts, vec!["alpha", "beta"]);
@@ -1046,9 +1068,9 @@ mod operation_tests {
 
         // Disjoint exact target literals produce no conflict.
         let mut left = daemon_host("left", "10.0.0.11", "/run/nod/left.sock");
-        left.nod_config.daemon.targets = vec!["db-01".to_string()];
+        set_gitops_scope(&mut left, &["db-01"], false);
         let mut right = daemon_host("right", "10.0.0.12", "/run/nod/right.sock");
-        right.nod_config.daemon.targets = vec!["web-01".to_string()];
+        set_gitops_scope(&mut right, &["web-01"], false);
         let app = AppContext::new(
             Arc::new(FakeEvaluator {
                 hosts: vec![left, right],

@@ -74,6 +74,9 @@ pub async fn cycle_with_authorization(
     cycle_id: Option<CycleId>,
     authorization: Option<SyncAuthorization>,
 ) -> Result<SyncReport, NodError> {
+    let mut options = options.clone();
+    options.normalize_scope()?;
+    let options = &options;
     let hostname = ctx.system().hostname();
     let flake = flake_path.to_path_buf();
     let selection_ctx = ctx.clone();
@@ -122,11 +125,7 @@ pub fn select_hosts(
         for host in hosts {
             push(host);
         }
-    } else if options.targets.is_empty() {
-        return Err(NodError::config(
-            "no target scope: pass --target/--all or set [sync].targets",
-        ));
-    } else {
+    } else if !options.targets.is_empty() {
         for target in &options.targets {
             let matched = TargetSelection::select(
                 hosts.clone(),
@@ -145,6 +144,14 @@ pub fn select_hosts(
                 push(host);
             }
         }
+    } else if options.tag.is_some() || options.role.is_some() {
+        for host in hosts {
+            push(host);
+        }
+    } else {
+        return Err(NodError::config(
+            "no target scope: pass --target/--all/--tag/--role or set [gitops] scope",
+        ));
     }
 
     if let Some(tag) = &options.tag {
@@ -166,6 +173,8 @@ pub fn select_hosts(
 
 /// Rejects option combinations that cannot mean anything useful.
 pub fn validate_options(options: &SyncOptions) -> Result<(), NodError> {
+    let mut normalized = options.clone();
+    normalized.normalize_scope()?;
     if options.interval_secs < 15 {
         return Err(NodError::config(
             "--interval must be at least 15 seconds (ADR-028)",
@@ -282,6 +291,49 @@ mod tests {
         options.targets = vec!["missing".into()];
         let error = select_hosts(hosts, &options, "atlas").unwrap_err();
         assert!(error.to_string().contains("missing"), "got: {error}");
+    }
+
+    #[test]
+    fn tag_and_role_only_scopes_select_over_all_hosts() {
+        let mut hosts = vec![
+            HostEntity::new("atlas", "10.0.0.8", false),
+            HostEntity::new("boreas", "10.0.0.9", false),
+        ];
+        hosts[0].tags.push("prod".into());
+        hosts[1].tags.push("staging".into());
+        let mut tag_options = options();
+        tag_options.tag = Some("prod".into());
+        let selected = select_hosts(hosts.clone(), &tag_options, "atlas").unwrap();
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "atlas");
+
+        let mut options = options();
+        options.role = Some("edge".into());
+        hosts[1].roles.push("edge".into());
+        let selected = select_hosts(hosts, &options, "atlas").unwrap();
+        assert_eq!(selected.targets.len(), 1);
+        assert_eq!(selected.targets[0].name, "boreas");
+    }
+
+    #[test]
+    fn targets_all_normalizes_and_ambiguous_mixes_are_rejected() {
+        let mut options = options();
+        options.targets = vec!["all".into()];
+        options.normalize_scope().unwrap();
+        assert!(options.all);
+        assert!(options.targets.is_empty());
+
+        let mut mixed = SyncOptions {
+            all: true,
+            targets: vec!["atlas".into()],
+            ..Default::default()
+        };
+        assert!(mixed.normalize_scope().is_err());
+        let mut mixed = SyncOptions {
+            targets: vec!["all".into(), "atlas".into()],
+            ..Default::default()
+        };
+        assert!(mixed.normalize_scope().is_err());
     }
 
     #[test]

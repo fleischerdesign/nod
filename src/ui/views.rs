@@ -186,12 +186,14 @@ fn render_daemon(f: &mut Frame, area: Rect, app: &DashboardApp) {
             "  schedule: next sweep {}  next gate {}",
             snapshot
                 .schedule
-                .next_sweep_at
+                .as_ref()
+                .and_then(|schedule| schedule.next_sweep_at)
                 .map(|value| value.to_rfc3339())
                 .unwrap_or_else(|| "-".to_string()),
             snapshot
                 .schedule
-                .next_gate_at
+                .as_ref()
+                .and_then(|schedule| schedule.next_gate_at)
                 .map(|value| value.to_rfc3339())
                 .unwrap_or_else(|| "-".to_string())
         )));
@@ -519,14 +521,14 @@ mod tests {
             lifecycle: Lifecycle::Running,
             paused: false,
             activity: Activity::Idle,
-            schedule: ScheduleSnapshot {
+            schedule: Some(ScheduleSnapshot {
                 next_sweep_at: Some(from_unix_secs(1_700_000_060)),
                 next_gate_at: None,
                 interval_secs: 60,
                 gate_interval_secs: 0,
                 backoff_until: None,
                 backoff_rev: None,
-            },
+            }),
             providers: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
@@ -540,14 +542,16 @@ mod tests {
                 uptime_secs: 15,
                 ..Default::default()
             },
-            scope: ScopeSummary {
+            scope: Some(ScopeSummary {
                 all: true,
                 ..Default::default()
-            },
-            repo: "origin/main".to_string(),
-            branch: "main".to_string(),
-            flake_path: "/flake".to_string(),
+            }),
+            repo: Some("origin/main".to_string()),
+            branch: Some("main".to_string()),
+            flake_path: Some("/flake".to_string()),
             state_dir: "/var/lib/nod".to_string(),
+            workers: Default::default(),
+            rollout: None,
             node_descriptor: Default::default(),
         };
         let events = vec![EventRecord {

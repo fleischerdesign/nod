@@ -4,7 +4,7 @@
 //! and signals. Control subcommands use the catalog operations over the
 //! concrete [`DaemonClient`] transport.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use colored::Colorize;
@@ -34,7 +34,6 @@ use crate::domain::errors::NodError;
 use crate::domain::event::{EventCursor, EventRecord, EventsPage};
 use crate::domain::governance::PolicySet;
 use crate::domain::identity::NodeId;
-use crate::domain::node_config::NodeConfig;
 use crate::domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use crate::domain::ports::identity::IdentityStateStorePort;
 use crate::domain::ports::policy_loader::PolicyLoaderPort;
@@ -54,19 +53,35 @@ use crate::node::local_api::DaemonServer;
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     ctx: AppContext,
-    flake_path: &Path,
-    options: SyncOptions,
+    flake_path: Option<PathBuf>,
+    mut options: SyncOptions,
     reconcile_providers: bool,
     config: Option<&Path>,
-    node_config: Option<&Path>,
+    node_config_path: Option<&Path>,
     socket: &str,
     event_notify: Option<String>,
     policy: Option<Arc<PolicySet>>,
     policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
 ) -> Result<(), NodError> {
-    // ADR-048 startup order: validate options, acquire the sync lock, bind
-    // and serve the UDS with lifecycle `starting`, then self-check/providers.
-    sync_cycle::validate_options(&options)?;
+    // ADR-048 startup order: validate options, acquire the runtime lock (and
+    // the GitOps lock only when a GitOps worker is enabled), bind and serve
+    // the UDS with lifecycle `starting`, then optional workers.
+    options.normalize_scope()?;
+    let node_config = wiring::load_node_config(node_config_path)?;
+    let gitops_enabled = options.has_scope()
+        || node_config
+            .gitops
+            .as_ref()
+            .is_some_and(|gitops| gitops.has_scope());
+    if gitops_enabled {
+        sync_cycle::validate_options(&options)?;
+    }
+    let flake_path = flake_path.or_else(|| {
+        node_config
+            .gitops
+            .as_ref()
+            .and_then(|gitops| gitops.flake_path.clone())
+    });
     ensure_state_layout(&options.state_dir).map_err(|error| {
         NodError::config(format!(
             "cannot prepare state directory {}: {error}",
@@ -74,13 +89,14 @@ pub async fn execute(
         ))
     })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
-    let node_config = match node_config {
-        Some(path) => crate::infrastructure::config::node_config::load(path)?,
-        None => NodeConfig::default(),
+    let runtime_lock = ctx.runtime_lock()?.acquire(&options.state_dir)?;
+    let gitops_lock = if gitops_enabled {
+        Some(ctx.sync_lock()?.acquire(&options.state_dir)?)
+    } else {
+        None
     };
     let private_audit = Arc::new(PrivateAuditStore::open(&options.state_dir)?);
     let ctx = ctx.with_audit_store(private_audit.clone());
-    let lock = ctx.sync_lock()?.acquire(&options.state_dir)?;
 
     let agent_store = Arc::new(FileAgentCredentialStore::new(&options.state_dir));
     let agent_service = Arc::new(AgentService::new(agent_store));
@@ -200,8 +216,8 @@ pub async fn execute(
         )),
         None => policy,
     };
-    let daemon_config = DaemonConfig::new(flake_path, options.clone())
-        .with_reconcile_providers(reconcile_providers)
+    let daemon_config = DaemonConfig::new(flake_path.unwrap_or_default(), options.clone())
+        .with_reconcile_providers(reconcile_providers || node_config.providers.reconcile)
         .with_config_path(config.map(Path::to_path_buf))
         .with_event_notify(event_notify)
         .with_policy(policy)
@@ -248,9 +264,12 @@ pub async fn execute(
         }
     });
 
-    let result = runtime.run_prepared(&lock).await;
+    let result = runtime
+        .run_prepared(&runtime_lock, gitops_lock.as_ref())
+        .await;
     server.shutdown().await;
-    drop(lock);
+    drop(gitops_lock);
+    drop(runtime_lock);
     signal_task.abort();
     result
 }
@@ -517,7 +536,14 @@ fn render_status(snapshot: &RuntimeSnapshot) {
     );
     println!(
         "  repo: {}  branch: {}  flake: {}  state: {}",
-        snapshot.repo, snapshot.branch, snapshot.flake_path, snapshot.state_dir
+        snapshot.repo.as_deref().unwrap_or("-"),
+        snapshot.branch.as_deref().unwrap_or("-"),
+        snapshot.flake_path.as_deref().unwrap_or("-"),
+        snapshot.state_dir
+    );
+    println!(
+        "  workers: gitops={} providers={} pull={}",
+        snapshot.workers.gitops, snapshot.workers.providers, snapshot.workers.pull
     );
     let capabilities = if snapshot.node_descriptor.capabilities.is_empty() {
         "-".to_string()
@@ -553,27 +579,27 @@ fn render_status(snapshot: &RuntimeSnapshot) {
             transport.relay_mode.as_deref().unwrap_or("-")
         );
     }
-    println!(
-        "  schedule: interval {}s  gate {}s  next sweep {}  next gate {}",
-        snapshot.schedule.interval_secs,
-        snapshot.schedule.gate_interval_secs,
-        snapshot
-            .schedule
-            .next_sweep_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "-".to_string()),
-        snapshot
-            .schedule
-            .next_gate_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "-".to_string())
-    );
-    if let Some(backoff) = snapshot.schedule.backoff_until {
+    if let Some(schedule) = &snapshot.schedule {
         println!(
-            "  backoff until {} (rev {})",
-            backoff.to_rfc3339(),
-            snapshot.schedule.backoff_rev.as_deref().unwrap_or("-")
+            "  schedule: interval {}s  gate {}s  next sweep {}  next gate {}",
+            schedule.interval_secs,
+            schedule.gate_interval_secs,
+            schedule
+                .next_sweep_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string()),
+            schedule
+                .next_gate_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string())
         );
+        if let Some(backoff) = schedule.backoff_until {
+            println!(
+                "  backoff until {} (rev {})",
+                backoff.to_rfc3339(),
+                schedule.backoff_rev.as_deref().unwrap_or("-")
+            );
+        }
     }
     if !snapshot.providers.is_empty() {
         println!("  providers:");
@@ -699,7 +725,11 @@ fn render_ownership(output: &DaemonOwnershipOutput) {
             daemon.host,
             self_marker,
             daemon.socket,
-            render_scope(&daemon.scope)
+            daemon
+                .scope
+                .as_ref()
+                .map(render_scope)
+                .unwrap_or_else(|| "-".to_string())
         );
     }
     if output.conflicts.is_empty() {
