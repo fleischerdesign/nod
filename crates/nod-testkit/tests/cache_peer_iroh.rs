@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,9 +19,14 @@ use tempfile::TempDir;
 use nod_application::cache::{CacheOperationContext, CacheService, CacheServiceOptions};
 use nod_application::cache_peer::{
     CacheFetchRequest, CachePeerService, CachePeerServiceOptions, CachePeersRequest,
+    CachePrefetchRequest,
 };
 use nod_application::remote_security::RemoteSecurityService;
-use nod_domain::cache::config::{CacheFetchConfig, CacheStageConfig, StoreServeConfig};
+use nod_domain::artifact::ArtifactHash;
+use nod_domain::cache::config::{
+    CacheFetchConfig, CachePeerCacheConfig, CachePrefetchConfig, CacheSeedingConfig,
+    CacheStageConfig, StoreServeConfig,
+};
 use nod_domain::cache::model::*;
 use nod_domain::cache::peer::*;
 use nod_domain::capability::{NodeCapabilityId, NodeDescriptor};
@@ -29,21 +34,22 @@ use nod_domain::errors::NodError;
 use nod_domain::identity::{IdentityState, NodeId, NodeKeypair, TrustState};
 use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, NodeConfig, NodePeerConfig};
 use nod_domain::ports::cache::{
-    CacheClockPort, CacheNixSignerPort, CachePorts, CacheStoragePort, CacheUsageSinkPort,
-    SystemCacheClock,
+    CacheClockPort, CacheNixExportPort, CacheNixSignerPort, CachePorts, CacheStoragePort,
+    CacheUsageSinkPort, SystemCacheClock,
 };
 use nod_domain::ports::cache_peer::{
-    CachePeerChunkStream, CachePeerClientPort, CachePeerServePort, CacheStagingPort,
+    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerChunkStream, CachePeerClientPort,
+    CachePeerServePort, CacheStagingPort,
 };
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
 };
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::transport::TransportPort;
-use nod_domain::time::from_unix_secs;
+use nod_domain::time::{from_unix_secs, now, Timestamp};
 use nod_infrastructure::cache::{
     ConfiguredCachePeerDiscovery, IrohCachePeerClient, LocalCacheNixExport, LocalCacheStaging,
-    LocalCacheStorage, RedbCacheIndex,
+    LocalCacheStorage, LocalPeerCache, RedbCacheIndex,
 };
 use nod_infrastructure::identity_store::FileIdentityStateStore;
 use nod_infrastructure::node_protocol::NodeProtocolServer;
@@ -229,6 +235,7 @@ struct TestNode {
     peer: Arc<CachePeerService>,
     staging: Arc<LocalCacheStaging>,
     storage: Arc<LocalCacheStorage>,
+    nix_export: Arc<LocalCacheNixExport>,
 }
 
 async fn build_node(
@@ -238,6 +245,18 @@ async fn build_node(
     keypair: NodeKeypair,
     config: NodeConfig,
     client: Option<Arc<dyn CachePeerClientPort>>,
+) -> TestNode {
+    build_node_ext(root, name, store_root, keypair, config, client, None).await
+}
+
+async fn build_node_ext(
+    root: &Path,
+    name: &str,
+    store_root: PathBuf,
+    keypair: NodeKeypair,
+    config: NodeConfig,
+    client: Option<Arc<dyn CachePeerClientPort>>,
+    hints: Option<Arc<dyn CacheAvailabilityHintPort>>,
 ) -> TestNode {
     let keypair = Arc::new(keypair);
     let node_dir = root.join(name);
@@ -293,16 +312,29 @@ async fn build_node(
         .unwrap();
     let service = Arc::new(service);
     let options = CachePeerServiceOptions::from_node_config(&config).unwrap();
-    let peer = Arc::new(
-        CachePeerService::new(
-            service.clone(),
-            staging.clone() as Arc<dyn CacheStagingPort>,
-            client,
-            None,
-            options,
-        )
-        .unwrap(),
-    );
+    let mut peer_service = CachePeerService::new(
+        service.clone(),
+        staging.clone() as Arc<dyn CacheStagingPort>,
+        client,
+        None,
+        options,
+    )
+    .unwrap();
+    if config.cache.peer.enabled {
+        let peer_cache = Arc::new(
+            LocalPeerCache::open(
+                cache_dir.join("peer-cache"),
+                config.cache.peer.clone(),
+                Arc::new(SystemCacheClock),
+            )
+            .unwrap(),
+        );
+        peer_service = peer_service.with_peer_cache(peer_cache as Arc<dyn CachePeerCachePort>);
+    }
+    if let Some(hints) = hints {
+        peer_service = peer_service.with_availability_hints(hints);
+    }
+    let peer = Arc::new(peer_service);
     TestNode {
         config,
         keypair,
@@ -310,6 +342,7 @@ async fn build_node(
         peer,
         staging,
         storage,
+        nix_export,
     }
 }
 
@@ -440,6 +473,67 @@ async fn shutdown(
     }
     for node in nodes {
         let _ = node.service.ports().storage.cleanup_tmp().await;
+    }
+}
+
+#[derive(Default)]
+struct StaticHints {
+    hints: Mutex<Vec<CacheAvailabilityRecord>>,
+    published: Mutex<Vec<CacheAvailabilityRecord>>,
+}
+
+impl StaticHints {
+    fn new(hints: Vec<CacheAvailabilityRecord>) -> Arc<Self> {
+        Arc::new(Self {
+            hints: Mutex::new(hints),
+            published: Mutex::new(Vec::new()),
+        })
+    }
+    fn published(&self) -> Vec<CacheAvailabilityRecord> {
+        self.published.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CacheAvailabilityHintPort for StaticHints {
+    async fn hints(
+        &self,
+        namespace: &CacheNamespace,
+        now: Timestamp,
+    ) -> Result<Vec<CacheAvailabilityRecord>, NodError> {
+        Ok(self
+            .hints
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.namespace == *namespace && now < record.expires_at)
+            .cloned()
+            .collect())
+    }
+    async fn publish(&self, record: &CacheAvailabilityRecord) -> Result<(), NodError> {
+        self.published.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+fn availability_hint(
+    node_id: NodeId,
+    store_path: Option<&str>,
+    tier: CacheTier,
+    wave: Option<u32>,
+    expires_in_secs: i64,
+) -> CacheAvailabilityRecord {
+    CacheAvailabilityRecord {
+        node_id,
+        namespace: CacheNamespace::default(),
+        store_path: store_path.map(ToOwned::to_owned),
+        manifest_hash: ArtifactHash::of_bytes(b"hint"),
+        tier,
+        expires_at: from_unix_secs((now().timestamp() + expires_in_secs).max(0) as u64),
+        capacity_hint: Some(1024),
+        authoritative: false,
+        rollout_wave: wave,
+        previous_generation: false,
     }
 }
 
@@ -645,6 +739,8 @@ async fn iroh_direct_tier0_fetch_authorization_and_zero_duplication() {
         expires_at: None,
         max_concurrent_requests: 8,
         max_bytes_per_sec: 0,
+        rollout_wave: None,
+        previous_generation: false,
     };
     let denied = outsider_client
         .fetch_manifest(&candidate, &CacheNamespace::default(), &fixture.root)
@@ -1176,4 +1272,626 @@ impl CachePeerChunkStream for CorruptChunkStream {
     fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
         self.inner.bandwidth_limit_bytes_per_sec()
     }
+}
+
+#[tokio::test]
+async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlier_peer() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source_key = NodeKeypair::from_secret_bytes([201; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([202; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([203; 32]);
+    let wave_target_key = NodeKeypair::from_secret_bytes([204; 32]);
+    let outsider_key = NodeKeypair::from_secret_bytes([205; 32]);
+    let source_id = source_key.node_id();
+    let cache_id = cache_key.node_id();
+    let target_id = target_key.node_id();
+    let wave_target_id = wave_target_key.node_id();
+    let namespace = CacheNamespace::default();
+
+    let mut source_peers = BTreeMap::new();
+    source_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, None, "store.serve", Some("default")),
+    );
+    source_peers.insert(
+        "wave-target".into(),
+        peer_config(wave_target_id, None, "cache.fetch", Some("default")),
+    );
+    let source_config = base_config(
+        source_id,
+        direct_transport(),
+        &[
+            "transport.iroh",
+            "store.serve",
+            "cache.fetch",
+            "cache.peers",
+        ],
+        source_peers,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            max_concurrent_exports: 2,
+            ..Default::default()
+        },
+        CacheFetchConfig::default(),
+    );
+    let source_store = fixture.source_store.clone();
+    let source = build_node(
+        temp.path(),
+        "tier1b-source",
+        source_store,
+        source_key,
+        source_config,
+        None,
+    )
+    .await;
+    let source_server =
+        start_peer_server(&source, IrohBindOptions::default(), source.peer.clone()).await;
+
+    let mut cache_config = base_config(
+        cache_id,
+        direct_transport(),
+        &[
+            "transport.iroh",
+            "cache.fetch",
+            "cache.peers",
+            "cache.peer",
+            "cache.prefetch",
+        ],
+        BTreeMap::from([
+            (
+                "source".to_string(),
+                peer_config(
+                    source_id,
+                    Some(&source_server.ticket),
+                    "store.serve",
+                    Some("default"),
+                ),
+            ),
+            (
+                "target".to_string(),
+                peer_config(target_id, None, "cache.fetch", Some("default")),
+            ),
+            // Handshake-trusted peer with no cache namespace grant (default deny).
+            (
+                "outsider".to_string(),
+                peer_config(outsider_key.node_id(), None, "cache.fetch", None),
+            ),
+        ]),
+        StoreServeConfig::default(),
+        CacheFetchConfig {
+            request_timeout_secs: 5,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+    );
+    cache_config.cache.peer = CachePeerCacheConfig {
+        enabled: true,
+        max_bytes: 65536,
+        namespaces: vec!["default".into()],
+        ttl_secs: 3600,
+        ..Default::default()
+    };
+    cache_config.cache.prefetch = CachePrefetchConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        allow_store: false,
+        allow_tier1b: true,
+        max_paths: 8,
+    };
+    let cache_client_transport = bind_client_transport(
+        &cache_config,
+        &cache_key,
+        IrohBindOptions {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let cache_client = Arc::new(IrohCachePeerClient::new(
+        cache_config.clone(),
+        Arc::new(cache_key.clone()),
+        cache_client_transport.clone(),
+        Duration::from_secs(5),
+    ));
+    let empty_cache_store = temp.path().join("cache-node-store");
+    std::fs::create_dir_all(&empty_cache_store).unwrap();
+    let cache_node = build_node(
+        temp.path(),
+        "tier1b-cache",
+        empty_cache_store.clone(),
+        cache_key,
+        cache_config,
+        Some(cache_client.clone()),
+    )
+    .await;
+    let cache_server = start_peer_server(
+        &cache_node,
+        IrohBindOptions::default(),
+        cache_node.peer.clone(),
+    )
+    .await;
+
+    let prefetched = cache_node
+        .peer
+        .prefetch(CachePrefetchRequest {
+            namespace: namespace.clone(),
+            store_paths: vec![fixture.root.clone()],
+            closure: true,
+            target: CachePrefetchTarget::Tier1b,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(prefetched.manifests >= 2, "{prefetched:?}");
+    assert!(prefetched.chunks_admitted > 0, "{prefetched:?}");
+    assert!(prefetched.imported_paths.is_empty());
+    assert!(!cache_node
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    let cache_status = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(cache_status.tier1b.enabled);
+    assert!(cache_status.tier1b.manifests >= 2);
+    assert!(cache_status.tier1b.used_bytes > 0);
+    assert_eq!(cache_node.staging.stats().await.unwrap().used_bytes, 0);
+    assert_eq!(
+        cache_node
+            .storage
+            .scan_chunks(
+                &namespace,
+                ChunkPoolMode::Isolated,
+                &cache_node.service.options().limits
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let mut target_peers = BTreeMap::new();
+    target_peers.insert(
+        "cache".into(),
+        peer_config(
+            cache_id,
+            Some(&cache_server.ticket),
+            "cache.peer",
+            Some("default"),
+        ),
+    );
+    let target_config = base_config(
+        target_id,
+        direct_transport(),
+        &["transport.iroh", "cache.fetch", "cache.peers"],
+        target_peers,
+        StoreServeConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            request_timeout_secs: 5,
+            ..Default::default()
+        },
+    );
+    let target_client_transport = bind_client_transport(
+        &target_config,
+        &target_key,
+        IrohBindOptions {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let target_client = Arc::new(IrohCachePeerClient::new(
+        target_config.clone(),
+        Arc::new(target_key.clone()),
+        target_client_transport.clone(),
+        Duration::from_secs(5),
+    ));
+    let target = build_node(
+        temp.path(),
+        "tier1b-target",
+        fixture.target_store.clone(),
+        target_key,
+        target_config,
+        Some(target_client.clone()),
+    )
+    .await;
+    let fetched = target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(fetched.imported_paths.contains(&fixture.root));
+    assert_eq!(fetched.sources.len(), 1, "{:?}", fetched.sources);
+    assert_eq!(fetched.sources[0].tier, CacheTier::Tier1b);
+    assert_eq!(fetched.sources[0].node_id, Some(cache_id));
+    let served = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(served.metrics.peer.tier1b_served_chunks > 0);
+    assert!(served.metrics.peer.tier1b_served_bytes > 0);
+    assert!(!cache_node
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    assert_eq!(target.staging.stats().await.unwrap().used_bytes, 0);
+    assert_eq!(
+        target
+            .storage
+            .scan_chunks(
+                &namespace,
+                ChunkPoolMode::Isolated,
+                &target.service.options().limits
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Earlier-wave Tier 0 preference over real Iroh using TTL-bound hints.
+    let wave_hints = StaticHints::new(vec![availability_hint(
+        source_id,
+        Some(&fixture.root),
+        CacheTier::Tier0,
+        Some(1),
+        300,
+    )]);
+    let mut wave_peers = BTreeMap::new();
+    wave_peers.insert(
+        "source".into(),
+        peer_config(
+            source_id,
+            Some(&source_server.ticket),
+            "store.serve",
+            Some("default"),
+        ),
+    );
+    let mut wave_config = base_config(
+        wave_target_id,
+        direct_transport(),
+        &["transport.iroh", "cache.fetch", "cache.peers"],
+        wave_peers,
+        StoreServeConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            request_timeout_secs: 5,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+    );
+    wave_config.cache.seeding = CacheSeedingConfig {
+        wave_preference: true,
+        rollout_wave: Some(2),
+        rollback: false,
+        ..Default::default()
+    };
+    let wave_client_transport = bind_client_transport(
+        &wave_config,
+        &wave_target_key,
+        IrohBindOptions {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let wave_client = Arc::new(IrohCachePeerClient::new(
+        wave_config.clone(),
+        Arc::new(wave_target_key.clone()),
+        wave_client_transport.clone(),
+        Duration::from_secs(5),
+    ));
+    let wave_store = temp.path().join("wave-target-store");
+    std::fs::create_dir_all(&wave_store).unwrap();
+    let wave_target = build_node_ext(
+        temp.path(),
+        "wave-target",
+        wave_store,
+        wave_target_key,
+        wave_config,
+        Some(wave_client.clone()),
+        Some(wave_hints.clone()),
+    )
+    .await;
+    let wave_fetch = wave_target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(wave_fetch.sources.len(), 1);
+    assert_eq!(wave_fetch.sources[0].tier, CacheTier::Tier0);
+    assert_eq!(wave_fetch.sources[0].node_id, Some(source_id));
+    let wave_status = wave_target.peer.status(&namespace, None).await.unwrap();
+    assert!(wave_status.seeding.wave_seeding_hits > 0);
+    assert_eq!(wave_status.seeding.wave_seeding_misses, 0);
+    assert!(wave_hints.published().iter().any(|record| {
+        record.node_id == wave_target_id
+            && record.tier == CacheTier::Tier0
+            && record.rollout_wave == Some(2)
+    }));
+
+    // Outsider is default-denied for the Tier 1b manifest stream.
+    let outsider_config = base_config(
+        outsider_key.node_id(),
+        direct_transport(),
+        &["transport.iroh", "cache.fetch"],
+        BTreeMap::new(),
+        StoreServeConfig::default(),
+        CacheFetchConfig::default(),
+    );
+    let outsider_transport =
+        bind_client_transport(&outsider_config, &outsider_key, IrohBindOptions::default()).await;
+    let outsider_client = IrohCachePeerClient::new(
+        outsider_config,
+        Arc::new(outsider_key.clone()),
+        outsider_transport.clone(),
+        Duration::from_secs(5),
+    );
+    let candidate = nod_domain::ports::cache::CachePeerCandidate {
+        name: "cache".into(),
+        node_id: cache_id,
+        endpoint: cache_server.ticket.clone(),
+        tier: CacheTier::Tier1b,
+        expires_at: None,
+        max_concurrent_requests: 8,
+        max_bytes_per_sec: 0,
+        rollout_wave: Some(1),
+        previous_generation: false,
+    };
+    let denied = outsider_client
+        .fetch_manifest(&candidate, &namespace, &fixture.root)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied, NodError::Unauthorized { .. }),
+        "got: {denied:?}"
+    );
+    let cache_after = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(cache_after.metrics.peer.peer_denied >= 1);
+
+    shutdown(
+        vec![source_server, cache_server],
+        vec![
+            cache_client_transport,
+            target_client_transport,
+            wave_client_transport,
+            outsider_transport,
+        ],
+        vec![&source, &cache_node, &target, &wave_target],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn benchmark_direct_vs_local_relay_tier0_fetch() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let mut relay = LocalRelay::spawn().await;
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let namespace = CacheNamespace::default();
+
+    let direct_source_key = NodeKeypair::from_secret_bytes([231; 32]);
+    let direct_target_key = NodeKeypair::from_secret_bytes([232; 32]);
+    let relay_source_key = NodeKeypair::from_secret_bytes([233; 32]);
+    let relay_target_key = NodeKeypair::from_secret_bytes([234; 32]);
+
+    let direct_source = build_node(
+        temp.path(),
+        "bench-direct-source",
+        fixture.source_store.clone(),
+        direct_source_key.clone(),
+        base_config(
+            direct_source_key.node_id(),
+            direct_transport(),
+            &["transport.iroh", "store.serve", "cache.fetch"],
+            BTreeMap::from([(
+                "target".to_string(),
+                peer_config(
+                    direct_target_key.node_id(),
+                    None,
+                    "cache.fetch",
+                    Some("default"),
+                ),
+            )]),
+            StoreServeConfig {
+                enabled: true,
+                namespaces: vec!["default".into()],
+                ..Default::default()
+            },
+            CacheFetchConfig::default(),
+        ),
+        None,
+    )
+    .await;
+    let direct_server = start_peer_server(
+        &direct_source,
+        IrohBindOptions::default(),
+        direct_source.peer.clone(),
+    )
+    .await;
+    let direct_target_config = base_config(
+        direct_target_key.node_id(),
+        direct_transport(),
+        &["transport.iroh", "cache.fetch"],
+        BTreeMap::from([(
+            "source".to_string(),
+            peer_config(
+                direct_source_key.node_id(),
+                Some(&direct_server.ticket),
+                "store.serve",
+                Some("default"),
+            ),
+        )]),
+        StoreServeConfig::default(),
+        CacheFetchConfig {
+            request_timeout_secs: 8,
+            ..Default::default()
+        },
+    );
+    let direct_target_transport = bind_client_transport(
+        &direct_target_config,
+        &direct_target_key,
+        IrohBindOptions::default(),
+    )
+    .await;
+    let direct_client = Arc::new(IrohCachePeerClient::new(
+        direct_target_config.clone(),
+        Arc::new(direct_target_key.clone()),
+        direct_target_transport.clone(),
+        Duration::from_secs(8),
+    ));
+    let direct_target = build_node(
+        temp.path(),
+        "bench-direct-target",
+        fixture.target_store.clone(),
+        direct_target_key,
+        direct_target_config,
+        Some(direct_client),
+    )
+    .await;
+
+    let relay_source = build_node(
+        temp.path(),
+        "bench-relay-source",
+        fixture.source_store.clone(),
+        relay_source_key.clone(),
+        base_config(
+            relay_source_key.node_id(),
+            relay_transport(&relay.url),
+            &["transport.iroh", "store.serve", "cache.fetch"],
+            BTreeMap::from([(
+                "target".to_string(),
+                peer_config(
+                    relay_target_key.node_id(),
+                    None,
+                    "cache.fetch",
+                    Some("default"),
+                ),
+            )]),
+            StoreServeConfig {
+                enabled: true,
+                namespaces: vec!["default".into()],
+                ..Default::default()
+            },
+            CacheFetchConfig::default(),
+        ),
+        None,
+    )
+    .await;
+    let relay_source_bind = IrohBindOptions {
+        extra_tls_roots: vec![relay.cert_der.clone()],
+        relay_only: true,
+        connect_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let relay_server =
+        start_peer_server(&relay_source, relay_source_bind, relay_source.peer.clone()).await;
+    let relay_target_config = base_config(
+        relay_target_key.node_id(),
+        relay_transport(&relay.url),
+        &["transport.iroh", "cache.fetch"],
+        BTreeMap::from([(
+            "source".to_string(),
+            peer_config(
+                relay_source_key.node_id(),
+                Some(&relay_server.ticket),
+                "store.serve",
+                Some("default"),
+            ),
+        )]),
+        StoreServeConfig::default(),
+        CacheFetchConfig {
+            request_timeout_secs: 8,
+            ..Default::default()
+        },
+    );
+    let relay_target_bind = IrohBindOptions {
+        extra_tls_roots: vec![relay.cert_der.clone()],
+        relay_only: true,
+        connect_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let relay_target_transport =
+        bind_client_transport(&relay_target_config, &relay_target_key, relay_target_bind).await;
+    relay_target_transport
+        .wait_online(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let relay_client = Arc::new(IrohCachePeerClient::new(
+        relay_target_config.clone(),
+        Arc::new(relay_target_key.clone()),
+        relay_target_transport.clone(),
+        Duration::from_secs(8),
+    ));
+    let relay_target_store = temp.path().join("bench-relay-target-store");
+    std::fs::create_dir_all(&relay_target_store).unwrap();
+    let relay_target = build_node(
+        temp.path(),
+        "bench-relay-target",
+        relay_target_store,
+        relay_target_key,
+        relay_target_config,
+        Some(relay_client),
+    )
+    .await;
+
+    let direct_started = std::time::Instant::now();
+    let direct_report = direct_target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    let direct_ms = direct_started.elapsed().as_secs_f64() * 1000.0;
+    let relay_started = std::time::Instant::now();
+    let relay_report = relay_target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    let relay_ms = relay_started.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "BENCH direct_iroh_tier0_fetch_ms={direct_ms:.2} relay_iroh_tier0_fetch_ms={relay_ms:.2} direct_chunks={} relay_chunks={} direct_source={:?} relay_source={:?}",
+        direct_report.chunks_fetched,
+        relay_report.chunks_fetched,
+        direct_report.sources[0].tier,
+        relay_report.sources[0].tier,
+    );
+    assert_eq!(direct_report.sources[0].tier, CacheTier::Tier0);
+    assert_eq!(relay_report.sources[0].tier, CacheTier::Tier0);
+
+    shutdown(
+        vec![direct_server, relay_server],
+        vec![direct_target_transport, relay_target_transport],
+        vec![&direct_source, &direct_target, &relay_source, &relay_target],
+    )
+    .await;
+    relay.shutdown().await;
 }

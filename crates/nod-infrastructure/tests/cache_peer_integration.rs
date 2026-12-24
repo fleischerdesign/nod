@@ -17,11 +17,13 @@ use nod_application::cache::{
 };
 use nod_application::cache_peer::{
     CacheFetchRequest, CachePeerService, CachePeerServiceOptions, CachePeersRequest,
+    CachePrefetchRequest,
 };
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::audit::AuditEntry;
 use nod_domain::cache::config::{
-    CacheFetchConfig, CacheHttpReadPolicy, CacheStageConfig, StoreServeConfig,
+    CacheFetchConfig, CacheHttpReadPolicy, CachePeerCacheConfig, CachePrefetchConfig,
+    CacheSeedingConfig, CacheStageConfig, StoreServeConfig,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::NixSha256;
@@ -37,14 +39,15 @@ use nod_domain::ports::cache::{
     CacheStoragePort, CacheUsageSinkPort, SystemCacheClock,
 };
 use nod_domain::ports::cache_peer::{
-    CachePeerChunkStream, CachePeerClientPort, CachePeerServePort, CacheStagingPort,
+    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerChunkStream, CachePeerClientPort,
+    CachePeerServePort, CacheStagingPort,
 };
 use nod_domain::ports::events::EventSink;
 use nod_domain::time::{from_unix_secs, Timestamp};
 use nod_infrastructure::cache::{
     ConfiguredCachePeerDiscovery, FileCacheSigner, HttpAuthConfig, HttpBinaryCacheServer,
     HttpCacheServerConfig, HttpUpstreamCache, LocalCacheNixExport, LocalCacheStaging,
-    LocalCacheStorage, RedbCacheIndex,
+    LocalCacheStorage, LocalPeerCache, RedbCacheIndex,
 };
 
 fn nix_available() -> bool {
@@ -292,6 +295,51 @@ async fn build_peer_with_clock(
     upstream_caches: Vec<HttpCacheConfig>,
     clock: Arc<dyn CacheClockPort>,
 ) -> PeerFixture {
+    build_peer_ext(
+        temp,
+        name,
+        store_root,
+        node_key,
+        cache_store_enabled,
+        tier2_serving,
+        store_serve,
+        stage_config,
+        fetch_config,
+        peers,
+        upstream_caches,
+        clock,
+        PeerExtras::default(),
+    )
+    .await
+}
+
+#[derive(Default)]
+struct PeerExtras {
+    peer_cache: Option<Arc<LocalPeerCache>>,
+    peer_cache_enabled: bool,
+    prefetch_enabled: bool,
+    prefetch: CachePrefetchConfig,
+    seeding: CacheSeedingConfig,
+    client: Option<Arc<dyn CachePeerClientPort>>,
+    hints: Option<Arc<dyn CacheAvailabilityHintPort>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_peer_ext(
+    temp: &TempDir,
+    name: &str,
+    store_root: Option<PathBuf>,
+    node_key: NodeKeypair,
+    cache_store_enabled: bool,
+    tier2_serving: bool,
+    store_serve: StoreServeConfig,
+    stage_config: CacheStageConfig,
+    fetch_config: CacheFetchConfig,
+    peers: BTreeMap<String, NodePeerConfig>,
+    upstream_caches: Vec<HttpCacheConfig>,
+    clock: Arc<dyn CacheClockPort>,
+    extras: PeerExtras,
+) -> PeerFixture {
     let root = temp.path().join(name);
     let cache_dir = root.join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
@@ -344,14 +392,44 @@ async fn build_peer_with_clock(
         .await
         .unwrap();
     let service = Arc::new(service);
-    let options = CachePeerServiceOptions {
+    let mut options = CachePeerServiceOptions {
         tier2_serving_enabled: tier2_serving,
         store_serve,
-        serve_namespaces: BTreeSet::from([namespace]),
+        serve_namespaces: BTreeSet::from([namespace.clone()]),
         allow_store_paths: BTreeSet::new(),
         stage: stage_for_options,
         fetch: fetch_config,
         upstream_http_caches: upstream_caches,
+        ..Default::default()
+    };
+    options.peer_cache_enabled = extras.peer_cache_enabled;
+    options.peer_cache = CachePeerCacheConfig {
+        enabled: extras.peer_cache_enabled,
+        namespaces: if extras.peer_cache_enabled {
+            vec![namespace.as_str().to_string()]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    if let Some(peer_cache) = &extras.peer_cache {
+        if let Ok(stats) = peer_cache.stats().await {
+            options.peer_cache.max_bytes = stats.max_bytes;
+            options.peer_cache.eviction_policy = stats.policy;
+        }
+    }
+    options.peer_cache_namespaces = if extras.peer_cache_enabled {
+        BTreeSet::from([namespace.clone()])
+    } else {
+        BTreeSet::new()
+    };
+    options.seeding = extras.seeding.clone();
+    options.prefetch = extras.prefetch.clone();
+    options.prefetch_enabled = extras.prefetch_enabled;
+    options.prefetch_namespaces = if extras.prefetch_enabled {
+        BTreeSet::from([namespace])
+    } else {
+        BTreeSet::new()
     };
     let upstream = if options.upstream_http_caches.is_empty() {
         None
@@ -361,9 +439,21 @@ async fn build_peer_with_clock(
                 dyn nod_domain::ports::cache_peer::CacheUpstreamHttpPort,
             >)
     };
-    let peer = Arc::new(
-        CachePeerService::new(service.clone(), staging.clone(), None, upstream, options).unwrap(),
-    );
+    let mut peer = CachePeerService::new(
+        service.clone(),
+        staging.clone(),
+        extras.client,
+        upstream,
+        options,
+    )
+    .unwrap();
+    if let Some(peer_cache) = extras.peer_cache {
+        peer = peer.with_peer_cache(peer_cache as Arc<dyn CachePeerCachePort>);
+    }
+    if let Some(hints) = extras.hints {
+        peer = peer.with_availability_hints(hints);
+    }
+    let peer = Arc::new(peer);
     let _ = cache_store_enabled;
     PeerFixture {
         service,
@@ -418,6 +508,152 @@ impl CachePeerClientPort for DirectPeerClient {
             fail_after_first: self.fail_after_first.load(Ordering::SeqCst),
             failed: false,
         }))
+    }
+}
+
+struct RoutedPeerClient {
+    routes: BTreeMap<String, Arc<CachePeerService>>,
+    requester: NodeId,
+    failing: Arc<Mutex<BTreeSet<String>>>,
+    corrupt: Arc<Mutex<BTreeSet<String>>>,
+}
+
+#[async_trait]
+impl CachePeerClientPort for RoutedPeerClient {
+    async fn fetch_manifest(
+        &self,
+        candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<CachePeerManifestData, NodError> {
+        if self.failing.lock().unwrap().contains(&candidate.name) {
+            return Err(NodError::artifact(
+                "cache.peer.unavailable",
+                "simulated offline routed peer",
+            ));
+        }
+        let Some(source) = self.routes.get(&candidate.name) else {
+            return Err(NodError::artifact(
+                "cache.peer.unavailable",
+                "no routed peer service",
+            ));
+        };
+        source
+            .peer_manifest(
+                self.requester,
+                CachePeerManifestQuery {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    namespace: namespace.clone(),
+                    store_path: store_path.to_string(),
+                },
+            )
+            .await
+    }
+
+    async fn open_chunk_stream(
+        &self,
+        candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        query: CachePeerChunkQuery,
+    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
+        if self.failing.lock().unwrap().contains(&candidate.name) {
+            return Err(NodError::artifact(
+                "cache.peer.unavailable",
+                "simulated offline routed peer",
+            ));
+        }
+        let Some(source) = self.routes.get(&candidate.name) else {
+            return Err(NodError::artifact(
+                "cache.peer.unavailable",
+                "no routed peer service",
+            ));
+        };
+        let inner = source.peer_chunks(self.requester, query).await?;
+        let corrupt = self.corrupt.lock().unwrap().contains(&candidate.name);
+        Ok(Box::new(DirectChunkStream {
+            inner,
+            corrupt,
+            emitted: 0,
+            corrupt_once: false,
+            fail_after_first: false,
+            failed: false,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct StaticHints {
+    hints: Mutex<Vec<CacheAvailabilityRecord>>,
+    published: Mutex<Vec<CacheAvailabilityRecord>>,
+}
+
+impl StaticHints {
+    fn new(hints: Vec<CacheAvailabilityRecord>) -> Arc<Self> {
+        Arc::new(Self {
+            hints: Mutex::new(hints),
+            published: Mutex::new(Vec::new()),
+        })
+    }
+    fn published(&self) -> Vec<CacheAvailabilityRecord> {
+        self.published.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CacheAvailabilityHintPort for StaticHints {
+    async fn hints(
+        &self,
+        namespace: &CacheNamespace,
+        now: Timestamp,
+    ) -> Result<Vec<CacheAvailabilityRecord>, NodError> {
+        Ok(self
+            .hints
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.namespace == *namespace && now < record.expires_at)
+            .cloned()
+            .collect())
+    }
+
+    async fn publish(&self, record: &CacheAvailabilityRecord) -> Result<(), NodError> {
+        self.published.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+fn add_store_path(store: &Path, name: &str, content: &[u8]) -> String {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("payload.bin");
+    std::fs::write(&file, content).unwrap();
+    run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(store)
+        .arg("--name")
+        .arg(name)
+        .arg(&file))
+}
+
+fn hint_record(
+    node_id: NodeId,
+    store_path: Option<&str>,
+    tier: CacheTier,
+    wave: Option<u32>,
+    previous: bool,
+    expires_in_secs: i64,
+) -> CacheAvailabilityRecord {
+    CacheAvailabilityRecord {
+        node_id,
+        namespace: CacheNamespace::default(),
+        store_path: store_path.map(ToOwned::to_owned),
+        manifest_hash: ArtifactHash::of_bytes(b"hint"),
+        tier,
+        expires_at: nod_domain::time::now() + chrono::Duration::seconds(expires_in_secs),
+        capacity_hint: Some(1024),
+        authoritative: false,
+        rollout_wave: wave,
+        previous_generation: previous,
     }
 }
 
@@ -724,6 +960,7 @@ async fn fetch_closure_from_peer_cleans_staging_and_skips_local_store() {
             stage: CacheStageConfig::default(),
             fetch: CacheFetchConfig::default(),
             upstream_http_caches: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -918,6 +1155,7 @@ async fn corrupt_primary_peer_falls_back_and_failed_fetch_resumes_from_staging()
             stage: CacheStageConfig::default(),
             fetch: CacheFetchConfig::default(),
             upstream_http_caches: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1024,6 +1262,7 @@ async fn corrupt_primary_peer_falls_back_and_failed_fetch_resumes_from_staging()
                 ..Default::default()
             },
             upstream_http_caches: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1715,6 +1954,7 @@ async fn tier2_peer_serves_stored_manifest_and_chunks_to_target_fetch() {
             stage: CacheStageConfig::default(),
             fetch: CacheFetchConfig::default(),
             upstream_http_caches: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1756,4 +1996,1398 @@ async fn tier2_peer_serves_stored_manifest_and_chunks_to_target_fetch() {
         .unwrap();
     assert!(status.metrics.peer.tier2_served_chunks >= 2);
     assert!(status.metrics.peer.tier2_served_bytes > 0);
+}
+
+fn cache_peer_config(max_bytes: u64) -> CachePeerCacheConfig {
+    CachePeerCacheConfig {
+        enabled: true,
+        max_bytes,
+        namespaces: vec!["default".into()],
+        ttl_secs: 3600,
+        ..Default::default()
+    }
+}
+
+fn tier1b_prefetch_config() -> CachePrefetchConfig {
+    CachePrefetchConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        allow_store: false,
+        allow_tier1b: true,
+        max_paths: 16,
+    }
+}
+
+#[tokio::test]
+async fn tier1b_prefetch_serves_without_import_quota_evicts_and_falls_back() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source_key = NodeKeypair::from_secret_bytes([41; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([42; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([43; 32]);
+    let target2_key = NodeKeypair::from_secret_bytes([44; 32]);
+    let tier2_key = NodeKeypair::from_secret_bytes([45; 32]);
+    let source_id = source_key.node_id();
+    let cache_id = cache_key.node_id();
+    let target_id = target_key.node_id();
+    let target2_id = target2_key.node_id();
+    let tier2_id = tier2_key.node_id();
+    let namespace = CacheNamespace::default();
+
+    let mut source_peers = BTreeMap::new();
+    source_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "store.serve", "default"),
+    );
+    let source = build_peer(
+        &temp,
+        "source",
+        Some(fixture.source_store.clone()),
+        source_key,
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source_peers,
+        Vec::new(),
+    )
+    .await;
+
+    let mut tier2_peers = BTreeMap::new();
+    tier2_peers.insert(
+        "target".into(),
+        peer_config(target_id, Some("target"), "cache.fetch", "default"),
+    );
+    tier2_peers.insert(
+        "target2".into(),
+        peer_config(target2_id, Some("target2"), "cache.fetch", "default"),
+    );
+    let tier2 = build_peer(
+        &temp,
+        "tier2",
+        Some(fixture.source_store.clone()),
+        tier2_key,
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        tier2_peers,
+        Vec::new(),
+    )
+    .await;
+    tier2
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+
+    let mut cache_peers = BTreeMap::new();
+    cache_peers.insert(
+        "source".into(),
+        peer_config(source_id, Some("source"), "store.serve", "default"),
+    );
+    cache_peers.insert(
+        "target".into(),
+        peer_config(target_id, Some("target"), "cache.fetch", "default"),
+    );
+    cache_peers.insert(
+        "target2".into(),
+        peer_config(target2_id, Some("target2"), "cache.fetch", "default"),
+    );
+    let peer_cache_root = temp.path().join("cache-peer-cache");
+    let peer_cache = Arc::new(
+        LocalPeerCache::open(
+            &peer_cache_root,
+            cache_peer_config(4096),
+            Arc::new(SystemCacheClock),
+        )
+        .unwrap(),
+    );
+    let cache_client: Arc<dyn CachePeerClientPort> = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([("source".to_string(), source.peer.clone())]),
+        requester: cache_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let cache_node = build_peer_ext(
+        &temp,
+        "cache",
+        Some(temp.path().join("cache-store")),
+        cache_key,
+        true,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+        cache_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            peer_cache: Some(peer_cache.clone()),
+            peer_cache_enabled: true,
+            prefetch_enabled: true,
+            prefetch: tier1b_prefetch_config(),
+            seeding: CacheSeedingConfig::default(),
+            client: Some(cache_client),
+            hints: None,
+        },
+    )
+    .await;
+
+    let target_client = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([
+            ("cache".to_string(), cache_node.peer.clone()),
+            ("tier2".to_string(), tier2.peer.clone()),
+        ]),
+        requester: target_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let mut target_peers = BTreeMap::new();
+    target_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "cache.peer", "default"),
+    );
+    target_peers.insert(
+        "tier2".into(),
+        peer_config(tier2_id, Some("tier2"), "cache.serve", "default"),
+    );
+    let target = build_peer_ext(
+        &temp,
+        "target",
+        Some(fixture.target_store.clone()),
+        target_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+        target_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(target_client.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Prefetch the closure into Tier 1b only: no Nix import and no Tier 2 copy.
+    let report = cache_node
+        .peer
+        .prefetch(CachePrefetchRequest {
+            namespace: namespace.clone(),
+            store_paths: vec![fixture.root.clone()],
+            closure: true,
+            target: CachePrefetchTarget::Tier1b,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.target, CachePrefetchTarget::Tier1b);
+    assert!(report.manifests >= 2, "{report:?}");
+    assert!(report.chunks_admitted > 0, "{report:?}");
+    assert!(report.bytes_admitted > 0, "{report:?}");
+    assert!(report.imported_paths.is_empty());
+    assert!(report
+        .sources
+        .iter()
+        .any(|source| source.tier == CacheTier::Tier0 && source.node_id == Some(source_id)));
+    assert!(!cache_node
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    assert_eq!(cache_node.staging.stats().await.unwrap().used_bytes, 0);
+    let cache_status = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(cache_status.tier1b.enabled);
+    assert!(cache_status.tier1b.manifests >= 2);
+    assert!(cache_status.tier1b.chunks > 0);
+    assert!(cache_status.tier1b.used_bytes > 0);
+    assert!(cache_status.tier1b.used_bytes <= 4096);
+    assert_eq!(cache_status.metrics.peer.prefetch_runs, 1);
+    assert!(cache_status.metrics.peer.prefetch_chunks > 0);
+    assert_eq!(
+        cache_node
+            .storage
+            .scan_chunks(
+                &namespace,
+                ChunkPoolMode::Isolated,
+                &cache_node.service.options().limits
+            )
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "Tier 1b prefetch must not duplicate chunks into Tier 2 storage"
+    );
+    assert!(cache_node
+        .events
+        .snapshot()
+        .iter()
+        .any(|event| matches!(event, Event::CachePrefetchCompleted { .. })));
+    assert!(cache_node.audit.snapshot().iter().any(|entry| {
+        entry.operation.to_string() == "cache"
+            && entry.capability.as_deref() == Some("cache.prefetch")
+    }));
+
+    // Target fetches over the Tier 1b stream; no duplicate persistent bytes.
+    let fetched = target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(fetched.imported_paths.contains(&fixture.root));
+    assert_eq!(fetched.sources.len(), 1, "{:?}", fetched.sources);
+    assert_eq!(fetched.sources[0].tier, CacheTier::Tier1b);
+    assert_eq!(fetched.sources[0].node_id, Some(cache_id));
+    assert!(fetched.sources[0].chunks > 0);
+    assert_eq!(target.staging.stats().await.unwrap().used_bytes, 0);
+    assert_eq!(
+        target
+            .storage
+            .scan_chunks(
+                &namespace,
+                ChunkPoolMode::Isolated,
+                &target.service.options().limits
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(target
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    let served = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(served.metrics.peer.tier1b_served_chunks >= fetched.sources[0].chunks);
+    assert!(served.metrics.peer.tier1b_served_bytes > 0);
+    assert!(served.tier1b.hits > 0);
+    let target_metrics = target.peer.status(&namespace, None).await.unwrap();
+    assert!(target_metrics.metrics.peer.source_tier1b_chunks >= fetched.sources[0].chunks);
+
+    // A larger second closure fits alone but forces eviction of the first.
+    let payload_b = vec![b'B'; 1400];
+    let path_b = add_store_path(&fixture.source_store, "nod-tier1b-evict", &payload_b);
+    let report_b = cache_node
+        .peer
+        .prefetch(CachePrefetchRequest {
+            namespace: namespace.clone(),
+            store_paths: vec![path_b.clone()],
+            closure: false,
+            target: CachePrefetchTarget::Tier1b,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(report_b.chunks_admitted > 0, "{report_b:?}");
+    let after_b = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(after_b.tier1b.evictions > 0, "{after_b:?}");
+    assert!(after_b.tier1b.used_bytes <= 4096);
+    assert!(cache_node
+        .peer
+        .peer_cache_manifests(&namespace)
+        .await
+        .unwrap()
+        .iter()
+        .all(|entry| entry.manifest.store_path != fixture.root));
+
+    // A fresh target misses the evicted Tier 1b entry and falls back to Tier 2.
+    let target2_client = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([
+            ("cache".to_string(), cache_node.peer.clone()),
+            ("tier2".to_string(), tier2.peer.clone()),
+        ]),
+        requester: target2_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let mut target2_peers = BTreeMap::new();
+    target2_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "cache.peer", "default"),
+    );
+    target2_peers.insert(
+        "tier2".into(),
+        peer_config(tier2_id, Some("tier2"), "cache.serve", "default"),
+    );
+    let target2_store = temp.path().join("target2-store");
+    let target2 = build_peer_ext(
+        &temp,
+        "target2",
+        Some(target2_store),
+        target2_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+        target2_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(target2_client),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fallback = target2
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(fallback.imported_paths.contains(&fixture.root));
+    assert!(
+        fallback
+            .sources
+            .iter()
+            .any(|source| source.tier == CacheTier::Tier2 && source.node_id == Some(tier2_id)),
+        "{:?}",
+        fallback.sources
+    );
+    let target2_status = target2.peer.status(&namespace, None).await.unwrap();
+    assert!(target2_status.metrics.peer.peer_fallbacks >= 1);
+    assert!(
+        target2_status
+            .metrics
+            .peer
+            .fallback_reasons
+            .values()
+            .sum::<u64>()
+            >= 1
+    );
+}
+
+#[tokio::test]
+async fn tier1b_corrupt_chunk_and_unauthorized_peer_are_denied_with_fallback() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source_key = NodeKeypair::from_secret_bytes([51; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([52; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([53; 32]);
+    let tier2_key = NodeKeypair::from_secret_bytes([54; 32]);
+    let outsider_key = NodeKeypair::from_secret_bytes([55; 32]);
+    let source_id = source_key.node_id();
+    let cache_id = cache_key.node_id();
+    let target_id = target_key.node_id();
+    let tier2_id = tier2_key.node_id();
+    let outsider_id = outsider_key.node_id();
+    let namespace = CacheNamespace::default();
+
+    let mut source_peers = BTreeMap::new();
+    source_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "store.serve", "default"),
+    );
+    let source = build_peer(
+        &temp,
+        "source",
+        Some(fixture.source_store.clone()),
+        source_key,
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source_peers,
+        Vec::new(),
+    )
+    .await;
+    let mut tier2_peers = BTreeMap::new();
+    tier2_peers.insert(
+        "target".into(),
+        peer_config(target_id, Some("target"), "cache.fetch", "default"),
+    );
+    let tier2 = build_peer(
+        &temp,
+        "tier2",
+        Some(fixture.source_store.clone()),
+        tier2_key,
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        tier2_peers,
+        Vec::new(),
+    )
+    .await;
+    tier2
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    let mut cache_peers = BTreeMap::new();
+    cache_peers.insert(
+        "source".into(),
+        peer_config(source_id, Some("source"), "store.serve", "default"),
+    );
+    cache_peers.insert(
+        "target".into(),
+        peer_config(target_id, Some("target"), "cache.fetch", "default"),
+    );
+    // Outsider is deliberately absent from cache grants (default deny).
+    let peer_cache = Arc::new(
+        LocalPeerCache::open(
+            temp.path().join("peer-cache"),
+            cache_peer_config(64 * 1024),
+            Arc::new(SystemCacheClock),
+        )
+        .unwrap(),
+    );
+    let cache_client: Arc<dyn CachePeerClientPort> = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([("source".to_string(), source.peer.clone())]),
+        requester: cache_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let cache_node = build_peer_ext(
+        &temp,
+        "cache",
+        Some(temp.path().join("cache-store")),
+        cache_key,
+        true,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        cache_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            peer_cache: Some(peer_cache.clone()),
+            peer_cache_enabled: true,
+            prefetch_enabled: true,
+            prefetch: tier1b_prefetch_config(),
+            seeding: CacheSeedingConfig::default(),
+            client: Some(cache_client),
+            hints: None,
+        },
+    )
+    .await;
+    cache_node
+        .peer
+        .prefetch(CachePrefetchRequest {
+            namespace: namespace.clone(),
+            store_paths: vec![fixture.root.clone()],
+            closure: true,
+            target: CachePrefetchTarget::Tier1b,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    // Corrupt one Tier 1b chunk file on disk.
+    let manifests = cache_node
+        .peer
+        .peer_cache_manifests(&namespace)
+        .await
+        .unwrap();
+    let manifest = manifests
+        .iter()
+        .find(|entry| entry.manifest.store_path == fixture.root)
+        .unwrap();
+    let chunk_hash = manifest.manifest.chunks[0].content_hash;
+    let chunk_file = peer_cache.chunk_file(&namespace, &chunk_hash);
+    std::fs::write(&chunk_file, b"corrupted-tier1b-chunk").unwrap();
+
+    let target_client = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([
+            ("cache".to_string(), cache_node.peer.clone()),
+            ("tier2".to_string(), tier2.peer.clone()),
+        ]),
+        requester: target_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let mut target_peers = BTreeMap::new();
+    target_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "cache.peer", "default"),
+    );
+    target_peers.insert(
+        "tier2".into(),
+        peer_config(tier2_id, Some("tier2"), "cache.serve", "default"),
+    );
+    let target = build_peer_ext(
+        &temp,
+        "target",
+        Some(fixture.target_store.clone()),
+        target_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+        target_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(target_client),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fetched = target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(fetched.imported_paths.contains(&fixture.root));
+    assert!(
+        fetched
+            .sources
+            .iter()
+            .any(|source| source.tier == CacheTier::Tier2 && source.node_id == Some(tier2_id)),
+        "{:?}",
+        fetched.sources
+    );
+    let cache_status = cache_node.peer.status(&namespace, None).await.unwrap();
+    assert!(cache_status.tier1b.corruptions >= 1, "{cache_status:?}");
+
+    // Unauthorized peer probing the Tier 1b namespace is denied and audited.
+    let outsider = build_peer_ext(
+        &temp,
+        "outsider",
+        Some(temp.path().join("outsider-store")),
+        outsider_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::from([(
+            "cache".to_string(),
+            peer_config(cache_id, Some("cache"), "cache.peer", "default"),
+        )]),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(Arc::new(RoutedPeerClient {
+                routes: BTreeMap::from([("cache".to_string(), cache_node.peer.clone())]),
+                requester: outsider_id,
+                failing: Arc::new(Mutex::new(BTreeSet::new())),
+                corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let error = outsider
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Unauthorized { .. })
+            || error.to_string().to_lowercase().contains("authorized"),
+        "{error:?}"
+    );
+    let denied = cache_node
+        .peer
+        .peers(CachePeersRequest {
+            namespace: namespace.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(denied.metrics.peer.peer_denied >= 1);
+    assert!(cache_node.audit.snapshot().iter().any(|entry| {
+        entry.operation.to_string() == "cache"
+            && entry.capability.as_deref() == Some("cache.serve")
+            && entry.outcome == "denied"
+    }));
+}
+
+#[tokio::test]
+async fn wave_hints_prefer_earlier_tier0_peers_and_rollback_prefers_previous_generation() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let namespace = CacheNamespace::default();
+    let s1_key = NodeKeypair::from_secret_bytes([61; 32]);
+    let s2_key = NodeKeypair::from_secret_bytes([62; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([63; 32]);
+    let s1_id = s1_key.node_id();
+    let s2_id = s2_key.node_id();
+    let target_id = target_key.node_id();
+    let path_b = add_store_path(
+        &fixture.source_store,
+        "nod-wave-b",
+        b"wave fallback B payload",
+    );
+
+    let mut source1_peers = BTreeMap::new();
+    source1_peers.insert(
+        "target".into(),
+        peer_config(target_id, Some("target"), "cache.fetch", "default"),
+    );
+    let source1 = build_peer(
+        &temp,
+        "wave1",
+        Some(fixture.source_store.clone()),
+        s1_key,
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source1_peers.clone(),
+        Vec::new(),
+    )
+    .await;
+    let source2 = build_peer(
+        &temp,
+        "wave2",
+        Some(fixture.source_store.clone()),
+        s2_key,
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source1_peers,
+        Vec::new(),
+    )
+    .await;
+    let hints = StaticHints::new(vec![
+        hint_record(
+            s1_id,
+            Some(&fixture.root),
+            CacheTier::Tier0,
+            Some(1),
+            false,
+            300,
+        ),
+        hint_record(
+            s2_id,
+            Some(&fixture.root),
+            CacheTier::Tier0,
+            Some(2),
+            false,
+            300,
+        ),
+        // Expired hint must be ignored fail-closed.
+        hint_record(s2_id, Some(&path_b), CacheTier::Tier0, Some(1), false, -30),
+    ]);
+    let failing = Arc::new(Mutex::new(BTreeSet::new()));
+    let client: Arc<dyn CachePeerClientPort> = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([
+            ("wave1".to_string(), source1.peer.clone()),
+            ("wave2".to_string(), source2.peer.clone()),
+        ]),
+        requester: target_id,
+        failing: failing.clone(),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let mut target_peers = BTreeMap::new();
+    target_peers.insert(
+        "wave1".into(),
+        peer_config(s1_id, Some("s1"), "store.serve", "default"),
+    );
+    target_peers.insert(
+        "wave2".into(),
+        peer_config(s2_id, Some("s2"), "store.serve", "default"),
+    );
+    let target = build_peer_ext(
+        &temp,
+        "wave-target",
+        Some(fixture.target_store.clone()),
+        target_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            max_parallel_chunks: 2,
+            max_parallel_sources: 1,
+            availability_ttl_secs: 60,
+            availability_max_entries: 64,
+            ..Default::default()
+        },
+        target_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            seeding: CacheSeedingConfig {
+                wave_preference: true,
+                rollout_wave: Some(3),
+                rollback: false,
+                ..Default::default()
+            },
+            client: Some(client),
+            hints: Some(hints.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fetched = target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fetched.sources.len(), 1, "{:?}", fetched.sources);
+    assert_eq!(fetched.sources[0].tier, CacheTier::Tier0);
+    assert_eq!(fetched.sources[0].node_id, Some(s1_id));
+    let status = target.peer.status(&namespace, None).await.unwrap();
+    assert_eq!(status.seeding.rollout_wave, Some(3));
+    assert!(status.seeding.wave_seeding_hits > 0, "{:?}", status.seeding);
+    assert_eq!(status.seeding.wave_seeding_misses, 0);
+    assert_eq!(status.seeding.wave_seeding_hit_ratio_bps, Some(10_000));
+    assert!(status.seeding.availability_hints >= 1);
+    // Local Tier 0 availability was published after import/activation.
+    assert!(hints.published().iter().any(|record| {
+        record.node_id == target_id
+            && record.tier == CacheTier::Tier0
+            && record.rollout_wave == Some(3)
+            && record.store_path.as_deref() == Some(fixture.root.as_str())
+    }));
+
+    // Make the earlier-wave source unreachable: fallback to wave 2 and record
+    // misses/fallback reasons.
+    failing.lock().unwrap().insert("wave1".to_string());
+    let fetched_b = target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: path_b.clone(),
+            closure: false,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fetched_b.sources.len(), 1, "{:?}", fetched_b.sources);
+    assert_eq!(fetched_b.sources[0].node_id, Some(s2_id));
+    let status = target.peer.status(&namespace, None).await.unwrap();
+    assert!(status.seeding.wave_seeding_hits > 0);
+    assert!(status.seeding.wave_seeding_misses > 0);
+    assert!(status.seeding.wave_seeding_hit_ratio_bps.unwrap() < 10_000);
+    assert!(
+        status
+            .metrics
+            .peer
+            .fallback_reasons
+            .get("unreachable")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Rollback target prefers previous-generation Tier 0, then Tier 2 fallback
+    // when the previous generation source is unreachable/GC'd.
+    let rollback_tier2_key = NodeKeypair::from_secret_bytes([64; 32]);
+    let rollback_key = NodeKeypair::from_secret_bytes([65; 32]);
+    let rollback_tier2_id = rollback_tier2_key.node_id();
+    let rollback_id = rollback_key.node_id();
+    let mut tier2_peers = BTreeMap::new();
+    tier2_peers.insert(
+        "rollback".into(),
+        peer_config(rollback_id, Some("rollback"), "cache.fetch", "default"),
+    );
+    let tier2_node = build_peer(
+        &temp,
+        "rollback-tier2",
+        Some(fixture.source_store.clone()),
+        rollback_tier2_key,
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        tier2_peers,
+        Vec::new(),
+    )
+    .await;
+    tier2_node
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    tier2_node
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: path_b.clone(),
+            closure: false,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    let mut source2_rollback_peers = BTreeMap::new();
+    source2_rollback_peers.insert(
+        "rollback".into(),
+        peer_config(rollback_id, Some("rollback"), "cache.fetch", "default"),
+    );
+    let source2_rollback = build_peer(
+        &temp,
+        "rollback-prev",
+        Some(fixture.source_store.clone()),
+        NodeKeypair::from_secret_bytes([66; 32]),
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source2_rollback_peers,
+        Vec::new(),
+    )
+    .await;
+    let prev_id = NodeKeypair::from_secret_bytes([66; 32]).node_id();
+    let rollback_hints = StaticHints::new(vec![hint_record(
+        prev_id,
+        None,
+        CacheTier::Tier0,
+        None,
+        true,
+        300,
+    )]);
+    let rollback_failing = Arc::new(Mutex::new(BTreeSet::new()));
+    let rollback_client: Arc<dyn CachePeerClientPort> = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([
+            ("prev".to_string(), source2_rollback.peer.clone()),
+            ("tier2".to_string(), tier2_node.peer.clone()),
+        ]),
+        requester: rollback_id,
+        failing: rollback_failing.clone(),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let mut rollback_peers = BTreeMap::new();
+    rollback_peers.insert(
+        "prev".into(),
+        peer_config(prev_id, Some("prev"), "store.serve", "default"),
+    );
+    rollback_peers.insert(
+        "tier2".into(),
+        peer_config(rollback_tier2_id, Some("tier2"), "cache.serve", "default"),
+    );
+    let rollback_target_store = temp.path().join("rollback-target-store");
+    let rollback_target = build_peer_ext(
+        &temp,
+        "rollback-target",
+        Some(rollback_target_store),
+        rollback_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig {
+            max_parallel_sources: 1,
+            availability_ttl_secs: 60,
+            ..Default::default()
+        },
+        rollback_peers,
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            seeding: CacheSeedingConfig {
+                wave_preference: false,
+                rollout_wave: None,
+                rollback: true,
+                ..Default::default()
+            },
+            client: Some(rollback_client),
+            hints: Some(rollback_hints),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fetched_prev = rollback_target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fetched_prev.sources[0].tier, CacheTier::Tier0);
+    assert_eq!(fetched_prev.sources[0].node_id, Some(prev_id));
+    // Previous-generation source unreachable: Tier 2 fallback is selected.
+    rollback_failing.lock().unwrap().insert("prev".to_string());
+    let fetched_fallback = rollback_target
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: path_b.clone(),
+            closure: false,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        fetched_fallback
+            .sources
+            .iter()
+            .any(|source| source.tier == CacheTier::Tier2
+                && source.node_id == Some(rollback_tier2_id)),
+        "{:?}",
+        fetched_fallback.sources
+    );
+    let rollback_status = rollback_target.peer.status(&namespace, None).await.unwrap();
+    assert!(rollback_status.seeding.rollback);
+    assert!(rollback_status.seeding.wave_seeding_misses > 0);
+    assert!(
+        rollback_status
+            .metrics
+            .peer
+            .fallback_reasons
+            .get("unreachable")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn benchmark_tier0_tier1b_tier2_and_upstream_fetch() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    use std::time::Instant;
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let namespace = CacheNamespace::default();
+    let source_key = NodeKeypair::from_secret_bytes([71; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([72; 32]);
+    let tier2_key = NodeKeypair::from_secret_bytes([73; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([74; 32]);
+    let source_id = source_key.node_id();
+    let cache_id = cache_key.node_id();
+    let tier2_id = tier2_key.node_id();
+    let target_id = target_key.node_id();
+
+    let grant_target = peer_config(target_id, Some("target"), "cache.fetch", "default");
+    let mut source_peers = BTreeMap::new();
+    source_peers.insert("target".into(), grant_target.clone());
+    source_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, Some("cache"), "cache.fetch", "default"),
+    );
+    let source = build_peer(
+        &temp,
+        "bench-source",
+        Some(fixture.source_store.clone()),
+        source_key,
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        source_peers,
+        Vec::new(),
+    )
+    .await;
+    // Store the fixture in the source cache too for the HTTP upstream path.
+    source
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    let http_config = HttpCacheServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        namespace: namespace.clone(),
+        read_policy: CacheHttpReadPolicy::Public,
+        priority: 30,
+        max_body_bytes: 1024 * 1024,
+        rate_limit_per_sec: 0,
+        max_concurrent_requests: 8,
+        staging_ttl_secs: 60,
+    };
+    let auth = HttpAuthConfig::load(None, false, None).unwrap();
+    let http_server = HttpBinaryCacheServer::start(
+        http_config,
+        source.service.clone(),
+        source.storage.clone(),
+        auth,
+    )
+    .await
+    .unwrap();
+    let http_addr = http_server.local_addr();
+
+    let mut tier2_peers = BTreeMap::new();
+    tier2_peers.insert("target".into(), grant_target);
+    let tier2 = build_peer(
+        &temp,
+        "bench-tier2",
+        Some(fixture.source_store.clone()),
+        tier2_key,
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        tier2_peers,
+        Vec::new(),
+    )
+    .await;
+    tier2
+        .service
+        .push_nix_store(CacheNixPushRequest {
+            namespace: namespace.clone(),
+            root: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+
+    let peer_cache = Arc::new(
+        LocalPeerCache::open(
+            temp.path().join("bench-peer-cache"),
+            cache_peer_config(64 * 1024),
+            Arc::new(SystemCacheClock),
+        )
+        .unwrap(),
+    );
+    let cache_client: Arc<dyn CachePeerClientPort> = Arc::new(RoutedPeerClient {
+        routes: BTreeMap::from([("source".to_string(), source.peer.clone())]),
+        requester: cache_id,
+        failing: Arc::new(Mutex::new(BTreeSet::new())),
+        corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+    });
+    let cache_node = build_peer_ext(
+        &temp,
+        "bench-cache",
+        Some(temp.path().join("bench-cache-store")),
+        cache_key,
+        true,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::from([
+            (
+                "source".into(),
+                peer_config(source_id, Some("source"), "store.serve", "default"),
+            ),
+            (
+                "target".into(),
+                peer_config(target_id, Some("target"), "cache.fetch", "default"),
+            ),
+        ]),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            peer_cache: Some(peer_cache),
+            peer_cache_enabled: true,
+            prefetch_enabled: true,
+            prefetch: tier1b_prefetch_config(),
+            client: Some(cache_client),
+            ..Default::default()
+        },
+    )
+    .await;
+    cache_node
+        .peer
+        .prefetch(CachePrefetchRequest {
+            namespace: namespace.clone(),
+            store_paths: vec![fixture.root.clone()],
+            closure: true,
+            target: CachePrefetchTarget::Tier1b,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+
+    let mut results = Vec::new();
+    // Earlier-wave LAN Tier 0 peer.
+    let hints = StaticHints::new(vec![hint_record(
+        source_id,
+        Some(&fixture.root),
+        CacheTier::Tier0,
+        Some(1),
+        false,
+        300,
+    )]);
+    let target0 = build_peer_ext(
+        &temp,
+        "bench-target-tier0",
+        Some(temp.path().join("bench-store-tier0")),
+        target_key.clone(),
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::from([(
+            "source".into(),
+            peer_config(source_id, Some("source"), "store.serve", "default"),
+        )]),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(Arc::new(RoutedPeerClient {
+                routes: BTreeMap::from([("source".to_string(), source.peer.clone())]),
+                requester: target_id,
+                failing: Arc::new(Mutex::new(BTreeSet::new())),
+                corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+            })),
+            seeding: CacheSeedingConfig {
+                wave_preference: true,
+                rollout_wave: Some(2),
+                ..Default::default()
+            },
+            hints: Some(hints),
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let report0 = target0
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    results.push((
+        "wave1_tier0_peer",
+        started.elapsed().as_secs_f64() * 1000.0,
+        report0.sources.clone(),
+    ));
+    let wave_status = target0.peer.status(&namespace, None).await.unwrap();
+    let wave_hits = wave_status.metrics.peer.wave_seeding_hits;
+    let wave_misses = wave_status.metrics.peer.wave_seeding_misses;
+    let wave_ratio = (wave_hits * 10_000)
+        .checked_div(wave_hits + wave_misses)
+        .unwrap_or(0);
+
+    // Tier 1b peer cache.
+    let target1b = build_peer_ext(
+        &temp,
+        "bench-target-tier1b",
+        Some(temp.path().join("bench-store-tier1b")),
+        target_key.clone(),
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::from([(
+            "cache".into(),
+            peer_config(cache_id, Some("cache"), "cache.peer", "default"),
+        )]),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(Arc::new(RoutedPeerClient {
+                routes: BTreeMap::from([("cache".to_string(), cache_node.peer.clone())]),
+                requester: target_id,
+                failing: Arc::new(Mutex::new(BTreeSet::new())),
+                corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let report1b = target1b
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    results.push((
+        "tier1b_peer_cache",
+        started.elapsed().as_secs_f64() * 1000.0,
+        report1b.sources.clone(),
+    ));
+
+    // Tier 2 cache node.
+    let target2 = build_peer_ext(
+        &temp,
+        "bench-target-tier2",
+        Some(temp.path().join("bench-store-tier2")),
+        target_key.clone(),
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::from([(
+            "tier2".into(),
+            peer_config(tier2_id, Some("tier2"), "cache.serve", "default"),
+        )]),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(Arc::new(RoutedPeerClient {
+                routes: BTreeMap::from([("tier2".to_string(), tier2.peer.clone())]),
+                requester: target_id,
+                failing: Arc::new(Mutex::new(BTreeSet::new())),
+                corrupt: Arc::new(Mutex::new(BTreeSet::new())),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let report2 = target2
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    results.push((
+        "tier2_cache_node",
+        started.elapsed().as_secs_f64() * 1000.0,
+        report2.sources.clone(),
+    ));
+
+    // Explicit upstream HTTP binary cache.
+    let target_up = build_peer_ext(
+        &temp,
+        "bench-target-upstream",
+        Some(temp.path().join("bench-store-upstream")),
+        target_key,
+        false,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::new(),
+        vec![HttpCacheConfig {
+            base_url: format!("http://{http_addr}"),
+            timeout_secs: Some(5),
+        }],
+        Arc::new(SystemCacheClock),
+        PeerExtras::default(),
+    )
+    .await;
+    let started = Instant::now();
+    let report_up = target_up
+        .peer
+        .fetch(CacheFetchRequest {
+            namespace: namespace.clone(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    results.push((
+        "upstream_http",
+        started.elapsed().as_secs_f64() * 1000.0,
+        report_up.sources.clone(),
+    ));
+    http_server.shutdown().await;
+    for (label, ms, sources) in results {
+        println!(
+            "BENCH {label} target_fetch_ms={ms:.2} sources={} source_tiers={:?} wave_hits={wave_hits} wave_misses={wave_misses} wave_hit_ratio_bps={wave_ratio}",
+            sources.len(),
+            sources.iter().map(|source| source.tier).collect::<Vec<_>>(),
+        );
+    }
+    assert!(wave_ratio == 10_000, "wave hit ratio {wave_ratio}");
 }
