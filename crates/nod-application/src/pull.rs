@@ -487,8 +487,12 @@ impl PullPermitWorker {
     ) -> Result<serde_json::Value, NodError> {
         let capability = NodeCapabilityId::parse(capability)
             .map_err(|error| NodError::config(error.to_string()))?;
+        // Keep the capability journal key distinct from any artifact-service
+        // journal key passed in arguments; both journals share the node's
+        // operation-journal namespace.
+        let request_key = format!("{idempotency_key}:request");
         let mut request = CapabilityRequest::new(capability, permit.target_host.clone(), arguments)
-            .with_idempotency_key(idempotency_key.to_string())
+            .with_idempotency_key(request_key)
             .with_actor_chain(vec![Principal::node(permit.signer, permit.tenant.clone())])
             .with_plan_hash(Some(permit.plan_hash.clone()))
             .with_authority_epoch(Some(permit.authority_epoch));
@@ -965,6 +969,7 @@ mod tests {
             pull.arguments["idempotency_key"],
             "gitops-permit-pull:p-1:0"
         );
+        assert_eq!(pull.idempotency_key, "gitops-permit-pull:p-1:0:request");
         assert!(pull.idempotency_key.len() < 100);
         let activate = calls
             .iter()
