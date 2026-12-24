@@ -104,26 +104,36 @@ rejected:
   `capability_descriptors`); optional `[gitops]`, `[coordinator]`,
   `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
   `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
-  FastCDC/compression/quota/limits, `[cache.trust]` keys/builders/precise
-  conflict/PoP policy, `[cache.stage]` bounded Tier 1 staging quota/TTL/caps,
-  `[cache.fetch]` client source-selection bounds/timeouts/quarantine,
-  `[cache.peer]` optional Tier 1b bounded evictable peer cache (hard quota,
-  namespaces, rate/concurrency caps, LRU/FIFO, no pins), `[cache.seeding]`
-  wave-aware source preference/rollback/availability hints,
+  disabled by default; `namespace` default `default`, `cache_dir`,
+  `chunk_pool` isolated|shared, `compression` zstd|none and level 1..=22,
+  `default_compression`, upload TTL/GC grace, `[cache.chunking]`
+  min/avg/max, `[cache.quota]` and `[cache.limits]` hard bounds,
+  `[cache.trust]` trusted Nix keys/builders, manifest/Nix signature and
+  conflict/PoP/closure policy, `[cache.stage]` bounded Tier 1 staging
+  quota/TTL/caps, `[cache.fetch]` client source-selection bounds/timeouts/
+  quarantine, `[cache.peer]` optional Tier 1b bounded evictable peer cache
+  (hard quota, namespaces, rate/concurrency caps, LRU/FIFO, no pins),
+  `[cache.seeding]` wave-aware source preference/rollback/availability hints,
   `[cache.prefetch]` explicit policy-gated prefetch targets,
-  `[cache.signing]` primary/overlap signing-key selection,
-  `[cache.build_through]` explicit trusted builder `exec.build` policy,
-  `[cache.storage]` optional S3-compatible object backend (`[cache.storage.s3]`
-  strict endpoint/bucket/prefix/region/path-style/credential file-or-env refs/
-  timeouts/retries/multipart/read-your-writes bounds, local default),
-  `[cache.scrub]` opt-in periodic scrub schedule/verify-variants/auto-repair,
-  `[cache.http]` opt-in HTTP listener/auth/limits, optional server signing key
-  paths and explicit upstream HTTP cache URLs for read-through fallback);
-  `[store.serve]` Tier 0 on-demand local-store serving (`enabled`, namespace
-  grants, optional store-path allowlist, export/rate/bandwidth/manifest-cache
-  caps); `[audit.forward]`.
+  `[cache.signing]` primary/overlap signing-key selection plus
+  `signing_key_paths` (0600 key files), `[cache.build_through]` explicit
+  trusted builder `exec.build` policy, `[cache.storage]` optional
+  S3-compatible object backend (`[cache.storage.s3]` strict endpoint/bucket/
+  prefix/region/path-style/credential file-or-env refs/timeouts/retries/
+  multipart/read-your-writes bounds, local default), `[cache.scrub]` opt-in
+  periodic scrub schedule/verify-variants/auto-repair, `[cache.http]` opt-in
+  HTTP listener/auth/limits, optional server signing key paths and explicit
+  upstream HTTP cache URLs for read-through fallback); `[store.serve]` Tier 0
+  on-demand local-store serving (`enabled`, namespaces, optional store-path
+  allowlist, export/rate/bandwidth/manifest-cache caps, temp dir);
+  `[audit.forward]`.
   The source of truth for every field and bound is
-  `docs/reference/schemas/node-config.schema.json`.
+  `docs/reference/schemas/node-config.schema.json`; daemon peer serving
+  requires the matching enabled capabilities (`store.serve` Tier 0,
+  `cache.serve` Tier 2, `cache.peer` Tier 1b, `cache.prefetch` prefetch),
+  while the other cache capabilities advertise/route catalog operations and
+  CLI cache commands require `[cache] enabled = true` plus policy
+  authorization.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
@@ -157,42 +167,56 @@ rejected:
   Strict Iroh-only deployments leave it disabled and cannot traverse networks
   that block UDP/QUIC. It opens no listener and is never SSH.
 - **Opt-in HTTP binary cache** (`[cache.http]`, off by default): the only
-  inbound TCP listener nod can open. Enabling `cache.enabled` plus
+  inbound TCP listener nod can open, serving one configured namespace as a
+  plain-HTTP stock-Nix compatibility surface (TLS/mTLS termination is not
+  built in; terminate TLS at a reverse proxy). Enabling `cache.enabled` plus
   `cache.http.enabled` requires an explicit `listen = "IP:port"`; it serves
-  `/nix-cache-info`, `/<hash>.narinfo`, GET/HEAD/Range on `nar/<file>` and the
-  Nix PUT staging + narinfo atomic commit write flow. Tier 0 peer serving
-  (`[store.serve]`) keeps this stock HTTP frontend unchanged. Authentication
-  supports netrc/basic, bearer tokens from a mode-0600 hashed auth file
-  (`{"version":1,"credentials":[...]}`) and daemon agent tokens, scoped by
-  namespace and read/write permission; `read_policy` is `public` or
-  `authenticated` (default authenticated, writes always authenticated). Body
-  size, rate and concurrency limits bound requests; admin/unknown paths return
-  404 and secrets are never logged or included in responses. Listener state is
-  the local sharded chunk store + redb metadata index under
+  `GET/HEAD /nix-cache-info`, `GET/HEAD /<hash>.narinfo` (optional
+  `?compression=zstd|none`), `GET/HEAD/Range` on `nar/<file>` (206/416,
+  immutable headers) and the Nix PUT staging (`nar/<file>`) + narinfo atomic
+  commit write flow (re-verifies hashes/trust/closure/conflict/PoP, signs,
+  idempotent retry). Tier 0 peer serving (`[store.serve]`) keeps this stock
+  HTTP frontend unchanged. Authentication supports netrc/basic, bearer tokens
+  from a mode-0600 hashed auth file (`{"version":1,"credentials":[...]}` with
+  `name`, `kind` basic|bearer, `secret_hash` sha256:<hex>, `namespaces`,
+  `permissions` read|write) and daemon agent tokens (`allow_agent_tokens`
+  default true), scoped by namespace and permission; `read_policy` is
+  `public` or `authenticated` (default authenticated, writes always
+  authenticated). Body size, global rate, concurrency and staging TTL limits
+  bound requests; 401/403/409/413/429/503 map to typed failures, admin/unknown
+  paths return 404 and secrets are never logged or included in responses.
+  Listener state is the local sharded chunk store + redb metadata index under
   `<state.shared>/cache` (rebuildable from manifest/chunk objects).
 - **Cache peer transport and tiers** (`[store.serve]`, `[peers.<name>].namespaces`):
   Tier 0 serves authorized paths already present in the node's local Nix
   store on demand over Iroh (`nod-node/1` cache-peer messages requiring the
   `cache-peer-v1` feature), exporting/chunking deterministically under a
   temporary GC-root lease and retaining zero persistent chunk copies. Requests
-  are authorized per namespace by explicit peer grants (default-deny), bounded
-  by export/rate/bandwidth/concurrency limits and cached manifest metadata is
-  bounded. Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch under
-  `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
+  are authorized per namespace by explicit peer grants (default-deny); peer
+  tiers derive from configured `expected_capabilities` (`store.serve` Tier 0,
+  `cache.peer` Tier 1b, `cache.serve` Tier 2). Serving resolution is Tier 2
+  then local Tier 0 (dropping duplicate Tier 1b copies) then Tier 1b, and is
+  bounded by export/rate/bandwidth/concurrency limits plus bounded manifest
+  metadata. Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch
+  under `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
   successful import; it is not a retention tier. Optional Tier 1b
   (`[cache.peer]`, `cache.peer`) is a default-off, hard-quota, namespace-scoped
   bounded peer cache under `<cache>/peer-cache` with deterministic LRU/FIFO
-  eviction, no pins and in-flight read safety; nodes serve it over the same
-  Iroh chunk-mesh protocol only after explicit peer grants, and content enters
-  only through authorized prefetch/admission. Clients skip paths already
-  present locally, resume staged chunks, use authorized Tier 0/Tier 1b/Tier 2
-  peers and explicit upstream HTTP caches for read-through fallback, prefer
-  earlier-wave or previous-generation authorized Tier 0 peers from TTL-bound
-  coordinator/configured hints (bounded per-peer chunks/concurrency and
-  deterministic fallback), publish Tier 0 availability after import/activation
-  and quarantine failed/corrupt sources with backoff. `nod cache prefetch`
-  (catalog `cache_prefetch`, policy/approval/audit/event/usage gated) fills the
-  local store or configured Tier 1b peer cache explicitly, never fleet-wide.
+  eviction, no pins, active-read-safe eviction and corruption quarantine;
+  nodes serve it over the same Iroh chunk-mesh protocol only after explicit
+  peer grants, and content enters only through authorized prefetch/admission.
+  Clients skip verified local paths, resume staged chunks, resolve manifests
+  with trust/signature/closure verification and select sources in order:
+  earlier-wave or previous-generation authorized Tier 0, other Tier 0, Tier
+  1b, Tier 2, explicit upstream HTTP caches (read-through fallback), then
+  load-capped peers. TTL-bound availability hints come from configured peers
+  and read-only coordinator snapshots; they never authorize access, and after
+  import nodes record local Tier 0 availability (best-effort hint-port publish;
+  no coordinator snapshot rewrite). Source failures/corruption are quarantined
+  with backoff. `nod cache prefetch` (catalog `cache_prefetch`, policy/
+  approval/audit/event/usage gated) fills the local store or configured Tier 1b
+  peer cache explicitly, never fleet-wide. No mDNS/DHT/public discovery, no
+  inbound TCP for peer serving and no fleet-wide mirroring exist.
 - **No SSH**: there is no SSH deployer/health/store adapter, no SSH bridge,
   no `ssh_args`, no remote script path, no `nod ssh`/`nod repl`, no
   `nix copy --to ssh://`, no Git-over-SSH inside nod, and no
@@ -226,7 +250,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/` public key lifecycle/revocation state (0660), `tmp/` and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded `chunks/`, `manifests/`, lazy `variants/`, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/<namespace>.json` public key lifecycle/revocation state (0660), `gc-roots/` persistent import GC roots, scratch `tmp/`/`staging/` (cleaned on startup) and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
 
 ## Discovery
 
@@ -625,6 +649,142 @@ when absent.
 argv-only (no shell/PTY), disabled unless `[exec.command] enabled = true`,
 policy/approval gated and audited; it is CLI-only and never an MCP tool.
 
+## Cache operations
+
+The namespace cache is a capability/role preset on the same node runtime
+(ADRs 072–074), not a separate service. Cache CLI leaves require a node config
+with `[cache] enabled = true` (`--node-config` > `NOD_NODE_CONFIG` >
+`/etc/nod/node.toml`); `nod cache serve` remains the artifact-cache allowlist
+leaf (ADR-066), not the namespace peer server. Catalog operations are the
+single contract (schemas in `docs/reference/schemas/`; policy-governed and
+audited as operation `cache`; mutating operations enforce approvals where
+policy requires):
+
+| CLI leaf | Catalog operation | Notes |
+|---|---|---|
+| `cache status` | `cache_status` | read-only; namespace manifests/chunks/variants/pins/uploads/conflicts/metrics + tier0/staging/tier1b/seeding/build-through status |
+| `cache push --path PATH... [--closure]` | `cache_push` | local store paths/closures into namespace cache; NAR/hash/trust/conflict/PoP/signing checks |
+| `cache fetch --path PATH [--deriver DRV] [--no-closure]` | `cache_fetch` | verify/fetch/import path/closure from authorized peers/upstream; `--deriver` enables policy-gated build-through on a Tier 2 miss |
+| `cache prefetch --path PATH... [--target store|tier1b] [--no-closure]` | `cache_prefetch` | explicit policy-gated warmup; `store` imports locally, `tier1b` fills bounded peer cache without importing |
+| `cache verify [--path PATH...] [--skip-variants]` | `cache_verify` | read-only manifest/chunk/NAR/variant verification; non-zero on issues |
+| `cache scrub [--path PATH...] [--skip-variants]` | `cache_scrub` | read-only non-destructive integrity/orphan scan; non-zero on issues |
+| `cache repair [--path ...] [--dry-run] [--approval-id ID]` | `cache_repair` | destructive recovery (manifest object rewrite, variant/chunk quarantine, orphan cleanup, tombstone unavailable paths) |
+| `cache gc [--dry-run] [--grace-secs N] [--approval-id ID]` | `cache_gc` | closure-aware pin/lease/grace GC; dry-run plan; commit-before-delete |
+| `cache pin --path PATH [--no-closure] [--owner O] [--kind manual|generation|rollout|desired_state] [--ttl-secs N] [--approval-id ID]` | `cache_pin` | pins are Tier 2/namespace-only; expiry is fail-closed |
+| `cache unpin [--id UUID...] [--path PATH] [--owner O] [--approval-id ID]` | `cache_unpin` | requires id, path or owner |
+| `cache export --destination DIR [--approval-id ID]` | `cache_export` | version 1 export document + manifest/chunk/variant objects (plus Tier 1b peer-cache export when enabled) |
+| `cache delete [--path PATH...] [--namespace-delete] [--reason R] [--approval-id ID]` | `cache_delete` | tombstones + physical cleanup; whole namespace deletion when requested |
+| `cache rebuild-index [--reset] [--approval-id ID]` | `cache_rebuild_index` | rebuild redb metadata from stored objects (reset first when asked) |
+| `cache peers [--namespace NAME]` | `cache_peers` | read-only trust grants, TTL hints, tier/staging/load/quota metrics |
+| `cache keys [status]` | `cache_keys` | read-only public key lifecycle/revocation report (no secret material) |
+| `cache keys rotate --new-key ID` / `retire --key ID` / `revoke --key ID [--public-key KEY] [--reason R]` | `cache_key_rotate` / `cache_key_retire` / `cache_key_revoke` | policy/approval/audit/event-gated key lifecycle |
+| `cache serve --artifact-id ID... / --hash HEX...` | `cache_serve` | artifact-cache allowlist (ADR-066); separate from namespace Tier 2 peer serving |
+
+Common flags: `--namespace NAME`, `--approval-id ID`, `--flake PATH`,
+`--node-config PATH`. JSON streaming applies to `cache_push`, `cache_verify`,
+`cache_gc`, `cache_fetch` and `cache_prefetch`; the other cache operations are
+non-streaming. Capabilities (`required_node_capabilities` for routing; also
+enable daemon peer serving): `cache.serve` (Tier 2 serving + artifact
+`cache_serve`), `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
+`cache.pin`, `cache.unpin`, `cache.export`, `cache.delete`, `cache.rebuild`,
+`cache.fetch`, `cache.peers`, `cache.peer` (Tier 1b role), `cache.prefetch`,
+`cache.keys`, `cache.scrub`, `cache.repair` and `store.serve` (Tier 0).
+
+**Tiers and invariants.** Tier 0 serves local `/nix/store` paths on demand
+with a temporary GC-root lease and zero persistent chunks (never duplicate a
+path that is locally present); Tier 1 is ephemeral bounded staging under
+`<cache>/stage` whose bytes return to zero after import (except chunks still
+referenced by another pending operation); Tier 1b is the opt-in, hard-quota,
+LRU/FIFO, no-pin, active-read-safe peer cache under
+`<cache>/peer-cache`; Tier 2 is the retained namespace cache/object storage
+with pins/GC/quota/signing/HTTP/build-through. Peer requests require explicit
+`[peers.<name>].namespaces` grants and manifest binding (no hash-only oracle),
+all received bytes/signatures/closure are re-verified, serving/fetch work is
+bounded, and only Tier 2 or local Nix roots guarantee retention. No
+fleet-wide replication, public discovery/DHT/mDNS, peer HTTP listener or SSH
+exists.
+
+**Strict cache configuration summary** (full bounds/defaults in
+`docs/reference/schemas/node-config.schema.json` and
+`docs/reference/configuration.md`):
+
+- Core `[cache]`: `enabled=false`, `namespace=default`, `cache_dir`,
+  `chunk_pool=isolated|shared`, `compression=zstd|none`,
+  `compression_level` 1..=22, `default_compression`, `upload_txn_ttl_secs`,
+  `gc_grace_secs`, `[cache.chunking]` (FastCDC v1), `[cache.quota]`,
+  `[cache.limits]`, `[cache.trust]`, `[cache.http]`, `upstream_http_caches`.
+- Tiers/peers: `[store.serve]`, `[cache.stage]`, `[cache.fetch]`,
+  `[cache.peer]`, `[cache.seeding]`, `[cache.prefetch]`,
+  `[peers.<name>].namespaces/max_concurrent_requests/max_bytes_per_sec`.
+- Lifecycle/build-through/storage/scrub: `signing_key_paths`,
+  `[cache.signing]` (`primary_key`/`overlap_keys`), `[cache.build_through]`
+  (enabled default false; explicit `namespaces`, `[[cache.build_through.builders]]`
+  with `node_id`/`endpoint`/`capabilities` requiring `exec.build` and
+  `store.serve`, global/per-builder concurrency/rate/timeout, negative cache,
+  recursion budget, allowlists, disk preflight, `sign_outputs`),
+  `[cache.storage]` (`backend=local|s3`; strict `[cache.storage.s3]` endpoint,
+  bucket, prefix, region, path_style, exactly one credential file-pair or
+  env-pair reference mode, timeouts/retries/multipart/read_your_writes; no
+  inline secrets), `[cache.scrub]` (`enabled=false`, `interval_secs` 1..=2592000
+  default 86400, `verify_variants=true`, `auto_repair=false`). The NixOS module
+  mirrors these options and assertions.
+
+**Keys, build-through, storage and scrub behavior.** Key files are `0600`
+Nix secret keys loaded through the generic signer port; public-only state is
+`<cache>/keys/<namespace>.json` (`0660`, atomic). Rotation overlap re-signs
+narinfos on read with old+new active keys, retirement removes old server
+signatures, and revocation fails closed before serve/import/upstream/
+build-through; private keys never appear in config/report/log/event/audit.
+Build-through triggers only on an authorized Tier 2 miss with a derivation
+hint (`cache fetch --deriver` or peer manifest metadata), dispatches the
+existing `exec.build` capability over Iroh to an explicit trusted builder,
+fetches the builder's authorized Tier 0 output, verifies signature/provenance/
+trust/revocation/closure/chunks/NAR/conflict and ingests into Tier 2; no local
+implicit build or SSH exists. S3 objects are content-addressed under the same
+storage port with conditional writes, ETag/size checks, retries, multipart and
+optional read-your-writes confirmation; local state keeps only the
+rebuildable index, staging/temp and keys; a namespace index is designed for a
+single writer per namespace (deployment invariant for shared storage) and is
+rebuildable (`cache rebuild-index`), with no distributed lock or multi-writer
+coordination claimed. Scrub is non-destructive; repair is destructive/approval-gated and
+tombstones unrecoverable paths; neither automatically refetches content.
+
+**Observability and troubleshooting.** `cache status`/`cache peers` JSON
+surfaces quota/used bytes, manifest/chunk/variant/pin/upload/conflict counts,
+usage metrics (`requests`, uploaded/served/dedup bytes, chunks, GC,
+verify_failures, scrub_*), tier0/staging/tier1b/seeding metrics (including
+per-peer load and `fallback_reasons`) and build-through status/metrics.
+Cache events (`cache_upload_committed`, `cache_conflict_rejected`,
+`cache_gc_finished`, `cache_pin_changed`, `cache_data_deleted`,
+`cache_tier0_exported|failed`, `cache_stage_evicted`, `cache_peer_denied`,
+`cache_peer_cache_evicted`, `cache_peer_fallback`, `cache_fetch_completed`,
+`cache_prefetch_completed`, `cache_build_through_completed|rejected|failed`,
+`cache_keys_rotated|retired`, `cache_key_revoked`,
+`cache_scrub_completed`, `cache_repair_completed`) appear in the daemon event
+journal and may be observed with `nod daemon events` or `--json-stream`.
+Common failures: disabled cache (`config` error — set `[cache] enabled`);
+`cache.namespace` (unconfigured namespace); `cache.conflict` (same path
+different NAR under reject policy); `cache.proof_of_possession` (missing proof
+on duplicate metadata-only push); `artifact.trust`/`artifact.trust.nix`
+(signature/trust/revocation failure); `artifact.limit`/`artifact.disk_space`
+(quota/limit/disk preflight); `cache.verify_failed`/`cache.scrub_failed`/
+`cache.repair_failed` (findings remain); `cache.stage.quota`/
+`cache.peer_cache.quota` (hard tier quota; evict or raise quota);
+`cache.peer.unavailable`/`cache.peer.truncated`/`cache.upstream.*`/fallback
+reasons (peer/source unavailable, corrupt, quarantined or unauthorized — check
+grants, endpoints, relay connectivity and `available`/load status);
+`cache.build_through.*` (policy/trusted builder/negative cache/recursion/
+disk); `cache.keys.*` (unknown/retired/revoked/primary key conflicts);
+`cache.s3.*` (conditional/ETag/read-your-writes/auth/unavailable storage
+errors). Operators should run `cache verify`/`cache scrub`, inspect
+`cache status`/`cache peers`, check policy/approval/audit entries and read
+`docs/operations/cache.md`; never log or paste private key or credential
+values. Explicit limits: zstd/none only (no xz/bzip2), plain opt-in HTTP
+listener with TLS at a reverse proxy, no built-in multi-writer S3, offline S3
+test server only (no real cloud tests), no public discovery/relays required,
+no SSH, no fleet-wide replication, no cargo-fuzz/soak workspace and no
+automatic background rechunk/refetch.
+
 ## Providers and settings
 
 Provider settings are validated by the core against the handshake
@@ -816,11 +976,14 @@ daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
   `openWorldHint` from `open_world` (true for host, build, provider, store and
-  daemon tools and `cache_push`; false for `audit_list`, `approval_request`,
-  the `coordinator_*` tools and the local cache admin/verify tools among the
-  exposed tools). Descriptions state scope
+  daemon tools, `cache_serve`, `cache_push`, `cache_fetch` and
+  `cache_prefetch`; false for `audit_list`, `approval_request`, the
+  `coordinator_*` tools and the local cache admin/verify/key/scrub tools among
+  the exposed tools). Descriptions state scope
   requirements and side effects. Read-only tools include `daemon_metrics`,
-  `daemon_ownership` and the `coordinator_*` tools.
+  `daemon_ownership`, the `coordinator_*` tools and the cache read-only tools
+  `cache_status`, `cache_verify`, `cache_peers`, `cache_keys` and
+  `cache_scrub`.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
   envelope object, and a text block with the pretty JSON envelope. Invalid
   input or an operation error returns `isError: true` with the error envelope
@@ -925,6 +1088,7 @@ nod cache gc --dry-run --node-config /etc/nod/node.toml --json
 nod cache pin --path /nix/store/...-toplevel --ttl-secs 86400 --node-config /etc/nod/node.toml --json
 nod cache unpin --id <uuid> --node-config /etc/nod/node.toml --json
 nod cache export --destination /var/backups/nod-cache --node-config /etc/nod/node.toml --json
+nod cache delete --path /nix/store/...-toplevel --reason retired --node-config /etc/nod/node.toml --json
 nod cache rebuild-index --reset --node-config /etc/nod/node.toml --json
 nod cache peers --node-config /etc/nod/node.toml --json
 nod cache fetch --path /nix/store/...-toplevel [--deriver /nix/store/...-toplevel.drv] --node-config /etc/nod/node.toml --json
@@ -935,6 +1099,7 @@ nod cache keys retire --key cache-key-1 --node-config /etc/nod/node.toml --json
 nod cache keys revoke --key old-key [--public-key old-key:...] --reason compromised --node-config /etc/nod/node.toml --json
 nod cache scrub [--path /nix/store/...-toplevel] [--skip-variants] --node-config /etc/nod/node.toml --json
 nod cache repair --dry-run --node-config /etc/nod/node.toml --json
+nod cache serve --artifact-id <id> --node-config /etc/nod/node.toml --json
 ```
 
 `cache status` and `cache peers` include Tier 1b quota/used/chunks/manifests/
@@ -960,7 +1125,11 @@ include scrub runs/issues/repairs/quarantined counts; outcomes emit
 With `[cache.storage] backend = "s3"` objects live in the bucket under
 conditional writes/ETag verification/bounded read-your-writes checks while
 the local state keeps the rebuildable index, staging/temp and key state; a
-namespace index is single-writer and rebuildable from stored objects.
+namespace index is single-writer and rebuildable from stored objects. Cache
+TLS termination is expected at a reverse proxy, xz/bzip2 codecs are not
+supported, and no multi-writer S3/SaaS billing or public discovery is claimed
+(see `docs/operations/cache.md` and
+`docs/architecture/cache-positioning.md`).
 
 ## Intentionally not exposed
 

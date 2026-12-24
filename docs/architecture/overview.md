@@ -2,7 +2,8 @@
 
 > **Status:** Current — describes the hexagonal architecture of `nod` v3 with
 > the unified node runtime, capability catalog, Iroh node transport, signed
-> audit/policy/authority foundation and coordinator worker library.
+> audit/policy/authority foundation, coordinator worker library and the I10
+> self-hosted namespace cache/peer mesh (ADRs 072–074).
 
 ## Purpose
 
@@ -46,10 +47,18 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   documents/`PolicySet`, principals/signed requests/grants/assertions,
   approvals/requests, signed audit and forwarding records, `NodeId`/keypair
   wrapper, enrollment/rotation/revocation state, authority/lease state,
-  artifacts/manifests/cache and coordinator snapshot models.
+  artifacts/manifests, namespace cache models (chunks/encodings/manifests/
+  narinfo/variants/pins/leases/GC/quotas/trust/keys/peer tiers/build-through/
+  scrub reports) and coordinator snapshot models.
 - Ports: `EvaluatorPort`, `DeployerPort`, `StorePort`, `ConfigStorePort`,
   `HealthCheckerPort`, `CapabilityExecutorPort`, `RemoteNodePort`,
   `TransportPort`, `ArtifactCachePort`, `ArtifactSourcePort`, `NixStorePort`,
+  `CacheIndexPort`, `CacheStoragePort`, `CacheDataPort`,
+  `CacheNixExportPort`, `CacheNixSignerPort`, `CacheKeyStatePort`,
+  `CacheTrustSourcePort`, `CacheUsageSinkPort`, `CacheClockPort`,
+  `CachePeerDiscoveryPort`, `CacheStagingPort`, `CachePeerCachePort`,
+  `CachePeerClientPort`, `CachePeerServePort`, `CacheUpstreamHttpPort`,
+  `CacheAvailabilityHintPort`, `CacheBuildExecutorPort`,
   `CoordinatorSnapshotStorePort`, `AuthorityStateStorePort`,
   `ApprovalStorePort`/`ApprovalAdminPort`/`ApprovalAssertionPort`,
   `AuditStorePort`/`AuditAdminPort`, `AgentCredentialStorePort`,
@@ -74,8 +83,9 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
 - Use cases own fleet semantics: planning, rollout waves/canary, deployment
   state machine, build placement and evaluate-once/drift-only realization,
   rollback, sync/GitOps, provider reconciliation, artifact export/pull/import,
-  health verdicts, audit, policy/approval enforcement and capability execution
-  routing.
+  namespace cache engine and tier/peer orchestration (`cache.rs`,
+  `cache_peer/`), health verdicts, audit, policy/approval enforcement and
+  capability execution routing.
 - Security/governance services: `agent.rs` (token resolution/actor binding),
   `governance.rs` (policy authorization, plan binding, destructive
   enforcement, approval assertions), `approval.rs` (requests, approvals,
@@ -95,6 +105,7 @@ Adapters implement the domain ports:
 | Evaluator | `NixCliEvaluator` | Nix CLI |
 | Deployer | `LocalDeployer`, `ExecutionRouter` | local activation under `/run/nod/deploy.lock`; capability routing over node protocol |
 | Store/artifacts | `LocalNixStoreAdapter`, `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | Nix store, content-addressed cache, `iroh-blobs`, optional HTTP cache |
+| Namespace cache | `CacheService`/`CachePeerService` over `LocalCacheStorage`, `RedbCacheIndex`, `LocalCacheNixExport`, `FileCacheSigner`/`FileCacheKeyStateStore`, `HttpBinaryCacheServer`, `LocalCacheStaging`, `LocalPeerCache`, `IrohCachePeerClient`, `HttpUpstreamCache`, `S3ObjectBackend` | local sharded objects or optional S3-compatible objects, embedded redb index, Nix NAR export/import + GC roots, opt-in Nix HTTP frontend, Iroh cache-peer protocol, key lifecycle |
 | Config | `TomlConfigStore`, node config loader | `.nod.toml`, flake metadata, strict node TOML |
 | Identity/trust | `FileNodeKeyStore`, `FileIdentityStateStore`, `Private*Store` | `<state>/private` with `0600` files |
 | Security state | `PrivateApprovalStore`, `PrivateAuthorityStore`, `PrivatePlatformPolicyStore`, `FileAgentCredentialStore` | private state stores |
@@ -127,11 +138,16 @@ fallback). The target verifies the signed request, policy, approvals, plan hash
 and authority epoch, acquires `/run/nod/deploy.lock`, activates, verifies
 health and records signed audit. Artifacts move through content-addressed
 signed manifests and `iroh-blobs` chunks with BLAKE3 and Nix signature checks.
-A node's effective capabilities are its configured capabilities intersected
-with verified runtime preconditions and local policy. Coordinator workers use
-the same engine and node protocol to manage presence, desired-state queues,
-leases, routing and audit collection; their snapshot is observable through
-read-only catalog operations and the CLI.
+Cache nodes add the namespace cache engine and peer tiers: stock Nix clients
+use the opt-in HTTP frontend, nod nodes fetch/prefetch from authorized Tier 0/
+Tier 1b/Tier 2 peers or explicit upstream caches over the same Iroh endpoint,
+and Tier 2/object storage retains pinned closures, signs manifests/narinfos
+and can build through trusted `exec.build` builders. A node's effective
+capabilities are its configured capabilities intersected with verified runtime
+preconditions and local policy. Coordinator workers use the same engine and
+node protocol to manage presence, desired-state queues, leases, routing,
+TTL-bound cache availability hints and audit collection; their snapshot is
+observable through read-only catalog operations and the CLI.
 
 ## Security, storage and transport boundaries
 
@@ -151,16 +167,21 @@ read-only catalog operations and the CLI.
   listener except the explicit opt-in HTTP Nix binary-cache compatibility
   frontend (`[cache.http]`, off by default). Bootstrap/enrollment-token
   delivery/rescue stay out of band.
-- **Cache**: I10a self-hosted namespace cache engine (FastCDC/BLAKE3 chunk
-  store, redb index, Nix HTTP read/write compatibility, signing, trust,
-  conflicts, pins/GC, quotas, export/delete/rebuild) and I10b1 peer serving
-  (Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
-  staging, explicit peer grants, multi-source fetch and explicit upstream HTTP
-  read-through), I10b2 Tier 1b/wave seeding/rollout hints and I10c-1
-  policy-gated build-through/key rotation/revocation plus I10c-2 optional
-  S3-compatible object storage, non-destructive scrub/approval-gated repair,
-  failure-injection/property/model/fuzz tests, `vm-cache-fleet` and benchmarks
-  are implemented; cache TLS termination stays at a reverse proxy.
+- **Cache**: implemented as a namespace-scoped capability preset on the same
+  node runtime (ADR-072–074): FastCDC/BLAKE3 two-level chunk store, canonical
+  manifests/narinfo, embedded redb index, local sharded objects or optional
+  S3-compatible objects, opt-in Nix HTTP read/write frontend, signing/trust/
+  conflict/proof-of-possession and key rotation/revocation, Tier 0 on-demand
+  local-store serving with GC-root leases, bounded Tier 1 staging, optional
+  Tier 1b bounded peer cache, Tier 2 retained cache with pins/closure-aware
+  GC/export/delete/index rebuild, rollout-aware availability hints/source
+  selection/prefetch/fetch, policy-gated `exec.build` build-through,
+  non-destructive scrub and approval-gated repair, and the Iroh cache-peer
+  protocol on the shared endpoint. Cache HTTP is plain HTTP behind a
+  TLS-terminating reverse proxy; there is no xz/bzip2, public discovery/DHT,
+  fleet-wide replication, multi-writer S3 coordination or SaaS logic in core.
+  Verification: cache integration/property/failure/fuzz tests, `vm-cache*` VM
+  checks and `docs/performance/cache-benchmark.md`.
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
   implemented in this repository.
@@ -177,6 +198,8 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 
 - [Agent guide](../agent-guide.md)
 - [Configuration and contract reference](../reference/configuration.md)
+- [Self-hosted cache operations guide](../operations/cache.md)
+- [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
-- [Iroh performance baseline](../performance/iroh-baseline.md)
-- [ADRs](../adr/) and [specifications](../spec/)
+- [Iroh performance baseline](../performance/iroh-baseline.md) and [cache benchmark baseline](../performance/cache-benchmark.md)
+- [ADRs](../adr/) (including cache ADRs 072–074) and [specifications](../spec/)

@@ -2,7 +2,7 @@
 
 `nod` is a single-binary NixOS orchestration, deployment and fleet-control engine written in Rust. It discovers `nixosConfigurations` from a flake, evaluates and builds closures through node capabilities, transfers content-addressed artifacts, activates and rolls back configurations under a target-side lock, and exposes one typed operation catalog to the CLI, MCP server and daemon control socket.
 
-Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band. The core is vendor- and SaaS-agnostic: self-hosted use has full policy, approvals, audit, authority and coordinator parity without license gates or phone-home; hosted multi-tenant products are outside this repository.
+Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener by default; the only opt-in inbound listener is the plain-HTTP Nix binary-cache compatibility frontend (`[cache.http]`, off by default) intended behind a TLS-terminating reverse proxy. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band. The core is vendor- and SaaS-agnostic: self-hosted use has full policy, approvals, audit, authority and coordinator parity without license gates or phone-home; hosted multi-tenant products are outside this repository.
 
 ## Key features
 
@@ -10,7 +10,7 @@ Remote node communication uses the transport-neutral **nod node protocol over Ir
 - **Open capability model**: validated capability descriptors and explicit enablement; plugin/provider capability descriptors; open roles/labels/tags, secret-backend descriptors (built-in `sops`/`agenix` as data), topology/inventory format registry, init templates and artifact kinds/transports; strict current config schemas with no legacy aliases.
 - **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
 - **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, signed manifests, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
-- **Namespace cache and peer mesh**: FastCDC/BLAKE3 cache engine with zstd/none variants, Nix-compatible HTTP read/write frontend, signing/trust/conflict handling, pins/GC/rebuild, Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1 staging, optional Tier 1b peer cache, Tier 2 cache nodes and rollout-aware prefetch/fetch, policy-gated `exec.build` build-through, optional S3-compatible object storage, and non-destructive `cache scrub` with policy/approval-gated `cache repair`.
+- **Namespace cache and peer mesh**: FastCDC/BLAKE3 content-addressed cache engine with zstd/none variants, embedded redb index, Nix-compatible opt-in HTTP read/write frontend, server-side signing/trust/conflict/proof-of-possession handling, signing-key rotation/retirement/revocation, pins/closure-aware GC/export/delete/index rebuild, Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1 staging, optional Tier 1b bounded peer cache, Tier 2 cache nodes and rollout-aware prefetch/fetch/source selection, policy-gated `exec.build` build-through, optional S3-compatible object storage (single-writer index semantics), and non-destructive `cache scrub` with policy/approval-gated `cache repair`. Limits: no xz/bzip2, no built-in TLS, no public discovery/DHT, no fleet-wide replication, no multi-writer S3 guarantee.
 - **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`. Build placement honors `--builder` > `.nod.toml` `build_host` > flake `config.nod.build.buildHost` > the target's `exec.build` > local; inspection resolves closures without building and deployments realize only the drift set per builder group.
 - **Remote security**: Ed25519 node identity, enrollment/rotation/revocation, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and strict policy conjunction across mandatory system, local and signed platform layers with atomic fail-closed reload.
 - **Agent credentials**: per-agent `nod agent add|list|revoke|rotate` tokens (hashed in daemon-private state, optional owner binding), `agent:` actors and `NOD_AGENT_TOKEN` authentication for CLI/MCP through the daemon.
@@ -50,7 +50,7 @@ nod --policy policy.toml switch web-01 --plan-hash sha256:... --approval-id <ID>
 # Flake, store, providers and diagnostics
 nod inputs | nod metadata | nod update | nod check
 nod generations | nod gc | nod copy | nod store pull|serve | nod store optimize
-nod cache status|push|fetch|prefetch|verify|scrub|repair|gc|pin|unpin|keys|peers|serve
+nod cache status|push|fetch|prefetch|verify|scrub|repair|gc|pin|unpin|export|delete|rebuild-index|keys|peers|serve
 nod secrets check | nod secrets rekey
 nod provider list|inspect|schema|test|status|adopt
 nod reconcile <provider> [--apply] [--rollback] [--plan-hash HASH] [--approval-id ID]
@@ -71,9 +71,9 @@ Global output flags: `--json` emits exactly one envelope on stdout; `--json-stre
 
 Node config TOML (`--node-config`) and the generated NixOS module options cover identity/enrollment, tenant/trust-domain and anchors, enabled capabilities and plugin descriptors, open labels/tags/roles, peers, `[transport.iroh]`, optional `[transport.tls_fallback]`, policy, state dirs, providers, GitOps/coordinator/authority/lease settings, artifacts and `[audit.forward]`. `.nod.toml` is the only project config filename; legacy `nod.toml`, SSH fields, fixed host roles and snake_case aliases are rejected. See `docs/reference/configuration.md` for the schema summary.
 
-The state directory uses one current layout: root `0750`, daemon-private `private/` `0700` (`0600` files: node key, identity state, operation journal, `approvals.json` v3, `agents.json` v1, signed `audit.jsonl`/key/head, authority state, platform policy), public `audit.pub` `0644`, and shared `shared/` `2770` (`0660` files: `state.json`, `sync.lock`, `events.jsonl` with rotation, `providers/`, `coordinator-state.json`, artifact cache). Legacy root-level state/approval files are rejected.
+The state directory uses one current layout: root `0750`, daemon-private `private/` `0700` (`0600` files: node key, identity state, operation journal, `approvals.json` v3, `agents.json` v1, signed `audit.jsonl`/key/head, authority state, platform policy), public `audit.pub` `0644`, and shared `shared/` `2770` (`0660` files: `state.json`, `sync.lock`, `events.jsonl` with rotation, `providers/`, `coordinator-state.json`, artifact cache, and namespace cache under `shared/cache/` with `chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral `stage/`, optional `peer-cache/`, public-only `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, and scratch `tmp/`/`staging/`; with S3 storage immutable objects stay in the bucket while index/staging/keys stay local). Legacy root-level state/approval files are rejected.
 
-`[transport.iroh]` selects `relay_mode = "direct_only" | "disabled" | "configured" | "default"`, explicit `relay_urls`, optional `relay_tls_roots` for self-hosted relay CAs, discovery settings, bind address/IPv4/IPv6/port, connection/stream limits and timeouts. Public n0 relays are never used unless `relay_mode = "default"` is explicitly set. Network requirements are outbound UDP/QUIC to relays/peers and optional inbound UDP for direct connectivity; no inbound TCP listener is opened.
+`[transport.iroh]` selects `relay_mode = "direct_only" | "disabled" | "configured" | "default"`, explicit `relay_urls`, optional `relay_tls_roots` for self-hosted relay CAs, discovery settings, bind address/IPv4/IPv6/port, connection/stream limits and timeouts. Public n0 relays are never used unless `relay_mode = "default"` is explicitly set. Network requirements are outbound UDP/QUIC to relays/peers and optional inbound UDP for direct connectivity; the transport opens no inbound TCP listener (the opt-in HTTP cache frontend is separate).
 
 `[transport.tls_fallback]` is an off-by-default outbound mTLS/HTTP2 gateway transport carrying the same node protocol for networks where UDP/QUIC is blocked.
 
@@ -97,7 +97,7 @@ nix build .#default --no-link
 nix flake check
 ```
 
-`nix flake check` runs provider checks, `module-eval` and the deterministic offline `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests (`pkgs.testers.nixosTest`). VM tests use loopback/local self-hosted relays only and exercise systemd/state/identity, direct/local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS fallback, coordinator/gateway topology, cache HTTP/peer/build-through/rollout/fleet flows, policy/approvals/audit and no-SSH package checks. Performance baseline methodology and numbers live in `docs/performance/iroh-baseline.md` and `docs/performance/cache-benchmark.md`; verification matrix coverage and deferrals are tracked in `docs/verification-matrix.md`.
+`nix flake check` runs provider checks, `module-eval` and the deterministic offline `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests (`pkgs.testers.nixosTest`). VM tests use loopback/local self-hosted relays only and exercise systemd/state/identity, direct/local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS fallback, coordinator/gateway topology, cache HTTP/peer/build-through/rollout/fleet flows, policy/approvals/audit and no-SSH package checks. S3-compatible storage is covered by offline conformance/integration tests (no real cloud service). Performance baseline methodology and numbers live in `docs/performance/iroh-baseline.md` and `docs/performance/cache-benchmark.md`; verification matrix coverage and deferrals are tracked in `docs/verification-matrix.md`.
 
 ## Architecture
 
@@ -117,9 +117,11 @@ Hexagonal architecture in workspace crates:
 
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
+- [Self-hosted cache operations guide](docs/operations/cache.md)
+- [Cache comparison and limits](docs/architecture/cache-positioning.md)
 - [Configuration and contract reference](docs/reference/configuration.md)
 - [Verification matrix](docs/verification-matrix.md)
-- [Iroh performance baseline](docs/performance/iroh-baseline.md)
+- [Iroh performance baseline](docs/performance/iroh-baseline.md) and [cache benchmark baseline](docs/performance/cache-benchmark.md)
 - [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded) and [specifications](docs/spec/)
 - [Provider authoring](docs/provider-authoring.md)
 

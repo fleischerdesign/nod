@@ -38,13 +38,14 @@ root in the Nix dev shell unless noted.
 | No SSH / opt-in listener only | Core/config/module/test audit; `ssh://`/`git+ssh://` store URIs rejected; legacy config fields rejected; package closure checked for `openssh` in VM; no SSH adapter; no inbound TCP listener by default (only explicit `[cache.http]` listener) | `crates/nod-infrastructure/src/deployment/local_deployer.rs` tests, `crates/nod-domain/src/config.rs`/`toml_config.rs` rejection tests, `crates/nod-domain/src/cache/config.rs` tests, `tests/nixos/vm-daemon.nix`, `tests/nixos/vm-cache.nix` |
 | Security governance (H1–H6/I6) | Agent credential hashing/owner/revocation, actor `agent:` patterns, policy composition/conjunction/platform layer/reload, daemon-mediated approvals/requests/assertions, signed audit chain/tamper/head anchor/forwarding, CLI policy classification and MCP counts/annotations | `crates/nod-domain/src/agent.rs`/`governance.rs`, `crates/nod-application/src/{agent,approval,audit,remote_security,governance}.rs`, `crates/nod-infrastructure/src/{state/audit_store.rs,state/approval_store.rs,state/agent_store.rs,config/policy.rs}`, `src/commands/cli_policy.rs`, `tests/mcp_server.rs`, `tests/daemon_control.rs`, `tests/cli_contract.rs`, `tests/nixos/vm-daemon.nix` |
 | Documentation handoff (I9) | ADRs 058–070, new/updated subsystem specs, README/architecture/roadmap, configuration reference, embedded agent guide, provider authoring and this matrix | `docs/adr/058`–`070`, `docs/spec/`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/architecture/` |
+| Documentation handoff (I10 cache) | ADRs 072–074 (engine/HTTP, tiers/peer serving, trust/build-through/keys/hardening), authoritative specs `cache-engine-and-http.spec.md`, `cache-peer-serving-and-tiers.spec.md`, `cache-trust-build-through-and-keys.spec.md`, merged historical `cache-peer-rollout.spec.md` pointer, updated artifacts/store/VM/interface/capability specs, README, architecture overview/roadmap, configuration reference, embedded agent guide, cache operations guide, cache comparison/limits and this matrix | `docs/adr/072`–`074`, `docs/spec/cache-*.spec.md`, `docs/operations/cache.md`, `docs/architecture/cache-positioning.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `README.md` |
 
 ## Explicit gaps and deferrals
 
 - **Hosted SaaS platform logic**: namespace quotas, HTTP auth/rate/body limits and
   usage/metering ports are implemented in core; platform billing/overage,
   tenant provisioning/AuthN, hosted UI/DB/queues and per-provider S3 remain in
-  the later SaaS service (I10b/I10c/separate repo).
+  the later SaaS service (separate repo).
 - **Fuzz targets**: the repository has no cargo-fuzz infrastructure; deterministic
   bounded property tests and a seeded fuzz harness (`cache_fuzz_harness.rs` over
   chunk/manifest/narinfo/NAR/index/HTTP framing entry points) were added instead.
@@ -74,25 +75,30 @@ root in the Nix dev shell unless noted.
   architecture/roadmap, provider authoring and the embedded
   `docs/agent-guide.md`; obsolete SSH/agentless specs were removed and
   historical ADRs annotated.
-- **I10b2/I10c-1/I10c-2 cache scope**: Tier 0 on-demand serving with GC-root
-  leases, bounded Tier 1 staging, explicit trusted peer grants, multi-source
-  fetch with Tier 0/Tier 1b/Tier 2/upstream fallback, coordinator/configured
-  availability hints, earlier-wave/previous-generation source preference and
-  load caps, policy-gated `cache_prefetch`/`nod cache prefetch`, optional
-  hard-quota evictable Tier 1b `cache.peer` cache (no pins), policy-gated
-  build-through via trusted `exec.build`/`store.serve` builders with
-  zero-trust verification/negative cache/limits, Nix signing key
-  rotation/retirement/revocation with public-only persisted lifecycle state,
-  optional S3-compatible object storage behind the storage port with
-  conformance/conditional writes/ETag/read-your-writes/error mapping and
-  index rebuild, non-destructive `cache scrub` + destructive approval-gated
-  `cache repair` with periodic daemon schedule and NixOS module options,
-  failure-injection/property/model/fuzz tests, multi-node `vm-cache-fleet`
-  verification and the ignored cache/HTTP-vs-native/Iroh benchmark suite are
-  implemented. Remaining future work: cache TLS termination (reverse proxy
-  expected), xz/bzip2 codecs, multi-writer S3 coordination beyond the
-  documented single-writer-per-namespace/rebuildable-index contract, a
-  cargo-fuzz workspace/soak campaign and the full Writer documentation pass.
+- **I10 cache scope (I10a–I10c)**: namespace cache engine (FastCDC/BLAKE3
+  chunks, canonical manifests/narinfo, redb index, local/S3 storage, opt-in
+  Nix HTTP frontend, trust/conflict/PoP/signing, pins/GC/export/delete/index
+  rebuild, key rotation/retirement/revocation); Tier 0 on-demand serving with
+  GC-root leases, bounded Tier 1 staging, explicit trusted peer grants,
+  multi-source fetch with Tier 0/Tier 1b/Tier 2/upstream fallback,
+  coordinator/configured availability hints, earlier-wave/previous-generation
+  source preference and load caps, policy-gated `cache_prefetch`/`nod cache
+  prefetch`, optional hard-quota evictable Tier 1b `cache.peer` cache (no
+  pins); policy-gated build-through via trusted `exec.build`/`store.serve`
+  builders with zero-trust verification/negative cache/limits; optional
+  S3-compatible object storage behind the storage port with conformance/
+  conditional writes/ETag/read-your-writes/error mapping and index rebuild;
+  non-destructive `cache scrub` + destructive approval-gated `cache repair`
+  with periodic daemon schedule and NixOS module options; failure-injection/
+  property/model/fuzz tests, `vm-cache*` VM checks including `vm-cache-fleet`
+  and the ignored cache/HTTP-vs-native/Iroh benchmark suite; documentation
+  pass complete (ADRs 072–074, three authoritative cache specs, operations
+  guide and positioning/limits). Remaining explicit limits/future work: cache
+  TLS termination (reverse proxy expected), xz/bzip2 codecs, multi-writer S3
+  coordination beyond the documented single-writer-per-namespace/rebuildable-
+  index contract, a cargo-fuzz workspace/soak campaign, real-cloud S3 tests,
+  public discovery/DHT/mDNS (deliberately absent) and public-relay/WAN
+  benchmarks; no SaaS/billing/UI exists in core.
 - **Cache benchmark notes (manual/ignored, release build)**: Measured on
   `hom-wrk-01` (Linux 6.18.68, 8 logical CPUs, Rust 1.97.1, Lix 2.95.4,
   loopback, 2026-12-24) and documented with methodology/limits in
@@ -115,4 +121,7 @@ root in the Nix dev shell unless noted.
   cache_peer::fetch::tests::benchmark_rollout_policy_selection_and_canary_partition
   -- --ignored --nocapture`). RSS deltas and limitations are in the benchmark
   document; these are loopback baselines, not WAN/SLA claims.
-  S3 storage is conformance/integration-verified but not benchmarked here.
+  S3 storage is conformance/integration-verified (against the deterministic
+  offline test server, not a real cloud service) but not benchmarked here.
+  Cache docs: [operations guide](operations/cache.md) and
+  [cache positioning/limits](architecture/cache-positioning.md).

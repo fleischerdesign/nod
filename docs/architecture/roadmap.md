@@ -42,7 +42,8 @@
 - Iroh QUIC transport (`nod-iroh:v1` tickets, NodeId identity, configured/
   self-hosted relays with TLS roots and failover, direct loopback/LAN,
   connection/stream limits, reconnect, relay outage events), optional outbound
-  mTLS/HTTP2 TLS fallback; no inbound TCP listener and no SSH adapter.
+  mTLS/HTTP2 TLS fallback; no inbound TCP listener from transports (only the
+  opt-in HTTP cache frontend, ADR-072) and no SSH adapter.
 - Conformance suite runs identically over in-process, UDS, Iroh direct, Iroh
   local relay and TLS fallback transports.
 
@@ -51,12 +52,23 @@
   `iroh-blobs` transfer with bounded parallel pulls, resume after partial
   failure, `nix-store` export/import adapters, closure/Nix-signature
   verification, GC roots, disk-space preflight and optional HTTP cache source.
-- `store.pull`, `store.serve`, `cache.serve`, `cache.peer` and
-  `cache.prefetch` catalog/capability surfaces. Cache engine, Tier 0/1/1b/2
-  peer tiers, rollout-aware seeding and explicit prefetch are implemented;
-  I10c-2 S3 storage, scrub/repair, failure/property/fuzz/model tests,
-  `vm-cache-fleet` and cache benchmarks are implemented as well; cache TLS
-  termination remains a reverse-proxy deployment concern.
+- `store.pull`, `store.serve`, `cache.serve`, `cache.peer`,
+  `cache.prefetch`, `cache.fetch`, `cache.keys`, `cache.scrub`,
+  `cache.repair` and the full namespace cache catalog/CLI surface.
+- I10 cache (ADRs 072–074) is complete: namespace-scoped FastCDC/BLAKE3 engine
+  with canonical manifests/narinfo, embedded redb index, local and optional
+  S3-compatible object storage, opt-in Nix HTTP read/write frontend, signing/
+  trust/conflict/proof-of-possession and key rotation/retirement/revocation,
+  Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
+  staging, optional Tier 1b bounded peer cache, Tier 2 retained cache with
+  pins/closure-aware GC/export/delete/index rebuild, rollout-aware availability
+  hints/source selection/fetch/prefetch, policy-gated `exec.build`
+  build-through, non-destructive scrub and approval-gated repair, peer/tier
+  protocols over Iroh, failure-injection/property/fuzz tests, `vm-cache*` VM
+  checks and cache benchmarks. Explicit deferrals remain documented (TLS
+  termination at a reverse proxy, no xz/bzip2, no multi-writer S3 coordination,
+  no cargo-fuzz/soak workspace, no public discovery/DHT, no real-cloud S3
+  tests, no fleet-wide replication).
 
 ### Security, policy, approvals, authority and audit
 - Ed25519 node identity/enrollment/rotation/revocation lifecycle, trust
@@ -112,36 +124,32 @@
   (2–3 nodes + coordinator over Iroh, TLS fallback, artifact
   resume/disk-full/large transfer, source bundles).
 - Real NixOS VM checks (`providers`, `module-eval`, `vm-daemon`, `vm-fleet`,
-  `vm-artifacts`): systemd/state/identity, direct and local-relay Iroh fleet
-  deployment/rollback/lock, artifact transfer, TLS fallback,
-  coordinator/gateway desired-state authority, policy/approvals/agent auth/
-  audit and no-SSH package checks.
+  `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+  `vm-cache-build`, `vm-cache-fleet`): systemd/state/identity, direct and
+  local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS
+  fallback, coordinator/gateway desired-state authority, cache HTTP/peer/
+  rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
+  no-SSH package checks.
 - Ignored reproducible performance baselines for transport, streams,
-  coordinator operations, audit/policy overhead and large `iroh-blobs`
-  transfer recorded in `docs/performance/iroh-baseline.md`.
-- I9 documentation handoff: ADRs 058–070, subsystem specs,
-  `docs/reference/configuration.md`, updated README/architecture/agent guide
-  and verification matrix.
+  coordinator operations, audit/policy overhead, large `iroh-blobs` transfer
+  and cache/HTTP-vs-native/Iroh behavior recorded in
+  `docs/performance/iroh-baseline.md` and
+  `docs/performance/cache-benchmark.md`.
+- Documentation handoff: ADRs 058–074, authoritative subsystem specs
+  (including cache engine/tiers/trust specs), `docs/reference/configuration.md`,
+  self-hosted cache operations guide, cache positioning/limits, updated
+  README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **I10c peer caching hardening**: I10b1 Tier 0 local Nix-store serving/GC-root
-  leases, Tier 1 staging, explicit grants and multi-source fallback plus I10b2
-  optional hard-quota evictable Tier 1b `cache.peer` cache (no pins),
-  coordinator/configured TTL availability hints, earlier-wave/previous-
-  generation preference with per-peer load caps, `cache_prefetch`/`nod cache
-  prefetch` and `vm-cache-rollout` verification are implemented. I10c-1 adds
-  policy-gated build-through via trusted `exec.build` builders
-  (`vm-cache-build`), cache signing-key rotation overlap/retirement/revocation
-  (`cache_keys*`, `nod cache keys`, VM HTTP verification). I10c-2 adds
-  optional S3-compatible object storage/conformance, non-destructive
-  `cache_scrub` and approval-gated `cache_repair` with periodic daemon scrub,
-  failure-injection/property/model/fuzz tests, `vm-cache-fleet` multi-node VM
-  verification and cache/HTTP-vs-native/Iroh benchmarks; schemas and docs are
-  synchronized. Remaining future work: cache TLS termination (reverse proxy
-  expected), xz/bzip2 codecs, multi-writer S3 coordination beyond
-  single-writer-per-namespace/rebuildable-index, cargo-fuzz/soak workspace and
-  the full Writer documentation pass.
+- **Cache deferred items** (I10 is implemented; documented limits are tracked
+  in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
+  `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a
+  reverse proxy), xz/bzip2 codecs, multi-writer S3 coordination beyond
+  single-writer-per-namespace with rebuildable index, real-cloud S3
+  integration tests, cargo-fuzz workspace and long soak campaigns, public
+  discovery/DHT/mDNS (deliberately absent), WAN/public-relay benchmarks, and
+  an optional transparency/provenance log beyond signed manifests/audit.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,
   hosted artifact/build service, secret vault, policy-signing service,
