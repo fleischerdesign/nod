@@ -491,7 +491,7 @@ impl SyncReconcilerUseCase {
             let hosts = selection.targets.clone();
             if hosts.is_empty() {
                 return Err(NodError::config(
-                    "no hosts selected; pass --target/--all or set [sync].targets",
+                    "no hosts selected; pass --target/--all or set [gitops].targets",
                 ));
             }
             if evaluated.is_none() {
@@ -583,7 +583,7 @@ impl SyncReconcilerUseCase {
         } = selection;
         if hosts.is_empty() {
             return Err(NodError::config(
-                "no hosts selected; pass --target/--all or set [sync].targets",
+                "no hosts selected; pass --target/--all or set [gitops].targets",
             ));
         }
         let (permit, policy_now) = match evaluated {

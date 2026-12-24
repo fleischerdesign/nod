@@ -211,6 +211,13 @@ fn snapshot_json() -> Value {
             "gate_checks": 5,
             "gate_failures": 1,
             "events_emitted": 42,
+            "permits_sent": 11,
+            "permits_accepted": 9,
+            "permits_rejected": 2,
+            "permits_executed": 8,
+            "permits_failed": 3,
+            "rollout_resumes": 4,
+            "rollout_resets": 5,
             "last_cycle_duration_ms": 250,
             "uptime_secs": 99
         },
@@ -355,6 +362,13 @@ async fn cli_metrics_renders_json_and_prometheus() {
     assert_eq!(lines[0]["operation"], "daemon_metrics");
     assert_eq!(lines[0]["data"]["metrics"]["cycles_started"], 3);
     assert_eq!(lines[0]["data"]["metrics"]["events_emitted"], 42);
+    assert_eq!(lines[0]["data"]["metrics"]["permits_sent"], 11);
+    assert_eq!(lines[0]["data"]["metrics"]["permits_accepted"], 9);
+    assert_eq!(lines[0]["data"]["metrics"]["permits_rejected"], 2);
+    assert_eq!(lines[0]["data"]["metrics"]["permits_executed"], 8);
+    assert_eq!(lines[0]["data"]["metrics"]["permits_failed"], 3);
+    assert_eq!(lines[0]["data"]["metrics"]["rollout_resumes"], 4);
+    assert_eq!(lines[0]["data"]["metrics"]["rollout_resets"], 5);
     assert_eq!(lines[0]["data"]["metrics"]["last_cycle_duration_ms"], 250);
 
     let output = run_nod(&[
@@ -379,6 +393,21 @@ async fn cli_metrics_renders_json_and_prometheus() {
     assert!(text.contains("nod_provider_failures_total 2"), "{text}");
     assert!(text.contains("nod_gate_checks_total 5"), "{text}");
     assert!(text.contains("nod_events_emitted_total 42"), "{text}");
+    assert!(text.contains("nod_permits_sent_total 11"), "{text}");
+    assert!(text.contains("nod_permits_accepted_total 9"), "{text}");
+    assert!(text.contains("nod_permits_rejected_total 2"), "{text}");
+    assert!(text.contains("nod_permits_executed_total 8"), "{text}");
+    assert!(text.contains("nod_permits_failed_total 3"), "{text}");
+    assert!(text.contains("nod_rollout_resumes_total 4"), "{text}");
+    assert!(text.contains("nod_rollout_resets_total 5"), "{text}");
+    assert!(
+        text.contains("# TYPE nod_permits_sent_total counter"),
+        "{text}"
+    );
+    assert!(
+        text.contains("# TYPE nod_rollout_resets_total counter"),
+        "{text}"
+    );
     assert!(text.contains("nod_last_cycle_duration_ms 250"), "{text}");
     assert!(text.contains("nod_uptime_seconds 99"), "{text}");
 

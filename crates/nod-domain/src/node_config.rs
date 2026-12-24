@@ -1231,7 +1231,7 @@ pub struct GitOpsConfig {
     /// Build placement pool and bounds.
     #[serde(default)]
     pub build: GitOpsBuildConfig,
-    /// Target-side pull permit worker (G3 placeholder configuration).
+    /// Target-side pull permit worker configuration.
     #[serde(default)]
     pub pull: GitOpsPullConfig,
 }

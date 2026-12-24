@@ -854,6 +854,41 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
             "Events emitted by this daemon instance.",
             metrics.events_emitted,
         ),
+        (
+            "nod_permits_sent_total",
+            "Pull permits sent by this daemon's GitOps worker.",
+            metrics.permits_sent,
+        ),
+        (
+            "nod_permits_accepted_total",
+            "Pull permits accepted by this daemon as a target.",
+            metrics.permits_accepted,
+        ),
+        (
+            "nod_permits_rejected_total",
+            "Pull permits rejected by this daemon as a target.",
+            metrics.permits_rejected,
+        ),
+        (
+            "nod_permits_executed_total",
+            "Pull permits executed successfully by this daemon as a target.",
+            metrics.permits_executed,
+        ),
+        (
+            "nod_permits_failed_total",
+            "Pull permits that failed execution on this daemon as a target.",
+            metrics.permits_failed,
+        ),
+        (
+            "nod_rollout_resumes_total",
+            "Interrupted rollouts resumed from persisted state.",
+            metrics.rollout_resumes,
+        ),
+        (
+            "nod_rollout_resets_total",
+            "Interrupted rollouts reset or aborted because state or plan changed.",
+            metrics.rollout_resets,
+        ),
     ];
     for (name, help, value) in counters {
         out.push_str(&format!("# HELP {name} {help}\n"));
