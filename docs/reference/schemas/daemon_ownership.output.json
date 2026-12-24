@@ -41,8 +41,16 @@
           "type": "boolean"
         },
         "scope": {
-          "$ref": "#/$defs/ScopeSummary",
-          "description": "Declared ownership scope."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopeSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declared GitOps scope, when this host runs a GitOps worker."
         },
         "socket": {
           "description": "Socket the declared daemon binds.",
@@ -52,8 +60,7 @@
       "required": [
         "host",
         "enable",
-        "socket",
-        "scope"
+        "socket"
       ],
       "type": "object"
     },

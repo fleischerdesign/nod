@@ -59,33 +59,37 @@ Feature: A daemon refuses to start with a mismatched or overlapping scope
     Then the ownership preflight runs before the local self-check and provider loading
     And the daemon becomes `running` only when preflight passes
 
-  Scenario: a self-declared scope mismatch is refused
-    Given the self host declares its daemon enabled with scope A
-    And the runtime actual scope is B
+  Scenario: preflight runs only for a GitOps worker
+    Given the runtime has no GitOps worker scope
     When the daemon starts
+    Then ownership preflight, self-check and the GitOps lock are skipped
+
+  Scenario: a self-declared GitOps scope mismatch is refused
+    Given the self host declares `node.gitops` scope A
+    And the runtime actual scope is B
+    When the GitOps worker starts
     Then startup fails with a refused error
     And the code is `ownership.scope_mismatch`
     And no conflicting-host details are attached
     And the exit code is 3
 
-  Scenario: an overlapping declared daemon is refused
-    Given another enabled declared daemon whose scope may overlap the runtime scope
-    When the daemon starts
-    Then startup fails with a refused error
-    And the code is `ownership.overlap`
+  Scenario: an undeclared self host is refused for a GitOps worker
+    Given the self host has no `node.gitops` scope
+    When a GitOps worker starts with scope B
+    Then startup fails with `ownership.scope_mismatch`
+
+  Scenario: an overlapping declared GitOps worker is refused
+    Given another enabled host declares a `node.gitops` scope that may overlap
+    When the GitOps worker starts
+    Then startup fails with `ownership.overlap`
     And details list the sorted conflicting hosts
     And the exit code is 3
 
-  Scenario: overlap is checked even when the self host is not declared
-    Given the self host has no enabled daemon declaration
-    And another enabled declaration may overlap the runtime scope
-    When the daemon starts
-    Then startup fails with `ownership.overlap`
-
-  Scenario: disabled declarations and disjoint scopes do not block startup
-    Given a disabled daemon declaration overlapping the runtime scope
-    And an enabled daemon declaration with a provably disjoint exact target
-    When the daemon starts
+  Scenario: runtime-only hosts and disabled declarations do not block startup
+    Given a runtime-only host has no `node.gitops` scope
+    And a disabled daemon declaration overlaps the runtime scope
+    And an enabled declaration has a provably disjoint exact target
+    When the GitOps worker starts
     Then preflight passes
 
   Scenario: a refused startup cleans up
@@ -121,11 +125,13 @@ Feature: The catalog reports declared daemons and conflicts
     And its streaming_events is false
 
   Scenario: daemon_ownership lists declarations and pairwise conflicts
-    Given discovered hosts with enabled and disabled daemon declarations
+    Given discovered hosts with runtime endpoints and optional `node.gitops` scopes
     When `daemon_ownership` runs with `{}`
     Then `daemons` lists every host sorted by host name
-    And each entry has host, enable, socket, scope and is_self
-    And `conflicts` contains pairwise conflicts among enabled declarations only
+    And each entry has host, enable, socket, optional scope and is_self
+    And runtime-only hosts have no scope
+    And `conflicts` contains pairwise conflicts among enabled GitOps
+      declarations only
     And each conflict names its host pair and a reason
 
   Scenario: the CLI renders the ownership report

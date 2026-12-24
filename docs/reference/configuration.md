@@ -85,8 +85,8 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
-| `[providers]` | optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
-| `[gitops]` | optional `remote`, `branch`, `interval_secs` (>0), `flake_path` |
+| `[providers]` | optional `reconcile` (bool, default false), `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
+| `[gitops]` | optional coordinator/pull configuration: `remote`/`branch` (default `origin`/`main`), `flake_path`, `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400), `jitter_percent` (0..=50, default 10), normalized scope selectors `targets`/`all`/`tag`/`role` (`targets=["all"]` normalizes to `all=true`; `all`+`targets` and mixed `"all"` are rejected), `strategy` (`all`\|`canary`\|`batch`), `batch_size` >=1, `concurrency`->=1, `fail_fast`, `auto_rollback` (true), `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts`, `build {pool, allow_self_build=true, allow_local_fallback=true, max_parallel=4}` (pool selectors are exact host, `tag:<tag>`, `role:<role>`, `local`, `target`), `pull {enabled=false, actions=["switch"]}` (actions subset `switch`\|`test`\|`boot`\|`rollback`). A GitOps scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; enabled pull requires `[authority]`; an empty `[gitops]` (neither scope nor pull) is invalid. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
@@ -109,14 +109,19 @@ Node config caveats verified against the current runtime:
 
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `dependsOn`, `description`, `build`,
-`rollout`, `healthChecks`, `hooks`, `daemon`, `node`) and
-`options.nod.daemon` (endpoint/sync/service options including `policyFile`,
-`eventNotify`, `canaryHoldSecs`, `requireCanaryHealthy`, `targets`, `all`,
-`tag`, `role`, `stateDir`, `socket`, `environmentFiles`, `user`/`group`,
-`timeoutStopSec`, `extraArgs`). It installs:
+`rollout`, `healthChecks`, `hooks`, `daemon`, `node`).
+`options.nod.daemon` holds runtime service/process options only (`enable`,
+`socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
+`eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
+`timeoutStopSec`, `extraArgs`). GitOps worker settings live under
+`options.nod.node.gitops` (1:1 with `NodeConfig.gitops`), provider loop
+reconciliation under `options.nod.node.providers.reconcile`; the module appends
+`desired.gitops` to rendered node capabilities when `node.gitops` is set and
+never puts GitOps sync flags on the unit ExecStart. It installs:
 
 - `/etc/nod/node.toml` from `options.nod.node` (strict schema), passed with
-  `--node-config /etc/nod/node.toml`;
+  `--node-config /etc/nod/node.toml`; runtime-only hosts need no GitOps scope
+  and no flake path;
 - `/etc/nod/policy.toml` from `daemon.policyFile` (0644) when it is not
   already `/etc/nod/policy.toml`, alongside `--policy` on the daemon;
 - one `nod-daemon` systemd unit (`User`/`Group` default `nod`, state dirs
@@ -164,7 +169,7 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `operation-journal.json`, `approvals.json` v3, `agents.json` v1,
 `audit.jsonl`/`audit.key`/`audit.head`/`audit.lock`, `authority-state.json`,
 `platform-policy.json`), public `audit.pub` (`0644`), and `shared/` `2770`
-setgid with `0660` files (`state.json`, `sync.lock`, `events.jsonl` plus
+setgid with `0660` files (`state.json`, `sync.lock` for GitOps writers, `runtime.lock` for any daemon runtime, `events.jsonl` plus
 `.1..3` rotated at 8 MiB, `providers/`, `coordinator-state.json`, default
 `artifacts/` cache and default namespace cache under `cache/`). The cache
 root (`[cache].cache_dir`, default `<state.shared>/cache`) holds content-

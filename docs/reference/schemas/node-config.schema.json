@@ -1824,13 +1824,97 @@
       },
       "type": "object"
     },
+    "GitOpsBuildConfig": {
+      "additionalProperties": false,
+      "description": "Build pool placement settings under `[gitops.build]`.",
+      "properties": {
+        "allow_local_fallback": {
+          "default": true,
+          "description": "Allow the executor to build locally as a final fallback.",
+          "type": "boolean"
+        },
+        "allow_self_build": {
+          "default": true,
+          "description": "Allow a target to build its own closure when no other candidate applies.",
+          "type": "boolean"
+        },
+        "max_parallel": {
+          "default": 4,
+          "description": "Maximum concurrent builder groups.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pool": {
+          "default": [],
+          "description": "Ordered builder selectors (`host`, `tag:<tag>`, `role:<role>`,\n`local`, `target`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "GitOpsConfig": {
       "additionalProperties": false,
       "description": "Local GitOps loop configuration.",
       "properties": {
+        "all": {
+          "default": false,
+          "description": "Whether every discovered host is selected.",
+          "type": "boolean"
+        },
+        "allow_downgrade": {
+          "default": false,
+          "description": "Allow integrating a revision that is not a descendant of the applied one.",
+          "type": "boolean"
+        },
+        "auto_rollback": {
+          "default": true,
+          "description": "Roll an unhealthy host back to its previous generation.",
+          "type": "boolean"
+        },
+        "batch_size": {
+          "default": 1,
+          "description": "Wave size for the batch strategy.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "branch": {
+          "default": "main",
           "description": "Git branch to reconcile.",
           "type": "string"
+        },
+        "build": {
+          "$ref": "#/$defs/GitOpsBuildConfig",
+          "default": {
+            "allow_local_fallback": true,
+            "allow_self_build": true,
+            "max_parallel": 4,
+            "pool": []
+          },
+          "description": "Build placement pool and bounds."
+        },
+        "canary_hold_secs": {
+          "default": 0,
+          "description": "Seconds to hold a canary before promoting remaining waves.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "concurrency": {
+          "default": 4,
+          "description": "Maximum in-flight hosts.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fail_fast": {
+          "default": false,
+          "description": "Abort the rollout on the first failed host.",
+          "type": "boolean"
         },
         "flake_path": {
           "default": null,
@@ -1840,22 +1924,159 @@
             "null"
           ]
         },
-        "interval_secs": {
-          "default": 60,
-          "description": "Poll interval in seconds.",
+        "gate_interval_secs": {
+          "default": 15,
+          "description": "Remote-head check interval in seconds (0 disables the gate).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
+        "gone_after_secs": {
+          "default": 86400,
+          "description": "Seconds offline before a host is reported as gone (0 disables).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interval_secs": {
+          "default": 60,
+          "description": "Reconciliation interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "jitter_percent": {
+          "default": 10,
+          "description": "Random spread applied to intervals, in percent (0-50).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_hosts": {
+          "default": [],
+          "description": "Hosts that must be deployed after every other target.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "offline_backoff_max_secs": {
+          "default": 1800,
+          "description": "Ceiling in seconds for the offline retry delay.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offline_backoff_secs": {
+          "default": 60,
+          "description": "First retry delay in seconds for an unreachable host.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pull": {
+          "$ref": "#/$defs/GitOpsPullConfig",
+          "default": {
+            "actions": [
+              "switch"
+            ],
+            "enabled": false
+          },
+          "description": "Target-side pull permit worker (G3 placeholder configuration)."
+        },
         "remote": {
+          "default": "origin",
           "description": "Git remote name.",
           "type": "string"
+        },
+        "require_canary_healthy": {
+          "default": false,
+          "description": "Require the canary to be healthy before promoting remaining waves.",
+          "type": "boolean"
+        },
+        "require_signature": {
+          "default": false,
+          "description": "Require a verified signature on the integrated revision.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Role filter selected by this worker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "strategy": {
+          "$ref": "#/$defs/RolloutStrategy",
+          "default": "batch",
+          "description": "Rollout strategy (`all`, `canary` or `batch`)."
+        },
+        "tag": {
+          "default": null,
+          "description": "Tag filter selected by this worker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "default": [],
+          "description": "Explicit target names/globs selected by this worker.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
-      "required": [
-        "remote",
-        "branch"
-      ],
+      "type": "object"
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsPullConfig": {
+      "additionalProperties": false,
+      "description": "Target-side pull permit executor configuration under `[gitops.pull]`.",
+      "properties": {
+        "actions": {
+          "default": [
+            "switch"
+          ],
+          "description": "Actions accepted from signed permits.",
+          "items": {
+            "$ref": "#/$defs/GitOpsPullAction"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the target runs the signed permit executor.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "HttpCacheConfig": {
@@ -2245,9 +2466,34 @@
             "$ref": "#/$defs/ProviderNodeConfig"
           },
           "type": "array"
+        },
+        "reconcile": {
+          "default": false,
+          "description": "Reconcile provider declarations from the flake/config in the daemon.",
+          "type": "boolean"
         }
       },
       "type": "object"
+    },
+    "RolloutStrategy": {
+      "description": "Fleet rollout strategy (ADR-005): the ordering spine for concurrency.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Every host at once, bounded by the concurrency budget.",
+          "type": "string"
+        },
+        {
+          "const": "canary",
+          "description": "Warm one host first, observe it, then run the remainder.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Fixed-size waves (`batch_size` from the options).",
+          "type": "string"
+        }
+      ]
     },
     "StateConfig": {
       "additionalProperties": false,
@@ -2785,7 +3031,8 @@
       "$ref": "#/$defs/ProvidersConfig",
       "default": {
         "config_dir": null,
-        "enabled": []
+        "enabled": [],
+        "reconcile": false
       },
       "description": "Provider runner configuration."
     },

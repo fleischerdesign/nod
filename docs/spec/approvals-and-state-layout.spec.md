@@ -203,7 +203,7 @@ Feature: The state directory has one enforced private/shared layout
     And `<state-dir>/audit.pub` is published at 0644
 
   Scenario: shared operational state lives under shared
-    Then the layout holds `state.json`, `sync.lock`, `events.jsonl` (rotated),
+    Then the layout holds `state.json`, `sync.lock` (GitOps writer), `runtime.lock` (daemon runtime), `events.jsonl` (rotated),
       `providers/`, `coordinator-state.json`, the default artifact cache
       (`artifacts/`) and the default namespace cache under `cache/`
       (`chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral

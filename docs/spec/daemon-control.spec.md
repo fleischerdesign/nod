@@ -492,7 +492,7 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
       authority state, platform policy)
     And `S/audit.pub` is `0644`
     And `S/shared` is `2770` with `0660` files (`state.json`, `sync.lock`,
-      `events.jsonl`, `providers/`, `coordinator-state.json`)
+      `runtime.lock`, `events.jsonl`, `providers/`, `coordinator-state.json`)
     And legacy root-level state/layout files are rejected at startup
 
   Scenario: a protocol version mismatch is rejected
@@ -702,21 +702,23 @@ Feature: Per-host deployment locks serialize activation and protect health verdi
 
 ```gherkin
 @module @adr-050
-Feature: options.nod.daemon renders the daemon unit and endpoint metadata
+Feature: options.nod.daemon renders the runtime unit and node.gitops config
 
-  Scenario: package and flakePath are the only asserted daemon options
+  Scenario: package is the only required daemon option
     Given `options.nod.daemon.enable` is true
     When `options.nod.daemon.package` is null
     Then evaluation fails with an assertion naming `package`
-    When `options.nod.daemon.flakePath` is null
-    Then evaluation fails with an assertion naming `flakePath`
-    And no other daemon option is asserted by the module
+    And a runtime-only daemon needs no flake path, GitOps scope or providers
 
-  Scenario: explicit scope is validated by the daemon runtime
-    Given `options.nod.daemon.enable` is true with no target scope configured
-    When the daemon runtime resolves its target scope
-    Then it fails with a configuration error
-    And it does not deploy the whole fleet
+  Scenario: GitOps scope and provider loop validate their paths
+    Given `options.nod.node.gitops` declares a scope
+    When neither `node.gitops.flakePath` nor `daemon.flakePath` is set
+    Then evaluation fails with an assertion naming the missing flake path
+    Given `options.nod.node.providers.reconcile` is true
+    When neither `daemon.flakePath` nor `daemon.configFile` is set
+    Then evaluation fails with an assertion
+    Given `gitops.pull.enabled` is true without `node.authority`
+    Then evaluation fails with an assertion
 
   Scenario: StateDirectory is derived from stateDir under /var/lib
     Given `options.nod.daemon.stateDir` is `/var/lib/nod`
@@ -737,15 +739,18 @@ Feature: options.nod.daemon renders the daemon unit and endpoint metadata
     Then `WorkingDirectory` is `/srv/fleet`
 
   Scenario: endpoint metadata is emitted in config.nod.daemon
-    Given `options.nod.daemon` configures enable, socket, targets, all, tag and role
-    Then `config.nod.daemon` carries enable, socket, targets, all, tag and role
+    Given `options.nod.daemon` configures enable and socket
+    Then `config.nod.daemon` carries enable and socket; GitOps scope lives
+      under `options.nod.node.gitops`
 
-  Scenario: options.nod.daemon renders flags including node config
-    Given `policyFile`, `eventNotify`, `canaryHoldSecs`, `requireCanaryHealthy`
-      and `node` options are configured
+  Scenario: options.nod.daemon renders runtime flags including node config
+    Given `policyFile`, `eventNotify` and `node` options are configured
     When the unit is rendered
-    Then ExecStart contains `--policy`, `--event-notify`, `--canary-hold-secs`,
-      `--require-canary-healthy` and `--node-config /etc/nod/node.toml`
+    Then ExecStart contains `--node-config /etc/nod/node.toml`,
+      `--socket`, `--state-dir`, `--policy` and `--event-notify`
+    And ExecStart contains no GitOps sync/selection flags
+    And the rendered node config appends `desired.gitops` when
+      `options.nod.node.gitops` is set
     And the module installs `/etc/nod/node.toml` (0644) from the strict node
       config schema and `/etc/nod/policy.toml` when policyFile differs
     And state dirs tmpfiles are `0750`/`0700`/`2770` and UMask is `0007`
@@ -753,65 +758,4 @@ Feature: options.nod.daemon renders the daemon unit and endpoint metadata
   Scenario: the service path includes the runtime tools
     When the unit is rendered
     Then its path includes bash, coreutils, gawk, git and nix (no SSH package)
-```
-
----
-
-## Feature: Metrics, ownership and event notify
-
-```gherkin
-@daemon @metrics @ownership @adr-053 @adr-052
-Feature: Daemon metrics, declared ownership and event notify are exposed
-
-  Scenario: daemon metrics returns runtime counters
-    When `nod daemon metrics --json` runs
-    Then stdout is an envelope with operation `daemon_metrics`
-    And `data.metrics` contains the snapshot counters
-
-  Scenario: Prometheus output renders counters and gauges
-    When `nod daemon metrics --format prometheus` runs
-    Then stdout contains `nod_*_total` counters
-    And `nod_last_cycle_duration_ms` and `nod_uptime_seconds` gauges
-
-  Scenario: daemon ownership reports declarations and conflicts
-    When `nod daemon ownership --json` runs
-    Then stdout is an envelope with operation `daemon_ownership`
-    And `data.daemons` is sorted by host and `data.conflicts` lists pairwise overlaps
-
-  Scenario: event notify receives serialized records
-    Given `--event-notify` is configured
-    When daemon events are emitted
-    Then each record is written as one JSON line to the hook's stdin
-    And hook failures are logged without stopping the daemon
-
-  Scenario: policy deferral emits cycle_deferred
-    Given a daemon policy defers a sweep or provider run
-    Then `cycle_deferred` is emitted with reason and optional until
-```
-
----
-
-## Feature: Provider runtime state
-
-```gherkin
-@daemon @provider @adr-048
-Feature: Provider schedules and outcomes are visible in the snapshot and events
-
-  Scenario: provider runs emit start and finish events
-    Given a provider run starts
-    When it completes with outcome `applied`
-    Then `provider_started` is emitted with the provider name
-    And `provider_finished` is emitted with outcome `applied` and optional detail
-
-  Scenario: a provider rate limit or backoff is reflected
-    Given a provider reports a rate limit
-    When the runtime records the outcome
-    Then the snapshot provider entry records the failure and next run time
-    And the provider is deferred until its backoff elapses
-
-  Scenario: a provider lock deferral is visible
-    Given a provider cannot acquire its lock
-    When its run is skipped
-    Then `provider_finished` reports outcome `deferred`
-    And the snapshot reflects the deferred state
 ```

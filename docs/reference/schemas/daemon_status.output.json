@@ -990,6 +990,67 @@
       ],
       "type": "object"
     },
+    "RolloutSummary": {
+      "description": "Summary of the latest GitOps rollout cycle.",
+      "properties": {
+        "applied": {
+          "description": "Whether every selected host applied.",
+          "type": "boolean"
+        },
+        "finished_at": {
+          "default": null,
+          "description": "When the latest cycle finished.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts_deployed": {
+          "description": "Hosts deployed by the latest cycle.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_failed": {
+          "description": "Hosts that failed in the latest cycle.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hosts_total": {
+          "description": "Total selected hosts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Deterministic plan hash of the latest cycle, when computed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Revision of the latest cycle.",
+          "type": "string"
+        },
+        "verified": {
+          "default": false,
+          "description": "Whether every selected host was verified healthy.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision",
+        "applied",
+        "hosts_total",
+        "hosts_deployed",
+        "hosts_failed"
+      ],
+      "type": "object"
+    },
     "RuntimeMetrics": {
       "description": "Runtime counters updated from daemon events and activities.",
       "properties": {
@@ -1105,12 +1166,20 @@
           "description": "Current activity."
         },
         "branch": {
-          "description": "Branch being reconciled.",
-          "type": "string"
+          "default": null,
+          "description": "Branch being reconciled, when a GitOps worker is enabled.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "flake_path": {
-          "description": "Flake root path.",
-          "type": "string"
+          "default": null,
+          "description": "Flake root path, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "instance_id": {
           "description": "Daemon instance id (UUID v4).",
@@ -1215,12 +1284,36 @@
           "type": "array"
         },
         "repo": {
-          "description": "Repository identity (`remote/branch`).",
-          "type": "string"
+          "default": null,
+          "description": "Repository identity (`remote/branch`), when a GitOps worker is enabled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rollout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Summary of the latest rollout cycle, when one ran."
         },
         "schedule": {
-          "$ref": "#/$defs/ScheduleSnapshot",
-          "description": "Schedule deadlines and cadence."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Schedule deadlines and cadence (absent on runtime-only nodes)."
         },
         "schema_version": {
           "description": "Snapshot schema version.",
@@ -1229,8 +1322,16 @@
           "type": "integer"
         },
         "scope": {
-          "$ref": "#/$defs/ScopeSummary",
-          "description": "Scope this daemon owns."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopeSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Scope the GitOps worker owns (absent on runtime-only nodes)."
         },
         "started_at": {
           "description": "When the daemon started.",
@@ -1244,6 +1345,15 @@
         "version": {
           "description": "nod version.",
           "type": "string"
+        },
+        "workers": {
+          "$ref": "#/$defs/RuntimeWorkersSnapshot",
+          "default": {
+            "gitops": false,
+            "providers": false,
+            "pull": false
+          },
+          "description": "Which optional workers are configured."
         }
       },
       "required": [
@@ -1255,13 +1365,29 @@
         "lifecycle",
         "paused",
         "activity",
-        "schedule",
-        "scope",
-        "repo",
-        "branch",
-        "flake_path",
         "state_dir"
       ],
+      "type": "object"
+    },
+    "RuntimeWorkersSnapshot": {
+      "description": "Which optional workers are configured on this runtime.",
+      "properties": {
+        "gitops": {
+          "default": false,
+          "description": "Whether the GitOps reconciliation worker is enabled.",
+          "type": "boolean"
+        },
+        "providers": {
+          "default": false,
+          "description": "Whether the provider reconciliation loop is enabled.",
+          "type": "boolean"
+        },
+        "pull": {
+          "default": false,
+          "description": "Whether the pull permit executor is enabled.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "ScheduleSnapshot": {

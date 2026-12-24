@@ -78,41 +78,27 @@ same convention as the rest of `options.nod`):
 | `enable` | bool | `false` | Enable the daemon on this host and include it in daemon inventory queries |
 | `socket` | str | `/run/nod/daemon.sock` | Socket the daemon binds; also the endpoint clients use |
 | `package` | nullOr package | `null` (asserted when enabled) | `nod` package providing the binary |
-| `flakePath` | nullOr str | `null` (asserted when enabled) | Flake root; also `WorkingDirectory` when non-null |
+| `flakePath` | nullOr str | `null` | Optional flake root / `WorkingDirectory`; runtime-only nodes need none |
 | `configFile` | nullOr str | `null` | Passed as `--config` |
 | `policyFile` | nullOr str | `null` | Passed as `--policy` (ADR-051) |
 | `eventNotify` | nullOr str | `null` | Passed as `--event-notify` (ADR-053) |
 | `stateDir` | str | `/var/lib/nod` | Passed as `--state-dir` |
-| `remote` | str | `"origin"` | Passed as `--remote` |
-| `branch` | str | `"main"` | Passed as `--branch` |
-| `interval` | int | sync CLI default (ADR-028) | Passed as `--interval` |
-| `gateInterval` | int | sync CLI default (ADR-028) | Passed as `--gate-interval` |
-| `targets` | listOf str | `[]` | Repeated `--target` |
-| `all` | bool | `false` | Passed as `--all` |
-| `tag` | nullOr str | `null` | Passed as `--tag` |
-| `role` | nullOr str | `null` | Passed as `--role` |
-| `strategy` | str | sync CLI default (ADR-028) | Passed as `--strategy` |
-| `batchSize` | int | sync CLI default (ADR-028) | Passed as `--batch-size` |
-| `concurrency` | int | sync CLI default (ADR-028) | Passed as `--concurrency` |
-| `failFast` | bool | `false` | Passed as `--fail-fast` |
-| `autoRollback` | bool | `true` | `--no-auto-rollback` when false |
-| `canaryHoldSecs` | int | `0` | Passed as `--canary-hold-secs` (ADR-054) |
-| `requireCanaryHealthy` | bool | `false` | Passed as `--require-canary-healthy` (ADR-054) |
-| `allowDowngrade` | bool | `false` | Passed as `--allow-downgrade` |
-| `requireSignature` | bool | `false` | Passed as `--require-signature` |
-| `lastHosts` | listOf str | `[]` | Repeated `--last-host` |
-| `reconcileProviders` | bool | `false` | Passed as `--reconcile-providers` |
 | `environmentFiles` | list of paths/strings | `[]` | systemd `EnvironmentFile=` entries |
-| `user` | str | `"root"` | systemd service user |
-| `group` | str | `"root"` | systemd service group |
+| `user` | str | `"nod"` | systemd service user |
+| `group` | str | `"nod"` | systemd service group |
 | `timeoutStopSec` | int | `900` | systemd `TimeoutStopSec` |
 | `extraArgs` | listOf str | `[]` | Appended to `ExecStart` |
 
+GitOps worker settings moved to `options.nod.node.gitops` (1:1 with
+`NodeConfig.gitops`) and provider loop reconciliation to
+`options.nod.node.providers.reconcile`; no GitOps sync flags are emitted on the
+unit ExecStart.
+
 When `enable` is true the module renders `systemd.services.nod-daemon`:
 
-- `ExecStart` runs the `nod` binary from `package` with `daemon` and flags
-  rendered from the options, including `--socket <socket>`, `--flake
-  <flakePath>`, the sync/selection flags above, and `extraArgs`.
+- `ExecStart` runs the `nod` binary from `package` with `daemon`,
+  `--node-config /etc/nod/node.toml`, `--socket`, `--state-dir`, optional
+  `--flake`/`--config`, optional `--policy`/`--event-notify`, and `extraArgs`.
 - `WorkingDirectory = flakePath` when `flakePath` is non-null.
 - `RuntimeDirectory = "nod"` with `RuntimeDirectoryMode = "0750"`.
 - `StateDirectory` is set from the `/var/lib/`-relative path when `stateDir`

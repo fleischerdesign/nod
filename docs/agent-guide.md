@@ -101,7 +101,8 @@ rejected:
   configuration); `[providers]`
   (`config_dir`,
   `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
-  `capability_descriptors`); optional `[gitops]`, `[coordinator]`,
+  `capability_descriptors`); optional `[gitops]` (complete worker/pull/build
+  settings with scope validation), `[coordinator]`,
   `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
   `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
   disabled by default; `namespace` default `default`, `cache_dir`,
@@ -245,7 +246,8 @@ root are rejected.
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (internal memory) |
-| `shared/sync.lock` | `0660` | single-reconciler PID lock |
+| `shared/runtime.lock` | `0660` | single daemon runtime PID lock (any `nod daemon`) |
+| `shared/sync.lock` | `0660` | GitOps writer PID lock (GitOps daemons and one-shot apply/sync) |
 | `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
@@ -824,46 +826,54 @@ the same token is never logged or stored in plaintext.
 
 ## Daemon observation and control
 
-The daemon runs via `nod daemon [SYNC FLAGS] [--socket PATH] [--policy PATH]
-[--node-config PATH] [--config PATH] [--reconcile-providers]
-[--event-notify COMMAND]` and exposes its state over a Unix socket (default
-`/run/nod/daemon.sock`). `--node-config` loads the strict node config
-(capabilities, identity/enrollment/trust, transports, artifacts, audit
-forwarding, state); without it the daemon uses defaults and `/etc/nod/node.toml`
-is not auto-loaded. Node identity key material is generated/loaded at the
-configured path (default `<state>/private/node.key`, 0600).
+`nod daemon` always starts the node runtime (control socket, events/audit,
+approvals, agent credentials, transports, artifacts, cache, node protocol and
+provider runners). Optional workers come from node configuration or explicit
+CLI scope: a GitOps scope (`[gitops]` targets/all/tag/role or CLI sync scope)
+enables the GitOps worker; `[providers].reconcile = true` (or
+`--reconcile-providers`) enables the provider loop; `[gitops.pull].enabled`
+configures the pull worker. A runtime-only node needs no flake path, checkout,
+scope, ownership preflight or GitOps lock. `--node-config` loads the strict
+node config (defaults: `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when
+present); CLI sync flags override node-config `[gitops]` values and unset CLI
+values fall back to node config then defaults. `nod sync` accepts
+`--node-config` with the same overlay and `--builder`.
 
-Startup order is fixed: validate options, acquire the sync lock, run
+Startup order: validate options, acquire `shared/runtime.lock` (every daemon)
+and `shared/sync.lock` only when a GitOps worker is enabled, run
 enrollment/identity/revocation setup and security service wiring, bind and
-serve the control socket with lifecycle `starting`, run the ownership
-preflight, run the local self-check, load providers, start configured
-transports (`RuntimeTransports`), artifact service and node protocol server,
-then set lifecycle `running` and emit `daemon_started`. The ownership
-preflight discovers the fleet and refuses startup with
-`ownership.scope_mismatch` when the self host's declared daemon scope differs
-from the runtime scope, or `ownership.overlap` (with sorted conflicting hosts
-in details) when the runtime scope may overlap another enabled declared daemon.
-Discovery failure fails closed with a config error. A refusal emits
-`daemon_stopped` (not `daemon_started`), flushes the journal, removes the
-socket and releases the lock. Transports/artifacts/protocol startup failures
-also stop before `daemon_started`.
+serve the control socket with lifecycle `starting`, then for a GitOps worker
+run ownership preflight and self-check, load provider entries when the
+provider loop is enabled, start configured transports, artifact/cache services
+and node protocol server, set lifecycle `running` and emit `daemon_started`.
+Ownership derives from each discovered host's `host.nod_config.node.gitops`
+scope; runtime-only hosts are ignored. The preflight refuses startup with
+`ownership.scope_mismatch` when self has no matching declared GitOps scope or
+`ownership.overlap` when the scope may overlap another enabled declared GitOps
+scope. A refusal emits `daemon_stopped`, flushes the journal and never emits
+`daemon_started`. Because the GitOps lock is separate, a running runtime-only
+daemon does not block `nod sync --once`; a second daemon runtime on the same
+state dir is refused.
 
 - **Status**: `nod daemon status [--host HOST | --all] [--socket PATH]` returns
   `{ "snapshot": RuntimeSnapshot }` with instance id, pid, version, lifecycle
   (`starting|running|draining`), `paused`, current `activity`, `schedule`,
   `providers`, `last_cycle`, `pending_trigger`, `last_gate`, `metrics`,
-  `scope`, `repo`, `branch`, `flake_path`, `state_dir` and `node_descriptor`
-  (node id, labels/tags/roles, effective capabilities, limits, transport
-  readiness/tickets/relay state).
+  `state_dir`, `workers` (`gitops`, `providers`, `pull`), `rollout` summary
+  and `node_descriptor` (node id, labels/tags/roles, effective capabilities,
+  limits, transport readiness/tickets/relay state). GitOps fields (`schedule`,
+  `scope`, `repo`, `branch`, `flake_path`, `last_cycle`, `last_gate`) are
+  nullable/absent on runtime-only nodes.
 - **Metrics**: `nod daemon metrics [--host HOST] [--socket PATH] [--format
   prometheus|json]` returns `{ "metrics": RuntimeMetrics }`. Metrics include
   cycle, host, provider, gate and event counters plus
   `last_cycle_duration_ms` and `uptime_secs`. Prometheus text uses
   `nod_<name>_total` counters and gauges `nod_last_cycle_duration_ms` and
   `nod_uptime_seconds`; `--format json` or global `--json` emits the envelope.
-- **Ownership**: `nod daemon ownership [--flake PATH]` reports every declared
-  daemon endpoint (host, enable, socket, scope, is_self) in sorted host order
-  and pairwise conservative overlap conflicts among enabled declarations.
+- **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
+  runtime endpoint (host, enable, socket, optional GitOps scope, is_self) in
+  sorted host order and pairwise conservative overlap conflicts among enabled
+  GitOps declarations; runtime-only hosts have no scope and no conflicts.
 - **Events**: `nod daemon events [--host HOST] [--socket PATH] [--after CURSOR]
   [--tail N] [--limit N] [--follow]`. In the catalog/MCP input `target` is
   optional and defaults to the local daemon target. A cursor is the string
@@ -881,13 +891,15 @@ also stop before `daemon_started`.
   final result error line (`daemon.subscription_lagged`, unavailable,
   retryable, exit 4).
 - **Control**: `nod daemon trigger|pause|resume|reload|drain [--host HOST]
-  [--socket PATH]`. `trigger` returns `started` when idle or `queued` when an
-  activity is running (one coalesced pending trigger); it fails with
-  `daemon.paused`, `daemon.draining` or `daemon.starting` otherwise. Pause is
-  runtime-only and not persisted; the active activity finishes and the gate
-  keeps running. Resume reevaluates due work while respecting backoff. `reload`
-  returns `{ "providers": N }`, reloads providers/policy fail-closed and fails
-  with `daemon.busy` while an activity runs (SIGHUP defers a reload until
+  [--socket PATH]`. With a GitOps worker `trigger` starts a sweep (or queues
+  one behind the active activity); with only provider reconciliation enabled it
+  starts a provider pass; with no worker it returns `invalid_input`. It fails
+  with `daemon.paused`, `daemon.draining` or `daemon.starting` otherwise.
+  Pause/resume pause GitOps sweeps and provider schedules; pull permits keep
+  their own authority/expiry/policy. `reload` returns `{ "providers": N }`,
+  reloads providers/policy fail-closed and fails with `daemon.busy` while an
+  activity runs; runtime/scope/identity/transport changes require a restart
+  (SIGHUP defers a reload until
   idle). `drain` and SIGTERM/SIGINT finish the active activity, flush the
   journal, remove the socket, release the lock and exit 0; status and events
   remain served while draining.
@@ -921,13 +933,11 @@ mutating methods (`trigger`, `pause`, `resume`, `reload`, `drain`, `agent.*`,
 `approval.request`, `capability.execute`) are allowed for root/daemon UID, or
 for other peers only with a loaded policy allowing the mapped capability
 unscoped (otherwise `control.unauthorized`). The NixOS module exposes
-`options.nod.daemon` (`enable`, `socket`, `package`, `flakePath`,
-`configFile`, `policyFile`, `eventNotify`, `stateDir`, `remote`, `branch`,
-`interval`, `gateInterval`, `targets`, `all`, `tag`, `role`, `strategy`,
-`batchSize`, `concurrency`, `failFast`, `autoRollback`, `canaryHoldSecs`,
-`requireCanaryHealthy`, `allowDowngrade`, `requireSignature`, `lastHosts`,
-`reconcileProviders`, `environmentFiles`, `user`, `group`, `timeoutStopSec`,
-`extraArgs`) and `options.nod.node` (node config).
+`options.nod.daemon` (`enable`, `socket`, `package`, optional `flakePath`,
+`configFile`, `policyFile`, `eventNotify`, `stateDir`, `environmentFiles`,
+`user`, `group`, `timeoutStopSec`, `extraArgs`); GitOps settings live under
+`options.nod.node.gitops` and provider loop reconciliation under
+`options.nod.node.providers.reconcile`.
 
 ## Coordinator observation
 

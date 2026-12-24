@@ -99,7 +99,8 @@ One current on-disk layout is supported:
 | `<state-dir>/audit.pub` | `0644` | public audit verification key document |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational state |
 | `<state-dir>/shared/state.json` | `0660` | reconciler state document |
-| `<state-dir>/shared/sync.lock` | `0660` | single-reconciler PID lock |
+| `<state-dir>/shared/sync.lock` | `0660` | GitOps writer PID lock |
+| `<state-dir>/shared/runtime.lock` | `0660` | daemon runtime-instance PID lock |
 | `<state-dir>/shared/events.jsonl` (+ `.1..3`) | `0660` | event journal, rotated at 8 MiB |
 | `<state-dir>/shared/providers/` | `2770` | provider state/ownership/lock files (`0660`) |
 | `<state-dir>/shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
