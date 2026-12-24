@@ -203,8 +203,7 @@ in
             "--setenv=NOD_NODE_CONFIG=/root/target-node.toml "
             "--setenv=NOD_POLICY=/root/target-policy.toml "
             f"{nod} daemon --flake /root/fleet --node-config /root/target-node.toml "
-            "--socket /run/nod/target.sock --state-dir /var/lib/nod-target "
-            "--all --interval 3600 --gate-interval 0"
+            "--socket /run/nod/target.sock --state-dir /var/lib/nod-target"
         )
         target.wait_until_succeeds("test -S /run/nod/target.sock", timeout=60)
         snapshot = wait_for_daemon(target, "/run/nod/target.sock", "/root/fleet", label)
@@ -314,6 +313,13 @@ in
     [state]
     root = "/var/lib/nod-control"
 
+    [capabilities]
+    enabled = [
+      "transport.iroh",
+      "store.serve",
+      "store.pull",
+    ]
+
     [transport.iroh]
     enabled = true
     relay_mode = "direct_only"
@@ -321,6 +327,10 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
+
+    [artifacts]
+    enabled = true
+    require_nix_signatures = false
     """
     target_config = f"""
     [identity]
@@ -342,6 +352,7 @@ in
       "exec.activate",
       "exec.rollback",
       "exec.health",
+      "store.pull",
       "transport.iroh",
     ]
 
@@ -352,6 +363,11 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
+
+    [artifacts]
+    enabled = true
+    require_nix_signatures = false
+    trusted_nodes = ["{control_id}"]
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
@@ -369,6 +385,7 @@ in
         "  \"exec.activate\",\n"
         "  \"exec.rollback\",\n"
         "  \"exec.health\",\n"
+        "  \"store.pull\",\n"
         "  \"fleet_status\",\n"
         "  \"fleet_plan\",\n"
         "  \"deploy_apply\",\n"
@@ -387,8 +404,7 @@ in
         f"--setenv=NOD_NODE_CONFIG=/root/target-node.toml "
         f"--setenv=NOD_POLICY=/root/target-policy.toml "
         f"{nod} daemon --flake /root/fleet --node-config /root/target-node.toml "
-        "--socket /run/nod/target.sock --state-dir /var/lib/nod-target "
-        "--all --interval 3600 --gate-interval 0"
+        "--socket /run/nod/target.sock --state-dir /var/lib/nod-target"
     )
     target.wait_until_succeeds("test -S /run/nod/target.sock", timeout=60)
     snapshot = wait_for_daemon(target, "/run/nod/target.sock", "/root/fleet", "target daemon running")
@@ -534,6 +550,7 @@ in
       "exec.activate",
       "exec.rollback",
       "exec.health",
+      "store.pull",
       "transport.iroh",
     ]
 
@@ -546,6 +563,11 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
+
+    [artifacts]
+    enabled = true
+    require_nix_signatures = false
+    trusted_nodes = ["{control_id}"]
     """
     relay_ticket, _ = start_target_daemon(target_relay_config, "relay target daemon running")
     control_relay_config = f"""
@@ -559,6 +581,13 @@ in
     [state]
     root = "/var/lib/nod-control"
 
+    [capabilities]
+    enabled = [
+      "transport.iroh",
+      "store.serve",
+      "store.pull",
+    ]
+
     [transport.iroh]
     enabled = true
     relay_mode = "configured"
@@ -568,6 +597,10 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
+
+    [artifacts]
+    enabled = true
+    require_nix_signatures = false
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_relay_config}\nEOF")
     relay_flake = fleet_flake(relay_ticket)
@@ -610,6 +643,7 @@ in
       "exec.activate",
       "exec.rollback",
       "exec.health",
+      "store.pull",
       "transport.iroh",
     ]
 
@@ -620,6 +654,11 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
+
+    [artifacts]
+    enabled = true
+    require_nix_signatures = false
+    trusted_nodes = ["{control_id}"]
     """
     stop_target_daemon()
     # The coordinator phase adds a gateway trust anchor; persisted identity

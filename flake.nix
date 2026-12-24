@@ -695,6 +695,10 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-gitops-build = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-build.nix {
+          inherit pkgs nod;
+        });
+
         vm-artifacts = pkgs.testers.nixosTest (import ./tests/nixos/vm-artifacts.nix {
           inherit pkgs nod;
         });
