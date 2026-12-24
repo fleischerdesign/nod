@@ -1,20 +1,23 @@
 # nod — Architecture Overview
 
 > **Status:** Current — describes the hexagonal architecture of `nod` v4 with
-> the unified node runtime, capability catalog, Iroh-only node transport,
-> signed audit/policy/authority foundation, coordinator worker library and the
-> completed I10 self-hosted namespace cache/peer mesh (ADRs 072–074).
+> the unified node runtime and optional GitOps/provider/pull workers, capability
+> catalog, Iroh-only node transport, signed audit/policy/authority foundation,
+> coordinator worker library, the completed I10 self-hosted namespace cache/
+> peer mesh (ADRs 072–074) and GitOps 2.0 (ADRs 075–079).
 
 ## Purpose
 
 `nod` discovers NixOS configurations from a flake, evaluates and builds closures
-through node capabilities, transfers content-addressed artifacts, activates and
-rolls back configurations under a target-side lock, and reports fleet state.
-Domain and application logic stay independent of Nix CLI calls, storage, the
-Iroh/TLS transport, the local daemon and presentation adapters. There is no
-SSH transport, agentless execute path or SaaS product logic in the core:
-every managed machine runs the same node runtime, and multi-tenant control
-plane services remain a separate future consumer of generic ports.
+through node capabilities, transfers content-addressed artifacts, plans and
+executes deterministic GitOps rollouts (including signed target-side pull
+permits), activates and rolls back configurations under a target-side lock,
+and reports fleet state. Domain and application logic stay independent of Nix
+CLI calls, storage, the Iroh/TLS transport, the local daemon and presentation
+adapters. There is no SSH transport, agentless execute path or SaaS product
+logic in the core: every managed machine runs the same node runtime (with
+GitOps/provider/pull workers optional), and multi-tenant control plane
+services remain a separate future consumer of generic ports.
 
 ## Layers and workspace crates
 
@@ -47,13 +50,17 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   documents/`PolicySet`, principals/signed requests/grants/assertions,
   approvals/requests, signed audit and forwarding records, `NodeId`/keypair
   wrapper, enrollment/rotation/revocation state, authority/lease state,
-  artifacts/manifests, namespace cache models (chunks/encodings/manifests/
-  narinfo/variants/pins/leases/GC/quotas/trust/keys/peer tiers/build-through/
-  scrub reports) and coordinator snapshot models.
+  artifacts/manifests, GitOps `GitOpsPlan`/source snapshot/build candidates/
+  distribution/waves/authority, rollout state (`GitOpsRolloutState`, phases,
+  build/host states, pending permits), signed pull permits/acks/private permit
+  state, namespace cache models (chunks/encodings/manifests/narinfo/variants/
+  pins/leases/GC/quotas/trust/keys/peer tiers/build-through/scrub reports) and
+  coordinator snapshot models.
 - Ports: `EvaluatorPort`, `DeployerPort`, `StorePort`, `ConfigStorePort`,
   `HealthCheckerPort`, `CapabilityExecutorPort`, `RemoteNodePort`,
   `TransportPort`, `ArtifactCachePort`, `ArtifactSourcePort`, `NixStorePort`,
-  `CacheIndexPort`, `CacheStoragePort`, `CacheDataPort`,
+  `GitOpsRolloutStatePort`, `PullPermitStatePort`, `SyncLockPort`,
+  `RuntimeLockPort`, `CacheIndexPort`, `CacheStoragePort`, `CacheDataPort`,
   `CacheNixExportPort`, `CacheNixSignerPort`, `CacheKeyStatePort`,
   `CacheTrustSourcePort`, `CacheUsageSinkPort`, `CacheClockPort`,
   `CachePeerDiscoveryPort`, `CacheStagingPort`, `CachePeerCachePort`,
@@ -80,12 +87,14 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   operations shared by CLI, MCP and daemon adapters.
 - `AppContext` / `OperationsContext` bind ports and governance state;
   `nod-engine::wiring` is the composition root.
-- Use cases own fleet semantics: planning, rollout waves/canary, deployment
-  state machine, build placement and evaluate-once/drift-only realization,
-  rollback, sync/GitOps, provider reconciliation, artifact export/pull/import,
-  namespace cache engine and tier/peer orchestration (`cache.rs`,
-  `cache_peer/`), health verdicts, audit, policy/approval enforcement and
-  capability execution routing.
+- Use cases own fleet semantics: planning, deterministic GitOps plan/plan
+  hash (`gitops_plan.rs`), rollout waves/canary, deployment state machine,
+  builder pool placement and evaluate-once/drift-only realization, artifact
+  distribution, rollback, sync/GitOps with rollout persistence/resume
+  (`rollout.rs`), pull permits/target worker (`pull.rs`), provider
+  reconciliation, artifact export/pull/import, namespace cache engine and
+  tier/peer orchestration (`cache.rs`, `cache_peer/`), health verdicts, audit,
+  policy/approval enforcement and capability execution routing.
 - Security/governance services: `agent.rs` (token resolution/actor binding),
   `governance.rs` (policy authorization, plan binding, destructive
   enforcement, approval assertions), `approval.rs` (requests, approvals,
@@ -102,15 +111,17 @@ Adapters implement the domain ports:
 
 | Port | Adapter | Backing |
 |---|---|---|
-| Evaluator | `NixCliEvaluator` | Nix CLI |
-| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation under `/run/nod/deploy.lock`; capability routing over node protocol |
-| Store/artifacts | `LocalNixStoreAdapter`, `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | Nix store, content-addressed cache, `iroh-blobs`, optional HTTP cache |
+| Evaluator | `NixCliEvaluator` | Nix CLI; source snapshot via `nix flake metadata --json`; batched resolve/realize |
+| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation under `/run/nod/deploy.lock`; capability routing over node protocol; distribution before activation |
+| Store/artifacts | `LocalNixStoreAdapter`, `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | Nix store, content-addressed cache, `iroh-blobs`, optional HTTP cache; source/closure provisioning and artifact pull |
+| GitOps state | `JsonGitOpsRolloutStore`, `PrivatePullPermitStore` | shared `gitops-rollout.json` (0660) and private `pull-permits.json` (0600), schema v1 |
+| Locks | `FileRuntimeLock`, `FileSyncLock` | `shared/runtime.lock` for any daemon; `shared/sync.lock` for GitOps writers/one-shot apply |
 | Namespace cache | `CacheService`/`CachePeerService` over `LocalCacheStorage`, `RedbCacheIndex`, `LocalCacheNixExport`, `FileCacheSigner`/`FileCacheKeyStateStore`, `HttpBinaryCacheServer`, `LocalCacheStaging`, `LocalPeerCache`, `IrohCachePeerClient`, `HttpUpstreamCache`, `S3ObjectBackend` | local sharded objects or optional S3-compatible objects, embedded redb index, Nix NAR export/import + GC roots, opt-in Nix HTTP frontend, Iroh cache-peer protocol, key lifecycle |
 | Config | `TomlConfigStore`, node config loader | `.nod.toml`, flake metadata, strict node TOML |
 | Identity/trust | `FileNodeKeyStore`, `FileIdentityStateStore`, `Private*Store` | `<state>/private` with `0600` files |
 | Security state | `PrivateApprovalStore`, `PrivateAuthorityStore`, `PrivatePlatformPolicyStore`, `FileAgentCredentialStore` | private state stores |
 | Transport | `IrohTransport`, `TlsFallbackTransport`, `InProcessTransport`, `UdsTransport` | Iroh QUIC, outbound mTLS/HTTP2 fallback, in-process, Unix socket |
-| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort` | transport-neutral handshake/operations/streams/control messages |
+| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort` | transport-neutral handshake/operations/streams/control messages; optional `gitops-permit-v1` permit messages |
 | Secrets | `PluggableSecretStore` | descriptor-driven detection/check/rekey commands |
 | Topology | `TopologyRendererRegistry` | open format id renderers |
 | Audit | `PrivateAuditStore`, `LocalAuditStore`, `DaemonAuditStore` | signed JSONL chain, head anchor, daemon-first client |
@@ -121,8 +132,8 @@ Adapters implement the domain ports:
 - `src/commands/` contains thin CLI command adapters and the catalog-driven MCP
   server; `cli_policy.rs` classifies every CLI leaf exhaustively.
 - `crates/nod-node/src/daemon/` owns the daemon runtime, event bus/journal,
-  ownership preflight, control socket, transport/artifact lifecycle and
-  background audit forwarding.
+  ownership preflight, control socket, transport/artifact/cache lifecycle,
+  optional GitOps/provider/pull worker loops and background audit forwarding.
 - `crates/nod-node/src/local_api.rs` exposes the local Unix-socket JSON-RPC
   control protocol (peer-credential/policy authorization).
 - `src/ui/` contains the Ratatui dashboard.
@@ -138,16 +149,24 @@ fallback). The target verifies the signed request, policy, approvals, plan hash
 and authority epoch, acquires `/run/nod/deploy.lock`, activates, verifies
 health and records signed audit. Artifacts move through content-addressed
 signed manifests and `iroh-blobs` chunks with BLAKE3 and Nix signature checks.
-Cache nodes add the namespace cache engine and peer tiers: stock Nix clients
-use the opt-in HTTP frontend, nod nodes fetch/prefetch from authorized Tier 0/
-Tier 1b/Tier 2 peers or explicit upstream caches over the same Iroh endpoint,
-and Tier 2/object storage retains pinned closures, signs manifests/narinfos
-and can build through trusted `exec.build` builders. A node's effective
-capabilities are its configured capabilities intersected with verified runtime
-preconditions and local policy. Coordinator workers use the same engine and
-node protocol to manage presence, desired-state queues, leases, routing,
-TTL-bound cache availability hints and audit collection; their snapshot is
-observable through read-only catalog operations and the CLI.
+GitOps adds a deterministic plan (source pin, normalized scope, targets,
+builder pool/candidates, distribution, waves, authority, plan hash); build
+groups fan out in batches, remote builders receive the pinned source and
+return verified artifact metadata, and closures are distributed before
+activation (direct trusted builder pull or executor-mediated serve/pull).
+Rollouts persist shared state and resume matching plans after restart;
+pull-executed targets receive signed `GitOpsPermit` messages and execute them
+locally with policy/trust/health under the target deploy lock. Cache nodes add
+the namespace cache engine and peer tiers: stock Nix clients use the opt-in
+HTTP frontend, nod nodes fetch/prefetch from authorized Tier 0/Tier 1b/Tier 2
+peers or explicit upstream caches over the same Iroh endpoint, and Tier 2/
+object storage retains pinned closures, signs manifests/narinfos and can build
+through trusted `exec.build` builders. A node's effective capabilities are its
+configured capabilities intersected with verified runtime preconditions and
+local policy. Coordinator workers use the same engine and node protocol to
+manage presence, desired-state queues, leases, routing, TTL-bound cache
+availability hints and audit collection; their snapshot is observable through
+read-only catalog operations and the CLI.
 
 ## Security, storage and transport boundaries
 
@@ -158,9 +177,18 @@ observable through read-only catalog operations and the CLI.
 - **Audit**: daemon-private Ed25519-signed SHA-256 hash chain with a signed
   head anchor and public key file; `nod audit --verify`; bounded forwarding
   outbox with acknowledged batches.
-- **State**: root `0750`; daemon-private `private/` `0700`/`0600`; shared
-  operational state `shared/` `2770`/`0660`; one current layout, legacy files
-  rejected.
+- **State**: root `0750`; daemon-private `private/` `0700`/`0600` (including
+  `pull-permits.json`); shared operational state `shared/` `2770`/`0660`
+  (including `gitops-rollout.json`, `runtime.lock`, `sync.lock`); one current
+  layout, legacy files rejected.
+- **GitOps trust/authority**: remote builders/targets require explicit
+  artifact `trusted_nodes` and store capabilities; pull permits are signed by
+  the configured authority, verified for tenant/domain/target/action/epoch/
+  sequence/expiry/nonce on the target, enforced under local policy with actor
+  `node:<signer>`, and persisted privately; rollout authority epochs and
+  per-target permit sequences are monotonic. No secrets appear in
+  plans/permits/events/audit/logs, and there is no consensus/multi-writer
+  claim beyond disjoint declared scopes.
 - **Transport**: Iroh QUIC (UDP only) with explicit relay modes (public relays
   only by explicit `default`), self-hosted relay TLS roots, direct/LAN and
   holepunching; optional outbound TLS/HTTP2 fallback; no SSH and no inbound TCP
@@ -198,8 +226,9 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 
 - [Agent guide](../agent-guide.md)
 - [Configuration and contract reference](../reference/configuration.md)
+- [GitOps 2.0 model and plan spec](../spec/gitops-v2-model-and-plan.spec.md), [builder placement/distribution](../spec/gitops-builder-placement-and-distribution.spec.md), [rollout state/authority](../spec/gitops-rollout-state-and-authority.spec.md) and [pull permits](../spec/gitops-pull-permits.spec.md)
 - [Self-hosted cache operations guide](../operations/cache.md)
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Iroh performance baseline](../performance/iroh-baseline.md) and [cache benchmark baseline](../performance/cache-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074 and GitOps 2.0 ADRs 075–079) and [specifications](../spec/)

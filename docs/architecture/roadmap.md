@@ -1,10 +1,10 @@
 # nod — Architecture Roadmap
 
 > **Status:** Current — implemented `nod` v4 capabilities: I1–I10 engineering,
-> local security hardening (H1–H6), the Iroh-only transport migration and the
-> complete self-hosted namespace cache/peer mesh, with docs synchronized for
-> the 4.0.0 release. Historical SSH/agentless entries in older ADRs/specs are
-> annotated as superseded.
+> local security hardening (H1–H6), the Iroh-only transport migration, the
+> complete self-hosted namespace cache/peer mesh and GitOps 2.0 (ADRs 075–079),
+> with docs synchronized for the release notes in `CHANGELOG.md`. Historical
+> SSH/agentless entries in older ADRs/specs are annotated as superseded.
 
 ## Implemented capabilities
 
@@ -14,9 +14,42 @@
   `[TARGET/GLOB] [--tag] [--role] [--all]`, rollout strategies
   (all/canary/batch), DAG dependency waves, canary gates and maintenance
   windows, milestones serialized by `/run/nod/deploy.lock`. One build-placement
-  policy is shared by every build path, inspection resolves declared closures
+  policy is shared by every build path (explicit `--builder`/configured
+  `buildHost`/builder pool/self/local), inspection resolves declared closures
   without building, and deployments realize only the drift set per builder
   group before activation.
+
+### GitOps 2.0
+- Unified node runtime default for `nod daemon` with optional GitOps,
+  provider-reconciliation and pull-executor workers; runtime-only nodes need no
+  flake/scope/ownership/GitOps lock; separate `runtime.lock`/`sync.lock`;
+  strict `[gitops]` config with normalized scopes/build pool/pull
+  validation; module split (`nod.daemon` runtime-only, `node.gitops`,
+  `node.providers.reconcile`); ownership derived from `node.gitops`;
+  updated daemon status/control/metrics/events.
+- Deterministic `GitOpsPlan` and canonical `plan_hash` with immutable source
+  snapshot resolution/pinning, approval binding and build-free previews;
+  `[gitops.build]` builder pool with deterministic balanced fan-out, ordered
+  fallbacks, pinned source provisioning to remote builders, verified artifact
+  provenance and trust-aware distribution (direct trusted builder pull or
+  executor pull-and-serve fallback); typed trust/precondition refusals before
+  activation.
+- Persistent rollout state (`shared/gitops-rollout.json`) with semantic resume,
+  changed-plan reset/refusal (`gitops.plan_changed`) and corrupt-state reset
+  (`gitops.rollout_state_invalid`), durable authority epochs and monotonic
+  per-target permit sequences; federation with disjoint scopes and
+  `gitops.cross_scope_dependency` rejection; self-scope worker.
+- Signed `gitops-permit-v1` pull permits and target pull worker: target
+  verification/private queue/policy/trust/audit, local pull/activate/health/
+  rollback under deploy lock, coordinator send/poll/rollback/offline retry,
+  `pull_status`/`nod sync pull-status`/daemon pull snapshot and counters.
+- Verification: unit/integration/property tests, module-eval fixtures,
+  `vm-gitops-build` and `vm-gitops-pull`; docs/ADRs 075–079, four authoritative
+  GitOps specs, README/CHANGELOG/guide/reference/matrix synchronized.
+  Explicit limits: no consensus/leader election, disjoint declared scopes only,
+  no split derivation across builders, artifact data plane only (not cache
+  Tier-2), pull targets require authority/artifacts/capabilities, Prometheus
+  text renders base counters while permit/rollout counters are JSON-only.
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,
@@ -97,11 +130,11 @@
 - Exhaustive CLI leaf policy classification from one metadata registry;
   CLI-only `cli_*` capabilities (host-agnostic evaluation, approval refusal,
   mutating CLI audit) and catalog/control already-enforced mapping.
-- Catalog-driven MCP: 51 catalog operations, 50 tools, 23 read-only tools,
-  schema/annotation derivation, resources `nod://guide` and
-  `nod://capabilities`, progress tokens, per-call policy reload and agent
-  token resolution; no shell/exec/SSH/repl/dashboard tools, MCP Tasks or
-  HTTP/SSE transport.
+- Catalog-driven MCP: 52 catalog operations, 51 tools, 24 read-only tools
+  (including `pull_status`), schema/annotation derivation, resources
+  `nod://guide` and `nod://capabilities`, progress tokens, per-call policy
+  reload and agent token resolution; no shell/exec/SSH/repl/dashboard tools,
+  MCP Tasks or HTTP/SSE transport.
 
 ### Coordinator worker library and harness
 - `nod-coordinator`: node registry/presence, versioned desired-state offline
@@ -113,11 +146,13 @@
   observation CLI.
 
 ### Machine interface and operations
-- One catalog of 51 operations exposed through CLI and MCP (50 MCP tools, 23
+- One catalog of 52 operations exposed through CLI and MCP (51 MCP tools, 24
   read-only), standard envelopes, deterministic exit codes 0–4 and committed
-  JSON Schema snapshots.
+  JSON Schema snapshots (main and protocol suites).
 - Daemon status/metrics/ownership/events/trigger/pause/resume/reload/drain,
-  durable event journal, event notify hook, dashboard Daemon pane.
+  durable event journal, event notify hook, dashboard Daemon pane; snapshots
+  expose optional workers/rollout/pull state and GitOps permit/rollout events
+  and JSON counters.
 - Provider protocol with JSON Schema settings validation, optional operations
   and generic HTTP provider.
 
@@ -126,24 +161,35 @@
   (2–3 nodes + coordinator over Iroh, TLS fallback, artifact
   resume/disk-full/large transfer, source bundles).
 - Real NixOS VM checks (`providers`, `module-eval`, `vm-daemon`, `vm-fleet`,
-  `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
-  `vm-cache-build`, `vm-cache-fleet`): systemd/state/identity, direct and
-  local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS
-  fallback, coordinator/gateway desired-state authority, cache HTTP/peer/
-  rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
-  no-SSH package checks.
+  `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`,
+  `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build`, `vm-cache-fleet`):
+  systemd/state/identity, direct and local-relay Iroh fleet deployment/
+  rollback/lock, GitOps pool fan-out/fallback/source provisioning/artifact
+  distribution, signed pull-permit delivery/policy/offline retry/persisted
+  state, artifact transfer, TLS fallback, coordinator/gateway desired-state
+  authority, cache HTTP/peer/rollout/build-through/fleet flows,
+  policy/approvals/agent auth/audit and no-SSH package checks.
 - Ignored reproducible performance baselines for transport, streams,
   coordinator operations, audit/policy overhead, large `iroh-blobs` transfer
   and cache/HTTP-vs-native/Iroh behavior recorded in
   `docs/performance/iroh-baseline.md` and
   `docs/performance/cache-benchmark.md`.
-- Documentation handoff: ADRs 058–074, authoritative subsystem specs
-  (including cache engine/tiers/trust specs), `docs/reference/configuration.md`,
-  self-hosted cache operations guide, cache positioning/limits, updated
+- Documentation handoff: ADRs 058–079, authoritative subsystem specs
+  (including cache engine/tiers/trust specs and four GitOps 2.0 specs),
+  `docs/reference/configuration.md`, self-hosted cache operations guide, cache
+  positioning/limits, GitOps 2.0 release notes in `CHANGELOG.md`, updated
   README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
 
+- **GitOps 2.0 follow-ups**: consuming Nixfiles must migrate to
+  `nod.node.gitops` and runtime-only/worker module options in a separate
+  follow-up. Multi-writer consensus/leader election and splitting one Nix
+  derivation closure across builders remain explicitly out of scope; GitOps
+  artifact transfer stays on the artifact data plane (`store.serve`/
+  `store.pull`), not cache Tier-2. Prometheus text rendering of permit/rollout
+  counters and a full `nod sync` remote-cycle/canary VM check are optional
+  follow-ups (JSON counters and in-process cycle/gate tests exist).
 - **Cache deferred items** (I10 is implemented; documented limits are tracked
   in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
   `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a

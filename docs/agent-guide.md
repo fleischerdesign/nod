@@ -2,10 +2,10 @@
 
 `nod` is a Universal Nix Orchestration & Deployment Engine. It discovers hosts
 from a Nix flake, plans and applies deployments, reconciles providers, runs a
-GitOps daemon, verifies store artifacts and provides a coordinator worker
-library. This guide is the operating contract for AI agents using the CLI or
-the MCP server (`nod mcp`). It is self-contained; the machine contract is
-schema version 1.
+node runtime with optional GitOps/pull workers, verifies store artifacts and
+provides a coordinator worker library. This guide is the operating contract
+for AI agents using the CLI or the MCP server (`nod mcp`). It is
+self-contained; the machine contract is schema version 1.
 
 The core knows nothing about any agent vendor or SaaS product. The CLI, the
 MCP server, the Unix-socket control server and the node protocol adapters are
@@ -98,13 +98,12 @@ rejected:
   optional `[transport.tls_fallback]`; `[state]` (`root`, optional
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
   platform-policy signers; policy file paths are not selected by node
-  configuration); `[providers]`
-  (`config_dir`,
+  configuration); `[providers]` (`reconcile` default false, `config_dir`,
   `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
-  `capability_descriptors`); optional `[gitops]` (complete worker/pull/build
-  settings with scope validation), `[coordinator]`,
-  `[authority]`, `[lease]`; `[exec.command]` (`enabled` default false,
-  `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
+  `capability_descriptors`); optional `[gitops]` (complete worker/build/pull
+  settings with strict scope validation; see the GitOps section below),
+  `[coordinator]`, `[authority]`, `[lease]`; `[exec.command]` (`enabled`
+  default false, `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
   disabled by default; `namespace` default `default`, `cache_dir`,
   `chunk_pool` isolated|shared, `compression` zstd|none and level 1..=22,
   `default_compression`, upload TTL/GC grace, `[cache.chunking]`
@@ -139,10 +138,21 @@ rejected:
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
   `healthChecks`, `hooks`, `daemon`, and `node` mirroring the strict node
-  config). It renders one `nod-daemon` systemd unit with `--node-config
-  /etc/nod/node.toml`, private/shared state permissions, `UMask 0007`, a PATH
+  config). `options.nod.daemon` holds runtime service options only (`enable`,
+  `socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
+  `eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
+  `timeoutStopSec`, `extraArgs`); GitOps worker settings live under
+  `options.nod.node.gitops` (1:1 with `NodeConfig.gitops`, camelCase) and the
+  provider loop under `options.nod.node.providers.reconcile`; the module
+  appends `desired.gitops` when `node.gitops` is set and emits no GitOps sync
+  flags on the unit. It renders one `nod-daemon` systemd unit with
+  `--node-config /etc/nod/node.toml`, optional `--flake`/`--config`/`--policy`/
+  `--event-notify`, private/shared state permissions, `UMask 0007`, a PATH
   containing bash/coreutils/gawk/git/nix (no SSH packages), installs the node
-  config and system policy, and creates the `nod` service account by default.
+  config (0644) and system policy (0644 when configured), and creates the
+  `nod` service account by default. Runtime-only hosts need no flake path or
+  GitOps scope; assertions cover package, state-dir match, GitOps/provider
+  paths, pull authority and cache/S3 invariants.
 
 ### Transport, network and out-of-band boundaries
 
@@ -243,9 +253,11 @@ root are rejected.
 | `private/audit.jsonl`, `audit.key`, `audit.head`, `audit.lock` | `0600` | signed audit chain, key, head anchor, lock |
 | `private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
 | `private/platform-policy.json` | `0600` | signed platform policy layer |
+| `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v1) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (internal memory) |
+| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v1; revision, plan hash, phase/wave, hosts/builds/permits) |
 | `shared/runtime.lock` | `0660` | single daemon runtime PID lock (any `nod daemon`) |
 | `shared/sync.lock` | `0660` | GitOps writer PID lock (GitOps daemons and one-shot apply/sync) |
 | `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
@@ -331,11 +343,20 @@ optional `details`. `code` defaults to the kind string; specific codes include
 `authority.stale_epoch`, `authority.stale_version`, `authority.lease_conflict`,
 `authority.lease_not_found`, `plan.required`, `plan.mismatch`,
 `plan.unsupported`, `capability.unavailable`, `capability.version_mismatch`,
-`capability.precondition`, `transport.unavailable` and
-`transport.protocol`. `daemon.subscription_lagged` is the error form of a
-lagged follow-stream close, not a unary operation error. Invalid input
-failures use kind `invalid_input` and its default code `invalid_input`
-(exit 2).
+`capability.precondition`, `capability.trust`, `transport.unavailable`,
+`transport.protocol`, `gitops.cross_scope_dependency`, `gitops.plan_changed`,
+`gitops.rollout_state_invalid`, `gitops.pull_state_invalid`,
+`gitops.pull_not_configured`, `gitops.pull_closure_unavailable`,
+`gitops.pull_health_failed`, `gitops.pull_failed`,
+`gitops.pull_coordinator_missing`, `gitops.permit_invalid`,
+`gitops.permit_signature`, `gitops.permit_expired`, `gitops.permit_binding`,
+`gitops.permit_signer`, `gitops.permit_signer_unavailable`,
+`gitops.permit_target_mismatch`, `gitops.permit_duplicate`,
+`gitops.permit_stale_epoch`, `gitops.permit_stale_sequence`,
+`gitops.permit_action_not_allowed` and `gitops.permit_rejected`.
+`daemon.subscription_lagged` is the error form of a lagged follow-stream
+close, not a unary operation error. Invalid input failures use kind
+`invalid_input` and its default code `invalid_input` (exit 2).
 
 Error kinds are `invalid_input`, `config`, `evaluation`, `deployment`,
 `health_check`, `auth`, `secret`, `refused`, `provider`, `rate_limited`,
@@ -343,7 +364,7 @@ Error kinds are `invalid_input`, `config`, `evaluation`, `deployment`,
 `conflict`, `timeout` and `internal`.
 
 Policy and plan refusals (`policy.*`, `plan.*`, `ownership.*`, `authority.*`)
-have kind `refused` and exit code 3. `policy.window_closed` is retryable and
+and all `gitops.*` refusals have kind `refused` and exit code 3. `policy.window_closed` is retryable and
 carries `details.next_open` as an RFC 3339 timestamp. `policy.approval_invalid`
 carries `details.reason` (`not_found`, `used`, `expired`, `capability_mismatch`,
 `plan_mismatch`, `not_approver`, `self_approval`, `unsupported_capability`,
@@ -676,25 +697,55 @@ non-rollback action is allowed, `exec.rollback` when rollback is allowed,
 `GitOpsPermit` messages over the optional `gitops-permit-v1` protocol feature
 rather than pushed activation requests. A permit binds permit id, plan hash,
 revision, target host, action, expected closure store path, ordered artifact
-sources (node id, source ticket, manifest hash), authority epoch, per-target
-sequence, validity window, nonce, signer and signature; `GitOpsPermitAck`
-confirms queueing or rejection, not execution. The target verifies signature,
-tenant/trust-domain, authority signer, authenticated peer, target binding,
-action subset, duplicate id, epoch/sequence monotonicity and nonce replay,
-persists the private queue at `<state-dir>/private/pull-permits.json` and runs
-accepted permits in sequence through the local capability handler with actor
-`node:<signer>`, plan hash and authority epoch. The worker checks source trust,
-pulls and verifies the expected closure, activates under `/run/nod/deploy.lock`,
-verifies health and records results/events/audit; rollback permits execute
-local rollback. The coordinator sends a permit and polls target
-`exec.status` (`gitops_pull` and, for `switch`, `current_closure`) plus
-`exec.health` until healthy or timeout/failure; pre-activation failures never
-roll back, activation/health failures send a rollback permit when
-auto-rollback is enabled, and an offline target fails without silent success
-and retries on a later cycle with the next epoch/sequence. Target policy must
-grant `store_pull`, `exec.activate`/`deploy_apply`,
-`exec.rollback`/`rollback_apply`, `exec.health`/`exec.status`/`fleet_status`
-to the permit signer actor `node:<control-node-id>`.
+sources (max 8; node id, source ticket, manifest hash), authority epoch (> 0),
+per-target sequence (> 0), tenant/trust-domain, validity window (coordinator
+default TTL 300 s), nonce, signer and signature; `GitOpsPermitAck` confirms
+queueing or rejection, not execution. Sessions that did not negotiate
+`gitops-permit-v1` reject permits with `capability.version_mismatch`. The
+target verifies signature, tenant/trust-domain, authority signer, authenticated
+peer, target binding, action subset, duplicate id, epoch/sequence monotonicity,
+expiry and nonce replay, persists the private queue at
+`<state-dir>/private/pull-permits.json` (schema v1, 0600; bounded executed ids
+512/results 256) and runs accepted permits in sequence through the local
+capability handler with actor `node:<signer>`, plan hash and authority epoch.
+The worker checks source trust (`[artifacts].trusted_nodes`), pulls and
+verifies the expected closure (policy denial fails immediately; other source
+failures fall through ordered sources), activates under `/run/nod/deploy.lock`
+(skipping activation when the current closure already matches for
+switch/boot), verifies health and records results/events/audit; rollback
+permits execute local rollback. Recorded terminal stages are `authorization`,
+`policy`, `pull`, `activation`, `health`, `rollback` and `completed`
+(successful activation/verification completes as `completed`, successful
+rollback records `rollback`).
+The coordinator sends a permit and polls target `exec.status`
+(`gitops_pull` and, for `switch`, `current_closure`) plus `exec.health`
+(default 500 ms interval, 120 s timeout) until healthy or timeout/failure;
+pre-activation failures never roll back, activation/health failures send a
+rollback permit when auto-rollback is enabled, and an offline target fails
+without silent success and retries on a later cycle with the next
+epoch/sequence. Target policy must grant the permit signer actor
+`node:<control-node-id>` the capabilities the worker/polling uses (for
+example `store.pull`/`store_pull`, `exec.activate`/`deploy_apply`,
+`exec.rollback`/`rollback_apply`, `exec.health`, `exec.status`,
+`exec.probe`, `fleet_status`; capability aliases are matched by policy
+evaluation). `nod sync pull-status` / catalog `pull_status` reads the local
+target queue/latest result. Minimal target allow rule (default deny):
+
+```toml
+version = 1
+default = "deny"
+
+[[rules]]
+id = "gitops-controller"
+actors = ["node:<control-node-id>"]
+capabilities = [
+  "store.pull", "store_pull",
+  "exec.activate", "deploy_apply",
+  "exec.rollback", "rollback_apply",
+  "exec.health", "exec.status", "exec.probe", "fleet_status",
+]
+effect = "allow"
+```
 
 Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
@@ -914,7 +965,47 @@ scope, ownership preflight or GitOps lock. `--node-config` loads the strict
 node config (defaults: `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when
 present); CLI sync flags override node-config `[gitops]` values and unset CLI
 values fall back to node config then defaults. `nod sync` accepts
-`--node-config` with the same overlay and `--builder`.
+`--node-config` with the same overlay and `--builder`; `nod sync
+status`/`nod sync pull-status` also accept `--node-config`. A runtime-only
+`nod daemon` starts without a flake path when no GitOps/provider worker is
+enabled; a GitOps worker without a flake path fails closed, and a provider
+loop without a flake path or `--config` fails closed.
+
+**Strict `[gitops]` configuration.** `remote`/`branch` default
+`origin`/`main`; `flake_path` is an optional absolute path (required for a
+coordinator worker when no CLI/daemon flake applies); `interval_secs` >= 15
+(default 60); `gate_interval_secs` 0 (disabled) or >= 5 (default 15);
+`offline_backoff_secs` >= 1 (60), `offline_backoff_max_secs` >= initial
+(1800), `gone_after_secs` (86400; 0 disables), `jitter_percent` 0..=50 (10).
+Scope selectors `targets`/`all`/`tag`/`role` are normalized (`targets` sorted;
+`targets = ["all"]` normalizes to `all = true` with empty targets; `all` +
+`targets` and mixed `"all"` rejected; duplicates rejected; `tag`/`role` alone
+select over all discovered hosts). Rollout defaults: `strategy = "batch"`,
+`batch_size = 1`, `concurrency = 4`, `fail_fast = false`, `auto_rollback =
+true`, `canary_hold_secs = 0`, `require_canary_healthy = false`,
+`allow_downgrade = false`, `require_signature = false`, `last_hosts = []`.
+`[gitops.build]`: `pool = []` (ordered selectors exact host, `tag:<tag>`,
+`role:<role>`, `local`, `target`; globs/empty/duplicates rejected),
+`allow_self_build = true`, `allow_local_fallback = true`, `max_parallel = 4`
+(>= 1). `[gitops.pull]`: `enabled = false`, `actions = ["switch"]` (non-empty
+unique subset of `switch`/`test`/`boot`/`rollback`). A scope or enabled pull
+requires `desired.gitops` in `[capabilities].enabled`; enabled pull also
+requires `[authority]`, `[artifacts] enabled = true`, `store.pull`,
+`exec.health`, `exec.status`, `exec.activate` for any non-rollback action and
+`exec.rollback` when rollback is allowed. A `[gitops]` section with neither a
+scope nor enabled pull is invalid; manual node config must include
+`desired.gitops` (the module appends it when `node.gitops` is set).
+
+**Module split.** `nod.daemon.enable = true` renders the runtime unit and
+strict node config only; it does not declare a GitOps scope. Configure a
+GitOps coordinator via `nod.node.gitops` (1:1 with `NodeConfig.gitops`) and
+the provider loop via `nod.node.providers.reconcile`; assertions require
+`package`, matching `node.state.root`/`daemon.stateDir`, a flake path for a
+GitOps scope/provider loop (from `node.gitops.flakePath` or
+`daemon.flakePath`), a scope or enabled pull for `node.gitops`, and
+`node.authority` for enabled pull. Builders are runtime-only nodes advertising
+`exec.build` with artifacts enabled and `store.serve`; pull targets use the
+pull config; runtime-only nodes need neither flake nor scope.
 
 Startup order: validate options, acquire `shared/runtime.lock` (every daemon)
 and `shared/sync.lock` only when a GitOps worker is enabled, run
@@ -948,8 +1039,11 @@ state dir is refused.
   `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
   (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
   `permits_failed`, `rollout_resumes`, `rollout_resets`). Prometheus text uses
-  `nod_<name>_total` counters and gauges `nod_last_cycle_duration_ms` and
-  `nod_uptime_seconds`; `--format json` or global `--json` emits the envelope.
+  `nod_<name>_total` counters for the base cycle/host/provider/gate/event
+  counters and gauges `nod_last_cycle_duration_ms` and `nod_uptime_seconds`;
+  permit/rollout counters are present in the JSON snapshot and
+  `--format json`/`--json` envelope (the current Prometheus formatter renders
+  the base counters). `--format json` or global `--json` emits the envelope.
 - **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
   runtime endpoint (host, enable, socket, optional GitOps scope, is_self) in
   sorted host order and pairwise conservative overlap conflicts among enabled
@@ -1069,13 +1163,13 @@ daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
   `openWorldHint` from `open_world` (true for host, build, provider, store and
   daemon tools, `cache_serve`, `cache_push`, `cache_fetch` and
-  `cache_prefetch`; false for `audit_list`, `approval_request`, the
-  `coordinator_*` tools and the local cache admin/verify/key/scrub tools among
-  the exposed tools). Descriptions state scope
+  `cache_prefetch`; false for `audit_list`, `approval_request`, `pull_status`,
+  the `coordinator_*` tools and the local cache admin/verify/key/scrub tools
+  among the exposed tools). Descriptions state scope
   requirements and side effects. Read-only tools include `daemon_metrics`,
-  `daemon_ownership`, the `coordinator_*` tools and the cache read-only tools
-  `cache_status`, `cache_verify`, `cache_peers`, `cache_keys` and
-  `cache_scrub`.
+  `daemon_ownership`, `pull_status`, the `coordinator_*` tools and the cache
+  read-only tools `cache_status`, `cache_verify`, `cache_peers`, `cache_keys`
+  and `cache_scrub`.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
   envelope object, and a text block with the pretty JSON envelope. Invalid
   input or an operation error returns `isError: true` with the error envelope
@@ -1128,6 +1222,16 @@ nod plan web-01 --json
 nod diff web-01 --json
 nod drift web-01 --json
 nod switch web-01 --json
+```
+
+Plan and run GitOps / inspect pull targets:
+
+```text
+nod sync --node-config /etc/nod/node.toml --plan --json
+nod sync --node-config /etc/nod/node.toml --once --builder builder-a --json
+nod sync status --drift --node-config /etc/nod/node.toml --json
+nod sync pull-status --node-config /etc/nod/node.toml --json
+nod daemon --node-config /etc/nod/node.toml --flake /srv/fleet --json
 ```
 
 Use a governance policy, plan binding and an approval:

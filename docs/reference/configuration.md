@@ -50,52 +50,108 @@ and pre/post switch hooks. `roles` is an open list of validated strings;
 `dependsOn` is camelCase in `NodConfig` and `depends_on` in the `.nod.toml`
 adapter, without aliases.
 
-### Build placement and closure realization
+### GitOps runtime, plan, build placement and distribution
+
+`nod daemon` always starts the node runtime; GitOps is an optional worker
+enabled by a non-empty `[gitops]` scope (node config or CLI sync scope).
+`[providers].reconcile = true` (or `--reconcile-providers`) enables the
+independent provider loop and `[gitops.pull].enabled = true` enables the
+target pull executor. Runtime-only, pull-only, builder and provider-only nodes
+need no GitOps scope, flake path, ownership preflight or GitOps writer lock
+(`shared/sync.lock` is GitOps-only; `shared/runtime.lock` is held by every
+daemon runtime). CLI sync flags override `[gitops]` defaults per invocation;
+unset flags fall back to node config then compiled defaults. `nod daemon` and
+`nod sync` (including `status`/`pull-status`) accept `--node-config`; without
+it, `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present is used.
 
 `config.nod.build.buildHost` (flake) and `.nod.toml`
 `[hosts.<name>.build].build_host` feed one placement policy used by `nod
 build`, `switch`/`test`/`boot`, the TUI switch action, `sync` and the daemon:
-`--builder` (where offered) > `.nod.toml` `build_host` > flake `buildHost` >
+`--builder` (where offered: `nod build`, `nod sync`/`daemon`, or the sync MCP
+input `builder`) > `.nod.toml` `build_host` > flake `buildHost` >
 `[gitops.build].pool` selectors (exact host, `tag:<tag>`, `role:<role>`,
 `local`, `target`; remote pool builders must advertise `exec.build` and
 export through artifacts plus `store.serve`) > the target's own `exec.build`
 when advertised (`allow_self_build`, default true) > local fallback
 (`allow_local_fallback`, default true). Pool targets are balanced
-deterministically across eligible builders; each group carries ordered
-fallback candidates and a failed builder retries only its failed targets on
-the next candidate. `max_parallel` (default 4) bounds concurrent builder
-groups. A configured builder must be a discovered fleet host advertising
-`exec.build`; a bad per-host builder fails only that target, while a bad
-explicit `--builder` fails the `nod build` invocation.
+deterministically across eligible builders (sorted target names, rotating
+primary); each group carries ordered fallback candidates and a failed builder
+retries only its failed targets on the next candidate. `max_parallel`
+(default 4) bounds concurrent builder groups. A configured builder must be a
+discovered fleet host advertising `exec.build`; a bad per-host builder fails
+only that target, while a bad explicit `--builder` fails the `nod build`
+invocation.
 
 Inspection resolves closures without building; `sync status --drift`,
-`sync --dry-run`, `sync --plan` and `nod plan` never build or activate.
-Preview returns a deterministic `GitOpsPlan` (source revision/pinned
-path/digest, normalized scope, targets with declared/current closures,
-build groups and candidates, ordered distribution sources and trust
-requirements, waves, authority and canonical `plan_hash`); `nod plan` and
-`nod sync --plan` human output show build groups/candidates, distribution and
-waves, and `--json` emits the full structure. Approvals bind to the GitOps
-`plan_hash`, verified before build/activation. A rollout pins one source
-snapshot and passes it to builds; remote builders receive the pinned source
-path through the artifact plane (check builder `[artifacts] trusted_nodes`
-and `store.pull`), and their result is verified against builder identity,
-declared output path and signed artifact metadata. Distribution prefers a
-direct target `store.pull` from a trusted builder artifact, falls back to
-executor pull + serve when the executor trusts the builder and the target
-trusts the executor, and fails typed before activation when no trust path
-exists. Policies on the executor/target must grant catalog `store_pull` /
-`store_serve` (and node `store.pull` / `store.serve`); `[artifacts]
+`sync --dry-run`, `sync --plan` and `nod plan` never build, activate or mutate
+rollout state. Preview returns a deterministic `GitOpsPlan` (source
+revision/pinned path/digest, normalized scope, targets with declared/current
+closures and execution kind, build groups and candidates, ordered
+distribution sources and trust requirements, waves, authority and canonical
+`plan_hash`); `nod plan` and `nod sync --plan` human output show build
+groups/candidates, distribution and waves, and `--json` emits the full
+structure. Approvals bind to the GitOps `plan_hash`, verified before
+build/activation. A rollout pins one source snapshot (revision plus store
+source path/digest from flake metadata; path flakes get a deterministic
+`unpinned:<narHash|path>` revision and checkout-path fallback) and passes it
+to builds; remote builders receive the pinned source path through the
+artifact plane (builder must trust the executor node id in `[artifacts]
+trusted_nodes` and hold `store.pull`), and their result is verified against
+builder identity, declared output path and signed artifact metadata.
+Distribution prefers a direct target `store.pull` from a trusted builder
+artifact, falls back to executor pull + serve when the executor trusts the
+builder and the target trusts the executor, and fails typed before activation
+when no trust path exists. Policies on the executor/target must grant catalog
+`store_pull` / `store_serve` (and node `store.pull` / `store.serve`); `[artifacts]
 trusted_nodes` on each receiver must list the serving node id.
+
+Each real GitOps rollout persists `<state>/shared/gitops-rollout.json` (plan
+hash, revision, scope, authority epoch, phase/wave, build groups/results,
+per-host state/closures, pending permits, last error, plan snapshot). A
+matching interrupted rollout resumes after restart (completed hosts skipped,
+successful build results reused, authority epoch/permit-sequence watermarks
+carried forward); a changed plan emits `RolloutReset` with
+`gitops.plan_changed`, marks state `aborted` and refuses to mix revisions;
+corrupt state emits `gitops.rollout_state_invalid` and resets (previews return
+the error without mutating). A `dependsOn` host outside the selected GitOps
+scope fails plan creation with `gitops.cross_scope_dependency`; multiple
+controllers must declare disjoint normalized scopes (ownership preflight).
+
 Pull-executed targets receive signed `GitOpsPermit` messages over the optional
-`gitops-permit-v1` feature instead of pushed activation requests; the target
-worker runs under the permit signer actor `node:<node-id>` (target policy
-example: allow `store_pull`, `exec.activate`/`deploy_apply`,
-`exec.rollback`/`rollback_apply`, `exec.health`/`exec.status`/`fleet_status`
-for that actor and the coordinator peer). A `dependsOn` host outside the
-selected GitOps scope fails plan creation with
-`gitops.cross_scope_dependency`; multiple controllers must declare disjoint
-scopes.
+`gitops-permit-v1` protocol feature instead of pushed activation requests; the
+target worker verifies signature/tenant/authority/target/action/duplicate/
+epoch/sequence/nonce, persists the private queue at
+`<state>/private/pull-permits.json`, pulls ordered trusted artifact sources,
+verifies the expected closure, activates under `/run/nod/deploy.lock`,
+verifies health and records results/events/audit. The coordinator polls target
+`exec.status` (`gitops_pull` and, for `switch`, `current_closure`) and
+`exec.health`; pre-activation failures never roll back, activation/health
+failures send a rollback permit when auto-rollback is enabled, and offline
+targets fail explicitly and retry on a later cycle with the next
+epoch/sequence. Target policy example (default deny; the permit signer actor
+is `node:<control-node-id>`):
+
+```toml
+version = 1
+default = "deny"
+
+[[rules]]
+id = "gitops-controller"
+actors = ["node:<control-node-id>"]
+capabilities = [
+  "store.pull", "store_pull",
+  "exec.activate", "deploy_apply",
+  "exec.rollback", "rollback_apply",
+  "exec.health", "exec.status", "exec.probe", "fleet_status",
+]
+effect = "allow"
+```
+
+The actor may also be restricted with host scope rules; capability aliases
+(`exec.activate`↔`deploy_apply`, `exec.rollback`↔`rollback_apply`,
+`exec.health`/`exec.status`↔`fleet_status`) are matched by remote/local policy
+evaluation. `nod sync pull-status` / catalog `pull_status` reads the local
+target queue/latest result.
 
 ## Node configuration (`node.toml` / `options.nod.node`)
 
@@ -119,7 +175,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
 | `[providers]` | optional `reconcile` (bool, default false), `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
-| `[gitops]` | optional coordinator/pull configuration: `remote`/`branch` (default `origin`/`main`), `flake_path`, `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400), `jitter_percent` (0..=50, default 10), normalized scope selectors `targets`/`all`/`tag`/`role` (`targets=["all"]` normalizes to `all=true`; `all`+`targets` and mixed `"all"` are rejected), `strategy` (`all`\|`canary`\|`batch`), `batch_size` >=1, `concurrency`->=1, `fail_fast`, `auto_rollback` (true), `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts`, `build {pool, allow_self_build=true, allow_local_fallback=true, max_parallel=4}` (pool selectors are exact host, `tag:<tag>`, `role:<role>`, `local`, `target`), `pull {enabled=false, actions=["switch"]}` (actions subset `switch`\|`test`\|`boot`\|`rollback`). A GitOps scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; enabled pull additionally requires `[authority]`, `[artifacts].enabled = true`, `store.pull`, `exec.health`, `exec.status`, `exec.activate` for any non-rollback action and `exec.rollback` when rollback is allowed; an empty `[gitops]` (neither scope nor pull) is invalid. Coordinator rollout state is persisted at `<state>/shared/gitops-rollout.json`; target pull-permit state at `<state>/private/pull-permits.json`. |
+| `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, artifacts and local capabilities; an empty `[gitops]` is invalid. Detailed validation below. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
@@ -138,6 +194,47 @@ Node config caveats verified against the current runtime:
   signed platform policy layers. Node configuration carries only
   `policy.trust_anchors`.
 
+### GitOps, build pool and pull configuration details
+
+`[gitops]` (strict; unknown fields fail):
+
+| Key | Default / validation |
+|---|---|
+| `remote`, `branch` | `origin`, `main`; non-empty trimmed tokens |
+| `flake_path` | optional absolute path; required for a GitOps coordinator worker when no CLI `--flake`/`daemon.flakePath` applies |
+| `interval_secs` | 60; >= 15 |
+| `gate_interval_secs` | 15; 0 (disabled) or >= 5 |
+| `offline_backoff_secs`, `offline_backoff_max_secs` | 60, 1800; initial >= 1, max >= initial |
+| `gone_after_secs` | 86400; 0 disables the gone label |
+| `jitter_percent` | 10; 0..=50 |
+| `targets`, `all`, `tag`, `role` | empty/false; selectors normalized via `scope_summary()` (`targets` sorted, `targets=["all"]` → `all=true`, `all`+`targets` rejected, `"all"` mixed with a target rejected, duplicates rejected; `tag`/`role` alone select over all discovered hosts). A scope enables the coordinator worker |
+| `strategy`, `batch_size`, `concurrency`, `fail_fast`, `auto_rollback`, `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts` | `batch`, 1 (>=1), 4 (>=1), false, true, 0, false, false, false, `[]` |
+| `[gitops.build]` | `pool = []` (ordered selectors: exact host, `tag:<tag>`, `role:<role>`, `local`, `target`; globs/empty values/duplicates rejected), `allow_self_build = true`, `allow_local_fallback = true`, `max_parallel = 4` (>=1) |
+| `[gitops.pull]` | `enabled = false`, `actions = ["switch"]` (non-empty unique subset of `switch`, `test`, `boot`, `rollback`) |
+
+Validation requires `desired.gitops` in `[capabilities].enabled` when a scope
+or `pull.enabled` is present. `pull.enabled = true` additionally requires
+`[authority]`, `[artifacts] enabled = true`, `store.pull`, `exec.health`,
+`exec.status`, `exec.activate` for any non-rollback action, and
+`exec.rollback` when `rollback` is allowed. A `[gitops]` section with no scope
+and `pull.enabled = false` fails validation. Manual node configuration must
+list `desired.gitops`; the NixOS module appends it automatically when
+`node.gitops` is set.
+
+GitOps/build/pull files and state:
+
+- `[providers].reconcile` (bool, default false) runs provider reconciliation
+  independently of GitOps (CLI `--reconcile-providers` overrides); it requires
+  a flake path for flake `nod` output or a `--config` file.
+- Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
+  schema version 1, atomic); target private pull-permit state:
+  `<state>/private/pull-permits.json` (`0600`, schema version 1, atomic).
+- Build/pull details and policy examples are in the section above and in
+  [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md),
+  [gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md),
+  [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md)
+  and [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md).
+
 ## NixOS module (`modules/nixos/default.nix`)
 
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
@@ -147,10 +244,20 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
 `eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
 `timeoutStopSec`, `extraArgs`). GitOps worker settings live under
-`options.nod.node.gitops` (1:1 with `NodeConfig.gitops`), provider loop
-reconciliation under `options.nod.node.providers.reconcile`; the module appends
-`desired.gitops` to rendered node capabilities when `node.gitops` is set and
-never puts GitOps sync flags on the unit ExecStart. It installs:
+`options.nod.node.gitops` (1:1 with `NodeConfig.gitops`: `remote`, `branch`,
+`flakePath`, cadence/backoff/jitter, scope, `strategy`, `batchSize`,
+`concurrency`, `failFast`, `autoRollback`, `canaryHoldSecs`,
+`requireCanaryHealthy`, `allowDowngrade`, `requireSignature`, `lastHosts`,
+`build {pool, allowSelfBuild, allowLocalFallback, maxParallel}` and
+`pull {enabled, actions}`), provider loop reconciliation under
+`options.nod.node.providers.reconcile`; the module appends `desired.gitops` to
+rendered node capabilities when `node.gitops` is set and never puts GitOps
+sync/selection flags or `--reconcile-providers` on the unit ExecStart.
+Assertions cover `daemon.enable` → `package`, `node.state.root ==
+daemon.stateDir`, GitOps scope → `node.gitops.flakePath` or `daemon.flakePath`,
+`node.gitops` → scope or enabled pull, pull → `node.authority`, provider loop
+→ `daemon.flakePath` or `daemon.configFile`, and the cache/S3 invariants. It
+installs:
 
 - `/etc/nod/node.toml` from `options.nod.node` (strict schema), passed with
   `--node-config /etc/nod/node.toml`; runtime-only hosts need no GitOps scope
@@ -201,10 +308,12 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `0750`, `private/` `0700` with `0600` files (node key, `identity-state.json`,
 `operation-journal.json`, `approvals.json` v3, `agents.json` v1,
 `audit.jsonl`/`audit.key`/`audit.head`/`audit.lock`, `authority-state.json`,
-`platform-policy.json`), public `audit.pub` (`0644`), and `shared/` `2770`
-setgid with `0660` files (`state.json`, `sync.lock` for GitOps writers, `runtime.lock` for any daemon runtime, `events.jsonl` plus
-`.1..3` rotated at 8 MiB, `providers/`, `coordinator-state.json`, default
-`artifacts/` cache and default namespace cache under `cache/`). The cache
+`platform-policy.json`, `pull-permits.json`), public `audit.pub` (`0644`), and
+`shared/` `2770` setgid with `0660` files (`state.json`,
+`gitops-rollout.json`, `sync.lock` for GitOps writers, `runtime.lock` for any
+daemon runtime, `events.jsonl` plus `.1..3` rotated at 8 MiB, `providers/`,
+`coordinator-state.json`, default `artifacts/` cache and default namespace
+cache under `cache/`). The cache
 root (`[cache].cache_dir`, default `<state.shared>/cache`) holds content-
 addressed `chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral
 Tier 1 `stage/`, optional Tier 1b `peer-cache/`, public-only key lifecycle
@@ -245,17 +354,22 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 51 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 50 tools (all except
-  `capabilities_list`), 23 read-only tools under `--read-only`; no shell/exec/
-  SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. Cache
-  operations are `cache_serve` (artifact allowlist), `cache_status`,
-  `cache_push`, `cache_verify`, `cache_gc`, `cache_pin`, `cache_unpin`,
-  `cache_export`, `cache_delete`, `cache_rebuild_index`, `cache_peers`,
-  `cache_fetch`, `cache_prefetch`, `cache_keys`, `cache_key_rotate`,
-  `cache_key_retire`, `cache_key_revoke`, `cache_scrub` and `cache_repair`;
-  all `nod cache ...` CLI leaves delegate to them (no separate `cli_cache`
-  capability).
+- 52 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 51 tools (all except
+  `capabilities_list`), 24 read-only tools under `--read-only`; no shell/exec/
+  SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. GitOps
+  operations include `sync_status`, `pull_status` (local target pull queue/
+  latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
+  (return `plan_hash` + optional `gitops_plan`), `fleet_plan` (returns
+  `plan_hash` + optional `gitops_plan`), `deploy_apply` (plan-bound) and
+  daemon status/metrics/events/ownership/control with optional worker/rollout/
+  pull fields. Cache operations are `cache_serve` (artifact allowlist),
+  `cache_status`, `cache_push`, `cache_verify`, `cache_gc`, `cache_pin`,
+  `cache_unpin`, `cache_export`, `cache_delete`, `cache_rebuild_index`,
+  `cache_peers`, `cache_fetch`, `cache_prefetch`, `cache_keys`,
+  `cache_key_rotate`, `cache_key_retire`, `cache_key_revoke`, `cache_scrub`
+  and `cache_repair`; all `nod cache ...` CLI leaves delegate to them (no
+  separate `cli_cache` capability).
 - CLI-only leaves are classified exhaustively under `cli_*` capabilities
   (`cli_build`, `cli_check`, `cli_exec`, `cli_dashboard`, `cli_inputs`,
   `cli_metadata`, `cli_update`, `cli_generations`, `cli_gc`, `cli_copy`,
@@ -398,6 +512,10 @@ cloud tests) and multi-writer S3 coordination is not claimed.
 - [Iroh performance baseline](../performance/iroh-baseline.md)
 - [Cache benchmark baseline](../performance/cache-benchmark.md)
 - [NixOS VM verification spec](../spec/nixos-vm-verification.spec.md)
+- [GitOps 2.0 model and plan spec](../spec/gitops-v2-model-and-plan.spec.md)
+- [GitOps builder placement and distribution spec](../spec/gitops-builder-placement-and-distribution.spec.md)
+- [GitOps rollout state and authority spec](../spec/gitops-rollout-state-and-authority.spec.md)
+- [GitOps pull permits spec](../spec/gitops-pull-permits.spec.md)
 - [Cache engine/HTTP spec](../spec/cache-engine-and-http.spec.md)
 - [Cache tiers/peer spec](../spec/cache-peer-serving-and-tiers.spec.md)
 - [Cache trust/build-through/keys spec](../spec/cache-trust-build-through-and-keys.spec.md)
