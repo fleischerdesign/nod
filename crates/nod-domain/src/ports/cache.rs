@@ -344,7 +344,8 @@ pub trait CacheIndexPort: Send + Sync {
     async fn metrics(&self, namespace: &CacheNamespace) -> Result<CacheMetrics, NodError>;
 }
 
-/// Chunk/manifest object storage port (local sharded FS in I10a; S3 later).
+/// Chunk/manifest object storage port (local sharded filesystem or optional
+/// S3-compatible object backend).
 #[async_trait]
 pub trait CacheStoragePort: Send + Sync {
     /// Writes an encoded chunk object after verifying its BLAKE3 hash and
@@ -663,6 +664,6 @@ pub struct CachePorts {
     pub usage: Arc<dyn CacheUsageSinkPort>,
     /// Optional external/signed trust source.
     pub trust_source: Option<Arc<dyn CacheTrustSourcePort>>,
-    /// Optional peer discovery hints (future I10b peer tiers).
+    /// Optional peer discovery hints for configured Tier 0/Tier 1b/Tier 2 peers.
     pub peer_discovery: Option<Arc<dyn CachePeerDiscoveryPort>>,
 }

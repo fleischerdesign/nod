@@ -1,6 +1,7 @@
-//! I10a cache engine adapters: local chunk storage, FastCDC v1, compression,
-//! NAR validation, redb metadata index, Nix NAR export, file signer and the
-//! opt-in HTTP binary-cache frontend.
+//! Cache engine adapters: local and S3-compatible object storage, FastCDC v1,
+//! compression, NAR validation, redb metadata index, Nix NAR export, file
+//! signing/key lifecycle, peer cache serving/staging/fetch, build-through and
+//! the opt-in HTTP binary-cache frontend.
 
 pub mod availability;
 pub mod build_executor;

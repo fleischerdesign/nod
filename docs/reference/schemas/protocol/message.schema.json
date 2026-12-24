@@ -1042,7 +1042,7 @@
         },
         "tier": {
           "$ref": "#/$defs/CacheTier",
-          "description": "Serving tier (Tier 0 or Tier 2)."
+          "description": "Serving tier (Tier 0, Tier 1b or Tier 2)."
         }
       },
       "required": [

@@ -1271,7 +1271,7 @@ pub struct CacheManifestResponse {
     pub manifest: CacheManifest,
     /// Canonical manifest hash.
     pub manifest_hash: ArtifactHash,
-    /// Serving tier (Tier 0 or Tier 2).
+    /// Serving tier (Tier 0, Tier 1b or Tier 2).
     pub tier: CacheTier,
 }
 
