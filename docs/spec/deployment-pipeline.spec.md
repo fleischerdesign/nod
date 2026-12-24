@@ -87,18 +87,28 @@ Feature: A failing host reverts through an explicit rollback stage
 
 ```gherkin
 @pipeline-plan @dry-run
-Feature: Plan preview builds closures and reports diffs without activating
+Feature: Plan preview resolves declared closures and reports diffs without building or activating
 
-  Scenario: generating a plan does not touch the live system
+  Scenario: generating a plan does not build or touch the live system
     Given a set of target hosts
-    When `GeneratePlanUseCase` builds each toplevel closure
-    Then each target records its `new_closure`
+    When `GeneratePlanUseCase` resolves each toplevel closure without building
+    Then each target records its declared and `new_closure`
+    And no `build_toplevel` or `realize_closures` call is made
     And no `deploy_and_activate` call is made
 
-  Scenario: dry-run deployment short-circuits before activation
+  Scenario: the plan carries deterministic source, build, distribution and wave fields
+    Given a source snapshot, targets and build pool candidates
+    When the GitOps plan is assembled
+    Then it carries source revision/path, normalized scope, sorted targets, ordered build
+      candidates/groups, ordered distribution trust sources, rollout waves, authority and
+      a canonical `sha256:` `plan_hash`
+    And reordering unordered host collections leaves `plan_hash` unchanged while any changed
+      source, closure, candidate, distribution or rollout option changes it
+
+  Scenario: dry-run deployment short-circuits before build and activation
     Given a `nod switch --dry-run` invocation
     When the fleet use case runs with `dry_run` set
-    Then no switch command reaches any deployer
+    Then no build or switch command reaches any evaluator or deployer
     And the plan is returned with every target staged
 ```
 
@@ -164,6 +174,34 @@ Feature: The fleet use case bounds in-flight hosts and applies a rollout strateg
     When the build phase runs
     Then exactly one realization invocation is made for that group
     And it receives all 3 derivations together
+
+  Scenario: build groups fan out across a pool with ordered fallbacks
+    Given a build pool with two eligible builders and 4 drifted targets
+    When placement is resolved
+    Then targets are balanced deterministically across the pool primaries
+    And every group carries the full ordered candidate list including fallbacks
+    And at most `build_max_parallel` builder groups run concurrently
+
+  Scenario: a failed builder retries only its failed targets on the next candidate
+    Given a group whose primary builder fails one target
+    When the build phase retries the failed target on the next candidate
+    Then the realized sibling target is not rebuilt
+    And the retried target succeeds without activating on the failed builder
+
+  Scenario: a remote builder result is verified before distribution
+    Given a remote builder returning a closure, provenance and artifact metadata
+    When the executor verifies the result
+    Then the closure path must equal the plan's declared output path
+    And the builder node identity and artifact serving node must match the candidate
+    And the artifact manifest hash must be well formed
+    And a missing artifact or source ticket fails that target before activation
+
+  Scenario: distribution chooses the trusted source path before activation
+    Given a realized closure with builder provenance
+    When the target trusts the builder node id
+    Then the target pulls directly from the builder artifact source
+    And when only the executor trusts the builder the executor pulls and serves the closure
+    And when no trust path exists the target fails with a typed capability trust error
 
   Scenario: fail-fast aborts before activation on a build failure
     Given a `fail_fast` run where one target's build fails

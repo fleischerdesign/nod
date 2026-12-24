@@ -56,13 +56,35 @@ adapter, without aliases.
 `[hosts.<name>.build].build_host` feed one placement policy used by `nod
 build`, `switch`/`test`/`boot`, the TUI switch action, `sync` and the daemon:
 `--builder` (where offered) > `.nod.toml` `build_host` > flake `buildHost` >
-the target's own `exec.build` when advertised > local. A configured builder
-must be a discovered fleet host advertising `exec.build`; a bad per-host
-builder fails only that target, while a bad explicit `--builder` fails the
-`nod build` invocation. Inspection resolves closures without building;
-`sync status --drift` and `sync --dry-run` never build (except `--plan`
-realizes the executing host for unit detail); deployment realizes only the
-drifted set with one batch per builder group before the first activation.
+`[gitops.build].pool` selectors (exact host, `tag:<tag>`, `role:<role>`,
+`local`, `target`; remote pool builders must advertise `exec.build` and
+export through artifacts plus `store.serve`) > the target's own `exec.build`
+when advertised (`allow_self_build`, default true) > local fallback
+(`allow_local_fallback`, default true). Pool targets are balanced
+deterministically across eligible builders; each group carries ordered
+fallback candidates and a failed builder retries only its failed targets on
+the next candidate. `max_parallel` (default 4) bounds concurrent builder
+groups. A configured builder must be a discovered fleet host advertising
+`exec.build`; a bad per-host builder fails only that target, while a bad
+explicit `--builder` fails the `nod build` invocation.
+
+Inspection resolves closures without building; `sync status --drift`,
+`sync --dry-run`, `sync --plan` and `nod plan` never build or activate.
+Preview returns a deterministic `GitOpsPlan` (source revision/pinned
+path/digest, normalized scope, targets with declared/current closures,
+build groups and candidates, ordered distribution sources and trust
+requirements, waves, authority and canonical `plan_hash`); `nod plan` and
+`nod sync --plan` human output show build groups/candidates, distribution and
+waves, and `--json` emits the full structure. Approvals bind to the GitOps
+`plan_hash`, verified before build/activation. A rollout pins one source
+snapshot and passes it to builds; remote builders receive the pinned source
+path through the artifact plane (check builder `[artifacts] trusted_nodes`
+and `store.pull`), and their result is verified against builder identity,
+declared output path and signed artifact metadata. Distribution prefers a
+direct target `store.pull` from a trusted builder artifact, falls back to
+executor pull + serve when the executor trusts the builder and the target
+trusts the executor, and fails typed before activation when no trust path
+exists.
 
 ## Node configuration (`node.toml` / `options.nod.node`)
 

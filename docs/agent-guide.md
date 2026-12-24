@@ -491,10 +491,14 @@ policy grant in every matching document; policy defaults alone never grant it.
 - `deploy_apply`, `sync_apply` and `provider_apply` take optional `plan_hash`
   and `approval_id`; `rollback_apply` and `provider_rollback` take only
   `approval_id`.
-- `fleet_plan` returns `plan_hash`; `sync_plan` returns `plan_hash` on the
-  report; `provider_plan` returns `plan_hash`. Digests are deterministic
-  `sha256:<hex>` over canonical JSON. Plan verification runs before approval
-  consumption and before any mutation.
+- `fleet_plan` returns `plan_hash` and the full `gitops_plan`; `sync_plan`
+  returns `plan_hash` and `gitops_plan` on the report; `provider_plan` returns
+  `plan_hash`. The GitOps `plan_hash` is a deterministic `sha256:<hex>` over
+  canonical JSON of source/revision, scope, targets/closures, ordered build
+  candidates/groups, distribution order/trust, waves and authority — volatile
+  timestamps and durations are excluded, unordered hosts are sorted while
+  candidate/wave order is preserved. Plan verification runs before approval
+  consumption and before any build, transfer or mutation.
 - Missing required plan is `plan.required`; a mismatched plan is
   `plan.mismatch`; a rollback under `require_plan` is `plan.unsupported`.
 - A policy `require_approval` without an approval id is
@@ -611,13 +615,39 @@ exit 4) because activations are serialized by the target-side lock
 
 Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
 switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
-`build_host` > flake `config.nod.build.buildHost` > the target's own
-`exec.build` when advertised > local. A bad per-host builder fails only that
-target; a bad explicit `--builder` fails `nod build`. Inspection and
-`sync status --drift` resolve declared closures without building; deployment
-realizes only the drifted set (one batch per builder group) before the first
-activation. Resolution/build/placement failures end `Failed` without rollback;
-`--fail-fast` aborts before the first activation on any pre-deployment failure.
+`build_host` > flake `config.nod.build.buildHost` > `[gitops.build].pool`
+selectors (exact host, `tag:<tag>`, `role:<role>`, `local`, `target`;
+eligible pool builders advertise `exec.build`, and remote builders export
+through artifacts plus `store.serve`) > the target's own `exec.build` when
+advertised (`allow_self_build`, default true) > local fallback
+(`allow_local_fallback`, default true). Pool assignment is deterministic
+balanced round-robin over sorted targets; each group carries ordered
+fallback candidates and a failed builder retries only failed targets on the
+next candidate. `max_parallel` (default 4) bounds concurrent builder groups.
+A bad per-host builder fails only that target; a bad explicit `--builder`
+fails `nod build`.
+
+Inspection, `sync status --drift`, `sync --plan`/`--dry-run` and `nod plan`
+resolve declared closures without building or activating. Preview returns a
+deterministic `GitOpsPlan` with source snapshot (remote/branch/revision and
+pinned source path/digest), normalized scope, per-target declared/current
+closures, build groups and candidates, distribution sources/trust
+requirements, rollout waves, authority and canonical `sha256:` `plan_hash`;
+human output prints build groups/candidates, distribution and waves, and
+`--json` emits the full plan. Approval `plan_hash` binds to this plan and is
+verified before any build or activation. A rollout pins one source snapshot;
+remote builders receive the pinned source path through the artifact plane
+(builder must trust the executor via `[artifacts] trusted_nodes` and enable
+`store.pull`), and results are verified against builder identity, declared
+output path and signed artifact metadata. Distribution happens before
+activation: a target trusting the builder node id pulls directly via
+`store.pull` from the builder artifact ticket/manifest; otherwise an executor
+trusting the builder pulls it and serves it to a target trusting the
+executor; with no trust path the target fails typed without activation.
+Deployment realizes only the drifted set (one batch per builder group) before
+the first activation. Resolution/build/placement/distribution failures end
+`Failed` without rollback; `--fail-fast` aborts before the first activation
+on any pre-deployment failure.
 
 Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
