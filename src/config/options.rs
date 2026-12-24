@@ -1170,6 +1170,8 @@ pub enum SyncCommand {
         #[arg(long)]
         offline: bool,
     },
+    /// Show the local target-side pull permit queue and latest result
+    PullStatus,
 }
 
 #[derive(Subcommand, Debug)]

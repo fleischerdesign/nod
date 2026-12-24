@@ -1018,6 +1018,31 @@
       ],
       "type": "object"
     },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
     "GitOpsSource": {
       "description": "Source identity recorded in a GitOps plan.",
       "properties": {
@@ -1707,12 +1732,287 @@
       ],
       "type": "object"
     },
+    "PullPermitExecutionRecord": {
+      "description": "Persisted result for one executed permit.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Action performed."
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "default": null,
+          "description": "Failure detail, when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected_closure": {
+          "default": "",
+          "description": "Expected closure path (empty for rollback).",
+          "type": "string"
+        },
+        "finished_at": {
+          "description": "Finish time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Health verdict observed during execution, when available."
+        },
+        "permit_id": {
+          "description": "Permit id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Plan hash.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stage": {
+          "description": "Stage that failed (`pull`, `activation`, `health`, `rollback`) or\n`completed`.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/PullPermitExecutionStatus",
+          "description": "Terminal outcome."
+        },
+        "target_host": {
+          "description": "Target host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permit_id",
+        "sequence",
+        "action",
+        "authority_epoch",
+        "plan_hash",
+        "target_host",
+        "status",
+        "stage",
+        "finished_at"
+      ],
+      "type": "object"
+    },
+    "PullPermitExecutionStatus": {
+      "description": "Execution outcome of one accepted pull permit.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "Executed successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Execution failed before or during activation/rollback.",
+          "type": "string"
+        }
+      ]
+    },
+    "PullPermitPendingSummary": {
+      "description": "Compact view of a pending permit for status surfaces.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Action."
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_closure": {
+          "description": "Expected closure path.",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "permit_id": {
+          "description": "Permit id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Plan hash.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target_host": {
+          "description": "Target host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permit_id",
+        "sequence",
+        "action",
+        "plan_hash",
+        "target_host",
+        "expected_closure",
+        "authority_epoch",
+        "issued_at",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "PullPermitStatus": {
+      "description": "Status view of target-side pull permit state.",
+      "properties": {
+        "authority_epoch": {
+          "default": 0,
+          "description": "Highest accepted authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "description": "Whether the pull executor is enabled/configured.",
+          "type": "boolean"
+        },
+        "executed_count": {
+          "default": 0,
+          "description": "Number of recorded executed permits.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_sequence": {
+          "default": 0,
+          "description": "Highest accepted sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullPermitExecutionRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Most recent execution record, when any."
+        },
+        "pending": {
+          "default": [],
+          "description": "Pending permits in sequence order.",
+          "items": {
+            "$ref": "#/$defs/PullPermitPendingSummary"
+          },
+          "type": "array"
+        },
+        "target_host": {
+          "default": null,
+          "description": "Target host binding, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last state update time, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "PullWorkerSnapshot": {
+      "description": "Snapshot of the target-side pull permit executor.",
+      "properties": {
+        "processed_this_run": {
+          "default": 0,
+          "description": "Number of permits processed since process start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/PullPermitStatus",
+          "default": {
+            "authority_epoch": 0,
+            "enabled": false,
+            "executed_count": 0,
+            "last_sequence": 0,
+            "latest_result": null,
+            "pending": [],
+            "target_host": null,
+            "updated_at": null
+          },
+          "description": "Status view of the private permit queue and last result."
+        }
+      },
+      "type": "object"
+    },
     "RolloutSummary": {
       "description": "Summary of the latest GitOps rollout cycle.",
       "properties": {
         "applied": {
           "description": "Whether every selected host applied.",
           "type": "boolean"
+        },
+        "authority_epoch": {
+          "default": null,
+          "description": "Persisted rollout authority epoch, when rollout state exists.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "finished_at": {
           "default": null,
@@ -1741,6 +2041,21 @@
           "minimum": 0,
           "type": "integer"
         },
+        "pending_permits": {
+          "default": 0,
+          "description": "Pending pull permits recorded in rollout state.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "default": null,
+          "description": "Persisted rollout phase, when rollout state exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "plan_hash": {
           "default": null,
           "description": "Deterministic plan hash of the latest cycle, when computed.",
@@ -1757,6 +2072,16 @@
           "default": false,
           "description": "Whether every selected host was verified healthy.",
           "type": "boolean"
+        },
+        "wave_index": {
+          "default": null,
+          "description": "Persisted rollout wave index, when rollout state exists.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1851,6 +2176,41 @@
             "null"
           ]
         },
+        "permits_accepted": {
+          "default": 0,
+          "description": "Pull permits accepted by this daemon as a target.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "permits_executed": {
+          "default": 0,
+          "description": "Pull permits executed successfully by this daemon as a target.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "permits_failed": {
+          "default": 0,
+          "description": "Pull permits that failed execution on this daemon as a target.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "permits_rejected": {
+          "default": 0,
+          "description": "Pull permits rejected by this daemon as a target.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "permits_sent": {
+          "default": 0,
+          "description": "Pull permits sent by this daemon's GitOps worker.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "provider_failures": {
           "default": 0,
           "description": "Provider runs that failed.",
@@ -1861,6 +2221,20 @@
         "provider_runs": {
           "default": 0,
           "description": "Provider runs finished.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rollout_resets": {
+          "default": 0,
+          "description": "Interrupted rollouts reset/aborted because state or plan changed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rollout_resumes": {
+          "default": 0,
+          "description": "Interrupted rollouts resumed from persisted state.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1944,8 +2318,15 @@
             "hosts_rolled_back": 0,
             "hosts_unreachable": 0,
             "last_cycle_duration_ms": null,
+            "permits_accepted": 0,
+            "permits_executed": 0,
+            "permits_failed": 0,
+            "permits_rejected": 0,
+            "permits_sent": 0,
             "provider_failures": 0,
             "provider_runs": 0,
+            "rollout_resets": 0,
+            "rollout_resumes": 0,
             "uptime_secs": 0
           },
           "description": "Runtime counters updated from events and activities."
@@ -1999,6 +2380,18 @@
             "$ref": "#/$defs/ProviderRuntimeSnapshot"
           },
           "type": "array"
+        },
+        "pull": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullWorkerSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Target-side pull executor status, when configured."
         },
         "repo": {
           "default": null,

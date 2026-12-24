@@ -140,43 +140,43 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 51);
+    assert_eq!(operations.len(), 52);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[27]["id"], "provider_rollback");
-    assert_eq!(operations[27]["effect"], "destructive");
-    assert_eq!(operations[27]["scope"], "none");
-    assert_eq!(operations[27]["idempotency"], "non_idempotent");
-    assert_eq!(operations[27]["open_world"], true);
-    assert_eq!(operations[27]["mcp_exposed"], true);
-    assert_eq!(operations[28]["id"], "audit_list");
-    assert_eq!(operations[29]["id"], "approval_request");
-    assert_eq!(operations[29]["effect"], "state_changing");
-    assert_eq!(operations[29]["scope"], "none");
-    assert_eq!(operations[29]["idempotency"], "non_idempotent");
-    assert_eq!(operations[29]["open_world"], false);
-    assert_eq!(operations[29]["mcp_exposed"], true);
-    assert_eq!(operations[30]["id"], "store_pull");
+    assert_eq!(operations[28]["id"], "provider_rollback");
+    assert_eq!(operations[28]["effect"], "destructive");
+    assert_eq!(operations[28]["scope"], "none");
+    assert_eq!(operations[28]["idempotency"], "non_idempotent");
+    assert_eq!(operations[28]["open_world"], true);
+    assert_eq!(operations[28]["mcp_exposed"], true);
+    assert_eq!(operations[29]["id"], "audit_list");
+    assert_eq!(operations[30]["id"], "approval_request");
     assert_eq!(operations[30]["effect"], "state_changing");
-    assert_eq!(operations[30]["open_world"], true);
+    assert_eq!(operations[30]["scope"], "none");
+    assert_eq!(operations[30]["idempotency"], "non_idempotent");
+    assert_eq!(operations[30]["open_world"], false);
     assert_eq!(operations[30]["mcp_exposed"], true);
-    assert_eq!(operations[31]["id"], "store_serve");
+    assert_eq!(operations[31]["id"], "store_pull");
     assert_eq!(operations[31]["effect"], "state_changing");
     assert_eq!(operations[31]["open_world"], true);
     assert_eq!(operations[31]["mcp_exposed"], true);
-    assert_eq!(operations[32]["id"], "cache_serve");
+    assert_eq!(operations[32]["id"], "store_serve");
     assert_eq!(operations[32]["effect"], "state_changing");
     assert_eq!(operations[32]["open_world"], true);
     assert_eq!(operations[32]["mcp_exposed"], true);
+    assert_eq!(operations[33]["id"], "cache_serve");
+    assert_eq!(operations[33]["effect"], "state_changing");
+    assert_eq!(operations[33]["open_world"], true);
+    assert_eq!(operations[33]["mcp_exposed"], true);
     for (index, id) in [
-        (33, "cache_status"),
-        (34, "cache_push"),
-        (35, "cache_verify"),
-        (36, "cache_gc"),
-        (37, "cache_pin"),
-        (38, "cache_unpin"),
-        (39, "cache_export"),
-        (40, "cache_delete"),
-        (41, "cache_rebuild_index"),
+        (34, "cache_status"),
+        (35, "cache_push"),
+        (36, "cache_verify"),
+        (37, "cache_gc"),
+        (38, "cache_pin"),
+        (39, "cache_unpin"),
+        (40, "cache_export"),
+        (41, "cache_delete"),
+        (42, "cache_rebuild_index"),
     ] {
         assert_eq!(operations[index]["id"], id);
         assert_eq!(operations[index]["mcp_exposed"], true);
@@ -184,7 +184,10 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
-    assert_eq!(operations[28]["open_world"], false);
+    assert_eq!(operations[29]["open_world"], false);
+    assert_eq!(operations[8]["id"], "pull_status");
+    assert_eq!(operations[8]["mcp_exposed"], true);
+    assert_eq!(operations[8]["effect"], "read_only");
     let ownership = operations
         .iter()
         .find(|operation| operation["id"] == "daemon_ownership")
@@ -814,4 +817,116 @@ fn cache_cli_operations_run_against_strict_node_config() {
     let value = stdout_json(&bad);
     assert_eq!(value["ok"], false);
     assert_eq!(value["error"]["kind"], "config");
+}
+
+#[test]
+fn pull_status_json_and_human_output_read_the_target_queue() {
+    use nod::domain::identity::{NodeKeypair, Nonce, Signature};
+    use nod::domain::node_config::GitOpsPullAction;
+    use nod::domain::permit::{GitOpsPermit, PullArtifactSource, PullPermitState};
+    use nod::domain::ports::pull_permit::PullPermitStatePort;
+    use nod::infrastructure::state::PrivatePullPermitStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::write(
+        dir.path().join("flake.nix"),
+        "{ inputs = {}; outputs = { self }: { nixosConfigurations = {}; }; }\n",
+    )
+    .unwrap();
+    let node_config = dir.path().join("node.toml");
+    std::fs::write(
+        &node_config,
+        format!(
+            "[state]\nroot = \"{}\"\n\n[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n\n[authority]\nkind = \"local_gitops\"\n\n[artifacts]\nenabled = true\n\n[gitops.pull]\nenabled = true\nactions = [\"switch\"]\n",
+            state_dir.display()
+        ),
+    )
+    .unwrap();
+    let authority = NodeKeypair::from_secret_bytes([44; 32]);
+    let stamp = nod::domain::time::now();
+    let mut permit = GitOpsPermit {
+        permit_id: "permit-cli-1".into(),
+        plan_hash: format!("sha256:{}", "a".repeat(64)),
+        revision: "abc".into(),
+        target_host: "host-a".into(),
+        action: GitOpsPullAction::Switch,
+        expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-host-a"),
+        artifact_sources: vec![PullArtifactSource {
+            node_id: authority.node_id(),
+            source_ticket: "nod-iroh:v1:ticket".into(),
+            manifest_hash: "b".repeat(64),
+        }],
+        authority_epoch: 1,
+        sequence: 1,
+        tenant: None,
+        trust_domain: None,
+        issued_at: stamp,
+        expires_at: stamp + chrono::Duration::seconds(300),
+        nonce: Nonce::from_bytes([8; 32]),
+        signer: authority.node_id(),
+        signature: Signature::from_bytes([0; 64]),
+    };
+    permit.sign(&authority).unwrap();
+    let mut state = PullPermitState::new("host-a");
+    state.check_acceptance(&permit).unwrap();
+    state.accept(permit, stamp);
+    let store = PrivatePullPermitStore::new(&state_dir);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        store.save(&state).await.unwrap();
+    });
+
+    let json = nod()
+        .args([
+            "--json",
+            "sync",
+            "--flake",
+            dir.path().to_str().unwrap(),
+            "--node-config",
+            node_config.to_str().unwrap(),
+            "pull-status",
+        ])
+        .env("NOD_STATE_DIR", &state_dir)
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value = stdout_json(&json);
+    assert_eq!(value["operation"], "pull_status");
+    assert_eq!(value["data"]["enabled"], true);
+    assert_eq!(value["data"]["target_host"], "host-a");
+    assert_eq!(value["data"]["last_sequence"], 1);
+    assert_eq!(value["data"]["pending"][0]["permit_id"], "permit-cli-1");
+
+    let human = nod()
+        .args([
+            "sync",
+            "--flake",
+            dir.path().to_str().unwrap(),
+            "--node-config",
+            node_config.to_str().unwrap(),
+            "pull-status",
+        ])
+        .env("NOD_STATE_DIR", &state_dir)
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("pull executor enabled"), "{text}");
+    assert!(text.contains("host-a"), "{text}");
+    assert!(text.contains("permit-cli-1"), "{text}");
+    assert!(text.contains("seq=1"), "{text}");
 }

@@ -22,6 +22,7 @@ use crate::application::operations::daemon::{
     DaemonEventsInput, DaemonFleetStatusInput, DaemonOwnershipInput, DaemonOwnershipOutput,
 };
 use crate::application::operations::OperationsContext;
+use crate::application::pull::PullPermitRuntime;
 use crate::application::remote_security::{AuditForwardService, RemoteSecurityService};
 use crate::application::use_cases::sync_cycle;
 use crate::commands::output::{write_json_line, OutputOptions};
@@ -43,7 +44,7 @@ use crate::infrastructure::identity_store::{FileIdentityStateStore, FileNodeKeyS
 use crate::infrastructure::state::shared::ensure_state_layout;
 use crate::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
-    PrivateAuthorityStore, PrivatePlatformPolicyStore, TokioEventBroadcast,
+    PrivateAuthorityStore, PrivatePlatformPolicyStore, PrivatePullPermitStore, TokioEventBroadcast,
     DEFAULT_BROADCAST_CAPACITY,
 };
 use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
@@ -89,6 +90,22 @@ pub async fn execute(
         ))
     })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
+    let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&options.state_dir));
+    let ctx = ctx.with_pull_permit_state(pull_permit_store.clone());
+    let target_hostname = hostname::get()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "localhost".to_string());
+    let pull_runtime = node_config
+        .gitops
+        .as_ref()
+        .filter(|gitops| gitops.pull.enabled)
+        .map(|gitops| {
+            PullPermitRuntime::new(
+                pull_permit_store.clone(),
+                target_hostname.clone(),
+                gitops.pull.actions.clone(),
+            )
+        });
     let runtime_lock = ctx.runtime_lock()?.acquire(&options.state_dir)?;
     let gitops_lock = if gitops_enabled {
         Some(ctx.sync_lock()?.acquire(&options.state_dir)?)
@@ -198,14 +215,20 @@ pub async fn execute(
     }
     let authority_store = Arc::new(PrivateAuthorityStore::new(&options.state_dir));
     let platform_policy_store = Arc::new(PrivatePlatformPolicyStore::new(&options.state_dir));
-    let remote_security = Arc::new(RemoteSecurityService::new(
+    let remote_security = RemoteSecurityService::new(
         identity_state_store,
         authority_store,
         approval_store,
         platform_policy_store,
         Some(audit_service.clone()),
         &node_config,
-    )?);
+    )?;
+    let remote_security = if let Some(runtime) = &pull_runtime {
+        remote_security.with_pull_permits(runtime.clone())
+    } else {
+        remote_security
+    };
+    let remote_security = Arc::new(remote_security);
     let policy = match remote_security.load_platform_layer(crate::domain::time::now())? {
         Some(layer) => Some(Arc::new(
             policy
@@ -230,7 +253,8 @@ pub async fn execute(
         .with_node_identity(node_identity_id)
         .with_node_keypair(node_keypair)
         .with_remote_security(Some(remote_security))
-        .with_audit_forwarder(audit_forwarder);
+        .with_audit_forwarder(audit_forwarder)
+        .with_pull_runtime(pull_runtime);
     let event_log = Arc::new(JsonlEventLog::new(&options.state_dir));
     let broadcast = Arc::new(TokioEventBroadcast::new(DEFAULT_BROADCAST_CAPACITY));
     let runtime = DaemonRuntime::new(ctx, daemon_config, event_log, broadcast);

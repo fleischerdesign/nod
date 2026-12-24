@@ -1366,6 +1366,14 @@ async fn run(
                     )
                     .await?;
                 }
+                Some(SyncCommand::PullStatus) => {
+                    let mut options = sync_options(sync, true, &loaded_node_config)?;
+                    options.verbose = verbose;
+                    let ctx = governance
+                        .production_with_node_config(&flake_path, node_config.as_deref())?;
+                    let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
+                    nod::commands::sync_status::execute_pull_status(ctx, output).await?;
+                }
                 None => {
                     let mut options = sync_options(sync, once, &loaded_node_config)?;
                     options.verbose = verbose;

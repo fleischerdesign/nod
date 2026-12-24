@@ -1,0 +1,576 @@
+{
+  "$defs": {
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
+    "HealthVerdict": {
+      "description": "What a deployment concludes about one host.",
+      "oneOf": [
+        {
+          "description": "Every problem the snapshot shows is new, and there are none.",
+          "properties": {
+            "verdict": {
+              "const": "healthy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
+          "properties": {
+            "problems": {
+              "description": "Problems that regressed, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "problems"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
+          "properties": {
+            "problems": {
+              "description": "Problems that were already degraded, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded-pre-existing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "problems"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The deployment could not be observed: checks are disabled, or the probe\nitself failed. Never reported as healthy, never rolled back.",
+          "properties": {
+            "reason": {
+              "description": "Why no observation was possible.",
+              "type": "string"
+            },
+            "verdict": {
+              "const": "unverified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The new configuration needs a reboot before it takes effect.",
+          "properties": {
+            "verdict": {
+              "const": "pending-reboot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PullPermitExecutionRecord": {
+      "description": "Persisted result for one executed permit.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Action performed."
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "default": null,
+          "description": "Failure detail, when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected_closure": {
+          "default": "",
+          "description": "Expected closure path (empty for rollback).",
+          "type": "string"
+        },
+        "finished_at": {
+          "description": "Finish time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Health verdict observed during execution, when available."
+        },
+        "permit_id": {
+          "description": "Permit id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Plan hash.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stage": {
+          "description": "Stage that failed (`pull`, `activation`, `health`, `rollback`) or\n`completed`.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/PullPermitExecutionStatus",
+          "description": "Terminal outcome."
+        },
+        "target_host": {
+          "description": "Target host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permit_id",
+        "sequence",
+        "action",
+        "authority_epoch",
+        "plan_hash",
+        "target_host",
+        "status",
+        "stage",
+        "finished_at"
+      ],
+      "type": "object"
+    },
+    "PullPermitExecutionStatus": {
+      "description": "Execution outcome of one accepted pull permit.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "Executed successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Execution failed before or during activation/rollback.",
+          "type": "string"
+        }
+      ]
+    },
+    "PullPermitPendingSummary": {
+      "description": "Compact view of a pending permit for status surfaces.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Action."
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_closure": {
+          "description": "Expected closure path.",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "permit_id": {
+          "description": "Permit id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Plan hash.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target_host": {
+          "description": "Target host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permit_id",
+        "sequence",
+        "action",
+        "plan_hash",
+        "target_host",
+        "expected_closure",
+        "authority_epoch",
+        "issued_at",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "PullPermitStatus": {
+      "description": "Status view of target-side pull permit state.",
+      "properties": {
+        "authority_epoch": {
+          "default": 0,
+          "description": "Highest accepted authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "description": "Whether the pull executor is enabled/configured.",
+          "type": "boolean"
+        },
+        "executed_count": {
+          "default": 0,
+          "description": "Number of recorded executed permits.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_sequence": {
+          "default": 0,
+          "description": "Highest accepted sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullPermitExecutionRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Most recent execution record, when any."
+        },
+        "pending": {
+          "default": [],
+          "description": "Pending permits in sequence order.",
+          "items": {
+            "$ref": "#/$defs/PullPermitPendingSummary"
+          },
+          "type": "array"
+        },
+        "target_host": {
+          "default": null,
+          "description": "Target host binding, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last state update time, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/PullPermitStatus",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

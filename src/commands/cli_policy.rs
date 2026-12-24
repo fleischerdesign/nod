@@ -229,6 +229,7 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         Commands::Watch { .. } => cli_op(cli_ops::WATCH, None),
         Commands::Sync { sync, command, .. } => match command {
             Some(SyncCommand::Status { .. }) => already_catalog(CapabilityId::SyncStatus),
+            Some(SyncCommand::PullStatus) => already_catalog(CapabilityId::PullStatus),
             None => {
                 if sync.dry_run || sync.plan {
                     already_catalog(CapabilityId::SyncPlan)

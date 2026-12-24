@@ -8,9 +8,12 @@ use colored::Colorize;
 use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
-use crate::application::operations::sync::{sync_status, SyncStatusInput};
+use crate::application::operations::sync::{
+    pull_status, sync_status, PullStatusInput, SyncStatusInput,
+};
 use crate::application::operations::{OperationsContext, TargetScope};
 use crate::commands::output::OutputOptions;
+use crate::domain::permit::PullPermitStatus;
 use crate::domain::sync::SyncStatus;
 use crate::domain::watch::SyncOptions;
 
@@ -60,6 +63,69 @@ fn age(
         3600..=86_399 => format!("{}h", secs / 3600),
         _ => format!("{}d", secs / 86_400),
     }
+}
+
+/// Executes the read-only local pull status operation and renders it.
+pub async fn execute_pull_status(ctx: AppContext, output: &OutputOptions) -> Result<(), ApiError> {
+    let op_ctx = OperationsContext::new(Arc::new(ctx), Path::new("."));
+    let status = pull_status(&op_ctx, PullStatusInput {}).await?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::PullStatus.as_str(), &status)?;
+        return Ok(());
+    }
+    render_pull(&status);
+    Ok(())
+}
+
+fn render_pull(status: &PullPermitStatus) {
+    println!(
+        "{} pull executor {}",
+        "→".cyan(),
+        if status.enabled {
+            "enabled".green().to_string()
+        } else {
+            "disabled".yellow().to_string()
+        }
+    );
+    if let Some(host) = &status.target_host {
+        println!("  target    {}", host.bold());
+    }
+    println!(
+        "  authority epoch {} sequence {}",
+        status.authority_epoch, status.last_sequence
+    );
+    if status.pending.is_empty() {
+        println!("  pending   {}", "none".dimmed());
+    } else {
+        println!("  pending:");
+        for permit in &status.pending {
+            println!(
+                "    {} seq={} {} plan={} closure={}",
+                permit.permit_id.bold(),
+                permit.sequence,
+                permit.action.as_str(),
+                short(&permit.plan_hash),
+                permit.expected_closure
+            );
+        }
+    }
+    match &status.latest_result {
+        Some(result) => {
+            println!(
+                "  last      {} seq={} {} stage={} status={:?}",
+                result.permit_id.bold(),
+                result.sequence,
+                result.action.as_str(),
+                result.stage,
+                result.status
+            );
+            if let Some(detail) = &result.detail {
+                println!("      {}", detail.dimmed());
+            }
+        }
+        None => println!("  last      {}", "none".dimmed()),
+    }
+    println!("  executed  {}", status.executed_count);
 }
 
 fn render(status: &SyncStatus) {
@@ -116,6 +182,64 @@ fn render(status: &SyncStatus) {
     }
     if let Some(error) = &status.state_error {
         println!("  {} state unreadable: {error}", "!".yellow());
+    }
+    if let Some(error) = &status.rollout_error {
+        println!("  {} rollout state unreadable: {error}", "!".yellow());
+    }
+    if let Some(rollout) = &status.rollout {
+        println!(
+            "  rollout   revision {} phase {} wave {} epoch {} plan {}",
+            short(&rollout.revision),
+            rollout.phase.as_str(),
+            rollout.wave_index,
+            rollout.authority_epoch,
+            short(&rollout.plan_hash)
+        );
+        if !rollout.pending_permits.is_empty() {
+            println!(
+                "  pending permits: {}",
+                rollout
+                    .pending_permits
+                    .values()
+                    .map(|pending| format!(
+                        "{}:{}@{}",
+                        pending.host,
+                        pending.permit.action.as_str(),
+                        pending.permit.sequence
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        for host in rollout.hosts.values() {
+            println!(
+                "    {} {:?}{}",
+                host.host.bold(),
+                host.state,
+                host.detail
+                    .as_ref()
+                    .map(|detail| format!(" — {detail}"))
+                    .unwrap_or_default()
+                    .dimmed()
+            );
+        }
+    }
+    if let Some(pull) = &status.pull {
+        println!(
+            "  pull      {} pending {} epoch {} seq {}",
+            if pull.enabled { "enabled" } else { "disabled" },
+            pull.pending.len(),
+            pull.authority_epoch,
+            pull.last_sequence
+        );
+        if let Some(result) = &pull.latest_result {
+            println!(
+                "    last    {} {:?} stage={}",
+                result.permit_id.bold(),
+                result.status,
+                result.stage
+            );
+        }
     }
 
     for entry in status.conditions.iter().filter(|e| e.label != "reachable") {

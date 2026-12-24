@@ -23,6 +23,7 @@ use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::governance::evaluate_policy;
+use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
 use nod_application::remote_security::{
     run_audit_forward_loop, AuditForwardService, AuditForwarder, RemoteSecurityService,
 };
@@ -35,9 +36,9 @@ use nod_domain::agent::{AgentAuthError, AgentCredentialMetadata, IssuedAgentCred
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{CapabilityEnvironment, NodeCapabilitySet};
 use nod_domain::control::{
-    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot, RolloutSummary,
-    RuntimeSnapshot, RuntimeWorkersSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind,
-    TriggerOutcome, SNAPSHOT_SCHEMA_VERSION,
+    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
+    PullWorkerSnapshot, RolloutSummary, RuntimeSnapshot, RuntimeWorkersSnapshot, ScheduleSnapshot,
+    ScopeSummary, TriggerKind, TriggerOutcome, SNAPSHOT_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
@@ -109,6 +110,8 @@ pub struct DaemonConfig {
     pub remote_security: Option<Arc<RemoteSecurityService>>,
     /// Offline audit forwarding service.
     pub audit_forwarder: Option<Arc<AuditForwardService>>,
+    /// Target-side pull permit runtime, when `[gitops.pull]` is enabled.
+    pub pull_runtime: Option<Arc<PullPermitRuntime>>,
 }
 
 impl DaemonConfig {
@@ -133,6 +136,7 @@ impl DaemonConfig {
             node_keypair: None,
             remote_security: None,
             audit_forwarder: None,
+            pull_runtime: None,
         }
     }
 
@@ -246,6 +250,12 @@ impl DaemonConfig {
     /// Binds the offline audit forwarding service.
     pub fn with_audit_forwarder(mut self, service: Option<Arc<AuditForwardService>>) -> Self {
         self.audit_forwarder = service;
+        self
+    }
+
+    /// Binds the target-side pull permit runtime.
+    pub fn with_pull_runtime(mut self, runtime: Option<Arc<PullPermitRuntime>>) -> Self {
+        self.pull_runtime = runtime;
         self
     }
 }
@@ -876,6 +886,7 @@ impl DaemonRuntime {
                 pull: pull_enabled,
             },
             rollout: None,
+            pull: None,
             node_descriptor,
         }));
         let event_bus = EventBus::new(instance_id, event_log, event_broadcast, snapshot.clone());
@@ -1210,7 +1221,7 @@ impl DaemonRuntime {
         let handler_ctx = Arc::new(handler_app);
         let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(
             LocalCapabilityHandler::new(
-                handler_ctx,
+                handler_ctx.clone(),
                 config.flake_path.clone(),
                 config.options.state_dir.clone(),
                 config.node_config.clone(),
@@ -1224,6 +1235,9 @@ impl DaemonRuntime {
         handle.set_capability_executor(handler.clone());
         if let Some(router) = ctx.execution_router() {
             router.set_local_executor(handler.clone());
+            if let Some(keypair) = &config.node_keypair {
+                router.set_node_keypair(keypair.clone());
+            }
         }
         let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
             (Some(iroh), Some(keypair)) => {
@@ -1243,11 +1257,12 @@ impl DaemonRuntime {
                         "remote security service is required when Iroh node protocol is enabled",
                     ));
                 };
-                let security = RemoteSecurityService::protocol_context(
+                let security = RemoteSecurityService::protocol_context_with_events(
                     remote_security,
                     policy_slot.clone(),
                     config.audit_service.clone(),
                     config.audit_forwarder.clone(),
+                    Some(event_bus.clone() as Arc<dyn EventSink>),
                 );
                 let cache_peer = cache_runtime.as_ref().map(|cache| {
                     cache.peer_service()
@@ -1258,7 +1273,7 @@ impl DaemonRuntime {
                     config.node_config.clone(),
                     keypair.clone(),
                     runtime_descriptor,
-                    handler,
+                    handler.clone(),
                     security,
                     cache_peer,
                 )
@@ -1284,6 +1299,63 @@ impl DaemonRuntime {
                 }
             }
             _ => None,
+        };
+        let mut pull_worker_task = if config.pull_enabled() {
+            match config.pull_runtime.clone() {
+                Some(runtime) => {
+                    let worker = Arc::new(PullPermitWorker::new(
+                        handler_ctx.clone(),
+                        runtime.clone(),
+                        handler.clone(),
+                    ));
+                    let (shutdown, mut shutdown_rx) = watch::channel(false);
+                    let snapshot_for_worker = snapshot.clone();
+                    let join = tokio::spawn(async move {
+                        let mut processed_total = 0u64;
+                        loop {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            match worker.process_pending().await {
+                                Ok(count) => {
+                                    processed_total = processed_total.saturating_add(count as u64);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "pull permit worker pass failed");
+                                }
+                            }
+                            let status = worker.status().await;
+                            update_snapshot_runtime(&snapshot_for_worker, |current| {
+                                current.pull = Some(PullWorkerSnapshot {
+                                    status,
+                                    processed_this_run: processed_total,
+                                });
+                            });
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = runtime.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            }
+                        }
+                    });
+                    Some(PullWorkerTask { shutdown, join })
+                }
+                None => {
+                    tracing::warn!(
+                        "gitops.pull is enabled but no pull permit runtime was configured"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
         };
         let mut audit_forward_task = match config.node_config.audit.forward.peer.as_deref() {
             Some(peer_name) => {
@@ -1333,6 +1405,9 @@ impl DaemonRuntime {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
+                if let Some(task) = pull_worker_task.take() {
+                    task.shutdown().await;
+                }
                 if let Some(task) = audit_forward_task.take() {
                     task.shutdown().await;
                 }
@@ -1702,6 +1777,10 @@ impl DaemonRuntime {
                                     }
                                     after_hosts_pending = true;
                                     let finished_at = now();
+                                    let persisted_rollout = match ctx.gitops_rollout() {
+                                        Some(store) => store.load().await.ok().flatten(),
+                                        None => None,
+                                    };
                                     update_snapshot_runtime(&snapshot, |current| {
                                         current.activity = Activity::Idle;
                                         current.last_cycle =
@@ -1733,6 +1812,19 @@ impl DaemonRuntime {
                                                 .filter(|host| host.result.is_failure())
                                                 .count()
                                                 as u32,
+                                            phase: persisted_rollout
+                                                .as_ref()
+                                                .map(|state| state.phase.as_str().to_string()),
+                                            wave_index: persisted_rollout
+                                                .as_ref()
+                                                .map(|state| state.wave_index),
+                                            authority_epoch: persisted_rollout
+                                                .as_ref()
+                                                .map(|state| state.authority_epoch),
+                                            pending_permits: persisted_rollout
+                                                .as_ref()
+                                                .map(|state| state.pending_permits.len() as u32)
+                                                .unwrap_or(0),
                                             finished_at: Some(finished_at),
                                         });
                                         current.schedule = Some(schedule_snapshot(
@@ -1933,6 +2025,9 @@ impl DaemonRuntime {
                 }
             }
         }
+        if let Some(task) = pull_worker_task.take() {
+            task.shutdown().await;
+        }
         if let Some(task) = audit_forward_task.take() {
             task.shutdown().await;
         }
@@ -1967,6 +2062,18 @@ struct AuditForwardTask {
 }
 
 impl AuditForwardTask {
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
+    }
+}
+
+struct PullWorkerTask {
+    shutdown: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl PullWorkerTask {
     async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.join.await;
@@ -2836,6 +2943,7 @@ mod tests {
     use nod_domain::ports::provider_runtime::{
         ProviderDeclaration, ProviderDeclarationPort, ProviderStatePort,
     };
+    use nod_domain::ports::pull_permit::PullPermitStatePort;
     use nod_domain::ports::sync_lock::{LockGuard, RuntimeLockPort, SyncLockPort};
     use nod_domain::ports::sync_state::SyncStatePort;
     use nod_domain::sync::SyncState;
@@ -4564,6 +4672,139 @@ effect = "require_approval"
         assert_eq!(deferral.until, expected);
         assert!(deferral.delay > Duration::ZERO);
     }
+    struct MemoryPullStore {
+        state: Mutex<Option<nod_domain::permit::PullPermitState>>,
+    }
+
+    #[async_trait]
+    impl PullPermitStatePort for MemoryPullStore {
+        async fn load(&self) -> Result<Option<nod_domain::permit::PullPermitState>, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        async fn save(&self, state: &nod_domain::permit::PullPermitState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_only_daemon_runs_its_worker_and_exposes_permit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let node_config = NodeConfig::parse(&format!(
+            r#"
+[state]
+root = "{}"
+
+[capabilities]
+enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.health", "exec.status"]
+
+[authority]
+kind = "local_gitops"
+
+[artifacts]
+enabled = true
+
+[gitops.pull]
+enabled = true
+actions = ["switch"]
+"#,
+            state_dir.display()
+        ))
+        .unwrap();
+        let ports = ports();
+        let mut opts = options();
+        opts.clear_scope();
+        opts.state_dir = state_dir.clone();
+        let authority = NodeKeypair::from_secret_bytes([77; 32]);
+        let now_ts = now();
+        let permit = nod_domain::permit::GitOpsPermit {
+            permit_id: "queued-1".into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: hostname::get().unwrap().to_string_lossy().into_owned(),
+            action: nod_domain::node_config::GitOpsPullAction::Switch,
+            expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
+            artifact_sources: vec![nod_domain::permit::PullArtifactSource {
+                node_id: authority.node_id(),
+                source_ticket: "nod-iroh:v1:ticket".into(),
+                manifest_hash: "b".repeat(64),
+            }],
+            authority_epoch: 1,
+            sequence: 1,
+            tenant: None,
+            trust_domain: None,
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: nod_domain::identity::Nonce::from_bytes([5; 32]),
+            signer: authority.node_id(),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        // A structurally valid but unsigned permit reaches the worker and is
+        // rejected at authorization without invoking local capabilities.
+        let mut pull_state = nod_domain::permit::PullPermitState::new(permit.target_host.clone());
+        pull_state.accept(permit.clone(), now_ts);
+        let store = Arc::new(MemoryPullStore {
+            state: Mutex::new(Some(pull_state)),
+        });
+        let target_host = permit.target_host.clone();
+        let runtime = PullPermitRuntime::new(
+            store.clone(),
+            target_host.clone(),
+            vec![nod_domain::node_config::GitOpsPullAction::Switch],
+        );
+        let ctx = AppContext::new(
+            ports.evaluator.clone(),
+            ports.deployer.clone(),
+            ports.deployer.clone(),
+        )
+        .with_git_port(ports.git.clone())
+        .with_sync_state(ports.sync_state.clone())
+        .with_sync_lock(ports.lock.clone())
+        .with_runtime_lock(ports.runtime_lock.clone())
+        .with_provider_declarations(ports.declarations.clone())
+        .with_provider_state(ports.provider_state.clone())
+        .with_pull_permit_state(store.clone());
+        let config = DaemonConfig::new("", opts)
+            .with_node_config(node_config)
+            .with_pull_runtime(Some(runtime));
+        let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
+        let handle = runtime.handle();
+        let task = tokio::spawn(runtime.run());
+        wait_until(
+            || {
+                handle
+                    .snapshot()
+                    .pull
+                    .as_ref()
+                    .is_some_and(|pull| pull.processed_this_run >= 1)
+            },
+            "pull worker processed queued permit",
+        )
+        .await;
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.lifecycle, Lifecycle::Running);
+        assert!(snapshot.workers.pull);
+        assert!(!snapshot.workers.gitops);
+        assert!(snapshot.schedule.is_none());
+        let pull = snapshot.pull.expect("pull snapshot");
+        assert!(pull.status.enabled);
+        assert_eq!(
+            pull.status.target_host.as_deref(),
+            Some(target_host.as_str())
+        );
+        assert_eq!(pull.status.last_sequence, 1);
+        assert_eq!(pull.status.executed_count, 1);
+        let result = pull.status.latest_result.expect("pull result");
+        assert_eq!(result.permit_id, "queued-1");
+        assert_eq!(result.stage, "authorization");
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+        let kinds = ports.log.kinds();
+        assert!(kinds.contains(&"gitops_permit_executed"));
+    }
+
     #[tokio::test]
     async fn runtime_only_daemon_starts_without_flake_preflight_or_gitops_lock() {
         let ports = ports();

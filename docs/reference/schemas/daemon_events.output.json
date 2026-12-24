@@ -1918,6 +1918,341 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "A signed pull permit was sent by the rollout coordinator.",
+          "properties": {
+            "data": {
+              "properties": {
+                "action": {
+                  "description": "Requested action.",
+                  "type": "string"
+                },
+                "authority_epoch": {
+                  "description": "Rollout authority epoch.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "permit_id": {
+                  "description": "Permit id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash the permit belongs to.",
+                  "type": "string"
+                },
+                "sequence": {
+                  "description": "Permit sequence.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "target": {
+                  "description": "Target host.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "permit_id",
+                "target",
+                "action",
+                "sequence",
+                "authority_epoch",
+                "plan_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "git_ops_permit_sent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target accepted and queued a signed pull permit.",
+          "properties": {
+            "data": {
+              "properties": {
+                "action": {
+                  "description": "Requested action.",
+                  "type": "string"
+                },
+                "authority_epoch": {
+                  "description": "Rollout authority epoch.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "permit_id": {
+                  "description": "Permit id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash the permit belongs to.",
+                  "type": "string"
+                },
+                "sequence": {
+                  "description": "Permit sequence.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "target": {
+                  "description": "Target host.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "permit_id",
+                "target",
+                "action",
+                "sequence",
+                "authority_epoch",
+                "plan_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "git_ops_permit_accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target rejected a signed pull permit.",
+          "properties": {
+            "data": {
+              "properties": {
+                "code": {
+                  "description": "Stable rejection code.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Safe rejection detail.",
+                  "type": "string"
+                },
+                "permit_id": {
+                  "description": "Permit id, when parseable.",
+                  "type": "string"
+                },
+                "target": {
+                  "default": null,
+                  "description": "Target host, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "permit_id",
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "git_ops_permit_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target finished executing a pull permit (success or failure).",
+          "properties": {
+            "data": {
+              "properties": {
+                "action": {
+                  "description": "Action performed.",
+                  "type": "string"
+                },
+                "authority_epoch": {
+                  "description": "Rollout authority epoch.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "detail": {
+                  "default": null,
+                  "description": "Safe failure detail, when failed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ok": {
+                  "description": "Whether execution succeeded.",
+                  "type": "boolean"
+                },
+                "permit_id": {
+                  "description": "Permit id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash the permit belongs to.",
+                  "type": "string"
+                },
+                "sequence": {
+                  "description": "Permit sequence.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "target": {
+                  "description": "Target host.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "permit_id",
+                "target",
+                "action",
+                "sequence",
+                "authority_epoch",
+                "plan_hash",
+                "ok"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "git_ops_permit_executed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An interrupted GitOps rollout resumed from persisted state.",
+          "properties": {
+            "data": {
+              "properties": {
+                "authority_epoch": {
+                  "description": "Rollout authority epoch.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "Persisted phase resumed from.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash of the resumed rollout.",
+                  "type": "string"
+                },
+                "revision": {
+                  "description": "Git revision being rolled out.",
+                  "type": "string"
+                },
+                "wave_index": {
+                  "description": "Persisted wave index resumed from.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "revision",
+                "plan_hash",
+                "authority_epoch",
+                "phase",
+                "wave_index"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "rollout_resumed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An interrupted GitOps rollout was reset/aborted instead of mixed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "code": {
+                  "description": "Typed reset reason code (`gitops.plan_changed` or state-invalid).",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Safe detail.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "default": null,
+                  "description": "New plan hash, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "previous_plan_hash": {
+                  "default": null,
+                  "description": "Previous rollout plan hash, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "previous_revision": {
+                  "default": null,
+                  "description": "Previous rollout revision, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revision": {
+                  "default": null,
+                  "description": "New revision, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "rollout_reset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

@@ -211,6 +211,7 @@
         "deploy_apply",
         "rollback_apply",
         "sync_status",
+        "pull_status",
         "sync_plan",
         "sync_apply",
         "daemon_status",

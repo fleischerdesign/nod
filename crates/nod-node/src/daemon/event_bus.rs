@@ -402,6 +402,33 @@ impl EventBus {
                         snapshot.metrics.provider_failures.saturating_add(1);
                 }
             }
+            Event::GitOpsPermitSent { .. } => {
+                snapshot.metrics.permits_sent = snapshot.metrics.permits_sent.saturating_add(1);
+            }
+            Event::GitOpsPermitAccepted { .. } => {
+                snapshot.metrics.permits_accepted =
+                    snapshot.metrics.permits_accepted.saturating_add(1);
+            }
+            Event::GitOpsPermitRejected { .. } => {
+                snapshot.metrics.permits_rejected =
+                    snapshot.metrics.permits_rejected.saturating_add(1);
+            }
+            Event::GitOpsPermitExecuted { ok, .. } => {
+                if *ok {
+                    snapshot.metrics.permits_executed =
+                        snapshot.metrics.permits_executed.saturating_add(1);
+                } else {
+                    snapshot.metrics.permits_failed =
+                        snapshot.metrics.permits_failed.saturating_add(1);
+                }
+            }
+            Event::RolloutResumed { .. } => {
+                snapshot.metrics.rollout_resumes =
+                    snapshot.metrics.rollout_resumes.saturating_add(1);
+            }
+            Event::RolloutReset { .. } => {
+                snapshot.metrics.rollout_resets = snapshot.metrics.rollout_resets.saturating_add(1);
+            }
             _ => {}
         }
     }
@@ -669,6 +696,7 @@ mod tests {
             state_dir: "/var/lib/nod".to_string(),
             workers: Default::default(),
             rollout: None,
+            pull: None,
             node_descriptor: Default::default(),
         }))
     }
@@ -797,6 +825,81 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn event_bus_updates_pull_and_rollout_metrics() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot.clone());
+        bus.emit(Event::GitOpsPermitSent {
+            permit_id: "p-1".into(),
+            target: "target-a".into(),
+            action: "switch".into(),
+            sequence: 1,
+            authority_epoch: 1,
+            plan_hash: "sha256:plan".into(),
+        });
+        bus.emit(Event::GitOpsPermitAccepted {
+            permit_id: "p-1".into(),
+            target: "target-a".into(),
+            action: "switch".into(),
+            sequence: 1,
+            authority_epoch: 1,
+            plan_hash: "sha256:plan".into(),
+        });
+        bus.emit(Event::GitOpsPermitRejected {
+            permit_id: "p-2".into(),
+            target: Some("target-a".into()),
+            code: "gitops.permit_stale_sequence".into(),
+            detail: "stale".into(),
+        });
+        bus.emit(Event::GitOpsPermitExecuted {
+            permit_id: "p-1".into(),
+            target: "target-a".into(),
+            action: "switch".into(),
+            sequence: 1,
+            authority_epoch: 1,
+            plan_hash: "sha256:plan".into(),
+            ok: true,
+            detail: None,
+        });
+        bus.emit(Event::GitOpsPermitExecuted {
+            permit_id: "p-3".into(),
+            target: "target-a".into(),
+            action: "switch".into(),
+            sequence: 2,
+            authority_epoch: 1,
+            plan_hash: "sha256:plan".into(),
+            ok: false,
+            detail: Some("failed".into()),
+        });
+        bus.emit(Event::RolloutResumed {
+            revision: "abc".into(),
+            plan_hash: "sha256:plan".into(),
+            authority_epoch: 1,
+            phase: "activating".into(),
+            wave_index: 1,
+        });
+        bus.emit(Event::RolloutReset {
+            code: "gitops.plan_changed".into(),
+            previous_revision: Some("abc".into()),
+            previous_plan_hash: Some("sha256:plan".into()),
+            revision: Some("def".into()),
+            plan_hash: Some("sha256:other".into()),
+            detail: "changed".into(),
+        });
+        let current = snapshot.read().unwrap();
+        let metrics = &current.metrics;
+        assert_eq!(metrics.permits_sent, 1);
+        assert_eq!(metrics.permits_accepted, 1);
+        assert_eq!(metrics.permits_rejected, 1);
+        assert_eq!(metrics.permits_executed, 1);
+        assert_eq!(metrics.permits_failed, 1);
+        assert_eq!(metrics.rollout_resumes, 1);
+        assert_eq!(metrics.rollout_resets, 1);
+        assert_eq!(metrics.events_emitted, 7);
     }
 
     #[tokio::test]
