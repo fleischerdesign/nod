@@ -154,7 +154,7 @@ define_catalog! {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Fleet plan",
         description:
-        "Build toplevel closures and preview a deployment without activating any host.",
+        "Resolve closures and preview a deployment without building or activating any host.",
         group: CapabilityGroup::Fleet,
         effect: Effect::ReadOnly,
         scope: ScopeRequirement::Required,
