@@ -211,6 +211,7 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             CacheCommands::RebuildIndex { .. } => already_catalog(CapabilityId::CacheRebuildIndex),
             CacheCommands::Peers { .. } => already_catalog(CapabilityId::CachePeers),
             CacheCommands::Fetch { .. } => already_catalog(CapabilityId::CacheFetch),
+            CacheCommands::Prefetch { .. } => already_catalog(CapabilityId::CachePrefetch),
             CacheCommands::Serve { .. } => already_catalog(CapabilityId::CacheServe),
         },
         Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
@@ -649,6 +650,15 @@ mod tests {
                     "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
                 ],
                 enforced("cache_fetch"),
+            ),
+            (
+                &[
+                    "cache",
+                    "prefetch",
+                    "--path",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                ],
+                enforced("cache_prefetch"),
             ),
             (
                 &[

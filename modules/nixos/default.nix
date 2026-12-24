@@ -202,6 +202,33 @@ let
         request_timeout_secs = node.cache.fetch.requestTimeoutSecs;
         quarantine_secs = node.cache.fetch.quarantineSecs;
       };
+      peer = {
+        enabled = node.cache.peer.enabled;
+        max_bytes = node.cache.peer.maxBytes;
+        max_disk_percent = node.cache.peer.maxDiskPercent;
+        namespaces = node.cache.peer.namespaces;
+        ttl_secs = node.cache.peer.ttlSecs;
+        max_concurrent_requests = node.cache.peer.maxConcurrentRequests;
+        max_requests_per_sec = node.cache.peer.maxRequestsPerSec;
+        max_bytes_per_sec = node.cache.peer.maxBytesPerSec;
+        max_manifests = node.cache.peer.maxManifests;
+        eviction_policy = node.cache.peer.evictionPolicy;
+      };
+      seeding = {
+        wave_preference = node.cache.seeding.wavePreference;
+        rollout_wave = node.cache.seeding.rolloutWave;
+        rollback = node.cache.seeding.rollback;
+        max_chunks_per_peer = node.cache.seeding.maxChunksPerPeer;
+        max_parallel_chunks_per_peer = node.cache.seeding.maxParallelChunksPerPeer;
+        publish_availability = node.cache.seeding.publishAvailability;
+      };
+      prefetch = {
+        enabled = node.cache.prefetch.enabled;
+        namespaces = node.cache.prefetch.namespaces;
+        allow_store = node.cache.prefetch.allowStore;
+        allow_tier1b = node.cache.prefetch.allowTier1b;
+        max_paths = node.cache.prefetch.maxPaths;
+      };
       signing_key_paths = node.cache.signingKeyPaths;
       upstream_http_caches = map (entry: {
         base_url = entry.baseUrl;
@@ -1718,6 +1745,135 @@ in
                   default = { };
                   description = "Client-side peer/upstream fetch and source-selection bounds.";
                 };
+                peer = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Enable the optional Tier 1b bounded, evictable peer-cache role (no pins).";
+                      };
+                      maxBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1073741824;
+                        description = "Hard Tier 1b peer-cache byte quota (fail-closed).";
+                      };
+                      maxDiskPercent = lib.mkOption {
+                        type = lib.types.nullOr (lib.types.ints.between 1 90);
+                        default = null;
+                        description = "Optional Tier 1b peer-cache filesystem percentage cap.";
+                      };
+                      namespaces = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Namespaces allowed to be cached/served by Tier 1b (required when enabled).";
+                      };
+                      ttlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 86400;
+                        description = "Tier 1b entry TTL in seconds.";
+                      };
+                      maxConcurrentRequests = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 8;
+                        description = "Per-peer concurrent request cap for Tier 1b serving.";
+                      };
+                      maxRequestsPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Per-peer Tier 1b request rate cap (0 = unlimited).";
+                      };
+                      maxBytesPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Per-peer Tier 1b bandwidth cap in bytes/second (0 = unlimited).";
+                      };
+                      maxManifests = lib.mkOption {
+                        type = lib.types.ints.between 1 100000;
+                        default = 4096;
+                        description = "Maximum cached Tier 1b manifests.";
+                      };
+                      evictionPolicy = lib.mkOption {
+                        type = lib.types.enum [ "lru" "fifo" ];
+                        default = "lru";
+                        description = "Deterministic Tier 1b admission/eviction policy (never pins).";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Optional Tier 1b bounded, evictable peer-cache role (`[cache.peer]`; no pins).";
+                };
+                seeding = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      wavePreference = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Prefer authorized Tier 0 peers from earlier activated rollout waves.";
+                      };
+                      rolloutWave = lib.mkOption {
+                        type = lib.types.nullOr lib.types.ints.unsigned;
+                        default = null;
+                        description = "Configured rollout wave of this node (advisory hint coordinate).";
+                      };
+                      rollback = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Rollback window: prefer previous-generation Tier 0 hints, then Tier 2 fallback.";
+                      };
+                      maxChunksPerPeer = lib.mkOption {
+                        type = lib.types.ints.between 1 100000;
+                        default = 64;
+                        description = "Maximum chunks assigned to one peer per fetch round.";
+                      };
+                      maxParallelChunksPerPeer = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 4;
+                        description = "Maximum concurrent chunk streams per peer.";
+                      };
+                      publishAvailability = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Publish local Tier 0 availability hints after import/activation.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Rollout-aware peer seeding preference hints (`[cache.seeding]`).";
+                };
+                prefetch = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Enable explicit policy-gated cache prefetch operations (off by default).";
+                      };
+                      namespaces = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Namespaces where prefetch is allowed (required when enabled).";
+                      };
+                      allowStore = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Allow prefetch to fetch/import into the local Nix store (seed nodes).";
+                      };
+                      allowTier1b = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Allow prefetch to fill the bounded Tier 1b peer cache without importing.";
+                      };
+                      maxPaths = lib.mkOption {
+                        type = lib.types.ints.between 1 4096;
+                        default = 256;
+                        description = "Maximum root paths per prefetch request.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Explicit policy-gated prefetch destination rules (`[cache.prefetch]`).";
+                };
                 signingKeyPaths = lib.mkOption {
                   type = lib.types.listOf lib.types.str;
                   default = [ ];
@@ -2381,6 +2537,18 @@ in
       {
         assertion = !cfg.enable || node.state.root == cfg.stateDir;
         message = "options.nod.node.state.root must match options.nod.daemon.stateDir";
+      }
+      {
+        assertion = !node.cache.peer.enabled || node.cache.peer.namespaces != [ ];
+        message = "options.nod.node.cache.peer.namespaces must not be empty when cache.peer.enabled = true";
+      }
+      {
+        assertion = !node.cache.prefetch.enabled || node.cache.prefetch.namespaces != [ ];
+        message = "options.nod.node.cache.prefetch.namespaces must not be empty when cache.prefetch.enabled = true";
+      }
+      {
+        assertion = !node.cache.prefetch.enabled || node.cache.prefetch.allowStore || node.cache.prefetch.allowTier1b;
+        message = "options.nod.node.cache.prefetch must allow store or tier1b when enabled";
       }
     ];
 

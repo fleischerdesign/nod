@@ -1473,6 +1473,16 @@ pub enum CacheCommands {
         #[arg(long, value_name = "PATH")]
         node_config: Option<PathBuf>,
     },
+    /// Explicitly prefetch store paths or closures into the local store or Tier 1b peer cache
+    Prefetch {
+        /// Prefetch arguments (--path PATH repeatable, --target store|tier1b, --no-closure, --namespace NAME, --approval-id ID, --flake PATH, --node-config PATH)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
     /// Expose explicitly named cached artifacts or blob hashes for serving
     Serve {
         /// Cached artifact id to expose (repeatable)

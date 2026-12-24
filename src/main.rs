@@ -1170,6 +1170,22 @@ async fn run(
                 )
                 .await?;
             }
+            nod::config::options::CacheCommands::Prefetch { args } => {
+                let parsed = nod::commands::cache::parse_prefetch_cli_args(&args)?;
+                let flake_path = effective_flake(Path::new(&parsed.flake), Path::new("."))?;
+                nod::commands::cache::execute_cache_prefetch(
+                    governance,
+                    &flake_path,
+                    parsed.paths,
+                    !parsed.no_closure,
+                    parsed.target,
+                    parsed.namespace,
+                    parsed.approval_id,
+                    parsed.node_config.as_deref(),
+                    output,
+                )
+                .await?;
+            }
             nod::config::options::CacheCommands::Serve {
                 artifact_ids,
                 hashes,

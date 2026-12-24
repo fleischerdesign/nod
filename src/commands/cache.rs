@@ -263,6 +263,29 @@ pub async fn execute_status(
             report.metrics.gc_runs,
             report.metrics.bytes_reclaimed
         );
+        println!(
+            "tier1b: enabled={} used={} / {} quota chunks={} manifests={} evictions={} quota_rejects={} hits={} misses={}",
+            report.tier1b.enabled,
+            report.tier1b.used_bytes,
+            report.tier1b.effective_max_bytes,
+            report.tier1b.chunks,
+            report.tier1b.manifests,
+            report.tier1b.evictions,
+            report.tier1b.quota_rejects,
+            report.tier1b.hits,
+            report.tier1b.misses
+        );
+        println!(
+            "seeding: wave={:?} rollback={} wave_preference={} hits={} misses={} ratio_bps={:?} hints={} prefetch_enabled={}",
+            report.seeding.rollout_wave,
+            report.seeding.rollback,
+            report.seeding.wave_preference,
+            report.seeding.wave_seeding_hits,
+            report.seeding.wave_seeding_misses,
+            report.seeding.wave_seeding_hit_ratio_bps,
+            report.seeding.availability_hints,
+            report.seeding.prefetch_enabled
+        );
     }
     Ok(())
 }
@@ -316,11 +339,13 @@ pub async fn execute_peers(
             report.metrics.peer.tier0_failures
         );
         println!(
-            "  fetch sources: tier0={}B/{} tier1={}B/{} tier2={}B/{} upstream={}B/{} fetched={}B/{} local_skips={}",
+            "  fetch sources: tier0={}B/{} tier1={}B/{} tier1b={}B/{} tier2={}B/{} upstream={}B/{} fetched={}B/{} local_skips={}",
             report.metrics.peer.source_tier0_bytes,
             report.metrics.peer.source_tier0_chunks,
             report.metrics.peer.source_tier1_bytes,
             report.metrics.peer.source_tier1_chunks,
+            report.metrics.peer.source_tier1b_bytes,
+            report.metrics.peer.source_tier1b_chunks,
             report.metrics.peer.source_tier2_bytes,
             report.metrics.peer.source_tier2_chunks,
             report.metrics.peer.source_upstream_bytes,
@@ -329,6 +354,49 @@ pub async fn execute_peers(
             report.metrics.peer.imported_paths,
             report.metrics.peer.local_store_skips
         );
+        println!(
+            "  tier1b: enabled={} used={} / {} quota chunks={} manifests={} policy={:?} evictions={} evicted_bytes={} quota_rejects={} hits={} misses={} active_reads={}",
+            report.tier1b.enabled,
+            report.tier1b.used_bytes,
+            report.tier1b.effective_max_bytes,
+            report.tier1b.chunks,
+            report.tier1b.manifests,
+            report.tier1b.policy,
+            report.tier1b.evictions,
+            report.tier1b.evicted_bytes,
+            report.tier1b.quota_rejects,
+            report.tier1b.hits,
+            report.tier1b.misses,
+            report.tier1b.active_reads
+        );
+        println!(
+            "  seeding: wave={:?} rollback={} wave_preference={} hits={} misses={} ratio_bps={:?} hints={} prefetch_enabled={}",
+            report.seeding.rollout_wave,
+            report.seeding.rollback,
+            report.seeding.wave_preference,
+            report.seeding.wave_seeding_hits,
+            report.seeding.wave_seeding_misses,
+            report.seeding.wave_seeding_hit_ratio_bps,
+            report.seeding.availability_hints,
+            report.seeding.prefetch_enabled
+        );
+        println!(
+            "  fallback reasons: {:?}",
+            report.metrics.peer.fallback_reasons
+        );
+        for load in &report.load {
+            println!(
+                "  load peer={} active={}/{} served={} bytes={} rate_limited={} busy={} failures={}",
+                load.node_id,
+                load.active_requests,
+                load.max_concurrent_requests,
+                load.requests_served,
+                load.bytes_served,
+                load.rate_limited,
+                load.busy,
+                load.failures
+            );
+        }
     }
     Ok(())
 }
@@ -373,6 +441,132 @@ pub async fn execute_cache_fetch(
             report.local_store_skips,
             report.chunks_fetched,
             report.bytes_fetched,
+            report.staging_bytes_reclaimed
+        );
+        for source in &report.sources {
+            println!(
+                "  source {:?} node={:?} chunks={} bytes={}",
+                source.tier, source.node_id, source.chunks, source.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parsed arguments for the raw `nod cache prefetch` leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchCliArgs {
+    pub paths: Vec<String>,
+    pub no_closure: bool,
+    pub target: String,
+    pub namespace: Option<String>,
+    pub approval_id: Option<String>,
+    pub flake: String,
+    pub node_config: Option<std::path::PathBuf>,
+}
+
+/// Parses the raw argument tail of `nod cache prefetch` (kept out of the top
+/// Clap enum to keep CLI parsing stack usage bounded).
+pub fn parse_prefetch_cli_args(args: &[String]) -> Result<PrefetchCliArgs, ApiError> {
+    let mut parsed = PrefetchCliArgs {
+        paths: Vec::new(),
+        no_closure: false,
+        target: "store".to_string(),
+        namespace: None,
+        approval_id: None,
+        flake: ".".to_string(),
+        node_config: None,
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = &args[index];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, ApiError> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).cloned().ok_or_else(|| {
+                ApiError::invalid_input(format!("cache prefetch {name} requires a value"))
+            })
+        };
+        match flag {
+            "--path" => parsed.paths.push(take_value("--path")?),
+            "--no-closure" => parsed.no_closure = true,
+            "--target" => parsed.target = take_value("--target")?,
+            "--namespace" => parsed.namespace = Some(take_value("--namespace")?),
+            "--approval-id" => parsed.approval_id = Some(take_value("--approval-id")?),
+            "--flake" => parsed.flake = take_value("--flake")?,
+            "--node-config" => {
+                parsed.node_config = Some(std::path::PathBuf::from(take_value("--node-config")?))
+            }
+            "--help" | "-h" => {
+                return Err(ApiError::invalid_input(
+                    "usage: nod cache prefetch --path PATH [--path PATH ...] [--target store|tier1b] [--no-closure] [--namespace NAME] [--approval-id ID] [--flake PATH] [--node-config PATH]",
+                ))
+            }
+            other => {
+                return Err(ApiError::invalid_input(format!(
+                    "unknown cache prefetch argument `{other}`"
+                )))
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// Executes `nod cache prefetch`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cache_prefetch(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    paths: Vec<String>,
+    closure: bool,
+    target: String,
+    namespace: Option<String>,
+    approval_id: Option<String>,
+    node_config_path: Option<&Path>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{cache_prefetch, CachePrefetchInput};
+    cache_runtime_support::ensure_paths(&paths)?;
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, node_config_path, output).await?;
+    let ctx = runtime.ctx.clone();
+    let result = cache_prefetch(
+        &ctx,
+        CachePrefetchInput {
+            namespace,
+            paths,
+            closure,
+            target,
+            approval_id,
+        },
+    )
+    .await;
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(CapabilityId::CachePrefetch.as_str(), &report)?;
+    } else {
+        println!(
+            "prefetched {} path(s) -> {} ({}): manifests={} chunks_admitted={} bytes_admitted={} chunks_fetched={} bytes_fetched={} imported={} skipped_local={} evictions={} staging_reclaimed={}",
+            report.store_paths.len(),
+            report.namespace,
+            report.target.as_str(),
+            report.manifests,
+            report.chunks_admitted,
+            report.bytes_admitted,
+            report.chunks_fetched,
+            report.bytes_fetched,
+            report.imported_paths.len(),
+            report.skipped_local,
+            report.evictions,
             report.staging_bytes_reclaimed
         );
         for source in &report.sources {
