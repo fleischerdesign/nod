@@ -453,36 +453,112 @@ impl LocalCapabilityHandler {
             .unwrap_or(3600)
             .max(1);
         if let Some(raw_requests) = args.get("requests") {
-            let requests: Vec<ClosureRequest> = serde_json::from_value(raw_requests.clone())
-                .map_err(|error| {
+            let requested_requests: Vec<ClosureRequest> =
+                serde_json::from_value(raw_requests.clone()).map_err(|error| {
                     NodError::config(format!("invalid exec.build requests: {error}"))
                 })?;
+            // Builders evaluate requested closures from the supplied (pinned)
+            // source path instead of trusting a caller-provided derivation
+            // path; cache build-through requests carry no flake attribute and
+            // keep their already-resolved derivation. The realized output is
+            // checked against the declared output path in either case.
+            let mut build_requests = requested_requests.clone();
+            for request in &mut build_requests {
+                if request.closure_attr.is_some() {
+                    request.declared = None;
+                }
+            }
             let results = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 self.ctx
                     .evaluator()
-                    .realize_closures(&flake_path, &requests, None, verbose),
+                    .realize_closures(&flake_path, &build_requests, None, verbose),
             )
             .await
             .map_err(|_| {
                 NodError::timeout(format!("exec.build batch exceeded {timeout_secs}s"))
             })??;
-            let output = results
-                .into_iter()
-                .map(|result| match result.result {
-                    Ok(realized) => json!({
-                        "target": result.target,
-                        "ok": true,
-                        "closure": realized.path.display().to_string(),
-                    }),
-                    Err(error) => json!({
+            let service = self.ctx.artifact_service_opt();
+            let source_ticket = service
+                .as_ref()
+                .and_then(|service| service.local_ticket().map(str::to_string));
+            let builder_node_id = self.descriptor.node_id.clone();
+            let mut output = Vec::with_capacity(results.len());
+            for result in results {
+                let requested = requested_requests
+                    .iter()
+                    .find(|request| request.target == result.target);
+                match result.result {
+                    Ok(realized) => {
+                        let closure = realized.path.display().to_string();
+                        if let Some(expected) = requested.and_then(|request| {
+                            request.declared.as_ref().map(|declared| &declared.out_path)
+                        }) {
+                            if realized.path != *expected {
+                                output.push(json!({
+                                    "target": result.target,
+                                    "ok": false,
+                                    "error": format!(
+                                        "builder realized {} but the declared output path is {}",
+                                        realized.path.display(),
+                                        expected.display()
+                                    ),
+                                }));
+                                continue;
+                            }
+                        }
+                        let mut entry = json!({
+                            "target": result.target,
+                            "ok": true,
+                            "closure": closure,
+                            "builder_node_id": builder_node_id,
+                        });
+                        if let Some(service) = &service {
+                            if let Some(callback) = &progress {
+                                callback(
+                                    "publish",
+                                    Some(&format!("exporting closure for {}", result.target)),
+                                    None,
+                                );
+                            }
+                            match service.export_store_path(&closure, None, true, None).await {
+                                Ok(artifact) => {
+                                    entry["artifact"] = serde_json::to_value(&artifact)
+                                        .map_err(|error| NodError::internal(error.to_string()))?;
+                                    entry["manifest_hash"] =
+                                        Value::String(artifact.manifest_hash.to_hex());
+                                    if let Some(ticket) = &source_ticket {
+                                        entry["source_ticket"] = Value::String(ticket.clone());
+                                    }
+                                }
+                                Err(error) => {
+                                    entry = json!({
+                                        "target": result.target,
+                                        "ok": false,
+                                        "error": format!(
+                                            "closure realized at {closure} but artifact export failed: {error}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        output.push(entry);
+                    }
+                    Err(error) => output.push(json!({
                         "target": result.target,
                         "ok": false,
                         "error": error.to_string(),
-                    }),
-                })
-                .collect::<Vec<_>>();
-            return Ok(json!({ "results": output }));
+                    })),
+                }
+            }
+            let mut payload = json!({
+                "results": output,
+                "builder_node_id": builder_node_id,
+            });
+            if let Some(ticket) = source_ticket {
+                payload["source_ticket"] = Value::String(ticket);
+            }
+            return Ok(payload);
         }
         let host_name = args
             .get("host_name")
@@ -512,6 +588,7 @@ impl LocalCapabilityHandler {
         let mut result = json!({
             "host": host_name,
             "closure": closure_str,
+            "builder_node_id": self.descriptor.node_id.clone(),
         });
         if let Some(service) = self.ctx.artifact_service_opt() {
             if let Some(callback) = &progress {
@@ -524,6 +601,7 @@ impl LocalCapabilityHandler {
             let artifact = service
                 .export_store_path(&closure_str, None, true, None)
                 .await?;
+            result["manifest_hash"] = Value::String(artifact.manifest_hash.to_hex());
             result["artifact"] = serde_json::to_value(&artifact)
                 .map_err(|error| NodError::internal(error.to_string()))?;
             if let Some(ticket) = service.local_ticket() {
@@ -1264,6 +1342,69 @@ mod tests {
             *deployer.calls.lock().unwrap(),
             vec!["activate:target:switch", "rollback:target"]
         );
+    }
+
+    #[tokio::test]
+    async fn exec_build_batch_returns_per_target_results_and_builder_provenance() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let handler = handler(deployer, &[builtin::EXEC_BUILD], true);
+        let result = handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_BUILD).unwrap(),
+                    "target",
+                    json!({
+                        "flake_path": "/flake",
+                        "requests": [
+                            {"target": "a", "closure_attr": "#a"},
+                            {"target": "b", "closure_attr": "#b"}
+                        ]
+                    }),
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .result;
+        let results = result["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["target"], "a");
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["closure"], "/nix/store/a-closure");
+        assert!(results[0].get("builder_node_id").is_some());
+        assert!(result.get("builder_node_id").is_some());
+
+        let mismatch = handler
+            .execute_capability(
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_BUILD).unwrap(),
+                    "target",
+                    json!({
+                        "flake_path": "/flake",
+                        "requests": [{
+                            "target": "a",
+                            "closure_attr": "#a",
+                            "declared": {
+                                "target": "a",
+                                "drv_path": "/nix/store/a.drv",
+                                "out_path": "/nix/store/unexpected"
+                            }
+                        }]
+                    }),
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .result;
+        let entry = &mismatch["results"][0];
+        assert_eq!(entry["ok"], false);
+        assert!(entry["error"]
+            .as_str()
+            .unwrap()
+            .contains("declared output path"));
     }
 
     #[tokio::test]

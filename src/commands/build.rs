@@ -51,6 +51,7 @@ pub async fn execute(
         run_id: None,
         canary_hold_secs: 0,
         require_canary_healthy: false,
+        build_max_parallel: ctx.build_config().max_parallel,
     };
 
     let hosts = evaluator
@@ -115,9 +116,20 @@ pub async fn execute(
         staged.push(store.apply_to(host).await?);
     }
 
+    let source_snapshot = ctx
+        .evaluator()
+        .resolve_source_snapshot(flake_path, "")
+        .await?;
+    let build_source = source_snapshot.source_path.clone();
     let use_case = DeployFleetUseCase::new(Arc::new(ctx));
     let summary = use_case
-        .execute_placed(staged, &inventory, override_placement, options, flake_path)
+        .execute_placed(
+            staged,
+            &inventory,
+            override_placement,
+            options,
+            &build_source,
+        )
         .await?;
 
     crate::commands::report_summary(&summary, quiet)

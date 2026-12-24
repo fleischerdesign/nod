@@ -16,6 +16,7 @@ use nod_domain::capability::NodeCapabilityId;
 use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use nod_domain::config::NodConfig;
 use nod_domain::errors::NodError;
+use nod_domain::gitops::SourceSnapshot;
 use nod_domain::host::{validate_role_labels, BuilderHost, HostEntity};
 use nod_domain::identity::NodeId;
 use nod_domain::ports::evaluator::EvaluatorPort;
@@ -678,6 +679,7 @@ impl NixCliEvaluator {
                     Ok(RealizedClosure {
                         target: target.to_string(),
                         path: declared.out_path,
+                        provenance: None,
                     })
                 }
             }
@@ -756,6 +758,7 @@ impl NixCliEvaluator {
                     result: result.map(|declared| RealizedClosure {
                         target: request.target.clone(),
                         path: declared.out_path,
+                        provenance: None,
                     }),
                 })
                 .collect());
@@ -801,6 +804,65 @@ impl NixCliEvaluator {
         }
 
         Ok(results)
+    }
+}
+
+impl NixCliEvaluator {
+    /// Parses `nix flake metadata --json` into a pinned source snapshot,
+    /// falling back to the checkout path when no store path is reported.
+    pub fn parse_source_snapshot(
+        value: &serde_json::Value,
+        fallback_revision: &str,
+        flake_path: &Path,
+    ) -> SourceSnapshot {
+        let revision = value
+            .pointer("/locked/rev")
+            .and_then(serde_json::Value::as_str)
+            .filter(|rev| !rev.is_empty())
+            .or_else(|| {
+                value
+                    .get("dirtyRevision")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|rev| !rev.is_empty())
+            })
+            .or_else(|| {
+                value
+                    .pointer("/locked/dirtyRev")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|rev| !rev.is_empty())
+            })
+            .or_else(|| {
+                value
+                    .get("revision")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|rev| !rev.is_empty())
+            })
+            .unwrap_or(fallback_revision)
+            .to_string();
+        let digest = value
+            .pointer("/locked/narHash")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("nar_hash").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let store_path = value
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| path.starts_with("/nix/store/"))
+            .map(PathBuf::from);
+        match store_path {
+            Some(source_path) => SourceSnapshot {
+                revision,
+                source_path,
+                digest,
+                pinned: true,
+            },
+            None => SourceSnapshot {
+                revision,
+                source_path: flake_path.to_path_buf(),
+                digest,
+                pinned: false,
+            },
+        }
     }
 }
 
@@ -859,6 +921,36 @@ impl EvaluatorPort for NixCliEvaluator {
         Ok(hosts)
     }
 
+    async fn resolve_source_snapshot(
+        &self,
+        flake_path: &Path,
+        fallback_revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        let canonical = match Self::canonical_flake(flake_path) {
+            Ok(path) => path,
+            Err(_) => return Ok(SourceSnapshot::checkout(fallback_revision, flake_path)),
+        };
+        let output = Command::new("nix")
+            .args(["flake", "metadata", "--json"])
+            .arg(&canonical)
+            .output()
+            .await;
+        let Ok(output) = output else {
+            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+        };
+        if !output.status.success() {
+            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+        };
+        Ok(Self::parse_source_snapshot(
+            &value,
+            fallback_revision,
+            flake_path,
+        ))
+    }
+
     async fn resolve_closures(
         &self,
         flake_path: &Path,
@@ -889,30 +981,6 @@ impl EvaluatorPort for NixCliEvaluator {
             ));
         }
         let canonical = Self::canonical_flake(flake_path)?;
-
-        // A single target without a prior evaluation is one `nix build`: there
-        // is nothing to batch, and a separate dry-run would only add an
-        // evaluator warmup to a single-host switch.
-        if let [request] = requests {
-            if request.declared.is_none() {
-                let target = request.target.clone();
-                let result = self
-                    .build_toplevel(
-                        &canonical,
-                        &request.target,
-                        request.closure_attr.clone(),
-                        None,
-                        verbose,
-                    )
-                    .await
-                    .map(|path| RealizedClosure {
-                        target: target.clone(),
-                        path,
-                    });
-                return Ok(vec![TargetResult { target, result }]);
-            }
-        }
-
         self.realize_with_canonical(&canonical, requests, verbose)
             .await
     }
@@ -1280,6 +1348,7 @@ mod tests {
             RealizedClosure {
                 target: "healthy".to_string(),
                 path: healthy.out_path,
+                provenance: None,
             }
         );
 
@@ -1301,6 +1370,40 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<NixCliEvaluator>();
         let _ = evaluator;
+    }
+
+    #[test]
+    fn flake_metadata_resolves_pinned_source_and_falls_back_to_checkout() {
+        let metadata = serde_json::json!({
+            "path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source",
+            "locked": {"rev": "abc123", "narHash": "sha256-abc"}
+        });
+        let pinned =
+            NixCliEvaluator::parse_source_snapshot(&metadata, "fallback", Path::new("/repo"));
+        assert!(pinned.pinned);
+        assert_eq!(pinned.revision, "abc123");
+        assert_eq!(
+            pinned.source_path,
+            PathBuf::from("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source")
+        );
+        assert_eq!(pinned.digest.as_deref(), Some("sha256-abc"));
+
+        let dirty = serde_json::json!({
+            "path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source",
+            "dirtyRevision": "def456-dirty",
+            "locked": {"narHash": "sha256-def"}
+        });
+        let parsed = NixCliEvaluator::parse_source_snapshot(&dirty, "fallback", Path::new("/repo"));
+        assert_eq!(parsed.revision, "def456-dirty");
+
+        let fallback = NixCliEvaluator::parse_source_snapshot(
+            &serde_json::json!({"locked": {"narHash": "sha256-abc"}}),
+            "fallback",
+            Path::new("/repo"),
+        );
+        assert!(!fallback.pinned);
+        assert_eq!(fallback.revision, "fallback");
+        assert_eq!(fallback.source_path, PathBuf::from("/repo"));
     }
 
     #[test]

@@ -273,9 +273,13 @@ async fn run(
             require_canary_healthy,
         } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = governance.production(&flake_path)?;
+            let (ctx, artifact_runtime) = if dry_run {
+                (governance.production(&flake_path)?, None)
+            } else {
+                governance.production_with_artifacts(&flake_path).await?
+            };
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-            nod::commands::switch::execute(
+            let result = nod::commands::switch::execute(
                 ctx,
                 target.as_deref(),
                 &flake_path,
@@ -298,7 +302,11 @@ async fn run(
                 require_canary_healthy,
                 output,
             )
-            .await?;
+            .await;
+            if let Some(runtime) = artifact_runtime {
+                runtime.shutdown().await;
+            }
+            result?;
         }
         Commands::Test {
             target_args:
@@ -323,9 +331,10 @@ async fn run(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = governance.production(&flake_path)?;
+            let ctx = governance.production_with_artifacts(&flake_path).await?;
+            let (ctx, artifact_runtime) = ctx;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-            nod::commands::test::execute(
+            let result = nod::commands::test::execute(
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
@@ -345,7 +354,11 @@ async fn run(
                 require_canary_healthy,
                 output,
             )
-            .await?;
+            .await;
+            if let Some(runtime) = artifact_runtime {
+                runtime.shutdown().await;
+            }
+            result?;
         }
         Commands::Boot {
             target_args:
@@ -370,9 +383,10 @@ async fn run(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = governance.production(&flake_path)?;
+            let ctx = governance.production_with_artifacts(&flake_path).await?;
+            let (ctx, artifact_runtime) = ctx;
             let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-            nod::commands::boot::execute(
+            let result = nod::commands::boot::execute(
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
@@ -392,7 +406,11 @@ async fn run(
                 require_canary_healthy,
                 output,
             )
-            .await?;
+            .await;
+            if let Some(runtime) = artifact_runtime {
+                runtime.shutdown().await;
+            }
+            result?;
         }
         Commands::Build {
             target_args:
@@ -411,8 +429,9 @@ async fn run(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = governance.production(&flake_path)?;
-            nod::commands::build::execute(
+            let ctx = governance.production_with_artifacts(&flake_path).await?;
+            let (ctx, artifact_runtime) = ctx;
+            let result = nod::commands::build::execute(
                 ctx,
                 target.as_deref(),
                 Some(&flake_path),
@@ -425,7 +444,11 @@ async fn run(
                 builder.as_deref(),
                 concurrency,
             )
-            .await?;
+            .await;
+            if let Some(runtime) = artifact_runtime {
+                runtime.shutdown().await;
+            }
+            result?;
         }
         Commands::Check { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
@@ -1315,7 +1338,8 @@ async fn run(
                     options.tag = None;
                     options.role = None;
                     options.verbose = verbose;
-                    let ctx = governance.production(&flake_path)?;
+                    let ctx = governance
+                        .production_with_node_config(&flake_path, node_config.as_deref())?;
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     let scope = if target_args.target.is_some()
                         || target_args.tag.is_some()
@@ -1345,10 +1369,23 @@ async fn run(
                 None => {
                     let mut options = sync_options(sync, once, &loaded_node_config)?;
                     options.verbose = verbose;
-                    let ctx = governance.production(&flake_path)?;
+                    let (ctx, artifact_runtime) = if options.dry_run {
+                        (
+                            governance
+                                .production_with_node_config(&flake_path, node_config.as_deref())?,
+                            None,
+                        )
+                    } else {
+                        governance
+                            .production_with_node_config_and_artifacts(
+                                &flake_path,
+                                node_config.as_deref(),
+                            )
+                            .await?
+                    };
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-                    nod::commands::sync::execute(
+                    let result = nod::commands::sync::execute(
                         ctx,
                         &flake_path,
                         options,
@@ -1356,7 +1393,11 @@ async fn run(
                         approval_id,
                         output,
                     )
-                    .await?;
+                    .await;
+                    if let Some(runtime) = artifact_runtime {
+                        runtime.shutdown().await;
+                    }
+                    result?;
                 }
             }
         }

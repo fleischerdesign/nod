@@ -9,6 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use nod_application::artifacts::ArtifactService;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
@@ -17,6 +18,7 @@ use nod_domain::actor::Actor;
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
+use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
@@ -24,7 +26,9 @@ use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store::StorePort;
+use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
+use nod_infrastructure::artifacts::RuntimeArtifacts;
 use nod_infrastructure::capabilities::detect_runtime_environment;
 use nod_infrastructure::config::policy::FilePolicyLoader;
 use nod_infrastructure::config::provider_declarations::FleetProviderDeclarations;
@@ -53,6 +57,7 @@ use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStor
 use nod_infrastructure::storage::provider_state::FileProviderState;
 use nod_infrastructure::system::OsSystemPort;
 use nod_infrastructure::topology_render::TopologyRendererRegistry;
+use nod_infrastructure::transport::IrohTransport;
 
 /// Loads the node configuration for embedded/CLI execution: explicit
 /// `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when present, else defaults.
@@ -70,6 +75,28 @@ pub fn load_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError>
     Ok(NodeConfig::default())
 }
 
+/// Artifact runtime started for one-shot CLI commands that build or
+/// distribute closures. Kept alive for the duration of the command.
+pub struct CliArtifactRuntime {
+    artifacts: RuntimeArtifacts,
+    iroh: Option<Arc<IrohTransport>>,
+}
+
+impl CliArtifactRuntime {
+    /// The running artifact/store service.
+    pub fn service(&self) -> Arc<ArtifactService> {
+        self.artifacts.service()
+    }
+
+    /// Stops the artifact data plane and closes the standalone endpoint.
+    pub async fn shutdown(self) {
+        if let Some(iroh) = &self.iroh {
+            let _ = iroh.close().await;
+        }
+        self.artifacts.shutdown().await;
+    }
+}
+
 /// Composition root: binds the real local providers, the Iroh node-peer
 /// router and the node's local capability handler into [`AppContext`].
 pub fn production(flake_path: &Path) -> Result<AppContext, NodError> {
@@ -81,6 +108,28 @@ fn production_with_governance(
     governance: Option<&Governance>,
     node_config_path: Option<&Path>,
 ) -> Result<AppContext, NodError> {
+    let node_config = load_node_config(node_config_path)?;
+    let keypair = Arc::new(
+        nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
+            .unwrap_or(generate_node_keypair()?),
+    );
+    production_with_config(flake_path, governance, &node_config, keypair, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn production_with_config(
+    flake_path: &Path,
+    governance: Option<&Governance>,
+    node_config: &NodeConfig,
+    keypair: Arc<NodeKeypair>,
+    artifact_service: Option<Arc<ArtifactService>>,
+    iroh_transport: Option<Arc<IrohTransport>>,
+) -> Result<AppContext, NodError> {
+    let mut node_config = node_config.clone();
+    if node_config.identity.node_id.is_none() {
+        node_config.identity.node_id = Some(keypair.node_id().to_hex());
+    }
+    let node_config = &node_config;
     let evaluator = Arc::new(NixCliEvaluator::new());
     let local = Arc::new(LocalDeployer::new());
     let local_deployer: Arc<dyn DeployerPort> = local.clone();
@@ -134,18 +183,16 @@ fn production_with_governance(
     .with_system(system.clone())
     .with_state_dir(state_dir.clone())
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
+    if let Some(service) = &artifact_service {
+        inner = inner.with_artifact_service(service.clone());
+    }
     if let Some(governance) = governance {
         inner = governance.apply(inner);
     }
 
-    let node_config = load_node_config(node_config_path)?;
     let capability_registry =
-        nod_infrastructure::capabilities::load_capability_registry(&node_config)?;
-    let keypair = Arc::new(
-        nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
-            .unwrap_or(generate_node_keypair()?),
-    );
-    let environment = detect_runtime_environment(&node_config);
+        nod_infrastructure::capabilities::load_capability_registry(node_config)?;
+    let environment = detect_runtime_environment(node_config);
     let mut descriptor = node_config.descriptor(
         env!("CARGO_PKG_VERSION"),
         vec!["nod-node/1".to_string()],
@@ -165,10 +212,21 @@ fn production_with_governance(
         .with_enforce_policy(false)
         .with_journal(false),
     );
-    let remote_client = Arc::new(IrohRemoteNodePort::new(node_config, keypair));
+    let remote_client = match &iroh_transport {
+        Some(iroh) => Arc::new(IrohRemoteNodePort::new_with_transport(
+            node_config.clone(),
+            keypair.clone(),
+            iroh.clone(),
+        )),
+        None => Arc::new(IrohRemoteNodePort::new(
+            node_config.clone(),
+            keypair.clone(),
+        )),
+    };
     let router = Arc::new(
         ExecutionRouter::new(local_handler.clone(), remote_client)
-            .with_actor_chain(vec![Principal::from_actor(&actor)]),
+            .with_actor_chain(vec![Principal::from_actor(&actor)])
+            .with_local_node_config(node_config.clone()),
     );
     let remote_deployer: Arc<dyn DeployerPort> = router.clone();
     let remote_store: Arc<dyn StorePort> = router.clone();
@@ -194,7 +252,18 @@ fn production_with_governance(
         .with_state_dir(state_dir)
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_capability_executor(local_handler)
-        .with_execution_router(router);
+        .with_execution_router(router)
+        .with_build_config(
+            node_config
+                .gitops
+                .as_ref()
+                .map(|gitops| gitops.build.clone())
+                .unwrap_or_default(),
+        )
+        .with_node_config(node_config.clone());
+    if let Some(service) = artifact_service {
+        ctx = ctx.with_artifact_service(service);
+    }
     if let Some(governance) = governance {
         ctx = governance.apply(ctx);
     }
@@ -315,6 +384,61 @@ impl Governance {
         node_config: Option<&Path>,
     ) -> Result<AppContext, NodError> {
         production_with_governance(flake_path, Some(self), node_config)
+    }
+
+    /// Builds the production graph with a running artifact runtime when the
+    /// node config enables `[artifacts]`. One-shot CLI build/deploy/sync
+    /// operations need it to export pinned sources/closures and pull builder
+    /// artifacts.
+    pub async fn production_with_node_config_and_artifacts(
+        &self,
+        flake_path: &Path,
+        node_config_path: Option<&Path>,
+    ) -> Result<(AppContext, Option<CliArtifactRuntime>), NodError> {
+        let node_config = load_node_config(node_config_path)?;
+        let keypair = Arc::new(
+            nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
+                .unwrap_or(generate_node_keypair()?),
+        );
+        let runtime = if node_config.artifacts.enabled {
+            if node_config.transport.iroh.enabled {
+                let (artifacts, iroh) =
+                    RuntimeArtifacts::start_standalone_iroh(&node_config, &keypair).await?;
+                Some(CliArtifactRuntime {
+                    artifacts,
+                    iroh: Some(iroh),
+                })
+            } else {
+                let artifacts = RuntimeArtifacts::start(&node_config, Some(&keypair), None).await?;
+                Some(CliArtifactRuntime {
+                    artifacts,
+                    iroh: None,
+                })
+            }
+        } else {
+            None
+        };
+        let artifact_service = runtime.as_ref().map(CliArtifactRuntime::service);
+        let iroh_transport = runtime.as_ref().and_then(|runtime| runtime.iroh.clone());
+        let ctx = production_with_config(
+            flake_path,
+            Some(self),
+            &node_config,
+            keypair,
+            artifact_service,
+            iroh_transport,
+        )?;
+        Ok((ctx, runtime))
+    }
+
+    /// Builds the production graph with default node-config discovery and a
+    /// running artifact runtime when configured.
+    pub async fn production_with_artifacts(
+        &self,
+        flake_path: &Path,
+    ) -> Result<(AppContext, Option<CliArtifactRuntime>), NodError> {
+        self.production_with_node_config_and_artifacts(flake_path, None)
+            .await
     }
 
     /// Replaces the bound actor (for example after resolving an agent token).

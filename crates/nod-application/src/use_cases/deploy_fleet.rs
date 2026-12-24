@@ -11,14 +11,14 @@
 //! Nix/capability invocation per builder group. An evaluation, placement or
 //! build failure therefore fails its host before any machine is touched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::build_placement::{assign_builders, BuilderOverride};
+use crate::build_placement::{candidate_builder, resolve_target_build_candidates, BuilderOverride};
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
 use crate::pipeline::state_machine::{DeploymentEvent, DeploymentState, DeploymentStateMachine};
@@ -26,8 +26,9 @@ use nod_domain::closure::{BuildPlacement, ClosureRequest, RealizedClosure};
 use nod_domain::deployment::HostOutcomeDto;
 use nod_domain::errors::NodError;
 use nod_domain::event::{Event, RunId};
+use nod_domain::gitops::{GitOpsBuildCandidate, GitOpsBuildCandidateKind};
 use nod_domain::health::HealthVerdict;
-use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::host::HostEntity;
 use nod_domain::plan::{
     DeploymentAction, DeploymentOptions, DeploymentPlan, DeploymentTarget, RolloutStrategy,
 };
@@ -137,11 +138,8 @@ impl FleetSummary {
     }
 }
 
-/// One builder group: every closure realized by one invocation.
-struct BuildGroup {
-    builder: Option<BuilderHost>,
-    requests: Vec<ClosureRequest>,
-}
+type BuildGroupKey = (String, Vec<String>);
+type PendingBuildGroup = (Vec<GitOpsBuildCandidate>, Vec<ClosureRequest>);
 
 /// Fleet deployment policy executor (ADR-005).
 pub struct DeployFleetUseCase {
@@ -198,11 +196,22 @@ impl DeployFleetUseCase {
             return self.execute_targets(targets, options, flake_path).await;
         }
 
-        let placements = assign_builders(&self.ctx, &hosts, inventory, over).await?;
+        let resolved = resolve_target_build_candidates(
+            &self.ctx,
+            &hosts,
+            inventory,
+            &over,
+            &self.ctx.build_config(),
+        )
+        .await;
         let targets = hosts
             .into_iter()
-            .zip(placements)
-            .map(|(host, placement)| DeploymentTarget::new(host, None, placement))
+            .zip(resolved)
+            .map(|(host, resolved)| {
+                let placement = resolved.primary_placement();
+                let candidates = resolved.candidates.clone();
+                DeploymentTarget::new(host, None, placement).with_candidates(candidates)
+            })
             .collect();
         self.execute_targets(targets, options, flake_path).await
     }
@@ -429,11 +438,11 @@ impl DeployFleetUseCase {
         run_bounded(options.concurrency, tasks).await
     }
 
-    /// Realizes every target's closure, grouped by build placement.
+    /// Realizes every target's closure using its ordered candidate list.
     ///
-    /// A placement failure is a per-target error, never a reason to abort the
-    /// group. The number of realizations is the number of distinct builder
-    /// groups, not the number of hosts; `--concurrency` bounds those groups.
+    /// Targets are batched per primary candidate; failed targets are retried
+    /// on the next candidate in their plan without retrying closures already
+    /// realized. `build_max_parallel` bounds concurrent builder groups.
     async fn build_targets(
         &self,
         targets: &[DeploymentTarget],
@@ -441,91 +450,141 @@ impl DeployFleetUseCase {
         flake_path: &Path,
     ) -> Result<HashMap<String, Result<RealizedClosure, NodError>>, NodError> {
         let mut results = HashMap::with_capacity(targets.len());
-        let mut groups = Vec::<BuildGroup>::new();
-
+        // candidate key -> (candidates, requests)
+        let mut groups: HashMap<BuildGroupKey, PendingBuildGroup> = HashMap::new();
         for target in targets {
-            let request = ClosureRequest::for_host(&target.host, target.declared.clone());
-            match &target.placement {
-                BuildPlacement::Failed(error) => {
+            if let BuildPlacement::Failed(error) = &target.placement {
+                if target.candidates.is_empty() {
                     results.insert(target.host.name.clone(), Err(error.clone()));
-                }
-                BuildPlacement::Local => {
-                    if let Some(group) = groups.iter_mut().find(|group| group.builder.is_none()) {
-                        group.requests.push(request);
-                    } else {
-                        groups.push(BuildGroup {
-                            builder: None,
-                            requests: vec![request],
-                        });
-                    }
-                }
-                BuildPlacement::Remote(builder) => {
-                    if let Some(group) = groups
-                        .iter_mut()
-                        .find(|group| group.builder.as_ref() == Some(builder))
-                    {
-                        group.requests.push(request);
-                    } else {
-                        groups.push(BuildGroup {
-                            builder: Some(builder.clone()),
-                            requests: vec![request],
-                        });
-                    }
+                    continue;
                 }
             }
+            let candidates = if target.candidates.is_empty() {
+                synthetic_candidates(&target.placement)
+            } else {
+                target.candidates.clone()
+            };
+            if candidates.is_empty() {
+                results.insert(
+                    target.host.name.clone(),
+                    Err(match &target.placement {
+                        BuildPlacement::Failed(error) => error.clone(),
+                        _ => NodError::config(format!(
+                            "target '{}' has no build candidate",
+                            target.host.name
+                        )),
+                    }),
+                );
+                continue;
+            }
+            let request = ClosureRequest::for_host(&target.host, target.declared.clone());
+            let key = candidate_group_key(&candidates);
+            groups
+                .entry(key)
+                .or_insert_with(|| (candidates, Vec::new()))
+                .1
+                .push(request);
         }
 
-        let semaphore = Arc::new(Semaphore::new(options.concurrency.max(1)));
-        let mut set = JoinSet::new();
-        for group in groups {
-            let ctx = self.ctx.clone();
-            let flake = flake_path.to_path_buf();
-            let verbose = options.verbose;
-            let permit = semaphore.clone();
-            set.spawn(async move {
-                let _permit = permit.acquire().await.ok();
-                let target_names = group
-                    .requests
+        let max_parallel = options.build_max_parallel.max(1);
+        let mut pending: Vec<PendingBuildGroup> = groups.into_values().collect();
+        pending.sort_by(|left, right| {
+            candidate_group_key(&left.0).cmp(&candidate_group_key(&right.0))
+        });
+        while !pending.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(max_parallel));
+            let mut set = JoinSet::new();
+            for (candidates, requests) in pending {
+                let ctx = self.ctx.clone();
+                let flake = flake_path.to_path_buf();
+                let verbose = options.verbose;
+                let permit = semaphore.clone();
+                let primary = candidates[0].clone();
+                let target_names: Vec<String> = requests
                     .iter()
                     .map(|request| request.target.clone())
-                    .collect::<Vec<_>>();
-                let result = ctx
-                    .realize_closures(&flake, &group.requests, group.builder.as_ref(), verbose)
-                    .await;
-                (target_names, result)
-            });
-        }
-
-        while let Some(joined) = set.join_next().await {
-            let (target_names, result) = joined.map_err(|error| {
-                NodError::internal(format!("closure realization task failed: {error}"))
-            })?;
-            match result {
-                Ok(target_results) => {
-                    let mut seen = HashSet::with_capacity(target_results.len());
-                    for result in target_results {
-                        seen.insert(result.target.clone());
-                        results.insert(result.target, result.result);
+                    .collect();
+                set.spawn(async move {
+                    let _permit = permit.acquire().await.ok();
+                    let builder = candidate_builder(&primary);
+                    let result = ctx
+                        .realize_closures(&flake, &requests, builder.as_ref(), verbose)
+                        .await;
+                    (target_names, candidates, result)
+                });
+            }
+            let mut retry: HashMap<BuildGroupKey, PendingBuildGroup> = HashMap::new();
+            while let Some(joined) = set.join_next().await {
+                let (target_names, candidates, result) = joined.map_err(|error| {
+                    NodError::internal(format!("closure realization task failed: {error}"))
+                })?;
+                let mut per_target: HashMap<String, Result<RealizedClosure, NodError>> =
+                    HashMap::new();
+                match result {
+                    Ok(target_results) => {
+                        for entry in target_results {
+                            per_target.insert(entry.target, entry.result);
+                        }
                     }
-                    for target in target_names {
-                        if !seen.contains(&target) {
-                            results.insert(
-                                target.clone(),
-                                Err(NodError::internal(format!(
-                                    "closure realization returned no result for '{target}'"
-                                ))),
-                            );
+                    Err(error) => {
+                        for target in &target_names {
+                            per_target.insert(target.clone(), Err(error.clone()));
                         }
                     }
                 }
-                Err(error) => {
-                    for target in target_names {
-                        results.insert(target, Err(error.clone()));
+                let next_candidates = candidates.get(1..).map(ToOwned::to_owned);
+                for target in target_names {
+                    let outcome = per_target.remove(&target).unwrap_or_else(|| {
+                        Err(NodError::internal(format!(
+                            "closure realization returned no result for '{target}'"
+                        )))
+                    });
+                    match outcome {
+                        Ok(closure) => {
+                            results.insert(target, Ok(closure));
+                        }
+                        Err(error) => {
+                            if let Some(rest) =
+                                next_candidates.as_ref().filter(|rest| !rest.is_empty())
+                            {
+                                let target_host = targets
+                                    .iter()
+                                    .find(|candidate| candidate.host.name == target)
+                                    .map(|candidate| &candidate.host);
+                                if let Some(host) = target_host {
+                                    let request = ClosureRequest::for_host(
+                                        host,
+                                        targets
+                                            .iter()
+                                            .find(|candidate| candidate.host.name == target)
+                                            .and_then(|candidate| candidate.declared.clone()),
+                                    );
+                                    let key = candidate_group_key(rest);
+                                    retry
+                                        .entry(key)
+                                        .or_insert_with(|| (rest.clone(), Vec::new()))
+                                        .1
+                                        .push(request);
+                                    tracing::warn!(
+                                        target = %target,
+                                        error = %error,
+                                        "builder candidate failed; trying next candidate"
+                                    );
+                                } else {
+                                    results.insert(target, Err(error));
+                                }
+                            } else {
+                                results.insert(target, Err(error));
+                            }
+                        }
                     }
                 }
             }
+            pending = retry.into_values().collect();
+            pending.sort_by(|left, right| {
+                candidate_group_key(&left.0).cmp(&candidate_group_key(&right.0))
+            });
         }
-
         Ok(results)
     }
 
@@ -604,6 +663,38 @@ impl DeployFleetUseCase {
         plan.options = options;
         plan
     }
+}
+
+fn synthetic_candidates(placement: &BuildPlacement) -> Vec<GitOpsBuildCandidate> {
+    match placement {
+        BuildPlacement::Local => vec![GitOpsBuildCandidate {
+            kind: GitOpsBuildCandidateKind::LocalFallback,
+            host: None,
+            node_id: None,
+            peer_endpoint: None,
+            local: true,
+            selector: None,
+        }],
+        BuildPlacement::Remote(builder) => vec![GitOpsBuildCandidate {
+            kind: GitOpsBuildCandidateKind::ConfiguredBuildHost,
+            host: Some(builder.name.clone()),
+            node_id: builder.node_id.map(|id| id.to_hex()),
+            peer_endpoint: builder.peer_endpoint.clone(),
+            local: false,
+            selector: None,
+        }],
+        BuildPlacement::Failed(_) => Vec::new(),
+    }
+}
+
+fn candidate_group_key(candidates: &[GitOpsBuildCandidate]) -> (String, Vec<String>) {
+    (
+        candidates
+            .first()
+            .map(GitOpsBuildCandidate::key)
+            .unwrap_or_default(),
+        candidates.iter().map(GitOpsBuildCandidate::key).collect(),
+    )
 }
 
 fn emit_started(
@@ -750,6 +841,19 @@ async fn run_host_inner(
         }
     };
 
+    if let Err(error) = ctx.prepare_closure_for(&host, &closure).await {
+        tick_and_emit(
+            &ctx,
+            &mut machine,
+            DeploymentEvent::TransferFail,
+            &run_id,
+            &host.name,
+        );
+        let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+        outcome.failure = Some(error.to_string());
+        outcome.error = Some(error);
+        return outcome;
+    }
     tick_and_emit(
         &ctx,
         &mut machine,
@@ -1025,6 +1129,7 @@ mod tests {
         RealizedClosure {
             target: name.to_string(),
             path: PathBuf::from(path),
+            provenance: None,
         }
     }
 
@@ -1039,6 +1144,7 @@ mod tests {
                 result: Ok(RealizedClosure {
                     target: request.target.clone(),
                     path: PathBuf::from(path),
+                    provenance: None,
                 }),
             })
             .collect()
@@ -1321,10 +1427,7 @@ mod tests {
                             .unwrap_or_else(|| PathBuf::from("/nix/store/realized"));
                         TargetResult {
                             target: request.target.clone(),
-                            result: Ok(RealizedClosure {
-                                target: request.target.clone(),
-                                path,
-                            }),
+                            result: Ok(RealizedClosure::local(request.target.clone(), path)),
                         }
                     })
                     .collect())
@@ -1404,6 +1507,90 @@ mod tests {
 
         assert_eq!(summary.outcomes.len(), 3);
         assert!(summary.outcomes.iter().all(|outcome| outcome.ok));
+    }
+
+    #[tokio::test]
+    async fn failed_builder_candidate_retries_only_failed_targets_on_next_candidate() {
+        let mut eval = MockBatchEvaluator::new();
+        eval.expect_realize_closures()
+            .times(2)
+            .returning(|_, requests, builder, _| {
+                let name = builder
+                    .map(|builder| builder.name.as_str())
+                    .unwrap_or("local");
+                if name == "builder-a" {
+                    Ok(requests
+                        .iter()
+                        .map(|request| TargetResult {
+                            target: request.target.clone(),
+                            result: if request.target == "a" {
+                                Err(NodError::build_failure("a", "builder-a offline"))
+                            } else {
+                                Ok(realized(&request.target, "/nix/store/from-a"))
+                            },
+                        })
+                        .collect())
+                } else {
+                    assert_eq!(requests.len(), 1, "only the failed target is retried");
+                    assert_eq!(requests[0].target, "a");
+                    Ok(realized_batch(requests, "/nix/store/from-b"))
+                }
+            });
+        eval.expect_build_toplevel().times(0);
+
+        let ctx = ctx_with_batch(eval, MockFakeDeployer::new(), MockFakeDeployer::new());
+        let first = GitOpsBuildCandidate {
+            kind: GitOpsBuildCandidateKind::PoolHost,
+            host: Some("builder-a".into()),
+            node_id: None,
+            peer_endpoint: Some("a-peer".into()),
+            local: false,
+            selector: Some("tag:builder".into()),
+        };
+        let second = GitOpsBuildCandidate {
+            kind: GitOpsBuildCandidateKind::PoolHost,
+            host: Some("builder-b".into()),
+            node_id: None,
+            peer_endpoint: Some("b-peer".into()),
+            local: false,
+            selector: Some("tag:builder".into()),
+        };
+        let targets = vec![
+            DeploymentTarget::new(
+                HostEntity::new("a", "a", true),
+                None,
+                BuildPlacement::Remote(BuilderHost {
+                    name: "builder-a".into(),
+                    node_id: None,
+                    peer_endpoint: Some("a-peer".into()),
+                }),
+            )
+            .with_candidates(vec![first.clone(), second.clone()]),
+            DeploymentTarget::new(
+                HostEntity::new("b", "b", true),
+                None,
+                BuildPlacement::Remote(BuilderHost {
+                    name: "builder-a".into(),
+                    node_id: None,
+                    peer_endpoint: Some("a-peer".into()),
+                }),
+            )
+            .with_candidates(vec![first, second]),
+        ];
+
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute_targets(
+                targets,
+                options_with(DeploymentAction::Build),
+                Path::new("/tmp/flake"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.outcomes.len(), 2);
+        assert!(
+            summary.outcomes.iter().all(|outcome| outcome.ok),
+            "{summary:?}"
+        );
     }
 
     #[tokio::test]
@@ -2174,5 +2361,101 @@ mod tests {
             .is_some_and(|reason| reason.contains("unverified")));
         assert_eq!(summary.outcomes.len(), 1);
         assert!(summary.outcomes[0].ok);
+    }
+
+    struct ParallelBatchEvaluator {
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        maximum: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for ParallelBatchEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(Vec::new())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Err(NodError::internal("build_toplevel must not be called"))
+        }
+        async fn realize_closures<'a>(
+            &self,
+            _: &Path,
+            requests: &[ClosureRequest],
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximum.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(realized(&request.target, "/nix/store/pooled")),
+                })
+                .collect())
+        }
+    }
+
+    fn remote_pool_target(index: usize) -> DeploymentTarget {
+        let builder = format!("builder-{index}");
+        let peer = format!("{builder}-peer");
+        let candidate = GitOpsBuildCandidate {
+            kind: GitOpsBuildCandidateKind::PoolHost,
+            host: Some(builder.clone()),
+            node_id: None,
+            peer_endpoint: Some(peer.clone()),
+            local: false,
+            selector: Some("tag:builder".into()),
+        };
+        DeploymentTarget::new(
+            HostEntity::new(format!("target-{index}"), "peer", true),
+            None,
+            BuildPlacement::Remote(BuilderHost {
+                name: builder,
+                node_id: None,
+                peer_endpoint: Some(peer),
+            }),
+        )
+        .with_candidates(vec![candidate])
+    }
+
+    #[tokio::test]
+    async fn build_max_parallel_bounds_concurrent_builder_groups() {
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let maximum = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evaluator = ParallelBatchEvaluator {
+            active: active.clone(),
+            maximum: maximum.clone(),
+        };
+        let ctx = Arc::new(AppContext::new(
+            Arc::new(evaluator),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        ));
+        let mut options = options_with(DeploymentAction::Build);
+        options.build_max_parallel = 2;
+        let targets: Vec<DeploymentTarget> = (0..4).map(remote_pool_target).collect();
+        let summary = DeployFleetUseCase::new(ctx)
+            .execute_targets(targets, options, Path::new("/flake"))
+            .await
+            .unwrap();
+        assert_eq!(summary.outcomes.len(), 4);
+        assert!(
+            summary.outcomes.iter().all(|outcome| outcome.ok),
+            "{summary:?}"
+        );
+        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "builder groups should overlap: {max}");
+        assert!(max <= 2, "build_max_parallel must bound groups: {max}");
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

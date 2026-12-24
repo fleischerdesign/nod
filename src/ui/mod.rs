@@ -198,26 +198,35 @@ fn spawn_action(
     let flake_path = flake_path.to_path_buf();
     tokio::spawn(async move {
         let outcome = match action {
-            DashboardAction::Switch => DeployFleetUseCase::new(ctx)
-                .execute_placed(
-                    vec![host.clone()],
-                    &inventory,
-                    BuilderOverride::None,
-                    DeploymentOptions::default_for(DeploymentAction::Switch),
-                    &flake_path,
-                )
-                .await
-                .map(|summary| {
-                    if let Some(reason) = summary.abort_reason {
-                        format!("switch aborted: {reason}")
-                    } else {
-                        format!(
-                            "switch complete ({} succeeded, {} failed)",
-                            summary.succeeded(),
-                            summary.failed()
+            DashboardAction::Switch => {
+                let source = ctx
+                    .evaluator()
+                    .resolve_source_snapshot(&flake_path, "")
+                    .await;
+                match source {
+                    Ok(snapshot) => DeployFleetUseCase::new(ctx)
+                        .execute_placed(
+                            vec![host.clone()],
+                            &inventory,
+                            BuilderOverride::None,
+                            DeploymentOptions::default_for(DeploymentAction::Switch),
+                            &snapshot.source_path,
                         )
-                    }
-                }),
+                        .await
+                        .map(|summary| {
+                            if let Some(reason) = summary.abort_reason {
+                                format!("switch aborted: {reason}")
+                            } else {
+                                format!(
+                                    "switch complete ({} succeeded, {} failed)",
+                                    summary.succeeded(),
+                                    summary.failed()
+                                )
+                            }
+                        }),
+                    Err(error) => Err(error),
+                }
+            }
             DashboardAction::Rollback => RollbackUseCase::new(ctx)
                 .execute(&host)
                 .await

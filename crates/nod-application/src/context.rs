@@ -16,6 +16,7 @@ use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, Targ
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
 use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::node_config::{GitOpsBuildConfig, NodeConfig};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::capability_executor::CapabilityExecutorPort;
@@ -81,6 +82,8 @@ pub struct AppContext {
     capability_executor: Option<Arc<dyn CapabilityExecutorPort>>,
     execution_router: Option<Arc<ExecutionRouter>>,
     state_dir: Option<std::path::PathBuf>,
+    build_config: Option<GitOpsBuildConfig>,
+    node_config: Option<NodeConfig>,
 }
 
 impl AppContext {
@@ -128,6 +131,8 @@ impl AppContext {
             capability_executor: None,
             execution_router: None,
             state_dir: None,
+            build_config: None,
+            node_config: None,
         }
     }
 
@@ -195,9 +200,102 @@ impl AppContext {
         verbose: bool,
     ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
         if let (Some(router), Some(builder)) = (&self.execution_router, builder) {
-            return router
-                .realize_closures_on_builder(builder, flake_path, requests, verbose)
-                .await;
+            let mut prepared = requests.to_vec();
+            let missing: Vec<usize> = prepared
+                .iter()
+                .enumerate()
+                .filter_map(|(index, request)| request.declared.is_none().then_some(index))
+                .collect();
+            if missing.is_empty() {
+                return router
+                    .realize_closures_on_builder(builder, flake_path, &prepared, verbose)
+                    .await;
+            }
+            let subset: Vec<ClosureRequest> = missing
+                .iter()
+                .map(|index| prepared[*index].clone())
+                .collect();
+            let mut resolution_errors: std::collections::HashMap<String, NodError> =
+                std::collections::HashMap::new();
+            match self
+                .evaluator
+                .resolve_closures(flake_path, &subset, verbose)
+                .await
+            {
+                Ok(results) => {
+                    let mut by_target: std::collections::HashMap<
+                        String,
+                        Result<DeclaredClosure, NodError>,
+                    > = results
+                        .into_iter()
+                        .map(|result| (result.target, result.result))
+                        .collect();
+                    for index in missing {
+                        let target = prepared[index].target.clone();
+                        match by_target.remove(&target) {
+                            Some(Ok(declared)) => prepared[index].declared = Some(declared),
+                            Some(Err(error)) => {
+                                resolution_errors.insert(target, error);
+                            }
+                            None => {
+                                resolution_errors.insert(
+                                    target.clone(),
+                                    NodError::internal(format!(
+                                        "closure resolution returned no result for '{target}'"
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    for index in missing {
+                        resolution_errors.insert(prepared[index].target.clone(), error.clone());
+                    }
+                }
+            }
+            if resolution_errors.is_empty() {
+                return router
+                    .realize_closures_on_builder(builder, flake_path, &prepared, verbose)
+                    .await;
+            }
+            let work: Vec<ClosureRequest> = prepared
+                .iter()
+                .filter(|request| !resolution_errors.contains_key(&request.target))
+                .cloned()
+                .collect();
+            let router_results = if work.is_empty() {
+                Vec::new()
+            } else {
+                router
+                    .realize_closures_on_builder(builder, flake_path, &work, verbose)
+                    .await?
+            };
+            let mut by_target: std::collections::HashMap<
+                String,
+                Result<RealizedClosure, NodError>,
+            > = router_results
+                .into_iter()
+                .map(|result| (result.target, result.result))
+                .collect();
+            let mut results = Vec::with_capacity(requests.len());
+            for request in requests {
+                let result = if let Some(error) = resolution_errors.remove(&request.target) {
+                    Err(error)
+                } else {
+                    by_target.remove(&request.target).unwrap_or_else(|| {
+                        Err(NodError::internal(format!(
+                            "closure realization returned no result for '{}'",
+                            request.target
+                        )))
+                    })
+                };
+                results.push(TargetResult {
+                    target: request.target.clone(),
+                    result,
+                });
+            }
+            return Ok(results);
         }
         self.evaluator
             .realize_closures(flake_path, requests, builder, verbose)
@@ -217,6 +315,20 @@ impl AppContext {
                 .await;
         }
         Ok(false)
+    }
+
+    /// Ensures a realized closure is on the target before activation using the
+    /// bound execution router's distribution trust plan (no-op for local-only
+    /// contexts and mock deployers).
+    pub async fn prepare_closure_for(
+        &self,
+        host: &HostEntity,
+        closure: &nod_domain::closure::RealizedClosure,
+    ) -> Result<(), NodError> {
+        if let Some(router) = &self.execution_router {
+            return router.distribute_closure(host, closure).await;
+        }
+        Ok(())
     }
 
     /// Routes a capability call for `host` through the bound execution router.
@@ -578,6 +690,28 @@ impl AppContext {
     /// The bound approval store, when one was configured.
     pub fn approvals(&self) -> Option<Arc<dyn ApprovalStorePort>> {
         self.approvals.clone()
+    }
+
+    /// Binds the GitOps build pool configuration used for direct build paths.
+    pub fn with_build_config(mut self, config: GitOpsBuildConfig) -> Self {
+        self.build_config = Some(config);
+        self
+    }
+
+    /// Effective build pool configuration (defaults when unbound).
+    pub fn build_config(&self) -> GitOpsBuildConfig {
+        self.build_config.clone().unwrap_or_default()
+    }
+
+    /// Binds the loaded node configuration for trust/authority/plan metadata.
+    pub fn with_node_config(mut self, config: NodeConfig) -> Self {
+        self.node_config = Some(config);
+        self
+    }
+
+    /// The bound node configuration, when one was loaded.
+    pub fn node_config(&self) -> Option<&NodeConfig> {
+        self.node_config.as_ref()
     }
 
     /// Binds the shared governance/state directory.

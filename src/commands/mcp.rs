@@ -68,10 +68,25 @@ impl NodMcpServer {
 
     async fn build_context(
         &self,
+        id: CapabilityId,
+        args: &Value,
+        event_sink: Option<Arc<dyn EventSink>>,
+    ) -> Result<OperationsContext, ApiError> {
+        self.build_context_inner(id, args, event_sink, false)
+            .await
+            .map(|(ctx, runtime)| {
+                drop(runtime);
+                ctx
+            })
+    }
+
+    async fn build_context_inner(
+        &self,
         _id: CapabilityId,
         _args: &Value,
         event_sink: Option<Arc<dyn EventSink>>,
-    ) -> Result<OperationsContext, ApiError> {
+        with_artifacts: bool,
+    ) -> Result<(OperationsContext, Option<wiring::CliArtifactRuntime>), ApiError> {
         // MCP always uses the resolved governance/global state directory.
         // Sync input cannot choose the state dir or lock location.
         let mut governance = self.governance.clone();
@@ -98,11 +113,21 @@ impl NodMcpServer {
             .as_ref()
             .map(|governance| governance.state_dir.clone())
             .unwrap_or_else(default_state_dir);
-        let mut app = match &governance {
-            Some(governance) => governance
-                .production(&self.flake_path)
+        let (mut app, artifact_runtime) = match &governance {
+            Some(governance) if with_artifacts => governance
+                .production_with_node_config_and_artifacts(&self.flake_path, None)
+                .await
                 .map_err(ApiError::from)?,
-            None => wiring::production(&self.flake_path).map_err(ApiError::from)?,
+            Some(governance) => (
+                governance
+                    .production(&self.flake_path)
+                    .map_err(ApiError::from)?,
+                None,
+            ),
+            None => (
+                wiring::production(&self.flake_path).map_err(ApiError::from)?,
+                None,
+            ),
         };
         if let Some(actor) = resolved_actor {
             app = app.with_actor(actor);
@@ -112,8 +137,11 @@ impl NodMcpServer {
             Some(sink) => app.with_event_sink(sink),
             None => app,
         };
-        Ok(OperationsContext::new(Arc::new(app), &self.flake_path)
-            .with_daemon(Arc::new(DaemonClient::from_env()) as Arc<dyn DaemonControlPort>))
+        Ok((
+            OperationsContext::new(Arc::new(app), &self.flake_path)
+                .with_daemon(Arc::new(DaemonClient::from_env()) as Arc<dyn DaemonControlPort>),
+            artifact_runtime,
+        ))
     }
 
     async fn invoke(&self, id: CapabilityId, args: Value) -> CallToolResult {
@@ -135,11 +163,17 @@ impl NodMcpServer {
                 )),
             )
         } else {
-            match self.build_context(id, &args, event_sink).await {
-                Ok(ctx) => match execute_capability(id, &ctx, args).await {
-                    Ok(data) => Envelope::success(id.as_str(), data),
-                    Err(error) => Envelope::error(id.as_str(), error),
-                },
+            match self.build_context_inner(id, &args, event_sink, true).await {
+                Ok((ctx, runtime)) => {
+                    let result = execute_capability(id, &ctx, args).await;
+                    if let Some(runtime) = runtime {
+                        runtime.shutdown().await;
+                    }
+                    match result {
+                        Ok(data) => Envelope::success(id.as_str(), data),
+                        Err(error) => Envelope::error(id.as_str(), error),
+                    }
+                }
                 Err(error) => Envelope::error(id.as_str(), error),
             }
         };

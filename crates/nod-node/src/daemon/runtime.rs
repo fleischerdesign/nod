@@ -1222,6 +1222,9 @@ impl DaemonRuntime {
             .with_event_source(Arc::new(EventBusQuery(event_bus.clone()))),
         );
         handle.set_capability_executor(handler.clone());
+        if let Some(router) = ctx.execution_router() {
+            router.set_local_executor(handler.clone());
+        }
         let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
             (Some(iroh), Some(keypair)) => {
                 let Some(remote_security) = config.remote_security.clone() else {

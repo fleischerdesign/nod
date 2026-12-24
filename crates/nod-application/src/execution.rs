@@ -2,18 +2,22 @@
 //! operations to the local node provider or a remote node peer.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::context::AppContext;
+use nod_domain::artifact::ArtifactHash;
 use nod_domain::capability::{builtin, NodeCapabilityId};
-use nod_domain::closure::{ClosureRequest, RealizedClosure, TargetResult};
+use nod_domain::closure::{
+    ArtifactTransfer, ClosureProvenance, ClosureRequest, RealizedClosure, TargetResult,
+};
 use nod_domain::errors::NodError;
 use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
 use nod_domain::health::{DeploymentReport, HealthVerdict};
 use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, RemoteNodePort,
 };
@@ -25,19 +29,42 @@ use nod_domain::trust::Principal;
 /// peer based on the target host, expected capabilities and advertised
 /// `NodeDescriptor`.
 pub struct ExecutionRouter {
-    local: Arc<dyn CapabilityExecutorPort>,
+    local: Arc<RwLock<Arc<dyn CapabilityExecutorPort>>>,
     remote: Arc<dyn RemoteNodePort>,
     actor_chain: Vec<Principal>,
+    local_node_config: Option<NodeConfig>,
 }
 
 impl ExecutionRouter {
     /// Builds a router over a local executor and a remote node transport.
     pub fn new(local: Arc<dyn CapabilityExecutorPort>, remote: Arc<dyn RemoteNodePort>) -> Self {
         Self {
-            local,
+            local: Arc::new(RwLock::new(local)),
             remote,
             actor_chain: vec![Principal::local_user("local", None, Vec::new())],
+            local_node_config: None,
         }
+    }
+
+    /// Binds the local node configuration used for artifact trust checks.
+    pub fn with_local_node_config(mut self, config: NodeConfig) -> Self {
+        self.local_node_config = Some(config);
+        self
+    }
+
+    /// Replaces the local executor (the daemon binds its policy/artifact-aware
+    /// handler after startup and before workers run).
+    pub fn set_local_executor(&self, executor: Arc<dyn CapabilityExecutorPort>) {
+        if let Ok(mut slot) = self.local.write() {
+            *slot = executor;
+        }
+    }
+
+    fn local(&self) -> Arc<dyn CapabilityExecutorPort> {
+        self.local
+            .read()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     /// Binds the actor chain carried by remote operation requests.
@@ -50,7 +77,7 @@ impl ExecutionRouter {
 
     /// Local capability executor bound to the router.
     pub fn local_executor(&self) -> Arc<dyn CapabilityExecutorPort> {
-        self.local.clone()
+        self.local()
     }
 
     /// Executes `capability` for `host`, validating the local effective set or
@@ -80,7 +107,7 @@ impl ExecutionRouter {
             // daemon-backed handler enforces its advertised set; the embedded
             // CLI provider intentionally runs with local OS-user authority).
             return self
-                .local
+                .local()
                 .execute_capability(request, progress)
                 .await
                 .map(|result| result.result);
@@ -127,6 +154,8 @@ impl ExecutionRouter {
         if let Some(builder) = builder {
             if builder.name != host.name {
                 let builder_host = builder_entity(builder);
+                self.ensure_builder_source(&builder_host, &flake_path.display().to_string())
+                    .await?;
                 let result = self
                     .execute_for_host(
                         &builder_host,
@@ -173,7 +202,7 @@ impl ExecutionRouter {
         // transfer the closure over the artifact data plane.
         let local_host = HostEntity::new(host.name.clone(), "local", true);
         let result = self
-            .local
+            .local()
             .execute_capability(
                 CapabilityRequest::new(
                     NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id"),
@@ -187,51 +216,240 @@ impl ExecutionRouter {
         parse_closure(&result.result)
     }
 
-    /// Ensures a closure built locally is available on a remote target by
-    /// serving it through the I4 artifact data plane and pulling it on the
-    /// target. Best-effort when either side does not advertise the store
-    /// capabilities; a missing closure then fails at activation.
-    async fn ensure_closure_available(
+    /// Ensures a realized closure is on `host` before activation, choosing a
+    /// direct builder artifact pull or an executor-mediated transfer based on
+    /// target/executor trust metadata.
+    pub async fn distribute_closure(
         &self,
         host: &HostEntity,
-        closure: &Path,
-        progress: Option<CapabilityProgressCallback>,
+        closure: &RealizedClosure,
     ) -> Result<(), NodError> {
+        let closure_str = closure.path.display().to_string();
+        if let Some(provenance) = &closure.provenance {
+            if provenance.builder == host.name {
+                // The target built its own closure locally.
+                return Ok(());
+            }
+            let artifact = provenance.artifact.as_ref().ok_or_else(|| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "remote builder '{}' returned no artifact metadata for target '{}' closure {closure_str}",
+                        provenance.builder, host.name
+                    ),
+                )
+            })?;
+            if host.is_self {
+                return self
+                    .pull_artifact_locally(&closure_str, provenance, artifact)
+                    .await;
+            }
+            let builder_node = provenance
+                .builder_node_id
+                .clone()
+                .or_else(|| artifact.serving_node_id.clone());
+            // Direct builder -> target when target metadata explicitly trusts
+            // the builder node id.
+            if self.host_trusts_node(host, builder_node.as_deref()) {
+                return self
+                    .pull_artifact_on_host(
+                        host,
+                        artifact.source_ticket.as_deref(),
+                        &artifact.manifest_hash,
+                        &closure_str,
+                        "builder",
+                    )
+                    .await;
+            }
+            // Fallback: executor pulls from the builder and serves the
+            // closure to the target.
+            if !self.local_trusts_node(builder_node.as_deref()) {
+                return Err(NodError::capability(
+                    "capability.trust",
+                    format!(
+                        "target '{}' does not trust builder '{}' ({}) and executor is not configured to trust the builder",
+                        host.name,
+                        provenance.builder,
+                        builder_node.as_deref().unwrap_or("unknown node")
+                    ),
+                ));
+            }
+            self.pull_artifact_locally(&closure_str, provenance, artifact)
+                .await?;
+            return self.serve_and_pull(host, &closure_str).await;
+        }
+
+        // Local build: already present on the executor store.
         if host.is_self {
             return Ok(());
         }
-        let serve = NodeCapabilityId::parse(builtin::STORE_SERVE).expect("builtin capability id");
+        self.serve_and_pull(host, &closure_str).await
+    }
+
+    async fn serve_and_pull(&self, host: &HostEntity, closure: &str) -> Result<(), NodError> {
+        let served = self.serve_local_path(closure, host).await?;
+        let executor_node = served.serving_node_id.clone();
+        if !self.host_allows_source(host, executor_node.as_deref()) {
+            return Err(NodError::capability(
+                "capability.trust",
+                format!(
+                    "target '{}' does not trust executor node '{}' for closure distribution",
+                    host.name,
+                    executor_node.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        self.pull_artifact_on_host(
+            host,
+            served.source_ticket.as_deref(),
+            &served.manifest_hash,
+            closure,
+            "executor",
+        )
+        .await
+    }
+
+    async fn pull_artifact_locally(
+        &self,
+        closure: &str,
+        provenance: &ClosureProvenance,
+        artifact: &ArtifactTransfer,
+    ) -> Result<(), NodError> {
+        let builder_node = provenance
+            .builder_node_id
+            .clone()
+            .or_else(|| artifact.serving_node_id.clone());
+        if !self.local_trusts_node(builder_node.as_deref()) {
+            return Err(NodError::capability(
+                "capability.trust",
+                format!(
+                    "executor does not trust builder '{}' ({}) to import closure {closure}",
+                    provenance.builder,
+                    builder_node.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        let Some(source_ticket) = artifact.source_ticket.as_deref() else {
+            return Err(NodError::capability(
+                "capability.precondition",
+                format!(
+                    "builder '{}' artifact for {closure} has no source ticket for transfer",
+                    provenance.builder
+                ),
+            ));
+        };
         let pull = NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id");
-        if !self.local.descriptor().has_capability(&serve) {
-            return Ok(());
-        }
-        if !host.expected_capabilities.is_empty() && !host.expected_capabilities.contains(&pull) {
-            return Ok(());
-        }
-        if let Some(callback) = &progress {
-            callback("transfer", Some("serving closure for remote target"), None);
-        }
-        let served = self
-            .local
+        let result = self
+            .local()
             .execute_capability(
                 CapabilityRequest::new(
-                    serve,
-                    host.name.clone(),
-                    json!({ "paths": [closure.display().to_string()] }),
+                    pull,
+                    "local".to_string(),
+                    json!({
+                        "source": source_ticket,
+                        "transport": "iroh",
+                        "manifest_hash": artifact.manifest_hash,
+                        "idempotency_key": format!("gitops-pull:{closure}:{}", artifact.manifest_hash),
+                    }),
                 )
                 .with_actor_chain(self.actor_chain.clone()),
-                progress.clone(),
+                None,
             )
-            .await?
+            .await
+            .map_err(|error| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!("executor cannot pull builder artifact for {closure}: {error}"),
+                )
+            })?
             .result;
-        let artifacts = served
+        verify_pulled_path(&result, closure)?;
+        Ok(())
+    }
+
+    async fn pull_artifact_on_host(
+        &self,
+        host: &HostEntity,
+        source_ticket: Option<&str>,
+        manifest_hash: &str,
+        closure: &str,
+        source_label: &str,
+    ) -> Result<(), NodError> {
+        let Some(source_ticket) = source_ticket else {
+            return Err(NodError::capability(
+                "capability.precondition",
+                format!(
+                    "artifact source from {source_label} has no source ticket for closure {closure}"
+                ),
+            ));
+        };
+        let pull = NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id");
+        let result = self
+            .execute_for_host(
+                host,
+                pull,
+                json!({
+                    "source": source_ticket,
+                    "transport": "iroh",
+                    "manifest_hash": manifest_hash,
+                    "idempotency_key": format!("gitops-deploy:{}:{manifest_hash}", host.name),
+                }),
+                None,
+            )
+            .await
+            .map_err(|error| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "target '{}' cannot pull closure {closure} from {source_label}: {error}",
+                        host.name
+                    ),
+                )
+            })?;
+        verify_pulled_path(&result, closure)?;
+        Ok(())
+    }
+
+    async fn serve_local_path(
+        &self,
+        path: &str,
+        host: &HostEntity,
+    ) -> Result<ServedPath, NodError> {
+        let serve = NodeCapabilityId::parse(builtin::STORE_SERVE).expect("builtin capability id");
+        let local = self.local();
+        if !local.descriptor().has_capability(&serve) {
+            return Err(NodError::capability(
+                "capability.unavailable",
+                format!(
+                    "executor does not advertise store.serve; cannot distribute closure {path} to target '{}'",
+                    host.name
+                ),
+            ));
+        }
+        let served = local
+            .execute_capability(
+                CapabilityRequest::new(serve, host.name.clone(), json!({ "paths": [path] }))
+                    .with_actor_chain(self.actor_chain.clone()),
+                None,
+            )
+            .await
+            .map_err(|error| {
+                NodError::artifact(
+                    "artifact.unavailable",
+                    format!("executor cannot serve closure {path}: {error}"),
+                )
+            })?
+            .result;
+        let artifact = served
             .get("artifacts")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let Some(artifact) = artifacts.first() else {
-            return Ok(());
-        };
+            .and_then(|artifacts| artifacts.first())
+            .ok_or_else(|| {
+                NodError::capability(
+                    "capability.precondition",
+                    "local store.serve returned no artifact metadata",
+                )
+            })?;
         let manifest_hash = artifact
             .get("manifest_hash")
             .and_then(Value::as_str)
@@ -240,28 +458,121 @@ impl ExecutionRouter {
                     "capability.precondition",
                     "local store.serve returned no manifest hash",
                 )
-            })?;
+            })?
+            .to_string();
         let source_ticket = served
             .get("source_ticket")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                NodError::transport(
-                    "transport.unavailable",
-                    "local artifact service has no Iroh source ticket",
+            .map(str::to_string);
+        let serving_node_id = artifact
+            .get("serving_node_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| Some(local.descriptor().node_id))
+            .filter(|value| !value.is_empty());
+        Ok(ServedPath {
+            manifest_hash,
+            source_ticket,
+            serving_node_id,
+        })
+    }
+
+    fn host_trusts_node(&self, host: &HostEntity, node_id: Option<&str>) -> bool {
+        let Some(node_id) = node_id.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        host.nod_config.node.as_ref().is_some_and(|node| {
+            node.artifacts
+                .trusted_nodes
+                .iter()
+                .any(|trusted| trusted == node_id)
+        })
+    }
+
+    fn host_allows_source(&self, host: &HostEntity, node_id: Option<&str>) -> bool {
+        let Some(node) = &host.nod_config.node else {
+            // Legacy flakes without embedded node metadata rely on the
+            // target runtime's own trust enforcement.
+            return true;
+        };
+        let Some(node_id) = node_id.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        node.artifacts
+            .trusted_nodes
+            .iter()
+            .any(|trusted| trusted == node_id)
+    }
+
+    fn local_trusts_node(&self, node_id: Option<&str>) -> bool {
+        let Some(config) = &self.local_node_config else {
+            // No embedded node metadata: let the local artifact capability
+            // enforce the configured trust policy.
+            return true;
+        };
+        let Some(node_id) = node_id.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        config
+            .artifacts
+            .trusted_nodes
+            .iter()
+            .any(|trusted| trusted == node_id)
+    }
+
+    async fn ensure_builder_source(
+        &self,
+        builder: &HostEntity,
+        source_path: &str,
+    ) -> Result<(), NodError> {
+        if !source_path.starts_with("/nix/store/") {
+            return Ok(());
+        }
+        let served = self
+            .serve_local_path(source_path, builder)
+            .await
+            .map_err(|error| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "cannot provision pinned source {source_path} to builder '{}': {error}",
+                        builder.name
+                    ),
                 )
             })?;
-        self.execute_for_host(
-            host,
-            pull,
-            json!({
-                "source": source_ticket,
-                "transport": "iroh",
-                "manifest_hash": manifest_hash,
-                "idempotency_key": format!("deploy:{}:{manifest_hash}", host.name),
-            }),
-            progress,
-        )
-        .await?;
+        let Some(source_ticket) = served.source_ticket.as_deref() else {
+            return Err(NodError::artifact(
+                "artifact.unavailable",
+                format!(
+                    "executor artifact service has no source ticket to provision pinned source to builder '{}'",
+                    builder.name
+                ),
+            ));
+        };
+        let pull = NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id");
+        let result = self
+            .execute_for_host(
+                builder,
+                pull,
+                json!({
+                    "source": source_ticket,
+                    "transport": "iroh",
+                    "manifest_hash": served.manifest_hash,
+                    "idempotency_key": format!("source:{}:{source_path}", builder.name),
+                }),
+                None,
+            )
+            .await
+            .map_err(|error| {
+                NodError::capability(
+                    "capability.trust",
+                    format!(
+                        "builder '{}' cannot import pinned source {source_path} (check builder artifacts/trusted_nodes): {error}",
+                        builder.name
+                    ),
+                )
+            })?;
+        verify_pulled_path(&result, source_path)?;
         Ok(())
     }
 
@@ -274,7 +585,7 @@ impl ExecutionRouter {
         let capability = NodeCapabilityId::parse(capability)
             .map_err(|error| NodError::config(error.to_string()))?;
         if host.is_self {
-            return Ok(self.local.descriptor().has_capability(&capability));
+            return Ok(self.local().descriptor().has_capability(&capability));
         }
         let peer = host.peer();
         if peer.endpoint.is_none() && peer.node_id.is_none() {
@@ -286,7 +597,8 @@ impl ExecutionRouter {
 
     /// Realizes a batch of closures through a remote builder node's
     /// `exec.build` capability. One capability call is made for the whole
-    /// builder group (ADR-071).
+    /// builder group; pinned source is provisioned first when required and
+    /// result provenance/artifact metadata is verified per target.
     pub async fn realize_closures_on_builder(
         &self,
         builder: &BuilderHost,
@@ -295,10 +607,13 @@ impl ExecutionRouter {
         verbose: bool,
     ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
         let builder_host = builder_entity(builder);
+        let source_path = flake_path.display().to_string();
+        self.ensure_builder_source(&builder_host, &source_path)
+            .await?;
         let build_cap =
             NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id");
         let arguments = json!({
-            "flake_path": flake_path.display().to_string(),
+            "flake_path": source_path,
             "requests": requests,
             "verbose": verbose,
         });
@@ -316,6 +631,24 @@ impl ExecutionRouter {
                     })
                     .collect())
             }
+        };
+        let top_builder_node = result
+            .get("builder_node_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let top_source_ticket = result
+            .get("source_ticket")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let expected_builder_node = match builder.node_id {
+            Some(node_id) => Some(node_id.to_hex()),
+            None => self
+                .remote
+                .descriptor(&builder_host.peer())
+                .await
+                .ok()
+                .map(|descriptor| descriptor.node_id)
+                .filter(|node_id| !node_id.is_empty()),
         };
         let entries = match result.get("results").and_then(Value::as_array) {
             Some(entries) => entries,
@@ -339,23 +672,15 @@ impl ExecutionRouter {
                 .iter()
                 .find(|entry| entry.get("target").and_then(Value::as_str) == Some(&request.target));
             let result = match entry {
-                Some(entry) if entry.get("ok").and_then(Value::as_bool) == Some(true) => entry
-                    .get("closure")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .map(|path| RealizedClosure {
-                        target: request.target.clone(),
-                        path,
-                    })
-                    .ok_or_else(|| {
-                        NodError::capability(
-                            "capability.precondition",
-                            format!(
-                                "exec.build batch result for '{}' contained no closure path",
-                                request.target
-                            ),
-                        )
-                    }),
+                Some(entry) if entry.get("ok").and_then(Value::as_bool) == Some(true) => self
+                    .realize_entry(
+                        builder,
+                        request,
+                        entry,
+                        expected_builder_node.as_deref(),
+                        &top_builder_node,
+                        &top_source_ticket,
+                    ),
                 Some(entry) => Err(NodError::build_failure(
                     &request.target,
                     entry
@@ -374,6 +699,168 @@ impl ExecutionRouter {
             });
         }
         Ok(results)
+    }
+
+    fn realize_entry(
+        &self,
+        builder: &BuilderHost,
+        request: &ClosureRequest,
+        entry: &Value,
+        expected_builder_node: Option<&str>,
+        top_builder_node: &Option<String>,
+        top_source_ticket: &Option<String>,
+    ) -> Result<RealizedClosure, NodError> {
+        let path = entry
+            .get("closure")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "exec.build batch result for '{}' contained no closure path",
+                        request.target
+                    ),
+                )
+            })?;
+        let declared = request.declared.as_ref().ok_or_else(|| {
+            NodError::capability(
+                "capability.precondition",
+                format!(
+                    "exec.build request for '{}' has no declared output path to verify",
+                    request.target
+                ),
+            )
+        })?;
+        if path != declared.out_path {
+            return Err(NodError::capability(
+                "capability.precondition",
+                format!(
+                    "builder '{}' realized '{}' at {}, expected declared output {}",
+                    builder.name,
+                    request.target,
+                    path.display(),
+                    declared.out_path.display()
+                ),
+            ));
+        }
+        let artifact_value = entry.get("artifact");
+        let raw_artifact_serving = artifact_value
+            .and_then(|value| value.get("serving_node_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut artifact =
+            parse_builder_artifact(entry, artifact_value, top_source_ticket, top_builder_node);
+        let reported_builder_node = entry
+            .get("builder_node_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                artifact_value
+                    .and_then(|value| value.get("serving_node_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| top_builder_node.clone());
+        if let Some(expected_node) = expected_builder_node {
+            match reported_builder_node.as_deref() {
+                Some(reported) if reported == expected_node => {}
+                Some(reported) => {
+                    return Err(NodError::capability(
+                        "capability.precondition",
+                        format!(
+                            "exec.build result for '{}' came from builder node {reported}, expected {expected_node}",
+                            request.target
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(NodError::capability(
+                        "capability.precondition",
+                        format!(
+                            "exec.build result for '{}' lacked builder node provenance",
+                            request.target
+                        ),
+                    ));
+                }
+            }
+            if let Some(serving) = raw_artifact_serving.as_deref() {
+                if serving != expected_node {
+                    return Err(NodError::capability(
+                        "capability.precondition",
+                        format!(
+                            "builder '{}' artifact for '{}' is served by node {serving}, expected {expected_node}",
+                            builder.name, request.target
+                        ),
+                    ));
+                }
+            }
+            if let Some(artifact_ref) = artifact.as_mut() {
+                if artifact_ref.serving_node_id.as_deref() != Some(expected_node) {
+                    return Err(NodError::capability(
+                        "capability.precondition",
+                        format!(
+                            "builder '{}' artifact for '{}' is served by node {}, expected {expected_node}",
+                            builder.name,
+                            request.target,
+                            artifact_ref.serving_node_id.as_deref().unwrap_or("unknown")
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(artifact_ref) = &artifact {
+            if artifact_ref.manifest_hash.trim().is_empty() {
+                return Err(NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "builder '{}' artifact for '{}' has an empty manifest hash",
+                        builder.name, request.target
+                    ),
+                ));
+            }
+            ArtifactHash::parse_hex(&artifact_ref.manifest_hash).map_err(|error| {
+                NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "builder '{}' artifact for '{}' has a malformed manifest hash: {error}",
+                        builder.name, request.target
+                    ),
+                )
+            })?;
+        }
+        let needs_artifact = request.target != builder.name;
+        if needs_artifact {
+            let Some(artifact_ref) = &artifact else {
+                return Err(NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "remote builder '{}' returned no artifact metadata for target '{}'; enable artifacts and store.serve on the builder",
+                        builder.name, request.target
+                    ),
+                ));
+            };
+            if artifact_ref.source_ticket.is_none() {
+                return Err(NodError::capability(
+                    "capability.precondition",
+                    format!(
+                        "remote builder '{}' artifact for target '{}' has no source ticket",
+                        builder.name, request.target
+                    ),
+                ));
+            }
+        }
+        Ok(RealizedClosure {
+            target: request.target.clone(),
+            path,
+            provenance: Some(ClosureProvenance {
+                builder: builder.name.clone(),
+                builder_node_id: reported_builder_node
+                    .or_else(|| expected_builder_node.map(str::to_string))
+                    .or_else(|| builder.node_id.map(|id| id.to_hex())),
+                artifact,
+            }),
+        })
     }
 
     async fn execute_json(
@@ -411,9 +898,95 @@ fn builder_entity(builder: &BuilderHost) -> HostEntity {
         false,
     );
     host.node_id = builder.node_id;
-    host.expected_capabilities =
-        vec![NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id")];
+    host.expected_capabilities = vec![
+        NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id"),
+        NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id"),
+        NodeCapabilityId::parse(builtin::STORE_SERVE).expect("builtin capability id"),
+    ];
     host
+}
+
+struct ServedPath {
+    manifest_hash: String,
+    source_ticket: Option<String>,
+    serving_node_id: Option<String>,
+}
+
+fn verify_pulled_path(result: &Value, expected: &str) -> Result<(), NodError> {
+    if let Some(imported) = result.get("nix_store_path").and_then(Value::as_str) {
+        if imported != expected {
+            return Err(NodError::capability(
+                "capability.precondition",
+                format!("artifact pulled store path {imported}, expected {expected}"),
+            ));
+        }
+        return Ok(());
+    }
+    let imported = result
+        .get("imported_paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| paths.iter().any(|path| path.as_str() == Some(expected)));
+    if imported {
+        return Ok(());
+    }
+    Err(NodError::capability(
+        "capability.precondition",
+        format!("artifact pull did not confirm expected store path {expected}"),
+    ))
+}
+
+fn parse_builder_artifact(
+    entry: &Value,
+    artifact_value: Option<&Value>,
+    top_source_ticket: &Option<String>,
+    top_builder_node: &Option<String>,
+) -> Option<ArtifactTransfer> {
+    let manifest_hash = entry
+        .get("manifest_hash")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            artifact_value
+                .and_then(|value| value.get("manifest_hash"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            artifact_value.and_then(|value| {
+                // Accept a nested ServedArtifact-shaped object.
+                value
+                    .get("artifact")
+                    .and_then(|nested| nested.get("manifest_hash"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        })?;
+    let source_ticket = entry
+        .get("source_ticket")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| top_source_ticket.clone());
+    let serving_node_id = entry
+        .get("builder_node_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            artifact_value
+                .and_then(|value| value.get("serving_node_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| top_builder_node.clone());
+    let artifact_id = artifact_value
+        .and_then(|value| value.get("artifact_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(ArtifactTransfer {
+        manifest_hash,
+        source_ticket,
+        serving_node_id,
+        artifact_id,
+    })
 }
 
 fn parse_closure(value: &Value) -> Result<PathBuf, NodError> {
@@ -498,7 +1071,6 @@ impl DeployerPort for ExecutionRouter {
         action: &str,
         verbose: bool,
     ) -> Result<DeploymentReport, NodError> {
-        self.ensure_closure_available(host, closure, None).await?;
         let result = self
             .execute_json(
                 host,
@@ -682,6 +1254,7 @@ mod tests {
     use super::*;
     use crate::context::AppContext;
     use nod_domain::capability::NodeDescriptor;
+    use nod_domain::closure::DeclaredClosure;
     use nod_domain::health::DeploymentReport;
     use nod_domain::ports::capability_executor::CapabilityResult;
     use nod_domain::ports::deployer::DeployerPort;
@@ -878,5 +1451,609 @@ mod tests {
             Arc::new(NoDeployer),
             Arc::new(NoDeployer),
         );
+    }
+    struct ScriptedState {
+        descriptor: NodeDescriptor,
+        calls: Mutex<Vec<(String, Value)>>,
+        responses: Mutex<std::collections::HashMap<String, Value>>,
+    }
+
+    impl ScriptedState {
+        fn new(caps: &[&str], responses: &[(&str, Value)]) -> Arc<Self> {
+            Arc::new(Self {
+                descriptor: descriptor(caps),
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(
+                    responses
+                        .iter()
+                        .map(|(capability, value)| (capability.to_string(), value.clone()))
+                        .collect(),
+                ),
+            })
+        }
+
+        fn record(&self, request: &CapabilityRequest) -> Result<CapabilityResult, NodError> {
+            self.calls.lock().unwrap().push((
+                request.capability.as_str().to_string(),
+                request.arguments.clone(),
+            ));
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .get(request.capability.as_str())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(CapabilityResult {
+                result: response,
+                duration_ms: None,
+            })
+        }
+    }
+
+    struct ScriptedLocal(Arc<ScriptedState>);
+
+    #[async_trait]
+    impl CapabilityExecutorPort for ScriptedLocal {
+        async fn execute_capability(
+            &self,
+            request: CapabilityRequest,
+            _progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            self.0.record(&request)
+        }
+
+        fn descriptor(&self) -> NodeDescriptor {
+            self.0.descriptor.clone()
+        }
+    }
+
+    struct ScriptedRemote(Arc<ScriptedState>);
+
+    #[async_trait]
+    impl RemoteNodePort for ScriptedRemote {
+        async fn execute_capability(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+            request: CapabilityRequest,
+            _progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            self.0.record(&request)
+        }
+
+        async fn descriptor(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+        ) -> Result<NodeDescriptor, NodError> {
+            Ok(self.0.descriptor.clone())
+        }
+    }
+
+    fn trust_node_config(trusted: &[&str], node_id: Option<&str>) -> NodeConfig {
+        let mut config = NodeConfig::default();
+        config.artifacts.enabled = true;
+        config.artifacts.trusted_nodes = trusted.iter().map(|id| id.to_string()).collect();
+        config.identity.node_id = node_id.map(str::to_string);
+        config
+    }
+
+    fn provenance(
+        builder: &str,
+        builder_node: &str,
+        ticket: &str,
+        manifest: &str,
+    ) -> ClosureProvenance {
+        ClosureProvenance {
+            builder: builder.to_string(),
+            builder_node_id: Some(builder_node.to_string()),
+            artifact: Some(ArtifactTransfer {
+                manifest_hash: manifest.to_string(),
+                source_ticket: Some(ticket.to_string()),
+                serving_node_id: Some(builder_node.to_string()),
+                artifact_id: Some("artifact".to_string()),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn distribution_prefers_direct_builder_pull_when_target_trusts_builder() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let closure_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target";
+        let local_state = ScriptedState::new(&["store.serve", "store.pull"], &[]);
+        let remote_state = ScriptedState::new(
+            &["store.pull"],
+            &[("store.pull", json!({"nix_store_path": closure_path}))],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        )
+        .with_local_node_config(trust_node_config(&[&builder_id], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[&builder_id], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: closure_path.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )),
+        };
+        router.distribute_closure(&target, &closure).await.unwrap();
+        let calls = remote_state.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "store.pull");
+        assert_eq!(calls[0].1["source"], "ticket-builder");
+        assert_eq!(
+            calls[0].1["manifest_hash"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert!(local_state.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn distribution_falls_back_to_executor_pull_and_serve() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let closure_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target";
+        let local_state = ScriptedState::new(
+            &["store.serve", "store.pull"],
+            &[
+                ("store.pull", json!({"nix_store_path": closure_path})),
+                (
+                    "store.serve",
+                    json!({
+                        "artifacts": [{
+                            "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                            "serving_node_id": executor_id
+                        }],
+                        "source_ticket": "ticket-executor"
+                    }),
+                ),
+            ],
+        );
+        let remote_state = ScriptedState::new(
+            &["store.pull"],
+            &[("store.pull", json!({"nix_store_path": closure_path}))],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        )
+        .with_local_node_config(trust_node_config(&[&builder_id], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[&executor_id], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: closure_path.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )),
+        };
+        router.distribute_closure(&target, &closure).await.unwrap();
+        let local_calls = local_state.calls.lock().unwrap();
+        let local_caps: Vec<&str> = local_calls.iter().map(|(cap, _)| cap.as_str()).collect();
+        assert_eq!(local_caps, vec!["store.pull", "store.serve"]);
+        assert_eq!(local_calls[0].1["source"], "ticket-builder");
+        let remote_calls = remote_state.calls.lock().unwrap();
+        assert_eq!(remote_calls.len(), 1);
+        assert_eq!(remote_calls[0].1["source"], "ticket-executor");
+        assert_eq!(
+            remote_calls[0].1["manifest_hash"],
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+    }
+
+    #[tokio::test]
+    async fn distribution_fails_typed_when_no_trust_path_exists() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let local_state = ScriptedState::new(&["store.serve", "store.pull"], &[]);
+        let remote_state = ScriptedState::new(&["store.pull"], &[]);
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        )
+        .with_local_node_config(trust_node_config(&[], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target".into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )),
+        };
+        let error = router
+            .distribute_closure(&target, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.trust"),
+            "{error:?}"
+        );
+        assert!(local_state.calls.lock().unwrap().is_empty());
+        assert!(remote_state.calls.lock().unwrap().is_empty());
+    }
+
+    struct DeclaredEvaluator {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        out: String,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for DeclaredEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(Vec::new())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Err(NodError::internal("build_toplevel must not be called"))
+        }
+        async fn resolve_closures(
+            &self,
+            _: &Path,
+            requests: &[ClosureRequest],
+            _: bool,
+        ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/expected.drv"),
+                        out_path: PathBuf::from(&self.out),
+                    }),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_build_resolves_missing_declared_closure_before_dispatch() {
+        let builder_id = "b".repeat(64);
+        let expected = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-expected";
+        let manifest = "a".repeat(64);
+        let remote_state = ScriptedState::new(
+            &["exec.build"],
+            &[(
+                "exec.build",
+                json!({
+                    "builder_node_id": builder_id,
+                    "results": [{
+                        "target": "target",
+                        "ok": true,
+                        "closure": expected,
+                        "builder_node_id": builder_id,
+                        "source_ticket": "ticket",
+                        "artifact": {
+                            "manifest_hash": manifest,
+                            "serving_node_id": builder_id
+                        }
+                    }]
+                }),
+            )],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(ScriptedState::new(&[], &[]))),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evaluator = DeclaredEvaluator {
+            calls: calls.clone(),
+            out: expected.to_string(),
+        };
+        let ctx = AppContext::new(
+            Arc::new(evaluator),
+            Arc::new(NoDeployer),
+            Arc::new(NoDeployer),
+        )
+        .with_execution_router(Arc::new(router));
+        let builder = BuilderHost {
+            name: "builder".into(),
+            node_id: Some(nod_domain::identity::NodeId::parse_hex(&builder_id).unwrap()),
+            peer_endpoint: Some("nod-iroh:v1:ticket".into()),
+        };
+        let results = ctx
+            .realize_closures(
+                Path::new("/flake"),
+                &[ClosureRequest::new("target", None)],
+                Some(&builder),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let realized = results[0].result.as_ref().unwrap();
+        assert_eq!(realized.path, PathBuf::from(expected));
+        let remote = remote_state.calls.lock().unwrap();
+        let exec = remote
+            .iter()
+            .find(|(capability, _)| capability == "exec.build")
+            .expect("exec.build call");
+        assert_eq!(exec.1["requests"][0]["declared"]["out_path"], expected);
+    }
+
+    #[tokio::test]
+    async fn builder_batch_result_rejects_malformed_artifact_and_wrong_builder_node() {
+        let builder_id = "b".repeat(64);
+        let other_id = "c".repeat(64);
+        let expected = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-expected";
+        let manifest = "a".repeat(64);
+        let builder = BuilderHost {
+            name: "builder".into(),
+            node_id: Some(nod_domain::identity::NodeId::parse_hex(&builder_id).unwrap()),
+            peer_endpoint: Some("nod-iroh:v1:ticket".into()),
+        };
+        let request = ClosureRequest::with_declared(
+            "target",
+            None,
+            DeclaredClosure {
+                target: "target".into(),
+                drv_path: "/nix/store/drv.drv".into(),
+                out_path: expected.into(),
+            },
+        );
+        type Case = (&'static str, Value, &'static str);
+        let cases: Vec<Case> = vec![
+            (
+                "missing artifact",
+                json!({
+                    "builder_node_id": builder_id,
+                    "results": [{
+                        "target": "target",
+                        "ok": true,
+                        "closure": expected,
+                        "builder_node_id": builder_id
+                    }]
+                }),
+                "no artifact metadata",
+            ),
+            (
+                "wrong builder node",
+                json!({
+                    "builder_node_id": other_id,
+                    "results": [{
+                        "target": "target",
+                        "ok": true,
+                        "closure": expected,
+                        "builder_node_id": other_id,
+                        "source_ticket": "ticket",
+                        "artifact": {"manifest_hash": manifest, "serving_node_id": other_id}
+                    }]
+                }),
+                "expected",
+            ),
+            (
+                "wrong artifact signer",
+                json!({
+                    "builder_node_id": builder_id,
+                    "results": [{
+                        "target": "target",
+                        "ok": true,
+                        "closure": expected,
+                        "builder_node_id": builder_id,
+                        "source_ticket": "ticket",
+                        "artifact": {"manifest_hash": manifest, "serving_node_id": other_id}
+                    }]
+                }),
+                "served by node",
+            ),
+            (
+                "malformed manifest hash",
+                json!({
+                    "builder_node_id": builder_id,
+                    "results": [{
+                        "target": "target",
+                        "ok": true,
+                        "closure": expected,
+                        "builder_node_id": builder_id,
+                        "source_ticket": "ticket",
+                        "artifact": {"manifest_hash": "not-a-hash", "serving_node_id": builder_id}
+                    }]
+                }),
+                "malformed manifest hash",
+            ),
+        ];
+        for (label, response, expected_error) in cases {
+            let remote = ScriptedState::new(&["exec.build"], &[("exec.build", response)]);
+            let router = ExecutionRouter::new(
+                Arc::new(ScriptedLocal(ScriptedState::new(&[], &[]))),
+                Arc::new(ScriptedRemote(remote)),
+            );
+            let results = router
+                .realize_closures_on_builder(
+                    &builder,
+                    Path::new("/flake"),
+                    std::slice::from_ref(&request),
+                    false,
+                )
+                .await
+                .unwrap();
+            let error = results[0].result.as_ref().expect_err(label).to_string();
+            assert!(error.contains(expected_error), "{label}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_build_source_provisioning_failure_is_a_typed_capability_error() {
+        let builder_id = "b".repeat(64);
+        let builder = BuilderHost {
+            name: "builder".into(),
+            node_id: Some(nod_domain::identity::NodeId::parse_hex(&builder_id).unwrap()),
+            peer_endpoint: Some("nod-iroh:v1:ticket".into()),
+        };
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(ScriptedState::new(&[], &[]))),
+            Arc::new(ScriptedRemote(ScriptedState::new(&["exec.build"], &[]))),
+        );
+        let request = ClosureRequest::with_declared(
+            "target",
+            Some("#target".into()),
+            DeclaredClosure {
+                target: "target".into(),
+                drv_path: "/nix/store/drv.drv".into(),
+                out_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-expected".into(),
+            },
+        );
+        let error = router
+            .realize_closures_on_builder(
+                &builder,
+                Path::new("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source"),
+                std::slice::from_ref(&request),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code.starts_with("capability.")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_batch_result_verifies_output_path_provenance_and_artifact() {
+        let builder_id = "b".repeat(64);
+        let source = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source";
+        let expected = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-expected";
+        let local_state = ScriptedState::new(
+            &["store.serve", "store.pull"],
+            &[(
+                "store.serve",
+                json!({
+                    "artifacts": [{"manifest_hash": "source-manifest"}],
+                    "source_ticket": "source-ticket"
+                }),
+            )],
+        );
+        let remote_state = ScriptedState::new(
+            &["store.pull", "exec.build"],
+            &[
+                ("store.pull", json!({"nix_store_path": source})),
+                (
+                    "exec.build",
+                    json!({
+                        "builder_node_id": builder_id,
+                        "source_ticket": "builder-ticket",
+                        "results": [{
+                            "target": "target",
+                            "ok": true,
+                            "closure": expected,
+                            "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "source_ticket": "builder-ticket",
+                            "builder_node_id": builder_id,
+                            "artifact": {
+                                "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "serving_node_id": builder_id
+                            }
+                        }]
+                    }),
+                ),
+            ],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        )
+        .with_local_node_config(trust_node_config(&[&builder_id], Some(&"e".repeat(64))));
+        let builder = BuilderHost {
+            name: "builder".into(),
+            node_id: Some(nod_domain::identity::NodeId::parse_hex(&builder_id).unwrap()),
+            peer_endpoint: Some("nod-iroh:v1:ticket".into()),
+        };
+        let request = ClosureRequest::with_declared(
+            "target",
+            None,
+            DeclaredClosure {
+                target: "target".into(),
+                drv_path: "/nix/store/drv.drv".into(),
+                out_path: expected.into(),
+            },
+        );
+        let results = router
+            .realize_closures_on_builder(&builder, Path::new(source), &[request], false)
+            .await
+            .unwrap();
+        let realized = results[0].result.as_ref().unwrap();
+        assert_eq!(realized.path, PathBuf::from(expected));
+        let provenance = realized.provenance.as_ref().unwrap();
+        assert_eq!(provenance.builder, "builder");
+        assert_eq!(
+            provenance.artifact.as_ref().unwrap().manifest_hash,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        {
+            let remote_calls = remote_state.calls.lock().unwrap();
+            let caps: Vec<&str> = remote_calls.iter().map(|(cap, _)| cap.as_str()).collect();
+            assert_eq!(caps, vec!["store.pull", "exec.build"]);
+            assert_eq!(remote_calls[1].1["flake_path"], source);
+            assert_eq!(remote_calls[0].1["source"], "source-ticket");
+        }
+
+        // Wrong declared output path fails that target.
+        let wrong = ScriptedState::new(
+            &["exec.build"],
+            &[(
+                "exec.build",
+                json!({
+                    "results": [{"target": "target", "ok": true, "closure": "/nix/store/other"}]
+                }),
+            )],
+        );
+        wrong.responses.lock().unwrap().insert(
+            "exec.build".into(),
+            json!({
+                "builder_node_id": builder_id,
+                "results": [{
+                    "target": "target",
+                    "ok": true,
+                    "closure": "/nix/store/other",
+                    "builder_node_id": builder_id,
+                    "source_ticket": "t",
+                    "artifact": {"manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "serving_node_id": builder_id}
+                }]
+            }),
+        );
+        let router_bad = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(ScriptedState::new(&["store.serve"], &[]))),
+            Arc::new(ScriptedRemote(wrong)),
+        );
+        let request = ClosureRequest::with_declared(
+            "target",
+            None,
+            DeclaredClosure {
+                target: "target".into(),
+                drv_path: "/nix/store/drv.drv".into(),
+                out_path: expected.into(),
+            },
+        );
+        let bad = router_bad
+            .realize_closures_on_builder(&builder, Path::new("/flake"), &[request], false)
+            .await
+            .unwrap();
+        assert!(bad[0].result.is_err());
+        assert!(bad[0]
+            .result
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("expected declared output"));
     }
 }
