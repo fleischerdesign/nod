@@ -1,9 +1,9 @@
 # nod — Architecture Overview
 
-> **Status:** Current — describes the hexagonal architecture of `nod` v3 with
-> the unified node runtime, capability catalog, Iroh node transport, signed
-> audit/policy/authority foundation, coordinator worker library and the I10
-> self-hosted namespace cache/peer mesh (ADRs 072–074).
+> **Status:** Current — describes the hexagonal architecture of `nod` v4 with
+> the unified node runtime, capability catalog, Iroh-only node transport,
+> signed audit/policy/authority foundation, coordinator worker library and the
+> completed I10 self-hosted namespace cache/peer mesh (ADRs 072–074).
 
 ## Purpose
 

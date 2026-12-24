@@ -1,8 +1,10 @@
 # nod — Architecture Roadmap
 
-> **Status:** Current — implemented `nod` v3 capabilities, the local security
-> hardening (H1–H6), and the Iroh transport migration (I1–I9 docs). Historical
-> SSH/agentless entries in older ADRs/specs are annotated as superseded.
+> **Status:** Current — implemented `nod` v4 capabilities: I1–I10 engineering,
+> local security hardening (H1–H6), the Iroh-only transport migration and the
+> complete self-hosted namespace cache/peer mesh, with docs synchronized for
+> the 4.0.0 release. Historical SSH/agentless entries in older ADRs/specs are
+> annotated as superseded.
 
 ## Implemented capabilities
 

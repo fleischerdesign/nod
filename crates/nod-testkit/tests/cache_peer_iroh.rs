@@ -395,7 +395,7 @@ fn advertised_descriptor(node: &TestNode) -> NodeDescriptor {
     env.transports.insert("iroh".into());
     env.features.insert("cache".into());
     let mut descriptor = node.config.descriptor(
-        "3.0.0",
+        env!("CARGO_PKG_VERSION"),
         vec!["nod-node/1".into()],
         &NodeCapabilitySet::builtin(),
         &env,

@@ -1824,7 +1824,7 @@ mod tests {
             labels: BTreeMap::from([("region".to_string(), "eu".to_string())]),
             tags: vec!["prod".to_string()],
             roles: vec!["coordinator".to_string()],
-            agent_version: "3.0.0".to_string(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_versions: vec!["nod-node/1".to_string()],
             capabilities: registry.effective_capabilities(&configured, &env()),
             limits: NodeLimits {

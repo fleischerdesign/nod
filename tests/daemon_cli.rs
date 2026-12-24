@@ -67,7 +67,7 @@ async fn handle_connection(stream: UnixStream, follow: FakeFollow) -> std::io::R
                         request.id,
                         json!({
                             "protocol_version": 1,
-                            "server_version": "3.0.0",
+                            "server_version": env!("CARGO_PKG_VERSION"),
                             "instance_id": "fake-instance",
                             "methods": [
                                 "status", "events.read", "events.follow",
@@ -181,7 +181,7 @@ fn snapshot_json() -> Value {
         "schema_version": 1,
         "instance_id": "fake-instance",
         "pid": 4242,
-        "version": "3.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "started_at": "2023-11-14T22:13:20Z",
         "lifecycle": "running",
         "paused": false,

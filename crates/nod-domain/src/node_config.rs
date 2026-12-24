@@ -1565,13 +1565,13 @@ mod tests {
         assert!(!config.transport.iroh.enabled);
         assert_eq!(config.state.root, PathBuf::from("/var/lib/nod"));
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &env(),
         );
         assert!(descriptor.capabilities.is_empty());
-        assert_eq!(descriptor.agent_version, "3.0.0");
+        assert_eq!(descriptor.agent_version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
@@ -1753,7 +1753,7 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
         )
         .unwrap();
         let without_feature = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &env(),
@@ -1762,7 +1762,7 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
         let mut enabled = env();
         enabled.features.insert("exec.command".to_string());
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &enabled,
@@ -1779,14 +1779,14 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
         let mut environment = env();
         environment.transports.remove("iroh");
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &environment,
         );
         assert!(!descriptor.has_capability(&NodeCapabilityId::parse("transport.iroh").unwrap()));
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &env(),
@@ -1921,7 +1921,7 @@ max_streams = 64
         let mut environment = env();
         environment.root = false;
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &environment,
@@ -1970,7 +1970,7 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
         environment.features.insert("artifacts".to_string());
         environment.features.insert("cache".to_string());
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &environment,
@@ -1981,7 +1981,7 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
         environment.features.remove("artifacts");
         environment.features.remove("cache");
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &environment,
@@ -2030,7 +2030,7 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
     fn artifacts_capabilities_are_removed_from_descriptor_when_disabled() {
         let config = NodeConfig::parse("[capabilities]\nenabled = [\"exec.status\"]\n").unwrap();
         let descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &env(),

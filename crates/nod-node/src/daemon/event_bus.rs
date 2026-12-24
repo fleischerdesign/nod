@@ -639,7 +639,7 @@ mod tests {
             schema_version: 1,
             instance_id: "NEW".to_string(),
             pid: 1,
-            version: "3.0.0".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: from_unix_secs(1_700_000_000),
             lifecycle: Lifecycle::Running,
             paused: false,

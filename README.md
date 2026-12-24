@@ -4,6 +4,51 @@
 
 Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener by default; the only opt-in inbound listener is the plain-HTTP Nix binary-cache compatibility frontend (`[cache.http]`, off by default) intended behind a TLS-terminating reverse proxy. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band. The core is vendor- and SaaS-agnostic: self-hosted use has full policy, approvals, audit, authority and coordinator parity without license gates or phone-home; hosted multi-tenant products are outside this repository.
 
+## Installation
+
+Requires Nix with flakes enabled (for a source checkout, run the commands from the repository root).
+
+```bash
+# Run without installing
+nix run github:fleischerdesign/nod -- --version
+
+# Install the default package into your profile
+nix profile install github:fleischerdesign/nod#default
+
+# Build the default package
+nix build github:fleischerdesign/nod#default
+```
+
+Releases are tagged `v4.x`; `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+
+Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
+
+### Flake input and NixOS module
+
+Add nod as a flake input and import its NixOS module; full options are documented in [docs/reference/configuration.md](docs/reference/configuration.md), with cache deployment guidance in [docs/operations/cache.md](docs/operations/cache.md):
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nod.url = "github:fleischerdesign/nod";
+  };
+
+  outputs = { self, nixpkgs, nod, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        nod.nixosModules.default
+        {
+          nod.enable = true;
+          # nod.node.* and nod.daemon.* configure the node and daemon.
+        }
+      ];
+    };
+  };
+}
+```
+
 ## Key features
 
 - **Unified node runtime**: one `nod` binary provides the CLI, `nod mcp`, `nod daemon`, capability presets, coordinator observation and a coordinator worker library; nodes are equal in software and differ by enabled capabilities, runtime preconditions and local policy.
@@ -115,6 +160,7 @@ Hexagonal architecture in workspace crates:
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md) — release history and migration notes
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Self-hosted cache operations guide](docs/operations/cache.md)

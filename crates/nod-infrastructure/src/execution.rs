@@ -1170,7 +1170,7 @@ mod tests {
             env.features.insert("artifacts".into());
         }
         config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".into()],
             &NodeCapabilitySet::builtin(),
             &env,

@@ -511,7 +511,7 @@ mod tests {
             "schema_version": 1,
             "instance_id": "i",
             "pid": 1,
-            "version": "3.0.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "started_at": "2023-11-14T22:13:20Z",
             "lifecycle": "running",
             "paused": false,

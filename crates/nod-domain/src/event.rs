@@ -692,12 +692,12 @@ mod tests {
 
         let value = serde_json::to_value(record(Event::DaemonStarted {
             pid: 42,
-            version: "3.0.0".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         }))
         .unwrap();
         assert_eq!(value["event"]["type"], "daemon_started");
         assert_eq!(value["event"]["data"]["pid"], 42);
-        assert_eq!(value["event"]["data"]["version"], "3.0.0");
+        assert_eq!(value["event"]["data"]["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

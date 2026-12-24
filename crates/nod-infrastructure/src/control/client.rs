@@ -782,7 +782,7 @@ mod tests {
             assert_eq!(request.method, "initialize");
             let result = json!({
                 "protocol_version": 1,
-                "server_version": "3.0.0",
+                "server_version": env!("CARGO_PKG_VERSION"),
                 "instance_id": "i",
                 "methods": ["status"]
             });
@@ -816,7 +816,10 @@ mod tests {
         });
 
         let mut client = JsonRpcClient::new(client_read, client_write);
-        let initialized = client.initialize("nod", "3.0.0").await.unwrap();
+        let initialized = client
+            .initialize("nod", env!("CARGO_PKG_VERSION"))
+            .await
+            .unwrap();
         assert_eq!(initialized.instance_id, "i");
         let error = client.request("trigger", json!({})).await.unwrap_err();
         assert_eq!(error, DaemonControlError::Paused);
@@ -847,7 +850,7 @@ mod tests {
                     request.id,
                     json!({
                         "protocol_version": 1,
-                        "server_version": "3.0.0",
+                        "server_version": env!("CARGO_PKG_VERSION"),
                         "instance_id": "i",
                         "methods": ["events.follow"]
                     }),
@@ -882,7 +885,10 @@ mod tests {
         });
 
         let mut client = JsonRpcClient::new(client_read, client_write);
-        let initialized = client.initialize("nod", "3.0.0").await.unwrap();
+        let initialized = client
+            .initialize("nod", env!("CARGO_PKG_VERSION"))
+            .await
+            .unwrap();
         assert_eq!(initialized.instance_id, "i");
         let value = client
             .request("events.follow", json!({ "after": null }))

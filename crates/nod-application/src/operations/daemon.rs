@@ -711,7 +711,7 @@ mod operation_tests {
             schema_version: 1,
             instance_id: "11111111-1111-4111-8111-111111111111".to_string(),
             pid: 42,
-            version: "3.0.0".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: from_unix_secs(1_700_000_000),
             lifecycle: Lifecycle::Running,
             paused: false,

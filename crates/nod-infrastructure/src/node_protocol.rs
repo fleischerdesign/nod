@@ -1562,7 +1562,7 @@ mod tests {
         };
         env.transports.insert("iroh".into());
         let mut descriptor = config.descriptor(
-            "3.0.0",
+            env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".into()],
             &NodeCapabilitySet::builtin(),
             &env,
