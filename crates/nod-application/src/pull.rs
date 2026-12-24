@@ -359,23 +359,16 @@ impl PullPermitWorker {
                 ));
                 continue;
             }
+            // Keep the artifact journal operation id (`store_pull:<key>:<digest>`)
+            // within the 256-character journal bound: permit id plus the
+            // immutable source position is sufficient for retry idempotency.
+            let idempotency_key = format!("gitops-permit-pull:{}:{}", permit.permit_id, index);
             let args = json!({
                 "source": source.source_ticket,
                 "transport": "iroh",
                 "manifest_hash": source.manifest_hash,
-                "idempotency_key": format!(
-                    "gitops-permit-pull:{}:{}:{}",
-                    permit.permit_id,
-                    source.node_id.to_hex(),
-                    source.manifest_hash
-                ),
+                "idempotency_key": idempotency_key,
             });
-            let idempotency_key = format!(
-                "gitops-permit-pull:{}:{}:{}",
-                permit.permit_id,
-                source.node_id.to_hex(),
-                source.manifest_hash
-            );
             match self
                 .execute_handler_with_key(
                     builtin::STORE_PULL,
@@ -968,6 +961,11 @@ mod tests {
         assert_eq!(pull.plan_hash.as_deref(), Some(permit.plan_hash.as_str()));
         assert_eq!(pull.authority_epoch, Some(1));
         assert_eq!(pull.arguments["source"], "nod-iroh:v1:publisher");
+        assert_eq!(
+            pull.arguments["idempotency_key"],
+            "gitops-permit-pull:p-1:0"
+        );
+        assert!(pull.idempotency_key.len() < 100);
         let activate = calls
             .iter()
             .find(|request| request.capability.as_str() == builtin::EXEC_ACTIVATE)
