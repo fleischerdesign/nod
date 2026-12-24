@@ -11,5 +11,8 @@ pub mod semantics;
 pub use codec::{
     ProtocolVersion, NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
 };
+
+/// Optional protocol feature advertising signed target-side pull permits.
+pub const GIT_OPS_PERMIT_FEATURE: &str = "gitops-permit-v1";
 pub use error::{ProtocolErrorBody, ProtocolErrorKind, ProtocolFailure};
 pub use messages::{decode_envelope, encode_envelope, Envelope, Message};

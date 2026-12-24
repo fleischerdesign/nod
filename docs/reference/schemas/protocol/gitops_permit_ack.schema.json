@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Target acknowledgement of a permit (queued or rejected, not execution result).",
+  "properties": {
+    "accepted": {
+      "description": "Whether the permit was accepted for execution.",
+      "type": "boolean"
+    },
+    "authority_epoch": {
+      "description": "Authority epoch echoed from the permit.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "code": {
+      "default": null,
+      "description": "Stable rejection code, when rejected.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "default": null,
+      "description": "Human-readable rejection detail, when rejected.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "permit_id": {
+      "description": "Permit id being acknowledged.",
+      "type": "string"
+    },
+    "queued": {
+      "description": "Whether the permit is now queued (accepted implies queued).",
+      "type": "boolean"
+    },
+    "sequence": {
+      "description": "Sequence echoed from the permit.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "permit_id",
+    "accepted",
+    "queued",
+    "authority_epoch",
+    "sequence"
+  ],
+  "title": "GitOpsPermitAck",
+  "type": "object"
+}

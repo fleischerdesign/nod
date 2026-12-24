@@ -134,7 +134,10 @@ impl IrohCachePeerClient {
             anchors: TrustAnchors::new([candidate.node_id]),
             tenant: self.config.trust.tenant.clone(),
             trust_domain: self.config.trust.trust_domain.clone(),
-            required_features: features,
+            required_features: vec![
+                "capabilities-v1".to_string(),
+                crate::node_protocol::CACHE_PEER_FEATURE.to_string(),
+            ],
         };
         ack.verify(&hello, &expectation, now())
             .map_err(handshake_error_to_nod)?;

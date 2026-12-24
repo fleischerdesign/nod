@@ -6,6 +6,7 @@ use serde_json::Value;
 use nod_domain::identity::{
     EnrollmentRequest, EnrollmentResponse, RevocationList, RotationStatement,
 };
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
 use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal};
 
 use crate::codec::ProtocolVersion;
@@ -87,6 +88,9 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("lease_ack", schema::<LeaseAck>()),
         ("health_probe", schema::<HealthProbe>()),
         ("health_result", schema::<HealthResult>()),
+        ("gitops_permit", schema::<GitOpsPermit>()),
+        ("gitops_permit_ack", schema::<GitOpsPermitAck>()),
+        ("pull_artifact_source", schema::<PullArtifactSource>()),
         ("principal", schema::<Principal>()),
         ("delegation_grant", schema::<DelegationGrant>()),
         ("approval_assertion", schema::<ApprovalAssertion>()),

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One ordered artifact source a target may pull a closure from.",
+  "properties": {
+    "manifest_hash": {
+      "description": "Signed artifact manifest hash.",
+      "type": "string"
+    },
+    "node_id": {
+      "description": "Node id that signed/serves the artifact manifest and data.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "source_ticket": {
+      "description": "Iroh source ticket (or equivalent artifact source address).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "node_id",
+    "source_ticket",
+    "manifest_hash"
+  ],
+  "title": "PullArtifactSource",
+  "type": "object"
+}

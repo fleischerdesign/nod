@@ -1971,6 +1971,192 @@
       ],
       "type": "object"
     },
+    "GitOpsPermit": {
+      "additionalProperties": false,
+      "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Action the target may perform."
+        },
+        "artifact_sources": {
+          "default": [],
+          "description": "Ordered artifact sources the target may pull from.",
+          "items": {
+            "$ref": "#/$defs/PullArtifactSource"
+          },
+          "type": "array"
+        },
+        "authority_epoch": {
+          "description": "Rollout authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_closure": {
+          "description": "Verified expected closure store path (required for non-rollback).",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh nonce preventing replay.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "permit_id": {
+          "description": "Unique permit id.",
+          "type": "string"
+        },
+        "plan_hash": {
+          "description": "Deterministic GitOps plan hash the permit belongs to.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Source revision the rollout reconciles.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Monotonic per-target permit sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature": {
+          "description": "Signature over all fields except `signature`.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signing authority node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "target_host": {
+          "description": "Target host the permit is bound to.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "permit_id",
+        "plan_hash",
+        "revision",
+        "target_host",
+        "action",
+        "expected_closure",
+        "authority_epoch",
+        "sequence",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signer",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "GitOpsPermitAck": {
+      "additionalProperties": false,
+      "description": "Target acknowledgement of a permit (queued or rejected, not execution result).",
+      "properties": {
+        "accepted": {
+          "description": "Whether the permit was accepted for execution.",
+          "type": "boolean"
+        },
+        "authority_epoch": {
+          "description": "Authority epoch echoed from the permit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "code": {
+          "default": null,
+          "description": "Stable rejection code, when rejected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "default": null,
+          "description": "Human-readable rejection detail, when rejected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permit_id": {
+          "description": "Permit id being acknowledged.",
+          "type": "string"
+        },
+        "queued": {
+          "description": "Whether the permit is now queued (accepted implies queued).",
+          "type": "boolean"
+        },
+        "sequence": {
+          "description": "Sequence echoed from the permit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "permit_id",
+        "accepted",
+        "queued",
+        "authority_epoch",
+        "sequence"
+      ],
+      "type": "object"
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
     "HandshakeFinish": {
       "additionalProperties": false,
       "description": "Initiator final proof over the full transcript.",
@@ -3300,6 +3486,31 @@
         }
       ]
     },
+    "PullArtifactSource": {
+      "additionalProperties": false,
+      "description": "One ordered artifact source a target may pull a closure from.",
+      "properties": {
+        "manifest_hash": {
+          "description": "Signed artifact manifest hash.",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "Node id that signed/serves the artifact manifest and data.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "source_ticket": {
+          "description": "Iroh source ticket (or equivalent artifact source address).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "source_ticket",
+        "manifest_hash"
+      ],
+      "type": "object"
+    },
     "RevocationEntry": {
       "additionalProperties": false,
       "description": "Revocation entry for one node key.",
@@ -4525,6 +4736,40 @@
         },
         "type": {
           "const": "health_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/GitOpsPermit"
+        },
+        "type": {
+          "const": "gitops_permit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Pull permit acceptance/rejection acknowledgement.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/GitOpsPermitAck"
+        },
+        "type": {
+          "const": "gitops_permit_ack",
           "type": "string"
         }
       },

@@ -21,6 +21,7 @@ use nod_domain::identity::{
     EnrollmentRequest, EnrollmentResponse, NodeId, NodeKeypair, Nonce, RevocationList,
     RotationStatement, Signature,
 };
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
 use nod_domain::time::Timestamp;
 use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal, SignedRequest};
 
@@ -169,6 +170,12 @@ pub enum Message {
     HealthProbe(HealthProbe),
     /// Health result.
     HealthResult(HealthResult),
+    /// Signed target-side pull execution permit (`gitops-permit-v1`).
+    #[serde(rename = "gitops_permit")]
+    GitOpsPermit(Box<GitOpsPermit>),
+    /// Pull permit acceptance/rejection acknowledgement.
+    #[serde(rename = "gitops_permit_ack")]
+    GitOpsPermitAck(GitOpsPermitAck),
 }
 
 impl Message {
@@ -237,6 +244,12 @@ impl Message {
             Message::LeaseAck(value) => value.validate(),
             Message::HealthProbe(value) => value.validate(),
             Message::HealthResult(value) => value.validate(),
+            Message::GitOpsPermit(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::GitOpsPermitAck(value) => value
+                .validate()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
         }
     }
 }
@@ -2097,6 +2110,86 @@ mod tests {
         };
         revoke.sign(&signer).unwrap();
         revoke.verify(now()).unwrap();
+    }
+
+    #[test]
+    fn gitops_permit_and_ack_round_trip_sign_and_validate() {
+        use nod_domain::node_config::GitOpsPullAction;
+        use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
+
+        let signer = key(7);
+        let mut permit = GitOpsPermit {
+            permit_id: "permit-1".into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: "target-a".into(),
+            action: GitOpsPullAction::Switch,
+            expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
+            artifact_sources: vec![PullArtifactSource {
+                node_id: signer.node_id(),
+                source_ticket: "nod-iroh:v1:ticket".into(),
+                manifest_hash: "b".repeat(64),
+            }],
+            authority_epoch: 1,
+            sequence: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_300),
+            nonce: Nonce::from_bytes([8; 32]),
+            signer: signer.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        permit.sign(&signer).unwrap();
+        permit.verify(now()).unwrap();
+        let env = envelope(Message::GitOpsPermit(Box::new(permit.clone())));
+        let frame = encode_envelope(&env).unwrap();
+        let decoded = decode_envelope(&frame).unwrap();
+        assert_eq!(decoded, env);
+        let ack = Message::GitOpsPermitAck(GitOpsPermitAck::accepted(&permit));
+        let env = envelope(ack);
+        let decoded = decode_envelope(&encode_envelope(&env).unwrap()).unwrap();
+        assert_eq!(decoded, env);
+        let rejected = Message::GitOpsPermitAck(GitOpsPermitAck::rejected(
+            &permit,
+            "gitops.permit_stale_sequence",
+            "sequence 1 is stale",
+        ));
+        let env = envelope(rejected);
+        decode_envelope(&encode_envelope(&env).unwrap()).unwrap();
+
+        let mut tampered = permit.clone();
+        tampered.sequence = 2;
+        assert!(tampered.verify(now()).is_err());
+        let mut invalid = permit;
+        invalid.artifact_sources.clear();
+        assert!(Message::GitOpsPermit(Box::new(invalid)).validate().is_err());
+    }
+
+    #[test]
+    fn gitops_permit_feature_is_optional_for_nod_node_1_compatibility() {
+        use crate::semantics::negotiate_features;
+        use crate::GIT_OPS_PERMIT_FEATURE;
+        let available = vec![
+            "capabilities-v1".to_string(),
+            "cache-peer-v1".to_string(),
+            GIT_OPS_PERMIT_FEATURE.to_string(),
+        ];
+        let required = vec!["capabilities-v1".to_string()];
+        let old_peer = vec!["capabilities-v1".to_string()];
+        let negotiated = negotiate_features(&old_peer, &required, &available).unwrap();
+        assert_eq!(negotiated, vec!["capabilities-v1".to_string()]);
+        assert!(!negotiated
+            .iter()
+            .any(|feature| feature == GIT_OPS_PERMIT_FEATURE));
+        let new_peer = vec![
+            "capabilities-v1".to_string(),
+            GIT_OPS_PERMIT_FEATURE.to_string(),
+        ];
+        let negotiated = negotiate_features(&new_peer, &required, &available).unwrap();
+        assert!(negotiated
+            .iter()
+            .any(|feature| feature == GIT_OPS_PERMIT_FEATURE));
     }
 
     #[test]
