@@ -120,8 +120,14 @@ Documented in `docs/verification-matrix.md`:
   disk-full and large transfer/resume are integration tests.
 - Long-running soak/leak testing is not part of the normal gate; ignored
   performance harnesses can be repeated.
-- Cache tiers/peer caching (I10) are planned and not implemented; do not
-  report them as shipped.
+- Cache tiers/peer caching (I10) are implemented (ADR-072–074): cache engine
+  and opt-in HTTP frontend, Tier 0/1/1b/2 peer serving, rollout seeding and
+  prefetch, build-through, signing-key lifecycle, optional S3-compatible
+  storage, scrub/repair, failure-injection/property/fuzz tests, cache VM
+  checks (`vm-cache*`) and ignored benchmarks. Deferred cache items are listed
+  in `docs/verification-matrix.md` and `docs/architecture/cache-positioning.md`
+  (no TLS termination in core, no xz/bzip2, no multi-writer S3 coordination,
+  no cargo-fuzz/soak workspace, no public discovery/WAN/real-cloud S3 tests).
 
 ## Consequences
 

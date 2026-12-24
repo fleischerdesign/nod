@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-023 (TCP reachability and SSH multiplexing — historical), ADR-048 (daemon runtime and control protocol)
-- **Related:** ADR-064 (node protocol and identity), ADR-067 (SSH-free execution), ADR-070 (verification and performance), [iroh-transport-and-network.spec.md](../spec/iroh-transport-and-network.spec.md)
+- **Related:** ADR-064 (node protocol and identity), ADR-067 (SSH-free execution), ADR-070 (verification and performance), ADR-072 (opt-in cache HTTP frontend), ADR-073 (cache peer protocol), [iroh-transport-and-network.spec.md](../spec/iroh-transport-and-network.spec.md)
 
 ## Context
 
@@ -51,12 +51,14 @@ transport-neutral `TransportPort`/`ConnectionPort`/`StreamPort` ports:
   self-hosted defaults never depend on public relays. Relays forward
   encrypted QUIC packets and cannot read payload; discovery is explicit, not a
   mandatory public DHT.
-- Network model: Iroh opens UDP sockets only. There is no inbound TCP
-  listener. Firewall guidance: allow outbound UDP/QUIC to configured relays and
-  peers; inbound UDP is optional and only improves direct/holepunch success;
-  outbound-only networks work through a configured relay. Strict Iroh-only
-  deployments that leave TLS fallback disabled cannot traverse networks that
-  block UDP/QUIC.
+- Network model: Iroh opens UDP sockets only. The transport creates no
+  inbound TCP listener; the only opt-in inbound TCP listener in nod is the
+  separate Nix HTTP binary-cache compatibility frontend (`[cache.http]`,
+  disabled by default; ADR-072). Firewall guidance: allow outbound UDP/QUIC to
+  configured relays and peers; inbound UDP is optional and only improves
+  direct/holepunch success; outbound-only networks work through a configured
+  relay. Strict Iroh-only deployments that leave TLS fallback disabled cannot
+  traverse networks that block UDP/QUIC.
 - Relay status/events (`RelayConnected`, `RelayDegraded`, `RelayRecovered`,
   `FallbackSuggested`) and a secret-free metadata snapshot (ready, node id,
   ticket, relay mode/URLs/states, active connections) feed transport
@@ -87,7 +89,8 @@ SSH transport/adapters, `SshProfile`, `ssh_args`/`NOD_SSHOPTS`, SSH bridge and
 remote-builder integration are removed from nod. Bootstrap, enrollment-token
 delivery and rescue when a node is unreachable remain out of band (NixOS
 module/image/installer/console/operator's external tools); nod does not repair
-an unreachable node. No inbound TCP listener is opened by any transport;
+an unreachable node. No inbound TCP listener is opened by any transport (the
+separate opt-in cache HTTP frontend is not a transport; ADR-072);
 metrics/events/control are served over the local Unix socket and the node
 protocol.
 

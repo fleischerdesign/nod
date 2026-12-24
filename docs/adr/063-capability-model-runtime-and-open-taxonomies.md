@@ -32,8 +32,12 @@ resolved by adapters.
   `git.sync`, `source.import`, `provider.run`, `coordinate.plan`,
   `coordinate.apply`, `coordinate.sync`, `coordinate.provider`, `peer.connect`,
   `transport.tls`, `transport.iroh`, `sign.audit`, `approvals.mediate`,
-  `desired.gitops`, `cache.serve`, plus plugin/provider capabilities such as
-  `provider.run.cloudflare`.
+  `desired.gitops`, `cache.serve`, plus the I10 cache capabilities
+  (`cache.status`, `cache.push`, `cache.verify`, `cache.gc`, `cache.pin`,
+  `cache.unpin`, `cache.export`, `cache.delete`, `cache.rebuild`,
+  `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, `cache.keys`,
+  `cache.scrub`, `cache.repair`; ADR-072–074) and plugin/provider capabilities
+  such as `provider.run.cloudflare`.
 - `CapabilityDescriptor` carries id, version, protocol features, description,
   open requirements (`nix`, `systemd`, `root`, `network`, `architectures`,
   `provider_binary`, `provider_plugin_version`, open `transports` and

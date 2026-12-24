@@ -7,6 +7,8 @@
 - **Related:** ADR-058 (agent credentials), ADR-059 (policy composition), [cli-policy-and-mcp-surface.spec.md](../spec/cli-policy-and-mcp-surface.spec.md), [mcp-server.spec.md](../spec/mcp-server.spec.md)
 
 > Historical count note: this ADR recorded 33 operations, 32 MCP tools and 18 read-only tools at its decision time; later I10 cache additions bring the current catalog to 51 operations, 50 MCP tools and 23 read-only tools.
+>
+> Historical I10 note: all current `nod cache` CLI leaves delegate to catalog operations (`cache_*`) as already-enforced commands; the `cli_cache` policy capability and `cache push --dry-run` leaf from the original decision are no longer present. `cache_keys` and its rotate/retire/revoke actions map to `cache_keys`/`cache_key_rotate`/`cache_key_retire`/`cache_key_revoke`.
 
 ## Context
 

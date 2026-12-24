@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-015 (store and generations), ADR-019 (store optimization and binary caching)
-- **Related:** ADR-063 (open artifact kinds/transports and capabilities), ADR-065 (Iroh transport), ADR-067 (SSH-free execution), [artifacts-and-nix-store.spec.md](../spec/artifacts-and-nix-store.spec.md)
+- **Related:** ADR-063 (open artifact kinds/transports and capabilities), ADR-065 (Iroh transport), ADR-067 (SSH-free execution), ADR-072 (cache engine and HTTP frontend), ADR-073 (cache tiers and peer serving), ADR-074 (cache trust, build-through and hardening), [artifacts-and-nix-store.spec.md](../spec/artifacts-and-nix-store.spec.md)
 
 ## Context
 
@@ -13,9 +13,10 @@ movement to SSH and providing no content-addressed, resumable,
 trust-verifiable data plane for peers. I4 moved store/artifact transfer onto
 `iroh-blobs` over the shared node endpoint, with signed canonical manifests,
 BLAKE3 chunk verification, Nix export/import verification, disk preflight,
-bounded parallelism and explicit serving allowlists. Cache peer tiers (I10)
-are planned later; this milestone only provides the store data plane and local
-cache primitives.
+bounded parallelism and explicit serving allowlists. This ADR covers the store
+data plane and local artifact cache primitives; the namespace cache engine,
+tiers, trust/build-through and hardening built on it are recorded in
+ADR-072–074.
 
 ## Decision
 
@@ -115,6 +116,9 @@ import as above. Nix remains the final safe importer.
   or blob hashes for serving). All three are catalog operations
   (`store_pull`, `store_serve`, `cache_serve`), policy/approval gated and
   audited as `AuditOperation::store()`, with progress events for pull/serve.
+  The `cache.serve` capability also gates retained Tier 2 namespace-cache
+  peer serving when `[cache]` is enabled (ADR-072/073); `cache_serve` remains
+  the artifact-cache allowlist operation.
 - `exec.build` may opportunistically export its built closure to the artifact
   service when artifacts are enabled, and the execution router uses
   `store.serve`/`store.pull` to transfer closures between local and remote
@@ -122,24 +126,25 @@ import as above. Nix remains the final safe importer.
 - Local cache configuration is explicit; no fleet-wide replication or
   automatic background pull is performed.
 
-### 5. Cache tiers (I10)
+### 5. Cache engine, tiers and trust (I10)
 
-The separate cache design defines tiers — Tier 0 serving from the local Nix
-store with zero extra persistent bytes and GC-root leases, Tier 1 bounded
-staging cleared after import, optional Tier 1b bounded peer cache and Tier 2
-retained cache nodes/object storage, rollout-aware peer seeding, availability
-records and source selection. I10b1 implements Tier 0 on-demand serving with
-temporary GC-root leases, bounded Tier 1 staging, explicit peer namespace
-grants, multi-source fetch with explicit upstream HTTP read-through and the
-`nod cache peers`/`nod cache fetch` surfaces; I10b2 adds Tier 1b/wave seeding
-and I10c-1 adds policy-gated `exec.build` build-through plus signing-key
-rotation/revocation; I10c-2 adds optional S3-compatible object storage
-behind the storage port, non-destructive scrub and approval-gated repair,
-failure-injection/property/model/fuzz tests, `vm-cache-fleet` and cache
-benchmarks. Cache TLS termination remains expected at a reverse proxy;
-xz/bzip2 codecs, multi-writer S3 coordination beyond single-writer-per-
-namespace/rebuildable-index semantics, soak/fuzz workspaces and the full
-Writer documentation pass remain future work.
+The namespace cache engine and its storage forms build on this data plane and
+are recorded in ADR-072 (FastCDC/BLAKE3 two-level chunk store, canonical
+manifests/narinfo, embedded redb index, local/S3 storage, namespace scoping,
+opt-in Nix HTTP read/write frontend, catalog/CLI surfaces), ADR-073 (Tier 0
+on-demand local-store serving with GC-root leases, Tier 1 bounded staging
+cleared after import, optional Tier 1b bounded peer cache, Tier 2 retained
+cache, rollout-aware seeding/availability hints, source selection and explicit
+`cache prefetch`) and ADR-074 (trust/signatures, proof-of-possession,
+conflict guard, policy-gated `exec.build` build-through, signing-key
+rotation/retirement/revocation, optional S3-compatible object storage,
+non-destructive scrub and approval-gated repair, hardening/verification and
+explicit limits). Active specs are
+`cache-engine-and-http.spec.md`,
+`cache-peer-serving-and-tiers.spec.md` and
+`cache-trust-build-through-and-keys.spec.md`; this ADR's
+`artifacts-and-nix-store.spec.md` keeps the I4 artifact scenarios and points
+to them.
 
 ## Consequences
 
@@ -152,11 +157,12 @@ Writer documentation pass remain future work.
   failures and partial transfers have bounded, typed handling and cleanup.
 - The Nix store remains canonical after import; temp payloads/GC roots are
   managed explicitly.
-- Cache tiers from the I10 brief are implemented with on-demand Tier 0,
-  bounded Tier 1 staging/1b peer cache, retained Tier 2 with optional
-  S3-compatible objects, policy-gated build-through, signed manifests and
-  scrub/repair; cache TLS termination stays at a reverse proxy and no
-  multi-writer S3 linearizability is claimed.
+- Cache tiers and hardening are implemented as recorded in ADR-072–074:
+  on-demand Tier 0, bounded Tier 1 staging/1b peer cache, retained Tier 2
+  with optional S3-compatible objects, policy-gated build-through, signed
+  manifests and scrub/repair; cache TLS termination stays at a reverse proxy,
+  no multi-writer S3 linearizability is claimed and explicit limits remain
+  documented.
 
 ## Rejected alternatives
 
@@ -172,8 +178,8 @@ Writer documentation pass remain future work.
 - **A separate blob server/listener or public DHT** — another port/attack
   surface and dependence; `iroh-blobs` mounts on the node endpoint.
 - **Pre-chunking every local store path (I10 Tier 0 alternative)** — doubles
-  storage and GC work; the future tier design chooses on-demand NAR
-  export/chunking.
+  storage and GC work; the I10 tier design chooses on-demand NAR
+  export/chunking (ADR-073).
 
 ## Implementation
 
@@ -183,4 +189,5 @@ iroh_blobs,nix,http_cache}.rs`, `infrastructure/execution.rs` (`exec.build`
 publish, store capabilities), `domain/node_config.rs` (`ArtifactsConfig`),
 `tests/nixos/vm-artifacts.nix`,
 `nod-infrastructure/tests/artifacts_integration.rs` and property tests. See
-[artifacts-and-nix-store.spec.md](../spec/artifacts-and-nix-store.spec.md).
+[artifacts-and-nix-store.spec.md](../spec/artifacts-and-nix-store.spec.md)
+and, for the I10 cache built on this data plane, ADR-072–074.
