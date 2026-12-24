@@ -1149,23 +1149,18 @@ async fn run(
                 )
                 .await?;
             }
-            nod::config::options::CacheCommands::Fetch {
-                store_path,
-                no_closure,
-                namespace,
-                approval_id,
-                flake,
-                node_config,
-            } => {
-                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            nod::config::options::CacheCommands::Fetch { args } => {
+                let parsed = nod::commands::cache::parse_fetch_cli_args(&args)?;
+                let flake_path = effective_flake(Path::new(&parsed.flake), Path::new("."))?;
                 nod::commands::cache::execute_cache_fetch(
                     governance,
                     &flake_path,
-                    store_path,
-                    no_closure,
-                    namespace,
-                    approval_id,
-                    node_config.as_deref(),
+                    parsed.store_path,
+                    parsed.deriver,
+                    parsed.no_closure,
+                    parsed.namespace,
+                    parsed.approval_id,
+                    parsed.node_config.as_deref(),
                     output,
                 )
                 .await?;
@@ -1185,6 +1180,12 @@ async fn run(
                     output,
                 )
                 .await?;
+            }
+            nod::config::options::CacheCommands::Keys { args } => {
+                let parsed = nod::commands::cache::parse_keys_cli_args(&args)?;
+                let flake_path = effective_flake(Path::new(&parsed.flake), Path::new("."))?;
+                nod::commands::cache::execute_keys(governance, &flake_path, &parsed, output)
+                    .await?;
             }
             nod::config::options::CacheCommands::Serve {
                 artifact_ids,

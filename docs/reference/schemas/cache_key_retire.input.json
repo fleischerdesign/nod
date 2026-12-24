@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_key_retire`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key": {
+      "description": "Active non-primary signing key id to retire.",
+      "type": "string"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "key"
+  ],
+  "title": "CacheKeyRetireInput",
+  "type": "object"
+}

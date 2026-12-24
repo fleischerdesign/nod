@@ -24,9 +24,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::cache::availability::SnapshotCacheAvailabilityHints;
+use crate::cache::build_executor::IrohCacheBuildExecutor;
 use crate::cache::http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 use crate::cache::index::RedbCacheIndex;
 use crate::cache::iroh_peer::IrohCachePeerClient;
+use crate::cache::key_state::FileCacheKeyStateStore;
 use crate::cache::nix_export::LocalCacheNixExport;
 use crate::cache::peer_cache::LocalPeerCache;
 use crate::cache::peer_directory::ConfiguredCachePeerDiscovery;
@@ -87,6 +89,7 @@ impl RuntimeCache {
             config.cache.stage.clone(),
             clock.clone(),
         )?);
+        let key_state = Arc::new(FileCacheKeyStateStore::new(cache_dir.join("keys")));
         let peer_cache = if config.cache.peer.enabled {
             Some(Arc::new(LocalPeerCache::open(
                 cache_dir.join("peer-cache"),
@@ -117,6 +120,7 @@ impl RuntimeCache {
             data: storage.clone(),
             nix_export: Some(nix_export),
             signer,
+            key_state: Some(key_state),
             clock,
             usage: usage.unwrap_or_else(|| Arc::new(nod_domain::ports::cache::NoopCacheUsageSink)),
             trust_source: None,
@@ -131,7 +135,8 @@ impl RuntimeCache {
             gc_grace_secs: config.cache.gc_grace_secs,
         };
         options.validate()?;
-        let mut service = CacheService::new(ports, options);
+        let mut service =
+            CacheService::new(ports, options).with_signing_config(config.cache.signing.clone());
         if let Some(keypair) = &keypair {
             service = service.with_node_signer(keypair.clone());
         }
@@ -143,9 +148,11 @@ impl RuntimeCache {
         }
         let now = <SystemCacheClock as CacheClockPort>::now(&SystemCacheClock);
         let namespace_record = config.cache.namespace_record(now)?;
+        let namespace = config.cache.parsed_namespace()?;
         service
             .configure_namespace(namespace_record, &CacheOperationContext::system(None))
             .await?;
+        service.initialize_key_state(&namespace).await?;
         let _ = service.cleanup_expired().await;
         let service = Arc::new(service);
 
@@ -165,6 +172,7 @@ impl RuntimeCache {
             } else {
                 Some(Arc::new(HttpUpstreamCache::new()?))
             };
+        let peer_client_available = peer_client.is_some();
         let mut peer_service = CachePeerService::new(
             service.clone(),
             staging.clone() as Arc<dyn CacheStagingPort>,
@@ -175,6 +183,21 @@ impl RuntimeCache {
         if let Some(peer_cache) = &peer_cache {
             peer_service =
                 peer_service.with_peer_cache(peer_cache.clone() as Arc<dyn CachePeerCachePort>);
+        }
+        if config.cache.build_through.enabled {
+            let keypair = keypair.clone().ok_or_else(|| {
+                NodError::config("cache.build_through requires a node identity keypair")
+            })?;
+            let iroh = iroh.cloned().ok_or_else(|| {
+                NodError::config("cache.build_through requires the Iroh transport to be enabled")
+            })?;
+            if !peer_client_available {
+                return Err(NodError::config(
+                    "cache.build_through requires an Iroh outbound cache peer client",
+                ));
+            }
+            let executor = IrohCacheBuildExecutor::new(config.clone(), keypair, iroh);
+            peer_service = peer_service.with_build_through_executor(Arc::new(executor));
         }
         let snapshot_hints: Arc<dyn CacheAvailabilityHintPort> =
             Arc::new(SnapshotCacheAvailabilityHints::new(Arc::new(
@@ -237,7 +260,7 @@ impl RuntimeCache {
             staging,
             http: tokio::sync::Mutex::new(http_server),
             http_addr,
-            namespace: config.cache.parsed_namespace()?,
+            namespace,
             cleanup_shutdown,
             cleanup_join: tokio::sync::Mutex::new(Some(cleanup_join)),
         })

@@ -103,6 +103,7 @@ async fn runtime(read_policy: CacheHttpReadPolicy) -> TestRuntime {
         data: storage.clone(),
         nix_export: None,
         signer: Some(signer.clone() as Arc<dyn nod_domain::ports::cache::CacheNixSignerPort>),
+        key_state: None,
         clock: Arc::new(SystemCacheClock),
         usage: Arc::new(NoUsage),
         trust_source: None,

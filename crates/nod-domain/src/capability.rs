@@ -105,6 +105,8 @@ pub mod builtin {
     pub const CACHE_PEER: &str = "cache.peer";
     /// Explicit policy-gated prefetch (Nix store or Tier 1b peer cache).
     pub const CACHE_PREFETCH: &str = "cache.prefetch";
+    /// Administer cache signing-key lifecycle/revocations.
+    pub const CACHE_KEYS: &str = "cache.keys";
 }
 
 /// A validated, namespaced node capability identifier (`exec.build`,
@@ -1443,6 +1445,20 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &["operation_progress"],
             "cache-prefetch.schema.json",
             "cache-prefetch-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_KEYS,
+            "1",
+            "Administer cache signing-key rotation overlap, retirement and revocation.",
+            CapabilityRequirements {
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(1), None, Some(60), None),
+            &[],
+            &[],
+            "cache-keys.schema.json",
+            "cache-keys-result.schema.json",
         ),
     ];
     descriptors.sort_by(|left, right| left.id.cmp(&right.id));

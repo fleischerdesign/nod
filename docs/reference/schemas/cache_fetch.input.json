@@ -16,6 +16,14 @@
       "description": "Fetch the complete reference closure (default true).",
       "type": "boolean"
     },
+    "deriver": {
+      "default": null,
+      "description": "Optional derivation store path hint used by policy-gated build-through.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "namespace": {
       "default": null,
       "description": "Namespace (defaults to the runtime namespace).",

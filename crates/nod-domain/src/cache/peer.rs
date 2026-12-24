@@ -1018,6 +1018,9 @@ pub struct CachePeerManifestQuery {
     pub namespace: CacheNamespace,
     /// Store path requested.
     pub store_path: String,
+    /// Optional derivation store path hint for policy-gated build-through on
+    /// a cache miss.
+    pub deriver: Option<String>,
 }
 
 /// Authorized response for a peer manifest query.
@@ -1192,6 +1195,9 @@ pub fn validate_peer_manifest_query(query: &CachePeerManifestQuery) -> Result<()
     validate_label("request_id", &query.request_id)?;
     query.namespace.validate()?;
     validate_nix_store_path(&query.store_path)?;
+    if let Some(deriver) = &query.deriver {
+        crate::cache::keys::validate_derivation_path(deriver)?;
+    }
     Ok(())
 }
 

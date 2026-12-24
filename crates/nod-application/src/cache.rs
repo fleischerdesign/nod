@@ -17,6 +17,11 @@ use uuid::Uuid;
 use nod_domain::actor::Actor;
 use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
 use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::cache::config::CacheSigningConfig;
+use nod_domain::cache::keys::{
+    validate_key_name, CacheKeyRevocation, CacheKeyState, CacheKeysReport, CacheSigningKeyRecord,
+    CACHE_KEY_STATE_VERSION,
+};
 use nod_domain::cache::model::*;
 pub use nod_domain::cache::model::{CachePinKind, CachePushOutcome};
 use nod_domain::cache::nix::{store_path_hash, NarInfo, NixSha256};
@@ -306,6 +311,43 @@ pub struct CacheNixPushRequest {
     pub context: CacheOperationContext,
 }
 
+/// Request to rotate a namespace into overlap signing with a new key.
+#[derive(Debug, Clone)]
+pub struct CacheKeyRotateRequest {
+    /// Namespace.
+    pub namespace: CacheNamespace,
+    /// New primary key id (must be loaded by the signer).
+    pub new_key: String,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
+/// Request to retire one active signing key.
+#[derive(Debug, Clone)]
+pub struct CacheKeyRetireRequest {
+    /// Namespace.
+    pub namespace: CacheNamespace,
+    /// Active key id to retire (must not be the primary key).
+    pub key: String,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
+/// Request to revoke a key id/trusted Nix key for a namespace.
+#[derive(Debug, Clone)]
+pub struct CacheKeyRevokeRequest {
+    /// Namespace.
+    pub namespace: CacheNamespace,
+    /// Key id to revoke.
+    pub key_name: String,
+    /// Optional pinned public key `<name>:<base64>`.
+    pub public_key: Option<String>,
+    /// Safe revocation reason label.
+    pub reason: String,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
 /// Zero-I/O cache application service.
 #[derive(Clone)]
 pub struct CacheService {
@@ -315,6 +357,8 @@ pub struct CacheService {
     audit: Option<Arc<dyn AuditStorePort>>,
     events: Option<Arc<dyn EventSink>>,
     namespace_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    signing_config: CacheSigningConfig,
+    memory_key_state: Arc<Mutex<HashMap<String, CacheKeyState>>>,
 }
 
 impl std::fmt::Debug for CacheService {
@@ -338,7 +382,15 @@ impl CacheService {
             audit: None,
             events: None,
             namespace_locks: Arc::new(Mutex::new(HashMap::new())),
+            signing_config: CacheSigningConfig::default(),
+            memory_key_state: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Binds primary/overlap signing key configuration.
+    pub fn with_signing_config(mut self, config: CacheSigningConfig) -> Self {
+        self.signing_config = config;
+        self
     }
 
     /// Attaches the node keypair used to sign cache manifests.
@@ -416,7 +468,8 @@ impl CacheService {
         let record = self.require_namespace(namespace).await?;
         manifest.validate(&self.options.limits)?;
         record.trust.verify_manifest(manifest)?;
-        record.trust.verify_nix_signatures(manifest)?;
+        self.verify_nix_signatures_checked(namespace, &record.trust, manifest)
+            .await?;
         Ok(record)
     }
 
@@ -435,7 +488,8 @@ impl CacheService {
         }
         let record = self.require_namespace(namespace).await?;
         manifest.validate(&self.options.limits)?;
-        record.trust.verify_nix_signatures(&manifest)?;
+        self.verify_nix_signatures_checked(namespace, &record.trust, &manifest)
+            .await?;
         if manifest.manifest_sig.is_none() {
             let signer = self.node_signer.as_ref().ok_or_else(|| {
                 NodError::artifact(
@@ -470,7 +524,8 @@ impl CacheService {
         };
         entry.manifest.validate(&self.options.limits)?;
         record.trust.verify_manifest(&entry.manifest)?;
-        record.trust.verify_nix_signatures(&entry.manifest)?;
+        self.verify_nix_signatures_checked(namespace, &record.trust, &entry.manifest)
+            .await?;
         Ok(Some(entry))
     }
 
@@ -729,6 +784,7 @@ impl CacheService {
             staging: nod_domain::cache::peer::CacheStageStats::default(),
             tier1b: nod_domain::cache::peer::CachePeerCacheStats::default(),
             seeding: nod_domain::cache::peer::CacheSeedingStatus::default(),
+            build_through: nod_domain::cache::build_through::CacheBuildThroughStatus::default(),
         })
     }
 
@@ -826,13 +882,547 @@ impl CacheService {
         }
     }
 
-    async fn final_signatures(&self, manifest: &CacheManifest) -> Result<Vec<String>, NodError> {
-        let mut signatures = manifest.sigs.clone();
+    fn default_key_state(&self, namespace: &CacheNamespace) -> Result<CacheKeyState, NodError> {
+        let _ = namespace;
+        self.signing_config.validate()?;
+        let loaded: Vec<String> = match &self.ports.signer {
+            Some(signer) => signer
+                .public_keys()
+                .into_iter()
+                .map(|public_key| {
+                    nod_domain::artifact::parse_nix_public_key(&public_key)
+                        .map(|(name, _)| name)
+                        .map_err(|error| {
+                            NodError::config(format!(
+                                "cache signer returned invalid public key: {error}"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        let mut state = CacheKeyState {
+            version: CACHE_KEY_STATE_VERSION,
+            ..Default::default()
+        };
+        if self.signing_config.is_configured() {
+            let Some(_signer) = &self.ports.signer else {
+                return Err(NodError::config(
+                    "cache.signing requires at least one configured signing_key_paths entry",
+                ));
+            };
+            let primary = match &self.signing_config.primary_key {
+                Some(primary) => primary.clone(),
+                None => loaded
+                    .iter()
+                    .find(|key| {
+                        !self
+                            .signing_config
+                            .overlap_keys
+                            .iter()
+                            .any(|overlap| overlap == *key)
+                    })
+                    .cloned()
+                    .or_else(|| loaded.first().cloned())
+                    .ok_or_else(|| {
+                        NodError::config(
+                            "cache.signing requires a primary key but no signing keys are loaded",
+                        )
+                    })?,
+            };
+            if !loaded.contains(&primary) {
+                return Err(NodError::config(format!(
+                    "cache.signing.primary_key `{primary}` is not loaded by the signer"
+                )));
+            }
+            for key in &self.signing_config.overlap_keys {
+                if key == &primary {
+                    return Err(NodError::config(
+                        "cache.signing.overlap_keys must not repeat primary_key",
+                    ));
+                }
+                if !loaded.contains(key) {
+                    return Err(NodError::config(format!(
+                        "cache.signing.overlap_keys `{key}` is not loaded by the signer"
+                    )));
+                }
+            }
+            state.primary_key = Some(primary.clone());
+            state.active_keys.push(primary);
+            for key in &self.signing_config.overlap_keys {
+                if !state.active_keys.contains(key) {
+                    state.active_keys.push(key.clone());
+                }
+            }
+        } else if let Some(first) = loaded.first() {
+            state.primary_key = Some(first.clone());
+            state.active_keys = loaded;
+        }
+        state.validate()?;
+        Ok(state)
+    }
+
+    async fn read_key_state(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<Option<CacheKeyState>, NodError> {
+        if let Some(port) = &self.ports.key_state {
+            let state = port.load(namespace)?;
+            if let Some(state) = &state {
+                state.validate()?;
+            }
+            return Ok(state);
+        }
+        let map = self.memory_key_state.lock().await;
+        Ok(map.get(namespace.as_str()).cloned())
+    }
+
+    async fn write_key_state(
+        &self,
+        namespace: &CacheNamespace,
+        state: &CacheKeyState,
+    ) -> Result<(), NodError> {
+        state.validate()?;
+        if let Some(port) = &self.ports.key_state {
+            port.save(namespace, state)?;
+        } else {
+            let mut map = self.memory_key_state.lock().await;
+            map.insert(namespace.as_str().to_string(), state.clone());
+        }
+        Ok(())
+    }
+
+    async fn ensure_key_state(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CacheKeyState, NodError> {
+        if let Some(state) = self.read_key_state(namespace).await? {
+            self.validate_key_state_against_signer(namespace, &state)?;
+            return Ok(state);
+        }
+        let state = self.default_key_state(namespace)?;
+        self.write_key_state(namespace, &state).await?;
+        Ok(state)
+    }
+
+    fn validate_key_state_against_signer(
+        &self,
+        namespace: &CacheNamespace,
+        state: &CacheKeyState,
+    ) -> Result<(), NodError> {
+        let _ = namespace;
+        state.validate()?;
+        if state.active_keys.is_empty() && state.primary_key.is_none() {
+            return Ok(());
+        }
+        let loaded: BTreeSet<String> = match &self.ports.signer {
+            Some(signer) => signer
+                .public_keys()
+                .into_iter()
+                .map(|public_key| {
+                    nod_domain::artifact::parse_nix_public_key(&public_key)
+                        .map(|(name, _)| name)
+                        .map_err(|error| {
+                            NodError::config(format!(
+                                "cache signer returned invalid public key: {error}"
+                            ))
+                        })
+                })
+                .collect::<Result<BTreeSet<_>, _>>()?,
+            None => BTreeSet::new(),
+        };
+        for key in &state.active_keys {
+            if !loaded.contains(key) {
+                return Err(NodError::config(format!(
+                    "active cache signing key `{key}` is not loaded by the signer"
+                )));
+            }
+        }
+        if let Some(primary) = &state.primary_key {
+            if !loaded.contains(primary) {
+                return Err(NodError::config(format!(
+                    "primary cache signing key `{primary}` is not loaded by the signer"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes and validates the persisted key lifecycle state at startup.
+    pub async fn initialize_key_state(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CacheKeysReport, NodError> {
+        self.require_namespace(namespace).await?;
+        let state = self.ensure_key_state(namespace).await?;
+        self.keys_report(namespace, &state).await
+    }
+
+    async fn revoked_key_names(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<BTreeSet<String>, NodError> {
+        Ok(self.ensure_key_state(namespace).await?.revoked_key_names())
+    }
+
+    async fn verify_nix_signatures_checked(
+        &self,
+        namespace: &CacheNamespace,
+        trust: &CacheTrustPolicy,
+        manifest: &CacheManifest,
+    ) -> Result<(), NodError> {
+        let revoked = self.revoked_key_names(namespace).await?;
+        trust.verify_nix_signatures_with_revoked(manifest, &revoked)?;
+        Ok(())
+    }
+
+    fn signing_key_records(
+        &self,
+        state: &CacheKeyState,
+    ) -> Result<Vec<CacheSigningKeyRecord>, NodError> {
+        let revoked = state.revoked_key_names();
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
         if let Some(signer) = &self.ports.signer {
-            let fingerprint = manifest.fingerprint()?;
-            for signature in signer.sign_fingerprint(&fingerprint)? {
-                if !signatures.contains(&signature) {
+            for public_key in signer.public_keys() {
+                let (key_name, _) = nod_domain::artifact::parse_nix_public_key(&public_key)?;
+                if !seen.insert(key_name.clone()) {
+                    continue;
+                }
+                records.push(CacheSigningKeyRecord {
+                    key_name: key_name.clone(),
+                    public_key,
+                    active: state.active_keys.contains(&key_name),
+                    primary: state.primary_key.as_deref() == Some(key_name.as_str()),
+                    retired: state.retired_keys.contains(&key_name),
+                    revoked: revoked.contains(&key_name),
+                    loaded: true,
+                });
+            }
+        }
+        Ok(records)
+    }
+
+    async fn keys_report(
+        &self,
+        namespace: &CacheNamespace,
+        state: &CacheKeyState,
+    ) -> Result<CacheKeysReport, NodError> {
+        Ok(CacheKeysReport {
+            namespace: namespace.clone(),
+            signer_available: self.ports.signer.is_some(),
+            primary_key: state.primary_key.clone(),
+            active_keys: state.ordered_active_keys(),
+            retired_keys: state.retired_keys.clone(),
+            revoked_keys: state.revocations.clone(),
+            keys: self.signing_key_records(state)?,
+        })
+    }
+
+    /// Lists cache signing-key lifecycle/revocations for a namespace.
+    pub async fn keys(&self, namespace: &CacheNamespace) -> Result<CacheKeysReport, NodError> {
+        self.require_namespace(namespace).await?;
+        let state = self.ensure_key_state(namespace).await?;
+        self.keys_report(namespace, &state).await
+    }
+
+    async fn audit_key_change(
+        &self,
+        capability: &str,
+        operation: &str,
+        context: &CacheOperationContext,
+        detail: String,
+        started: Instant,
+    ) -> Result<(), NodError> {
+        self.record_audit(context, capability, operation, "completed", detail, started)
+            .await
+    }
+
+    /// Starts rotation overlap by making `new_key` primary while keeping the
+    /// previous active keys signing until explicitly retired.
+    pub async fn rotate_key(
+        &self,
+        request: CacheKeyRotateRequest,
+    ) -> Result<CacheKeysReport, NodError> {
+        let started = Instant::now();
+        validate_key_name(&request.new_key)?;
+        self.require_namespace(&request.namespace).await?;
+        let _guard = self.lock_namespace(&request.namespace).await;
+        let mut state = self.ensure_key_state(&request.namespace).await?;
+        if state.revoked_key_names().contains(&request.new_key) {
+            return Err(NodError::artifact(
+                "cache.keys.revoked",
+                format!("cache key `{}` is revoked", request.new_key),
+            ));
+        }
+        if state.retired_keys.contains(&request.new_key) {
+            return Err(NodError::artifact(
+                "cache.keys.retired",
+                format!("cache key `{}` is retired", request.new_key),
+            ));
+        }
+        let signer = self.ports.signer.as_ref().ok_or_else(|| {
+            NodError::artifact(
+                "cache.keys.signer_unavailable",
+                "no Nix cache signer is configured",
+            )
+        })?;
+        let loaded: BTreeSet<String> = signer
+            .public_keys()
+            .into_iter()
+            .map(|public_key| {
+                nod_domain::artifact::parse_nix_public_key(&public_key)
+                    .map(|(name, _)| name)
+                    .map_err(|error| NodError::config(error.to_string()))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if !loaded.contains(&request.new_key) {
+            return Err(NodError::artifact(
+                "cache.keys.unknown",
+                format!("cache signing key `{}` is not loaded", request.new_key),
+            ));
+        }
+        if state.primary_key.as_deref() == Some(request.new_key.as_str())
+            && state.active_keys.contains(&request.new_key)
+        {
+            return self.keys_report(&request.namespace, &state).await;
+        }
+        let mut active = Vec::with_capacity(state.active_keys.len() + 1);
+        active.push(request.new_key.clone());
+        for key in &state.active_keys {
+            if key != &request.new_key {
+                active.push(key.clone());
+            }
+        }
+        state.active_keys = active;
+        state.primary_key = Some(request.new_key.clone());
+        state.validate()?;
+        self.write_key_state(&request.namespace, &state).await?;
+        let report = self.keys_report(&request.namespace, &state).await?;
+        self.emit_event(Event::CacheKeysRotated {
+            namespace: request.namespace.to_string(),
+            new_key: request.new_key.clone(),
+            active_keys: report.active_keys.clone(),
+        });
+        let _ = self
+            .audit_key_change(
+                "cache_key_rotate",
+                "rotate",
+                &request.context,
+                format!(
+                    "namespace={} new_key={} active_keys={}",
+                    request.namespace,
+                    request.new_key,
+                    report.active_keys.join(",")
+                ),
+                started,
+            )
+            .await;
+        Ok(report)
+    }
+
+    /// Retires an active non-primary key from signing (rotation completion).
+    pub async fn retire_key(
+        &self,
+        request: CacheKeyRetireRequest,
+    ) -> Result<CacheKeysReport, NodError> {
+        let started = Instant::now();
+        validate_key_name(&request.key)?;
+        self.require_namespace(&request.namespace).await?;
+        let _guard = self.lock_namespace(&request.namespace).await;
+        let mut state = self.ensure_key_state(&request.namespace).await?;
+        if !state.active_keys.contains(&request.key) {
+            return Err(NodError::artifact(
+                "cache.keys.not_active",
+                format!("cache key `{}` is not active", request.key),
+            ));
+        }
+        if state.primary_key.as_deref() == Some(request.key.as_str()) {
+            return Err(NodError::artifact(
+                "cache.keys.primary",
+                format!(
+                    "cache key `{}` is primary; rotate to a new primary before retiring it",
+                    request.key
+                ),
+            ));
+        }
+        state.active_keys.retain(|key| key != &request.key);
+        if !state.retired_keys.contains(&request.key) {
+            state.retired_keys.push(request.key.clone());
+            state.retired_keys.sort();
+        }
+        state.validate()?;
+        self.write_key_state(&request.namespace, &state).await?;
+        let report = self.keys_report(&request.namespace, &state).await?;
+        self.emit_event(Event::CacheKeysRetired {
+            namespace: request.namespace.to_string(),
+            key_name: request.key.clone(),
+            active_keys: report.active_keys.clone(),
+        });
+        let _ = self
+            .audit_key_change(
+                "cache_key_retire",
+                "retire",
+                &request.context,
+                format!(
+                    "namespace={} retired_key={} active_keys={}",
+                    request.namespace,
+                    request.key,
+                    report.active_keys.join(",")
+                ),
+                started,
+            )
+            .await;
+        Ok(report)
+    }
+
+    /// Revokes a key id/trusted Nix key for a namespace (fail-closed).
+    pub async fn revoke_key(
+        &self,
+        request: CacheKeyRevokeRequest,
+    ) -> Result<CacheKeysReport, NodError> {
+        let started = Instant::now();
+        validate_key_name(&request.key_name)?;
+        if request.reason.is_empty()
+            || request.reason.len() > 128
+            || request.reason.trim() != request.reason
+            || request
+                .reason
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(NodError::config(
+                "cache key revocation reason must be a bounded token without whitespace",
+            ));
+        }
+        if let Some(public_key) = &request.public_key {
+            let (name, _) = nod_domain::artifact::parse_nix_public_key(public_key)?;
+            if name != request.key_name {
+                return Err(NodError::artifact(
+                    "cache.keys.invalid",
+                    "revocation public key name does not match key_name",
+                ));
+            }
+        }
+        self.require_namespace(&request.namespace).await?;
+        let _guard = self.lock_namespace(&request.namespace).await;
+        let mut state = self.ensure_key_state(&request.namespace).await?;
+        if let Some(existing) = state
+            .revocations
+            .iter()
+            .find(|record| record.key_name == request.key_name)
+        {
+            if existing.public_key != request.public_key
+                && request.public_key.is_some()
+                && existing.public_key.is_some()
+            {
+                return Err(NodError::artifact(
+                    "cache.keys.revoked_mismatch",
+                    "cache key is already revoked with a different public key",
+                ));
+            }
+            return self.keys_report(&request.namespace, &state).await;
+        }
+        state.active_keys.retain(|key| key != &request.key_name);
+        state.retired_keys.retain(|key| key != &request.key_name);
+        if state.primary_key.as_deref() == Some(request.key_name.as_str()) {
+            state.primary_key = state.active_keys.first().cloned();
+        }
+        state.revocations.push(CacheKeyRevocation {
+            key_name: request.key_name.clone(),
+            public_key: request.public_key.clone(),
+            revoked_at: self.now(),
+            reason: request.reason.clone(),
+        });
+        state
+            .revocations
+            .sort_by(|left, right| left.key_name.cmp(&right.key_name));
+        state.validate()?;
+        self.write_key_state(&request.namespace, &state).await?;
+        let report = self.keys_report(&request.namespace, &state).await?;
+        self.emit_event(Event::CacheKeyRevoked {
+            namespace: request.namespace.to_string(),
+            key_name: request.key_name.clone(),
+            reason: request.reason.clone(),
+        });
+        let _ = self
+            .audit_key_change(
+                "cache_key_revoke",
+                "revoke",
+                &request.context,
+                format!(
+                    "namespace={} revoked_key={} reason={}",
+                    request.namespace, request.key_name, request.reason
+                ),
+                started,
+            )
+            .await;
+        Ok(report)
+    }
+
+    /// Signs a store-path fingerprint with the active lifecycle keys (used by
+    /// build-through policy when active signing is enabled).
+    pub async fn signing_signatures(
+        &self,
+        namespace: &CacheNamespace,
+        store_path: &str,
+        nar_hash: NixSha256,
+        nar_size: u64,
+        references: &[String],
+    ) -> Result<Vec<String>, NodError> {
+        let state = self.ensure_key_state(namespace).await?;
+        let active = state.ordered_active_keys();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let signer = self.ports.signer.as_ref().ok_or_else(|| {
+            NodError::artifact(
+                "cache.keys.signer_unavailable",
+                "no Nix cache signer is configured",
+            )
+        })?;
+        let fingerprint = nod_domain::cache::nix::store_path_fingerprint(
+            store_path, nar_hash, nar_size, references,
+        )?;
+        let revoked = state.revoked_key_names();
+        let mut signatures = Vec::new();
+        for signature in signer.sign_fingerprint_for_keys(&fingerprint, &active)? {
+            if let Some((name, _)) = signature.split_once(':') {
+                if !revoked.contains(name) && !signatures.contains(&signature) {
                     signatures.push(signature);
+                }
+            }
+        }
+        Ok(signatures)
+    }
+
+    async fn final_signatures(
+        &self,
+        namespace: &CacheNamespace,
+        manifest: &CacheManifest,
+    ) -> Result<Vec<String>, NodError> {
+        let state = self.ensure_key_state(namespace).await?;
+        let revoked = state.revoked_key_names();
+        let mut signatures: Vec<String> = Vec::new();
+        for signature in &manifest.sigs {
+            let allowed = signature
+                .split_once(':')
+                .is_some_and(|(name, _)| !revoked.contains(name));
+            if allowed && !signatures.contains(signature) {
+                signatures.push(signature.clone());
+            }
+        }
+        if let Some(signer) = &self.ports.signer {
+            let active = state.ordered_active_keys();
+            if !active.is_empty() {
+                let fingerprint = manifest.fingerprint()?;
+                for signature in signer.sign_fingerprint_for_keys(&fingerprint, &active)? {
+                    let allowed = signature
+                        .split_once(':')
+                        .is_some_and(|(name, _)| !revoked.contains(name));
+                    if allowed && !signatures.contains(&signature) {
+                        signatures.push(signature);
+                    }
                 }
             }
         }
@@ -1089,7 +1679,10 @@ impl CacheService {
             .await;
             return Err(error.into());
         }
-        if let Err(error) = record.trust.verify_nix_signatures(&manifest) {
+        if let Err(error) = self
+            .verify_nix_signatures_checked(&namespace, &record.trust, &manifest)
+            .await
+        {
             self.abort_upload(
                 &namespace,
                 pool,
@@ -1100,9 +1693,9 @@ impl CacheService {
                 false,
             )
             .await;
-            return Err(error.into());
+            return Err(error);
         }
-        let final_sigs = match self.final_signatures(&manifest).await {
+        let final_sigs = match self.final_signatures(&namespace, &manifest).await {
             Ok(sigs) => sigs,
             Err(error) => {
                 self.abort_upload(
@@ -1443,7 +2036,8 @@ impl CacheService {
         )
         .await?;
         record.trust.verify_manifest(&manifest)?;
-        record.trust.verify_nix_signatures(&manifest)?;
+        self.verify_nix_signatures_checked(&namespace, &record.trust, &manifest)
+            .await?;
         let manifests = self.ports.index.list_manifests(&namespace).await?;
         let existing = self
             .ports
@@ -1488,7 +2082,7 @@ impl CacheService {
         }
         manifest.validate(&self.options.limits)?;
         record.trust.verify_manifest(&manifest)?;
-        let final_sigs = self.final_signatures(&manifest).await?;
+        let final_sigs = self.final_signatures(&namespace, &manifest).await?;
         let bytes = manifest.canonical_bytes()?;
         let manifest_len = bytes.len() as u64;
         let manifest_hash = ArtifactHash::of_bytes(&bytes);
@@ -1615,7 +2209,8 @@ impl CacheService {
         let manifest = entry.manifest;
         manifest.validate(&self.options.limits)?;
         namespace_record.trust.verify_manifest(&manifest)?;
-        namespace_record.trust.verify_nix_signatures(&manifest)?;
+        self.verify_nix_signatures_checked(namespace, &namespace_record.trust, &manifest)
+            .await?;
         self.check_closure_complete(
             namespace,
             &namespace_record,
@@ -1681,10 +2276,44 @@ impl CacheService {
                 variant
             }
         };
-        let sigs = self.final_signatures(&manifest).await?;
+        let sigs = self.final_signatures(namespace, &manifest).await?;
         let info = manifest.narinfo(&variant, sigs, &self.options.limits)?;
         let _ = context;
         Ok(Some((info, variant)))
+    }
+
+    /// Verifies an upstream narinfo fingerprint against the namespace trust
+    /// policy excluding revoked key ids (fail-closed).
+    pub async fn verify_upstream_narinfo_trust(
+        &self,
+        namespace: &CacheNamespace,
+        trust: &CacheTrustPolicy,
+        info: &NarInfo,
+    ) -> Result<(), NodError> {
+        if trust.allow_unsigned || !trust.require_nix_signatures || info.ca.is_some() {
+            return Ok(());
+        }
+        let revoked = self.revoked_key_names(namespace).await?;
+        let trusted: Vec<String> = trust
+            .trusted_nix_keys
+            .iter()
+            .filter(|key| {
+                nod_domain::artifact::parse_nix_public_key(key)
+                    .map(|(name, _)| !revoked.contains(&name))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let fingerprint = info.fingerprint()?;
+        if nod_domain::cache::nix::verify_nix_fingerprint(&fingerprint, &info.sigs, &trusted)? {
+            Ok(())
+        } else {
+            Err(ArtifactError::UntrustedNixSignature(format!(
+                "no trusted Nix signature for upstream {}",
+                info.store_path
+            ))
+            .into())
+        }
     }
 
     /// Records a served HTTP request in usage metrics/events.

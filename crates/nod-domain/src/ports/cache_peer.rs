@@ -5,6 +5,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::artifact::ArtifactHash;
+use crate::cache::build_through::{CacheBuildDispatchRequest, CacheBuildDispatchResult};
 use crate::cache::model::{CacheLimits, CacheManifest, CacheNamespace, StoredManifestEntry};
 use crate::cache::nix::NarInfo;
 use crate::cache::peer::{
@@ -128,6 +129,20 @@ pub trait CachePeerClientPort: Send + Sync {
         namespace: &CacheNamespace,
         store_path: &str,
     ) -> Result<CachePeerManifestData, NodError>;
+
+    /// Requests an authorized manifest with optional request metadata (a
+    /// derivation hint that a policy-gated cache node may use for
+    /// build-through on a miss). Default adapters ignore the hint.
+    async fn fetch_manifest_with_hint(
+        &self,
+        candidate: &CachePeerCandidate,
+        namespace: &CacheNamespace,
+        store_path: &str,
+        deriver: Option<&str>,
+    ) -> Result<CachePeerManifestData, NodError> {
+        let _ = deriver;
+        self.fetch_manifest(candidate, namespace, store_path).await
+    }
 
     /// Opens a chunk stream to a configured peer for an authorized manifest.
     async fn open_chunk_stream(
@@ -278,4 +293,15 @@ pub trait CacheAvailabilityHintPort: Send + Sync {
 
     /// Publishes a local availability hint (best-effort).
     async fn publish(&self, record: &CacheAvailabilityRecord) -> Result<(), NodError>;
+}
+
+/// Executes one build-through request on an explicitly configured trusted
+/// builder through the existing `exec.build` capability contract.
+#[async_trait]
+pub trait CacheBuildExecutorPort: Send + Sync {
+    /// Verifies the builder's advertised capabilities and performs the build.
+    async fn execute_build(
+        &self,
+        request: &CacheBuildDispatchRequest,
+    ) -> Result<CacheBuildDispatchResult, NodError>;
 }

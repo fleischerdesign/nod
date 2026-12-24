@@ -1235,6 +1235,9 @@ pub struct CacheManifestRequest {
     pub namespace: CacheNamespace,
     /// Nix store path requested.
     pub store_path: String,
+    /// Optional derivation store path hint for policy-gated build-through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deriver: Option<String>,
 }
 
 impl CacheManifestRequest {
@@ -1245,7 +1248,12 @@ impl CacheManifestRequest {
             .validate()
             .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
         validate_nix_store_path(&self.store_path)
-            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if let Some(deriver) = &self.deriver {
+            nod_domain::cache::keys::validate_derivation_path(deriver)
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        }
+        Ok(())
     }
 }
 

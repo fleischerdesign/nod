@@ -13,9 +13,10 @@ use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
 use crate::operations::cache::{
-    CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CachePeersInput,
-    CachePinInput, CachePrefetchInput, CachePushInput, CachePushOutput, CacheRebuildInput,
-    CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
+    CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CacheKeyRetireInput,
+    CacheKeyRevokeInput, CacheKeyRotateInput, CacheKeysInput, CachePeersInput, CachePinInput,
+    CachePrefetchInput, CachePushInput, CachePushOutput, CacheRebuildInput, CacheStatusInput,
+    CacheUnpinInput, CacheVerifyInput,
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::coordinator::{
@@ -849,6 +850,74 @@ define_catalog! {
         input_schema: || schema_of::<CachePrefetchInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::peer::CachePrefetchReport>(),
     }, handler: crate::operations::cache::cache_prefetch, input: CachePrefetchInput, output: nod_domain::cache::peer::CachePrefetchReport;
+    CacheKeys => "cache_keys", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Cache keys",
+        description:
+        "List loaded cache signing keys, primary/overlap active keys, retired keys and revoked key ids for a namespace without exposing secret material.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.keys"],
+        input_schema: || schema_of::<CacheKeysInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
+    }, handler: crate::operations::cache::cache_keys, input: CacheKeysInput, output: nod_domain::cache::keys::CacheKeysReport;
+    CacheKeyRotate => "cache_key_rotate", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache key rotate",
+        description:
+        "Start signing-key rotation overlap by adding a new primary key while keeping existing active keys signing until retired.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.keys"],
+        input_schema: || schema_of::<CacheKeyRotateInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
+    }, handler: crate::operations::cache::cache_key_rotate, input: CacheKeyRotateInput, output: nod_domain::cache::keys::CacheKeysReport;
+    CacheKeyRetire => "cache_key_retire", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache key retire",
+        description:
+        "Retire an active non-primary signing key after overlap propagation so new narinfos are signed only by remaining active keys.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.keys"],
+        input_schema: || schema_of::<CacheKeyRetireInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
+    }, handler: crate::operations::cache::cache_key_retire, input: CacheKeyRetireInput, output: nod_domain::cache::keys::CacheKeysReport;
+    CacheKeyRevoke => "cache_key_revoke", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache key revoke",
+        description:
+        "Revoke a signing key id or trusted Nix key for a namespace fail-closed; revoked signatures are rejected before serve/import/build-through.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.keys"],
+        input_schema: || schema_of::<CacheKeyRevokeInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
+    }, handler: crate::operations::cache::cache_key_revoke, input: CacheKeyRevokeInput, output: nod_domain::cache::keys::CacheKeysReport;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1551,14 +1620,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 45);
+        assert_eq!(entries.len(), 49);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 45);
+        assert_eq!(unique.len(), 49);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1594,7 +1663,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            44
+            48
         );
     }
 
@@ -1650,6 +1719,10 @@ mod tests {
             CapabilityId::CacheDelete,
             CapabilityId::CacheRebuildIndex,
             CapabilityId::CachePeers,
+            CapabilityId::CacheKeys,
+            CapabilityId::CacheKeyRotate,
+            CapabilityId::CacheKeyRetire,
+            CapabilityId::CacheKeyRevoke,
         ]
         .into_iter()
         .collect();

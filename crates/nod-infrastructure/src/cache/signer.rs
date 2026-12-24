@@ -108,6 +108,27 @@ impl CacheNixSignerPort for FileCacheSigner {
     fn public_keys(&self) -> Vec<String> {
         self.public_keys()
     }
+
+    fn sign_fingerprint_for_keys(
+        &self,
+        fingerprint: &str,
+        key_names: &[String],
+    ) -> Result<Vec<String>, NodError> {
+        let mut out = Vec::with_capacity(key_names.len());
+        for name in key_names {
+            let key = self
+                .keys
+                .iter()
+                .find(|key| key.key_name() == name)
+                .ok_or_else(|| {
+                    NodError::config(format!(
+                        "cache signing key `{name}` is not loaded by the signer"
+                    ))
+                })?;
+            out.push(key.sign_fingerprint(fingerprint));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

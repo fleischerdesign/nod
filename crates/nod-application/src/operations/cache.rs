@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cache::{
-    CacheDeleteRequest, CacheExportRequest, CacheGcRequest, CacheNixPushRequest,
-    CacheOperationContext, CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest,
-    CacheUnpinRequest, CacheVerifyRequest,
+    CacheDeleteRequest, CacheExportRequest, CacheGcRequest, CacheKeyRetireRequest,
+    CacheKeyRevokeRequest, CacheKeyRotateRequest, CacheNixPushRequest, CacheOperationContext,
+    CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest, CacheUnpinRequest,
+    CacheVerifyRequest,
 };
 use crate::cache_peer::{CacheFetchRequest, CachePeersRequest, CachePrefetchRequest};
 use crate::catalog::CapabilityId;
@@ -18,6 +19,7 @@ use crate::contract::ApiError;
 use crate::governance::{enforce_destructive, DestructiveCheck};
 use crate::observability::OperationEvents;
 use crate::operations::OperationsContext;
+use nod_domain::cache::keys::CacheKeysReport;
 use nod_domain::cache::model::{
     CacheDeleteReport, CacheExportReport, CacheGcReport, CachePinReport, CacheRebuildReport,
     CacheStatus, CacheVerifyReport,
@@ -55,12 +57,76 @@ pub struct CacheFetchInput {
     pub namespace: Option<String>,
     /// Root Nix store path to fetch and import.
     pub store_path: String,
+    /// Optional derivation store path hint used by policy-gated build-through.
+    #[serde(default)]
+    pub deriver: Option<String>,
     /// Fetch the complete reference closure (default true).
     #[serde(default = "default_true")]
     pub closure: bool,
     /// Approval id when policy requires one.
     #[serde(default)]
     pub approval_id: Option<String>,
+}
+
+/// Input for `cache_keys`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheKeysInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// Input for `cache_key_rotate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheKeyRotateInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// New primary signing key id (must be loaded by the signer).
+    pub new_key: String,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Input for `cache_key_retire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheKeyRetireInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Active non-primary signing key id to retire.
+    pub key: String,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Input for `cache_key_revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheKeyRevokeInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Key id/trusted Nix key name to revoke.
+    pub key_name: String,
+    /// Optional pinned public key (`<name>:<base64>`).
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// Safe revocation reason label.
+    #[serde(default = "default_revoke_reason")]
+    pub reason: String,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+fn default_revoke_reason() -> String {
+    "revoked".to_string()
 }
 
 /// Input for `cache_prefetch`.
@@ -359,12 +425,15 @@ pub async fn cache_fetch(
     let events = OperationEvents::start(&app, CapabilityId::CacheFetch.as_str(), Vec::new());
     let context = cache_context(ctx, &events.run_id().to_string());
     let result = service
-        .fetch(CacheFetchRequest {
-            namespace,
-            store_path: input.store_path,
-            closure: input.closure,
-            context,
-        })
+        .fetch_with_deriver(
+            CacheFetchRequest {
+                namespace,
+                store_path: input.store_path,
+                closure: input.closure,
+                context,
+            },
+            input.deriver.as_deref(),
+        )
         .await;
     match &result {
         Ok(report) => events.finish(
@@ -417,6 +486,137 @@ pub async fn cache_prefetch(
                 "prefetched {} manifest(s), {} chunk(s)",
                 report.manifests, report.chunks_admitted
             )),
+        ),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Lists cache signing-key lifecycle and revocations for a namespace.
+pub async fn cache_keys(
+    ctx: &OperationsContext,
+    input: CacheKeysInput,
+) -> Result<CacheKeysReport, ApiError> {
+    authorize_cache(ctx, CapabilityId::CacheKeys, None, false).await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    service.keys(&namespace).await.map_err(ApiError::from)
+}
+
+/// Starts signing-key rotation overlap with a new primary key.
+pub async fn cache_key_rotate(
+    ctx: &OperationsContext,
+    input: CacheKeyRotateInput,
+) -> Result<CacheKeysReport, ApiError> {
+    if input.new_key.trim().is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_key_rotate requires a non-empty new_key",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheKeyRotate,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheKeyRotate.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .rotate_key(CacheKeyRotateRequest {
+            namespace,
+            new_key: input.new_key,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(
+            true,
+            Some(format!("active keys: {}", report.active_keys.join(","))),
+        ),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Retires an active non-primary signing key after rotation overlap.
+pub async fn cache_key_retire(
+    ctx: &OperationsContext,
+    input: CacheKeyRetireInput,
+) -> Result<CacheKeysReport, ApiError> {
+    if input.key.trim().is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_key_retire requires a non-empty key",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheKeyRetire,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheKeyRetire.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .retire_key(CacheKeyRetireRequest {
+            namespace,
+            key: input.key,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(
+            true,
+            Some(format!("active keys: {}", report.active_keys.join(","))),
+        ),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
+/// Revokes a key id/trusted Nix key for a namespace (fail-closed).
+pub async fn cache_key_revoke(
+    ctx: &OperationsContext,
+    input: CacheKeyRevokeInput,
+) -> Result<CacheKeysReport, ApiError> {
+    if input.key_name.trim().is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_key_revoke requires a non-empty key_name",
+        ));
+    }
+    authorize_cache(
+        ctx,
+        CapabilityId::CacheKeyRevoke,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CacheKeyRevoke.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .revoke_key(CacheKeyRevokeRequest {
+            namespace,
+            key_name: input.key_name,
+            public_key: input.public_key,
+            reason: input.reason,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(
+            true,
+            Some(format!("revoked keys: {}", report.revoked_keys.len())),
         ),
         Err(error) => events.finish(false, Some(error.to_string())),
     }
@@ -832,7 +1032,7 @@ mod tests {
         .with_actor(actor())
         .with_policy(Some(Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str(
-                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"prefetch\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_prefetch\"]\neffect = \"require_approval\"\n",
+                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"prefetch\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_prefetch\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"rotate\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_rotate\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"revoke\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_key_revoke\"]\neffect = \"require_approval\"\n",
             )
             .unwrap(),
         ))));
@@ -868,6 +1068,41 @@ mod tests {
                 paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into()],
                 closure: true,
                 target: "store".into(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.denied");
+        let error = cache_key_rotate(
+            &require,
+            CacheKeyRotateInput {
+                namespace: None,
+                new_key: "key-new-2".into(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
+        let error = cache_key_revoke(
+            &require,
+            CacheKeyRevokeInput {
+                namespace: None,
+                key_name: "key-old-1".into(),
+                public_key: None,
+                reason: "revoked".into(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
+        let error = cache_key_retire(
+            &deny,
+            CacheKeyRetireInput {
+                namespace: None,
+                key: "key-old-1".into(),
                 approval_id: None,
             },
         )

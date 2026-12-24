@@ -212,6 +212,12 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             CacheCommands::Peers { .. } => already_catalog(CapabilityId::CachePeers),
             CacheCommands::Fetch { .. } => already_catalog(CapabilityId::CacheFetch),
             CacheCommands::Prefetch { .. } => already_catalog(CapabilityId::CachePrefetch),
+            CacheCommands::Keys { args } => match args.first().map(String::as_str) {
+                Some("rotate") => already_catalog(CapabilityId::CacheKeyRotate),
+                Some("retire") => already_catalog(CapabilityId::CacheKeyRetire),
+                Some("revoke") => already_catalog(CapabilityId::CacheKeyRevoke),
+                _ => already_catalog(CapabilityId::CacheKeys),
+            },
             CacheCommands::Serve { .. } => already_catalog(CapabilityId::CacheServe),
         },
         Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
@@ -659,6 +665,20 @@ mod tests {
                     "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
                 ],
                 enforced("cache_prefetch"),
+            ),
+            (&["cache", "keys"], enforced("cache_keys")),
+            (&["cache", "keys", "status"], enforced("cache_keys")),
+            (
+                &["cache", "keys", "rotate", "--new-key", "key-new-2"],
+                enforced("cache_key_rotate"),
+            ),
+            (
+                &["cache", "keys", "retire", "--key", "key-old-1"],
+                enforced("cache_key_retire"),
+            ),
+            (
+                &["cache", "keys", "revoke", "--key", "key-old-1"],
+                enforced("cache_key_revoke"),
             ),
             (
                 &[

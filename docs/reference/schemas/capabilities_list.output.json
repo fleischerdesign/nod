@@ -247,7 +247,11 @@
         "cache_rebuild_index",
         "cache_peers",
         "cache_fetch",
-        "cache_prefetch"
+        "cache_prefetch",
+        "cache_keys",
+        "cache_key_rotate",
+        "cache_key_retire",
+        "cache_key_revoke"
       ],
       "type": "string"
     },

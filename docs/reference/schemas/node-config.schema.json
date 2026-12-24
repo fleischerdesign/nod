@@ -227,6 +227,172 @@
         }
       ]
     },
+    "CacheBuildBuilderConfig": {
+      "additionalProperties": false,
+      "description": "One explicitly trusted builder entry for `[cache.build_through]`.",
+      "properties": {
+        "capabilities": {
+          "default": [
+            "exec.build",
+            "store.serve"
+          ],
+          "description": "Capabilities required from the builder before dispatch (`exec.build` and\n`store.serve` are required for build-through output retrieval).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "endpoint": {
+          "description": "Explicit Iroh endpoint ticket for the builder.",
+          "type": "string"
+        },
+        "max_concurrent_builds": {
+          "default": null,
+          "description": "Per-builder concurrent build cap (`None` uses global cap).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_requests_per_sec": {
+          "default": null,
+          "description": "Per-builder requests/second cap (0/None = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces this builder may build for (empty = all build-through namespaces).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "description": "Builder node identity (64 lowercase hex Ed25519 public key).",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": null,
+          "description": "Per-builder timeout override in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "node_id",
+        "endpoint"
+      ],
+      "type": "object"
+    },
+    "CacheBuildThroughConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.build_through]` policy-gated build-through configuration.\n\nDisabled by default and default-deny: only explicitly configured trusted\nbuilders and allowed namespaces may be triggered by an authorized cache miss.",
+      "properties": {
+        "allowed_derivers": {
+          "default": [],
+          "description": "Explicit deriver allowlist (empty = any valid deriver under trust policy).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_store_paths": {
+          "default": [],
+          "description": "Explicit output store-path allowlist (empty = any path under trust policy).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "builders": {
+          "default": [],
+          "description": "Explicit trusted builder nodes.",
+          "items": {
+            "$ref": "#/$defs/CacheBuildBuilderConfig"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable policy-gated build-through on cache misses.",
+          "type": "boolean"
+        },
+        "max_concurrent_builds": {
+          "default": 2,
+          "description": "Maximum concurrent builds across all builders.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_sec": {
+          "default": 0,
+          "description": "Global build-through requests/second cap (0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_free_bytes": {
+          "default": 0,
+          "description": "Minimum free cache-storage bytes required before dispatch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces allowed to trigger build-through (required when enabled).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "negative_cache_max_entries": {
+          "default": 256,
+          "description": "Maximum retained negative-cache entries.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "negative_cache_ttl_secs": {
+          "default": 60,
+          "description": "Failed-build negative-cache TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recursion_budget": {
+          "default": 32,
+          "description": "Maximum closure traversal depth when verifying built outputs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sign_outputs": {
+          "default": true,
+          "description": "Sign built outputs with active cache signing keys.",
+          "type": "boolean"
+        },
+        "timeout_secs": {
+          "default": 600,
+          "description": "Build-through timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "CacheChunkingConfig": {
       "additionalProperties": false,
       "description": "`[cache.chunking]` parameters.",
@@ -274,6 +440,25 @@
       "additionalProperties": false,
       "description": "Strict `[cache]` configuration.",
       "properties": {
+        "build_through": {
+          "$ref": "#/$defs/CacheBuildThroughConfig",
+          "default": {
+            "allowed_derivers": [],
+            "allowed_store_paths": [],
+            "builders": [],
+            "enabled": false,
+            "max_concurrent_builds": 2,
+            "max_requests_per_sec": 0,
+            "min_free_bytes": 0,
+            "namespaces": [],
+            "negative_cache_max_entries": 256,
+            "negative_cache_ttl_secs": 60,
+            "recursion_budget": 32,
+            "sign_outputs": true,
+            "timeout_secs": 600
+          },
+          "description": "Optional policy-gated build-through on cache misses (`[cache.build_through]`)."
+        },
         "cache_dir": {
           "default": null,
           "description": "Cache storage root (defaults to `<state.shared>/cache`).",
@@ -420,6 +605,14 @@
             "wave_preference": true
           },
           "description": "Rollout-aware peer seeding preference hints (`[cache.seeding]`)."
+        },
+        "signing": {
+          "$ref": "#/$defs/CacheSigningConfig",
+          "default": {
+            "overlap_keys": [],
+            "primary_key": null
+          },
+          "description": "Primary/overlap key selection for server-side signing rotation."
         },
         "signing_key_paths": {
           "default": [],
@@ -864,6 +1057,29 @@
           "default": true,
           "description": "Prefer authorized Tier 0 peers from earlier activated rollout waves.",
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CacheSigningConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.signing]` primary/overlap signing-key selection.",
+      "properties": {
+        "overlap_keys": {
+          "default": [],
+          "description": "Additional active overlap/secondary key ids kept alongside the primary.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "primary_key": {
+          "default": null,
+          "description": "Preferred active signing key id (defaults to the first loaded key).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2097,6 +2313,21 @@
     "cache": {
       "$ref": "#/$defs/CacheConfig",
       "default": {
+        "build_through": {
+          "allowed_derivers": [],
+          "allowed_store_paths": [],
+          "builders": [],
+          "enabled": false,
+          "max_concurrent_builds": 2,
+          "max_requests_per_sec": 0,
+          "min_free_bytes": 0,
+          "namespaces": [],
+          "negative_cache_max_entries": 256,
+          "negative_cache_ttl_secs": 60,
+          "recursion_budget": 32,
+          "sign_outputs": true,
+          "timeout_secs": 600
+        },
         "cache_dir": null,
         "chunk_pool": "isolated",
         "chunking": {
@@ -2170,6 +2401,10 @@
           "rollback": false,
           "rollout_wave": null,
           "wave_preference": true
+        },
+        "signing": {
+          "overlap_keys": [],
+          "primary_key": null
         },
         "signing_key_paths": [],
         "stage": {

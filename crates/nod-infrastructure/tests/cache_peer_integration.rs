@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +22,9 @@ use nod_application::cache_peer::{
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::audit::AuditEntry;
 use nod_domain::cache::config::{
-    CacheFetchConfig, CacheHttpReadPolicy, CachePeerCacheConfig, CachePrefetchConfig,
-    CacheSeedingConfig, CacheStageConfig, StoreServeConfig,
+    CacheBuildBuilderConfig, CacheBuildThroughConfig, CacheFetchConfig, CacheHttpReadPolicy,
+    CachePeerCacheConfig, CachePrefetchConfig, CacheSeedingConfig, CacheStageConfig,
+    StoreServeConfig,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::NixSha256;
@@ -39,8 +40,8 @@ use nod_domain::ports::cache::{
     CacheStoragePort, CacheUsageSinkPort, SystemCacheClock,
 };
 use nod_domain::ports::cache_peer::{
-    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerChunkStream, CachePeerClientPort,
-    CachePeerServePort, CacheStagingPort,
+    CacheAvailabilityHintPort, CacheBuildExecutorPort, CachePeerCachePort, CachePeerChunkStream,
+    CachePeerClientPort, CachePeerServePort, CacheStagingPort,
 };
 use nod_domain::ports::events::EventSink;
 use nod_domain::time::{from_unix_secs, Timestamp};
@@ -322,6 +323,9 @@ struct PeerExtras {
     seeding: CacheSeedingConfig,
     client: Option<Arc<dyn CachePeerClientPort>>,
     hints: Option<Arc<dyn CacheAvailabilityHintPort>>,
+    build_through: CacheBuildThroughConfig,
+    build_executor: Option<Arc<dyn CacheBuildExecutorPort>>,
+    trust: Option<CacheTrustPolicy>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +365,7 @@ async fn build_peer_ext(
         data: storage.clone(),
         nix_export: Some(nix_export.clone()),
         signer: None,
+        key_state: None,
         clock,
         usage: Arc::new(NoUsage),
         trust_source: None,
@@ -382,7 +387,7 @@ async fn build_peer_ext(
             max_chunks: 10_000,
             max_pins: 100,
         },
-        trust: trust(true),
+        trust: extras.trust.clone().unwrap_or_else(|| trust(true)),
         default_compression: CacheCompression::Zstd,
         compression_level: Some(3),
         created_at: from_unix_secs(1_700_000_000),
@@ -427,10 +432,17 @@ async fn build_peer_ext(
     options.prefetch = extras.prefetch.clone();
     options.prefetch_enabled = extras.prefetch_enabled;
     options.prefetch_namespaces = if extras.prefetch_enabled {
-        BTreeSet::from([namespace])
+        BTreeSet::from([namespace.clone()])
     } else {
         BTreeSet::new()
     };
+    options.build_through_enabled = extras.build_through.enabled;
+    options.build_through_namespaces = if extras.build_through.enabled {
+        extras.build_through.parsed_namespaces().unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    options.build_through = extras.build_through.clone();
     let upstream = if options.upstream_http_caches.is_empty() {
         None
     } else {
@@ -452,6 +464,9 @@ async fn build_peer_ext(
     }
     if let Some(hints) = extras.hints {
         peer = peer.with_availability_hints(hints);
+    }
+    if let Some(executor) = extras.build_executor {
+        peer = peer.with_build_through_executor(executor);
     }
     let peer = Arc::new(peer);
     let _ = cache_store_enabled;
@@ -488,6 +503,7 @@ impl CachePeerClientPort for DirectPeerClient {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     namespace: namespace.clone(),
                     store_path: store_path.to_string(),
+                    deriver: None,
                 },
             )
             .await
@@ -545,6 +561,7 @@ impl CachePeerClientPort for RoutedPeerClient {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     namespace: namespace.clone(),
                     store_path: store_path.to_string(),
+                    deriver: None,
                 },
             )
             .await
@@ -742,6 +759,7 @@ async fn tier0_manifest_and_chunk_stream_are_deterministic_zero_storage_and_gate
         request_id: "m1".into(),
         namespace: namespace.clone(),
         store_path: fixture.root.clone(),
+        deriver: None,
     };
     let first = source
         .peer
@@ -844,6 +862,7 @@ async fn tier0_manifest_and_chunk_stream_are_deterministic_zero_storage_and_gate
                 request_id: "deny".into(),
                 namespace: namespace.clone(),
                 store_path: fixture.root.clone(),
+                deriver: None,
             },
         )
         .await
@@ -1350,6 +1369,7 @@ async fn explicit_upstream_http_cache_read_through_fallback() {
         data: source_storage.clone(),
         nix_export: Some(nix_export.clone()),
         signer: Some(signer as Arc<dyn CacheNixSignerPort>),
+        key_state: None,
         clock: Arc::new(SystemCacheClock),
         usage: Arc::new(NoUsage),
         trust_source: None,
@@ -1525,6 +1545,7 @@ async fn tier0_manifest_matches_upload_chunking_and_gc_root_lease_is_cleaned() {
                 request_id: "parity".into(),
                 namespace: namespace.clone(),
                 store_path: fixture.root.clone(),
+                deriver: None,
             },
         )
         .await
@@ -1556,6 +1577,7 @@ async fn tier0_manifest_matches_upload_chunking_and_gc_root_lease_is_cleaned() {
                 request_id: "parity-2".into(),
                 namespace: namespace.clone(),
                 store_path: fixture.root.clone(),
+                deriver: None,
             },
         )
         .await
@@ -1646,6 +1668,7 @@ async fn tier0_refuses_tampered_local_store_path() {
                 request_id: "tamper-manifest".into(),
                 namespace: namespace.clone(),
                 store_path: fixture.root.clone(),
+                deriver: None,
             },
         )
         .await
@@ -1756,6 +1779,7 @@ async fn tier0_enforces_rate_concurrency_and_export_caps() {
         request_id: "rate-1".into(),
         namespace: namespace.clone(),
         store_path: fixture.root.clone(),
+        deriver: None,
     };
     let manifest = source
         .peer
@@ -2148,6 +2172,9 @@ async fn tier1b_prefetch_serves_without_import_quota_evicts_and_falls_back() {
             seeding: CacheSeedingConfig::default(),
             client: Some(cache_client),
             hints: None,
+            build_through: CacheBuildThroughConfig::default(),
+            build_executor: None,
+            trust: None,
         },
     )
     .await;
@@ -2513,6 +2540,9 @@ async fn tier1b_corrupt_chunk_and_unauthorized_peer_are_denied_with_fallback() {
             seeding: CacheSeedingConfig::default(),
             client: Some(cache_client),
             hints: None,
+            build_through: CacheBuildThroughConfig::default(),
+            build_executor: None,
+            trust: None,
         },
     )
     .await;
@@ -3390,4 +3420,947 @@ async fn benchmark_tier0_tier1b_tier2_and_upstream_fetch() {
         );
     }
     assert!(wave_ratio == 10_000, "wave hit ratio {wave_ratio}");
+}
+
+struct ScriptedBuildExecutor {
+    calls: AtomicUsize,
+    outcomes: Mutex<std::collections::VecDeque<BuildExecOutcome>>,
+    started: Option<Arc<tokio::sync::Notify>>,
+}
+
+enum BuildExecOutcome {
+    Ok(Vec<String>),
+    WrongPath,
+    Err(NodError),
+    SleepOk(Duration),
+}
+
+impl ScriptedBuildExecutor {
+    fn new(outcomes: Vec<BuildExecOutcome>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            outcomes: Mutex::new(outcomes.into()),
+            started: None,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CacheBuildExecutorPort for ScriptedBuildExecutor {
+    async fn execute_build(
+        &self,
+        request: &nod_domain::cache::build_through::CacheBuildDispatchRequest,
+    ) -> Result<nod_domain::cache::build_through::CacheBuildDispatchResult, NodError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(notify) = &self.started {
+            notify.notify_waiters();
+        }
+        let outcome = self.outcomes.lock().unwrap().pop_front();
+        match outcome.unwrap_or_else(|| BuildExecOutcome::Ok(vec![request.store_path.clone()])) {
+            BuildExecOutcome::Ok(paths) => {
+                Ok(nod_domain::cache::build_through::CacheBuildDispatchResult {
+                    builder_node_id: request.builder_node_id,
+                    closure_paths: paths,
+                })
+            }
+            BuildExecOutcome::WrongPath => {
+                Ok(nod_domain::cache::build_through::CacheBuildDispatchResult {
+                    builder_node_id: request.builder_node_id,
+                    closure_paths: vec!["/nix/store/ffffffffffffffffffffffffffffffff-wrong".into()],
+                })
+            }
+            BuildExecOutcome::Err(error) => Err(error),
+            BuildExecOutcome::SleepOk(duration) => {
+                tokio::time::sleep(duration).await;
+                Ok(nod_domain::cache::build_through::CacheBuildDispatchResult {
+                    builder_node_id: request.builder_node_id,
+                    closure_paths: vec![request.store_path.clone()],
+                })
+            }
+        }
+    }
+}
+
+struct NeverPeerClient;
+
+#[async_trait]
+impl CachePeerClientPort for NeverPeerClient {
+    async fn fetch_manifest(
+        &self,
+        _candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        _namespace: &CacheNamespace,
+        _store_path: &str,
+    ) -> Result<CachePeerManifestData, NodError> {
+        Err(NodError::artifact(
+            "cache.peer.unavailable",
+            "test client unavailable",
+        ))
+    }
+
+    async fn open_chunk_stream(
+        &self,
+        _candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        _query: CachePeerChunkQuery,
+    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
+        Err(NodError::artifact(
+            "cache.peer.unavailable",
+            "test client unavailable",
+        ))
+    }
+}
+
+struct BuildOutputClient {
+    source: Arc<CachePeerService>,
+    requester: NodeId,
+    builder_key: NodeKeypair,
+    root: String,
+    deriver: String,
+    original_hashes: Mutex<BTreeMap<String, ArtifactHash>>,
+}
+
+struct RemappedChunkStream {
+    inner: Box<dyn CachePeerChunkStream>,
+    manifest_hash: ArtifactHash,
+}
+
+#[async_trait]
+impl CachePeerChunkStream for RemappedChunkStream {
+    async fn next_chunk(&mut self) -> Result<Option<CachePeerChunkData>, NodError> {
+        Ok(self.inner.next_chunk().await?.map(|mut chunk| {
+            chunk.manifest_hash = self.manifest_hash;
+            chunk
+        }))
+    }
+    async fn close(&mut self) -> Result<(), NodError> {
+        self.inner.close().await
+    }
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
+    }
+}
+
+#[async_trait]
+impl CachePeerClientPort for BuildOutputClient {
+    async fn fetch_manifest(
+        &self,
+        _candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<CachePeerManifestData, NodError> {
+        let mut data = self
+            .source
+            .peer_manifest(
+                self.requester,
+                CachePeerManifestQuery {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    namespace: namespace.clone(),
+                    store_path: store_path.to_string(),
+                    deriver: None,
+                },
+            )
+            .await?;
+        if data.store_path == self.root && data.manifest.deriver.is_none() {
+            let original = data.manifest_hash;
+            data.manifest.deriver = Some(self.deriver.clone());
+            data.manifest.manifest_signer = None;
+            data.manifest.manifest_sig = None;
+            data.manifest.sign(&self.builder_key)?;
+            data.manifest_hash = data.manifest.manifest_hash()?;
+            self.original_hashes
+                .lock()
+                .unwrap()
+                .insert(data.store_path.clone(), original);
+        }
+        Ok(data)
+    }
+
+    async fn open_chunk_stream(
+        &self,
+        _candidate: &nod_domain::ports::cache::CachePeerCandidate,
+        mut query: CachePeerChunkQuery,
+    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
+        let requested_hash = query.manifest_hash;
+        let original = {
+            self.original_hashes
+                .lock()
+                .unwrap()
+                .get(&query.store_path)
+                .copied()
+        };
+        if let Some(original) = original {
+            query.manifest_hash = original;
+            let inner = self.source.peer_chunks(self.requester, query).await?;
+            return Ok(Box::new(RemappedChunkStream {
+                inner,
+                manifest_hash: requested_hash,
+            }));
+        }
+        self.source.peer_chunks(self.requester, query).await
+    }
+}
+
+fn build_through_config(
+    builder: &NodePeerConfig,
+    store_path: &str,
+    deriver: &str,
+) -> CacheBuildThroughConfig {
+    CacheBuildThroughConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        builders: vec![CacheBuildBuilderConfig {
+            node_id: builder.node_id.clone(),
+            endpoint: "nod-iroh:v1:test".into(),
+            capabilities: vec!["exec.build".into(), "store.serve".into()],
+            namespaces: vec!["default".into()],
+            max_concurrent_builds: None,
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }],
+        allowed_store_paths: vec![store_path.to_string()],
+        allowed_derivers: vec![deriver.to_string()],
+        sign_outputs: false,
+        timeout_secs: 30,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn peer_manifest_miss_builds_through_trusted_builder_and_serves_tier2() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let builder_key = NodeKeypair::from_secret_bytes([91; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([92; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([93; 32]);
+    let builder_id = builder_key.node_id();
+    let cache_id = cache_key.node_id();
+    let target_id = target_key.node_id();
+    let fake_deriver = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-built.drv".to_string();
+
+    let mut builder_peers = BTreeMap::new();
+    builder_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, None, "cache.fetch", "default"),
+    );
+    let builder = build_peer(
+        &temp,
+        "build-builder",
+        Some(fixture.source_store.clone()),
+        builder_key.clone(),
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        builder_peers,
+        Vec::new(),
+    )
+    .await;
+    let mut cache_peers = BTreeMap::new();
+    cache_peers.insert(
+        "target".into(),
+        peer_config(target_id, None, "cache.fetch", "default"),
+    );
+    let build_config = CacheBuildThroughConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        builders: vec![CacheBuildBuilderConfig {
+            node_id: builder_id.to_hex(),
+            endpoint: "nod-iroh:v1:test".into(),
+            capabilities: vec!["exec.build".into(), "store.serve".into()],
+            namespaces: vec!["default".into()],
+            max_concurrent_builds: None,
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }],
+        allowed_store_paths: vec![fixture.root.clone()],
+        allowed_derivers: vec![fake_deriver.clone()],
+        sign_outputs: false,
+        timeout_secs: 30,
+        ..Default::default()
+    };
+    let executor = Arc::new(ScriptedBuildExecutor::new(vec![BuildExecOutcome::Ok(
+        vec![fixture.root.clone()],
+    )]));
+    let output_client = Arc::new(BuildOutputClient {
+        source: builder.peer.clone(),
+        requester: cache_id,
+        builder_key: builder_key.clone(),
+        root: fixture.root.clone(),
+        deriver: fake_deriver.clone(),
+        original_hashes: Mutex::new(BTreeMap::new()),
+    });
+    let cache_store = temp.path().join("cache-node-store");
+    std::fs::create_dir_all(&cache_store).unwrap();
+    let cache_node = build_peer_ext(
+        &temp,
+        "build-cache",
+        Some(cache_store),
+        cache_key.clone(),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        cache_peers.clone(),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(output_client.clone()),
+            build_through: build_config.clone(),
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    let query = CachePeerManifestQuery {
+        request_id: "build-1".into(),
+        namespace: CacheNamespace::default(),
+        store_path: fixture.root.clone(),
+        deriver: Some(fake_deriver.clone()),
+    };
+    let served = cache_node
+        .peer
+        .peer_manifest(target_id, query.clone())
+        .await
+        .unwrap();
+    assert_eq!(served.tier, CacheTier::Tier2);
+    assert_eq!(served.store_path, fixture.root);
+    assert_eq!(
+        served.manifest.deriver.as_deref(),
+        Some(fake_deriver.as_str())
+    );
+    assert_eq!(
+        served.manifest_hash,
+        served.manifest.manifest_hash().unwrap()
+    );
+    assert_eq!(executor.calls(), 1);
+    let stored = cache_node
+        .service
+        .lookup_manifest(&CacheNamespace::default(), &fixture.root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.manifest.nar_hash, served.manifest.nar_hash);
+    let status = cache_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert!(status.build_through.enabled, "{:?}", status.build_through);
+    assert_eq!(status.build_through.metrics.builds, 1);
+    assert_eq!(status.build_through.metrics.successes, 1);
+    assert!(status.build_through.metrics.manifests_admitted >= 2);
+    assert!(status.build_through.metrics.chunks_admitted >= 2);
+    assert!(status.build_through.metrics.bytes_admitted > 0);
+    assert_eq!(status.build_through.active_builds, 0);
+    assert!(cache_node
+        .service
+        .lookup_manifest(&CacheNamespace::default(), &fixture.root)
+        .await
+        .unwrap()
+        .is_some());
+    let chunks = cache_node
+        .storage
+        .scan_chunks(
+            &CacheNamespace::default(),
+            ChunkPoolMode::Isolated,
+            &cache_node.service.options().limits,
+        )
+        .await
+        .unwrap()
+        .len();
+    assert!(
+        chunks >= 2,
+        "built closure chunks were not ingested into Tier 2"
+    );
+    let events = cache_node.events.snapshot();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::CacheBuildThroughCompleted { builder_node_id, .. }
+            if builder_node_id == &builder_id.to_hex()
+    )));
+    let audit = cache_node.audit.snapshot();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.capability.as_deref() == Some("cache.serve")
+            && entry
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("build_through")));
+    // Repeated miss serves Tier 2 without invoking the builder again.
+    let served_again = cache_node
+        .peer
+        .peer_manifest(target_id, query)
+        .await
+        .unwrap();
+    assert_eq!(served_again.manifest_hash, served.manifest_hash);
+    assert_eq!(executor.calls(), 1);
+
+    // Target fetch through the Tier 2 server imports the built closure.
+    let mut target_peers = BTreeMap::new();
+    target_peers.insert(
+        "cache".into(),
+        peer_config(
+            cache_id,
+            Some("fake-endpoint"),
+            nod_domain::capability::builtin::CACHE_SERVE,
+            "default",
+        ),
+    );
+    let target = build_peer(
+        &temp,
+        "build-target",
+        Some(fixture.target_store.clone()),
+        target_key.clone(),
+        true,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        target_peers,
+        Vec::new(),
+    )
+    .await;
+    let target_client = Arc::new(DirectPeerClient {
+        source: cache_node.peer.clone(),
+        requester: target_id,
+        corrupt_names: Arc::new(Mutex::new(BTreeSet::new())),
+        fail_after_first: Arc::new(AtomicBool::new(false)),
+    });
+    let target_peer = CachePeerService::new(
+        target.service.clone(),
+        target.staging.clone(),
+        Some(target_client),
+        None,
+        CachePeerServiceOptions {
+            tier2_serving_enabled: false,
+            store_serve: StoreServeConfig::default(),
+            serve_namespaces: BTreeSet::from([CacheNamespace::default()]),
+            allow_store_paths: BTreeSet::new(),
+            stage: CacheStageConfig::default(),
+            fetch: CacheFetchConfig::default(),
+            upstream_http_caches: Vec::new(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = target_peer
+        .fetch(CacheFetchRequest {
+            namespace: CacheNamespace::default(),
+            store_path: fixture.root.clone(),
+            closure: true,
+            context: CacheOperationContext::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.imported_paths.len(), 2, "{report:?}");
+    assert_eq!(report.sources.len(), 1, "{report:?}");
+    assert_eq!(report.sources[0].tier, CacheTier::Tier2);
+    assert_eq!(report.sources[0].node_id, Some(cache_id));
+    assert!(report.sources[0].chunks >= 2, "{report:?}");
+    assert_eq!(target.staging.stats().await.unwrap().used_bytes, 0);
+    assert_eq!(
+        target
+            .storage
+            .scan_chunks(
+                &CacheNamespace::default(),
+                ChunkPoolMode::Isolated,
+                &target.service.options().limits
+            )
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "target fetch must not retain Tier 2 chunks"
+    );
+}
+
+#[tokio::test]
+async fn build_through_policy_trust_negative_cache_and_rate_limits_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let builder_key = NodeKeypair::from_secret_bytes([94; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([95; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([96; 32]);
+    let builder_id = builder_key.node_id();
+    let target_id = target_key.node_id();
+    let store_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-buildme";
+    let deriver = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-buildme.drv";
+    let mut cache_peers = BTreeMap::new();
+    cache_peers.insert(
+        "target".into(),
+        peer_config(target_id, None, "cache.fetch", "default"),
+    );
+    let mut builder_peer = peer_config(cache_key.node_id(), None, "cache.fetch", "default");
+    builder_peer.node_id = builder_id.to_hex();
+    let config = build_through_config(&builder_peer, store_path, deriver);
+    let clock = FixedClock::new(1_700_000_000);
+    let executor = Arc::new(ScriptedBuildExecutor::new(vec![
+        BuildExecOutcome::SleepOk(Duration::from_secs(3)),
+        BuildExecOutcome::WrongPath,
+        BuildExecOutcome::Err(NodError::artifact(
+            "cache.build_through.failed",
+            "simulated builder failure",
+        )),
+    ]));
+    let empty_store = temp.path().join("policy-cache-store");
+    std::fs::create_dir_all(&empty_store).unwrap();
+    let cache_node = build_peer_ext(
+        &temp,
+        "policy-cache",
+        Some(empty_store),
+        cache_key.clone(),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        cache_peers,
+        Vec::new(),
+        clock.clone(),
+        PeerExtras {
+            client: Some(Arc::new(NeverPeerClient)),
+            build_through: config.clone(),
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    let query = |path: &str, drv: &str| CachePeerManifestQuery {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        namespace: CacheNamespace::default(),
+        store_path: path.to_string(),
+        deriver: Some(drv.to_string()),
+    };
+    // Policy allowlist rejects a non-allowed path without dispatch.
+    let error = cache_node
+        .peer
+        .peer_manifest(
+            target_id,
+            query("/nix/store/2123456789abcdfghijklmnpqrsvwxyz-other", deriver),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "cache.build_through.policy")
+    );
+    assert_eq!(executor.calls(), 0);
+    // Timeout is bounded, recorded and negative-cached.
+    let mut slow_config = config.clone();
+    slow_config.timeout_secs = 1;
+    slow_config.builders[0].timeout_secs = Some(1);
+    let slow_node = build_peer_ext(
+        &temp,
+        "slow-cache",
+        Some(temp.path().join("slow-store")),
+        NodeKeypair::from_secret_bytes([97; 32]),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        {
+            let mut peers = BTreeMap::new();
+            peers.insert(
+                "target".into(),
+                peer_config(target_id, None, "cache.fetch", "default"),
+            );
+            peers
+        },
+        Vec::new(),
+        clock.clone(),
+        PeerExtras {
+            client: Some(Arc::new(NeverPeerClient)),
+            build_through: slow_config,
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    let error = slow_node
+        .peer
+        .peer_manifest(target_id, query(store_path, deriver))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NodError::Timeout { .. }), "{error:?}");
+    let status = slow_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.timeouts, 1);
+    assert_eq!(status.build_through.metrics.builds, 1);
+    assert_eq!(status.build_through.negative_cache_entries, 1);
+    let error = slow_node
+        .peer
+        .peer_manifest(target_id, query(store_path, deriver))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "cache.build_through.negative_cache")
+    );
+    assert_eq!(executor.calls(), 1);
+    let status = slow_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.negative_hits, 1);
+    // After negative TTL expiry the next wrong-path response is rejected as malformed.
+    clock.advance(1_700_000_120);
+    let error = slow_node
+        .peer
+        .peer_manifest(target_id, query(store_path, deriver))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "build_through.malformed"),
+        "{error:?}"
+    );
+    let status = slow_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.rejected_malformed, 1);
+    // Trusted-builder policy rejects a builder not in trusted_builders.
+    let mut untrusted_trust = trust(true);
+    untrusted_trust.trusted_builders = vec![NodeKeypair::from_secret_bytes([98; 32]).node_id()];
+    let untrusted_node = build_peer_ext(
+        &temp,
+        "untrusted-cache",
+        Some(temp.path().join("untrusted-store")),
+        NodeKeypair::from_secret_bytes([99; 32]),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        {
+            let mut peers = BTreeMap::new();
+            peers.insert(
+                "target".into(),
+                peer_config(target_id, None, "cache.fetch", "default"),
+            );
+            peers
+        },
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(Arc::new(NeverPeerClient)),
+            build_through: config.clone(),
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            trust: Some(untrusted_trust),
+            ..Default::default()
+        },
+    )
+    .await;
+    let error = untrusted_node
+        .peer
+        .peer_manifest(target_id, query(store_path, deriver))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "cache.build_through.untrusted_builder")
+    );
+    let status = untrusted_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.rejected_untrusted, 1);
+    let events = untrusted_node.events.snapshot();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::CacheBuildThroughRejected { reason, .. } if reason == "untrusted_builder"
+    )));
+}
+
+#[tokio::test]
+async fn build_through_recursion_rate_and_concurrency_bounds_are_enforced() {
+    let temp = tempfile::tempdir().unwrap();
+    let builder_key = NodeKeypair::from_secret_bytes([111; 32]);
+    let target_key = NodeKeypair::from_secret_bytes([112; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([113; 32]);
+    let builder_id = builder_key.node_id();
+    let target_id = target_key.node_id();
+    let path_a = "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-alpha";
+    let path_b = "/nix/store/4123456789abcdfghijklmnpqrsvwxyz-beta";
+    let deriver = "/nix/store/5123456789abcdfghijklmnpqrsvwxyz-build.drv";
+    let mut peers = BTreeMap::new();
+    peers.insert(
+        "target".into(),
+        peer_config(target_id, None, "cache.fetch", "default"),
+    );
+    let mut config = CacheBuildThroughConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        builders: vec![CacheBuildBuilderConfig {
+            node_id: builder_id.to_hex(),
+            endpoint: "nod-iroh:v1:test".into(),
+            capabilities: vec!["exec.build".into(), "store.serve".into()],
+            namespaces: vec!["default".into()],
+            max_concurrent_builds: Some(1),
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }],
+        allowed_store_paths: vec![path_a.to_string(), path_b.to_string()],
+        allowed_derivers: vec![deriver.to_string()],
+        max_concurrent_builds: 1,
+        max_requests_per_sec: 0,
+        negative_cache_ttl_secs: 60,
+        ..Default::default()
+    };
+    let executor = Arc::new(ScriptedBuildExecutor::new(vec![
+        BuildExecOutcome::SleepOk(Duration::from_secs(5)),
+        BuildExecOutcome::SleepOk(Duration::from_secs(5)),
+    ]));
+    let node = build_peer_ext(
+        &temp,
+        "bounds-cache",
+        Some(temp.path().join("bounds-store")),
+        cache_key.clone(),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        peers.clone(),
+        Vec::new(),
+        FixedClock::new(1_700_000_000),
+        PeerExtras {
+            client: Some(Arc::new(NeverPeerClient)),
+            build_through: config.clone(),
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    let query = |path: &str| CachePeerManifestQuery {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        namespace: CacheNamespace::default(),
+        store_path: path.to_string(),
+        deriver: Some(deriver.to_string()),
+    };
+    let peer = node.peer.clone();
+    let first = tokio::spawn(async move {
+        let _ = peer.peer_manifest(target_id, query(path_a)).await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while executor.calls() == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(executor.calls(), 1);
+    // Same path while in flight is rejected by the recursion/in-flight guard.
+    let error = node
+        .peer
+        .peer_manifest(target_id, query(path_a))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "cache.build_through.recursion"),
+        "{error:?}"
+    );
+    // Different path is rejected by the global concurrency bound.
+    let error = node
+        .peer
+        .peer_manifest(target_id, query(path_b))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NodError::Busy { .. }), "{error:?}");
+    let status = node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.busy, 1);
+    first.abort();
+    let _ = first.await;
+    // Rate limit (after in-flight state is cleared) rejects new dispatches.
+    config.max_requests_per_sec = 1;
+    config.max_concurrent_builds = 1;
+    let rate_executor = Arc::new(ScriptedBuildExecutor::new(vec![
+        BuildExecOutcome::Err(NodError::artifact(
+            "cache.build_through.failed",
+            "simulated failure",
+        )),
+        BuildExecOutcome::Err(NodError::artifact(
+            "cache.build_through.failed",
+            "simulated failure",
+        )),
+    ]));
+    let rate_node = build_peer_ext(
+        &temp,
+        "rate-cache",
+        Some(temp.path().join("rate-store")),
+        NodeKeypair::from_secret_bytes([114; 32]),
+        true,
+        true,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        peers,
+        Vec::new(),
+        FixedClock::new(1_700_000_000),
+        PeerExtras {
+            client: Some(Arc::new(NeverPeerClient)),
+            build_through: config,
+            build_executor: Some(rate_executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = rate_node
+        .peer
+        .peer_manifest(target_id, query(path_a))
+        .await
+        .unwrap_err();
+    assert!(matches!(first, NodError::Artifact { .. }), "{first:?}");
+    let second = rate_node
+        .peer
+        .peer_manifest(target_id, query(path_b))
+        .await
+        .unwrap_err();
+    assert!(matches!(second, NodError::RateLimited { .. }), "{second:?}");
+    let status = rate_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.rate_limited, 1);
+    assert_eq!(rate_executor.calls(), 1);
+}
+
+#[tokio::test]
+async fn local_fetch_miss_with_deriver_triggers_build_through_and_imports_locally() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_nix_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let builder_key = NodeKeypair::from_secret_bytes([121; 32]);
+    let cache_key = NodeKeypair::from_secret_bytes([122; 32]);
+    let builder_id = builder_key.node_id();
+    let cache_id = cache_key.node_id();
+    let fake_deriver = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-local-fetch.drv".to_string();
+    let mut builder_peers = BTreeMap::new();
+    builder_peers.insert(
+        "cache".into(),
+        peer_config(cache_id, None, "cache.fetch", "default"),
+    );
+    let builder = build_peer(
+        &temp,
+        "local-fetch-builder",
+        Some(fixture.source_store.clone()),
+        builder_key.clone(),
+        true,
+        false,
+        StoreServeConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        },
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        builder_peers,
+        Vec::new(),
+    )
+    .await;
+    let config = CacheBuildThroughConfig {
+        enabled: true,
+        namespaces: vec!["default".into()],
+        builders: vec![CacheBuildBuilderConfig {
+            node_id: builder_id.to_hex(),
+            endpoint: "nod-iroh:v1:test".into(),
+            capabilities: vec!["exec.build".into(), "store.serve".into()],
+            namespaces: vec!["default".into()],
+            max_concurrent_builds: None,
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }],
+        allowed_store_paths: vec![fixture.root.clone()],
+        allowed_derivers: vec![fake_deriver.clone()],
+        sign_outputs: false,
+        timeout_secs: 30,
+        ..Default::default()
+    };
+    let executor = Arc::new(ScriptedBuildExecutor::new(vec![BuildExecOutcome::Ok(
+        vec![fixture.root.clone()],
+    )]));
+    let output_client = Arc::new(BuildOutputClient {
+        source: builder.peer.clone(),
+        requester: cache_id,
+        builder_key: builder_key.clone(),
+        root: fixture.root.clone(),
+        deriver: fake_deriver.clone(),
+        original_hashes: Mutex::new(BTreeMap::new()),
+    });
+    let cache_node = build_peer_ext(
+        &temp,
+        "local-fetch-cache",
+        Some(fixture.target_store.clone()),
+        cache_key.clone(),
+        true,
+        false,
+        StoreServeConfig::default(),
+        CacheStageConfig::default(),
+        CacheFetchConfig::default(),
+        BTreeMap::new(),
+        Vec::new(),
+        Arc::new(SystemCacheClock),
+        PeerExtras {
+            client: Some(output_client),
+            build_through: config,
+            build_executor: Some(executor.clone() as Arc<dyn CacheBuildExecutorPort>),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!cache_node
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    let report = cache_node
+        .peer
+        .fetch_with_deriver(
+            CacheFetchRequest {
+                namespace: CacheNamespace::default(),
+                store_path: fixture.root.clone(),
+                closure: true,
+                context: CacheOperationContext::default(),
+            },
+            Some(&fake_deriver),
+        )
+        .await
+        .unwrap();
+    assert!(report.imported_paths.contains(&fixture.root), "{report:?}");
+    assert_eq!(executor.calls(), 1);
+    assert!(cache_node
+        .nix_export
+        .has_store_path(&fixture.root)
+        .await
+        .unwrap());
+    assert_eq!(cache_node.staging.stats().await.unwrap().used_bytes, 0);
+    let status = cache_node
+        .peer
+        .status(&CacheNamespace::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(status.build_through.metrics.successes, 1);
+    assert!(status.build_through.metrics.manifests_admitted >= 2);
+    assert!(status.metrics.build_through.chunks_admitted >= 2);
 }

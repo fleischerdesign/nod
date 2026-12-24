@@ -110,6 +110,7 @@ async fn make_fixture(trust: CacheTrustPolicy, quota: CacheQuota) -> Fixture {
         data: storage.clone(),
         nix_export: None,
         signer: None,
+        key_state: None,
         clock: clock.clone(),
         usage: usage.clone(),
         trust_source: None,

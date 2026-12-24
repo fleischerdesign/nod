@@ -988,6 +988,13 @@
       "additionalProperties": false,
       "description": "Authorized cache peer manifest request (namespace + store path; never a\nhash-only oracle).",
       "properties": {
+        "deriver": {
+          "description": "Optional derivation store path hint for policy-gated build-through.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "namespace": {
           "$ref": "#/$defs/CacheNamespace",
           "description": "Cache namespace requested."

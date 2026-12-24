@@ -8,12 +8,16 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub mod build_through;
 pub mod config;
+pub mod keys;
 pub mod model;
 pub mod nix;
 pub mod peer;
 
+pub use build_through::*;
 pub use config::*;
+pub use keys::*;
 pub use model::*;
 pub use nix::{
     blake3_content_hash, current_timestamp, nix_base32_decode, parse_nix_signing_key,

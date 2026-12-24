@@ -148,6 +148,7 @@ impl IrohCachePeerClient {
         candidate: &CachePeerCandidate,
         namespace: &CacheNamespace,
         store_path: &str,
+        deriver: Option<&str>,
     ) -> Result<CachePeerManifestData, NodError> {
         let mut stream = self.open_session(candidate).await?;
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -157,6 +158,7 @@ impl IrohCachePeerClient {
                 request_id: request_id.clone(),
                 namespace: namespace.clone(),
                 store_path: store_path.to_string(),
+                deriver: deriver.map(ToOwned::to_owned),
             }),
             Some(request_id.clone()),
         )
@@ -241,9 +243,20 @@ impl CachePeerClientPort for IrohCachePeerClient {
         namespace: &CacheNamespace,
         store_path: &str,
     ) -> Result<CachePeerManifestData, NodError> {
+        self.fetch_manifest_with_hint(candidate, namespace, store_path, None)
+            .await
+    }
+
+    async fn fetch_manifest_with_hint(
+        &self,
+        candidate: &CachePeerCandidate,
+        namespace: &CacheNamespace,
+        store_path: &str,
+        deriver: Option<&str>,
+    ) -> Result<CachePeerManifestData, NodError> {
         tokio::time::timeout(
             self.timeout,
-            self.fetch_manifest_inner(candidate, namespace, store_path),
+            self.fetch_manifest_inner(candidate, namespace, store_path, deriver),
         )
         .await
         .map_err(|_| NodError::timeout("cache peer manifest request timed out"))?

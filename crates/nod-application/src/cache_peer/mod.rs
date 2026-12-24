@@ -12,11 +12,11 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::config::{
-    CacheFetchConfig, CachePeerCacheConfig, CachePrefetchConfig, CacheSeedingConfig,
-    CacheStageConfig, StoreServeConfig,
+    CacheBuildThroughConfig, CacheFetchConfig, CachePeerCacheConfig, CachePrefetchConfig,
+    CacheSeedingConfig, CacheStageConfig, StoreServeConfig,
 };
 use nod_domain::cache::model::*;
-use nod_domain::cache::nix::{store_path_hash, verify_nix_fingerprint};
+use nod_domain::cache::nix::store_path_hash;
 use nod_domain::cache::peer::*;
 use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
@@ -25,13 +25,14 @@ use nod_domain::identity::NodeId;
 use nod_domain::node_config::{HttpCacheConfig, NodeConfig};
 use nod_domain::ports::cache::{CacheNixExportPort, CachePeerDiscoveryPort};
 use nod_domain::ports::cache_peer::{
-    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerChunkStream, CachePeerClientPort,
-    CachePeerServePort, CacheStagingPort, CacheUpstreamHttpPort,
+    CacheAvailabilityHintPort, CacheBuildExecutorPort, CachePeerCachePort, CachePeerChunkStream,
+    CachePeerClientPort, CachePeerServePort, CacheStagingPort, CacheUpstreamHttpPort,
 };
 use nod_domain::time::Timestamp;
 
 use crate::cache::{CacheOperationContext, CacheService};
 
+mod build_through;
 mod fetch;
 pub use fetch::{select_fetch_sources, FetchSource};
 
@@ -68,6 +69,12 @@ pub struct CachePeerServiceOptions {
     pub prefetch_namespaces: BTreeSet<CacheNamespace>,
     /// Explicit upstream HTTP binary caches (charged in configured order).
     pub upstream_http_caches: Vec<HttpCacheConfig>,
+    /// Policy-gated build-through configuration.
+    pub build_through: CacheBuildThroughConfig,
+    /// Whether build-through is enabled (config + cache enabled).
+    pub build_through_enabled: bool,
+    /// Parsed build-through allowed namespaces.
+    pub build_through_namespaces: BTreeSet<CacheNamespace>,
 }
 
 impl CachePeerServiceOptions {
@@ -106,6 +113,7 @@ impl CachePeerServiceOptions {
             .any(|id| id.as_str() == builtin::CACHE_PREFETCH);
         let peer_cache_namespaces = config.cache.peer.parsed_namespaces()?;
         let prefetch_namespaces = config.cache.prefetch.parsed_namespaces()?;
+        let build_through_namespaces = config.cache.build_through.parsed_namespaces()?;
         Ok(Self {
             tier2_serving_enabled: config.cache.enabled && cache_cap,
             store_serve: StoreServeConfig {
@@ -124,6 +132,9 @@ impl CachePeerServiceOptions {
             prefetch_enabled: config.cache.enabled && config.cache.prefetch.enabled && prefetch_cap,
             prefetch_namespaces,
             upstream_http_caches: config.cache.upstream_http_caches.clone(),
+            build_through: config.cache.build_through.clone(),
+            build_through_enabled: config.cache.enabled && config.cache.build_through.enabled,
+            build_through_namespaces,
         })
     }
 
@@ -134,6 +145,7 @@ impl CachePeerServiceOptions {
         self.peer_cache.validate()?;
         self.seeding.validate()?;
         self.prefetch.validate()?;
+        self.build_through.validate()?;
         for upstream in &self.upstream_http_caches {
             upstream.validate()?;
         }
@@ -205,6 +217,9 @@ pub(super) struct PeerState {
     pub(super) loads: BTreeMap<NodeId, PeerLoadState>,
     pub(super) peer_gates: BTreeMap<NodeId, Arc<Semaphore>>,
     gc_root_leases: u64,
+    pub(super) build_negative: BTreeMap<(String, String), (Timestamp, String)>,
+    pub(super) build_in_flight: BTreeSet<(String, String)>,
+    pub(super) build_rates: BTreeMap<String, (i64, u32)>,
 }
 
 impl PeerState {
@@ -218,6 +233,9 @@ impl PeerState {
             loads: BTreeMap::new(),
             peer_gates: BTreeMap::new(),
             gc_root_leases: 0,
+            build_negative: BTreeMap::new(),
+            build_in_flight: BTreeSet::new(),
+            build_rates: BTreeMap::new(),
         }
     }
 
@@ -290,6 +308,9 @@ pub(super) struct PeerDeps {
     pub(super) state: Arc<StdMutex<PeerState>>,
     pub(super) peer_cache: Option<Arc<dyn CachePeerCachePort>>,
     pub(super) hints: Option<Arc<dyn CacheAvailabilityHintPort>>,
+    pub(super) build_executor: Option<Arc<dyn CacheBuildExecutorPort>>,
+    pub(super) build_semaphore: Arc<Semaphore>,
+    pub(super) builder_semaphores: BTreeMap<NodeId, Arc<Semaphore>>,
 }
 
 impl PeerDeps {
@@ -1067,9 +1088,29 @@ impl PeerDeps {
     ) -> Result<CachePeerManifestData, NodError> {
         validate_peer_manifest_query(&query)?;
         let (_grant, guard) = self.authorize_peer_request(peer, &query.namespace).await?;
-        let entry = self
+        let mut entry = self
             .resolve_serving_entry(&query.namespace, &query.store_path)
             .await?;
+        if entry.is_none()
+            && self.options.tier2_serving_enabled
+            && build_through::build_through_allowed(self, &query.namespace)
+        {
+            let context = self.context(Some(peer), Some(query.request_id.clone()));
+            let built = build_through::execute_build_through(
+                self,
+                &query.namespace,
+                &query.store_path,
+                query.deriver.as_deref(),
+                &context,
+                "cache.serve",
+            )
+            .await?;
+            if built.is_some() {
+                entry = self
+                    .resolve_serving_entry(&query.namespace, &query.store_path)
+                    .await?;
+            }
+        }
         let (manifest, manifest_hash, tier) = match entry {
             Some(ServingEntry::Tier2(entry)) => {
                 (entry.manifest, entry.manifest_hash, CacheTier::Tier2)
@@ -1419,7 +1460,9 @@ impl PeerDeps {
         let Some(info) = info else {
             return Ok(None);
         };
-        verify_upstream_narinfo_trust(&record.trust, &info)?;
+        self.cache
+            .verify_upstream_narinfo_trust(namespace, &record.trust, &info)
+            .await?;
         let storage = self.cache.ports().storage.clone();
         let data = self.cache.ports().data.clone();
         let chunking = self.cache.options().chunking;
@@ -1525,6 +1568,19 @@ impl CachePeerService {
         let export_semaphore = Arc::new(Semaphore::new(
             options.store_serve.max_concurrent_exports as usize,
         ));
+        let build_semaphore = Arc::new(Semaphore::new(
+            options.build_through.max_concurrent_builds.max(1) as usize,
+        ));
+        let mut builder_semaphores = BTreeMap::new();
+        for builder in &options.build_through.builders {
+            if let Ok(node_id) = NodeId::parse_hex(&builder.node_id) {
+                let cap = builder
+                    .max_concurrent_builds
+                    .unwrap_or(options.build_through.max_concurrent_builds)
+                    .max(1) as usize;
+                builder_semaphores.insert(node_id, Arc::new(Semaphore::new(cap)));
+            }
+        }
         Ok(Self {
             deps: Arc::new(PeerDeps {
                 cache,
@@ -1537,6 +1593,9 @@ impl CachePeerService {
                 state,
                 peer_cache: None,
                 hints: None,
+                build_executor: None,
+                build_semaphore,
+                builder_semaphores,
             }),
             fetch_locks: Mutex::new(BTreeMap::new()),
         })
@@ -1555,6 +1614,17 @@ impl CachePeerService {
     pub fn with_availability_hints(mut self, port: Arc<dyn CacheAvailabilityHintPort>) -> Self {
         if let Some(deps) = Arc::get_mut(&mut self.deps) {
             deps.hints = Some(port);
+        }
+        self
+    }
+
+    /// Binds the trusted builder executor used by policy-gated build-through.
+    pub fn with_build_through_executor(
+        mut self,
+        executor: Arc<dyn CacheBuildExecutorPort>,
+    ) -> Self {
+        if let Some(deps) = Arc::get_mut(&mut self.deps) {
+            deps.build_executor = Some(executor);
         }
         self
     }
@@ -1588,6 +1658,8 @@ impl CachePeerService {
         status.seeding = self
             .deps
             .seeding_status(&status.metrics.peer, availability_hints);
+        status.build_through =
+            build_through::build_through_status(&self.deps, &status.metrics.build_through);
         Ok(status)
     }
 
@@ -1728,6 +1800,10 @@ impl CachePeerService {
             state.blacklist.retain(|_, until| now < *until);
             state
                 .rate_windows
+                .retain(|_, (secs, _)| *secs >= now.timestamp());
+            state.build_negative.retain(|_, (until, _)| now < *until);
+            state
+                .build_rates
                 .retain(|_, (secs, _)| *secs >= now.timestamp());
         }
         if report.chunks_removed > 0 {
@@ -2174,25 +2250,6 @@ fn combine_bandwidth_cap(a: u64, b: u64) -> u64 {
         (0, b) => b,
         (a, 0) => a,
         (a, b) => a.min(b),
-    }
-}
-
-pub(super) fn verify_upstream_narinfo_trust(
-    trust: &CacheTrustPolicy,
-    info: &nod_domain::cache::nix::NarInfo,
-) -> Result<(), NodError> {
-    if trust.allow_unsigned || !trust.require_nix_signatures || info.ca.is_some() {
-        return Ok(());
-    }
-    let fingerprint = info.fingerprint()?;
-    if verify_nix_fingerprint(&fingerprint, &info.sigs, &trust.trusted_nix_keys)? {
-        Ok(())
-    } else {
-        Err(ArtifactError::UntrustedNixSignature(format!(
-            "no trusted Nix signature for upstream {}",
-            info.store_path
-        ))
-        .into())
     }
 }
 

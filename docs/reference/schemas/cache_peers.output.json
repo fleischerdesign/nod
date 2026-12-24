@@ -75,10 +75,143 @@
       ],
       "type": "object"
     },
+    "CacheBuildThroughMetrics": {
+      "additionalProperties": false,
+      "description": "Additive policy-gated build-through counters.",
+      "properties": {
+        "builds": {
+          "default": 0,
+          "description": "Build-through attempts dispatched.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "busy": {
+          "default": 0,
+          "description": "Build-through requests rejected by concurrency bounds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_admitted": {
+          "default": 0,
+          "description": "Bytes ingested into Tier 2 storage through build-through.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_admitted": {
+          "default": 0,
+          "description": "Chunks ingested into Tier 2 storage through build-through.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_rejections": {
+          "default": 0,
+          "description": "Build-through requests rejected by disk preflight.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failures": {
+          "default": 0,
+          "description": "Failed build-through operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latency_ms_total": {
+          "default": 0,
+          "description": "Cumulative build-through latency in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifests_admitted": {
+          "default": 0,
+          "description": "Manifests ingested into Tier 2 storage through build-through.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "negative_hits": {
+          "default": 0,
+          "description": "Build-through requests rejected by the negative cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "policy_rejections": {
+          "default": 0,
+          "description": "Build-through requests rejected by policy/allowlists.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limited": {
+          "default": 0,
+          "description": "Build-through requests rejected by rate limits.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rejected_malformed": {
+          "default": 0,
+          "description": "Failures rejected as malformed/partial/inconsistent builder output.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rejected_untrusted": {
+          "default": 0,
+          "description": "Failures rejected by trust/provenance/signature policy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "successes": {
+          "default": 0,
+          "description": "Successful build-through operations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeouts": {
+          "default": 0,
+          "description": "Build-through builder timeouts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "CacheMetrics": {
       "additionalProperties": false,
       "description": "Aggregate usage counters per namespace for status/metrics.",
       "properties": {
+        "build_through": {
+          "$ref": "#/$defs/CacheBuildThroughMetrics",
+          "default": {
+            "builds": 0,
+            "busy": 0,
+            "bytes_admitted": 0,
+            "chunks_admitted": 0,
+            "disk_rejections": 0,
+            "failures": 0,
+            "latency_ms_total": 0,
+            "manifests_admitted": 0,
+            "negative_hits": 0,
+            "policy_rejections": 0,
+            "rate_limited": 0,
+            "rejected_malformed": 0,
+            "rejected_untrusted": 0,
+            "successes": 0,
+            "timeouts": 0
+          },
+          "description": "Policy-gated build-through counters."
+        },
         "bytes_deduplicated": {
           "default": 0,
           "description": "Bytes saved by chunk dedup.",
@@ -953,6 +1086,23 @@
         "metrics": {
           "$ref": "#/$defs/CacheMetrics",
           "default": {
+            "build_through": {
+              "builds": 0,
+              "busy": 0,
+              "bytes_admitted": 0,
+              "chunks_admitted": 0,
+              "disk_rejections": 0,
+              "failures": 0,
+              "latency_ms_total": 0,
+              "manifests_admitted": 0,
+              "negative_hits": 0,
+              "policy_rejections": 0,
+              "rate_limited": 0,
+              "rejected_malformed": 0,
+              "rejected_untrusted": 0,
+              "successes": 0,
+              "timeouts": 0
+            },
             "bytes_deduplicated": 0,
             "bytes_reclaimed": 0,
             "bytes_served": 0,

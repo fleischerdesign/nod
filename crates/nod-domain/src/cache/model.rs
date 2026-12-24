@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::artifact::{
     parse_nix_public_key, parse_nix_signature, validate_nix_store_path, ArtifactError, ArtifactHash,
 };
+use crate::cache::build_through::{CacheBuildThroughMetrics, CacheBuildThroughStatus};
 use crate::cache::nix::{
     store_path_fingerprint, validate_ca_field, validate_reference_basename, verify_nix_fingerprint,
     NarInfo, NixSha256,
@@ -1133,13 +1134,41 @@ impl CacheTrustPolicy {
 
     /// Verifies Nix signatures for a manifest, preserving CA exemptions.
     pub fn verify_nix_signatures(&self, manifest: &CacheManifest) -> Result<(), ArtifactError> {
+        self.verify_nix_signatures_with_revoked(manifest, &BTreeSet::new())
+    }
+
+    /// Verifies Nix signatures while excluding revoked key ids (fail-closed).
+    pub fn verify_nix_signatures_with_revoked(
+        &self,
+        manifest: &CacheManifest,
+        revoked_key_names: &BTreeSet<String>,
+    ) -> Result<(), ArtifactError> {
         self.validate()?;
         if self.allow_unsigned || !self.require_nix_signatures || manifest.ca.is_some() {
             return Ok(());
         }
         let fingerprint = manifest.fingerprint()?;
-        if verify_nix_fingerprint(&fingerprint, &manifest.sigs, &self.trusted_nix_keys)? {
+        let trusted: Vec<String> = self
+            .trusted_nix_keys
+            .iter()
+            .filter(|key| {
+                parse_nix_public_key(key)
+                    .map(|(name, _)| !revoked_key_names.contains(&name))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if verify_nix_fingerprint(&fingerprint, &manifest.sigs, &trusted)? {
             Ok(())
+        } else if manifest.sigs.iter().any(|sig| {
+            crate::artifact::parse_nix_signature(sig)
+                .map(|(name, _)| revoked_key_names.contains(&name))
+                .unwrap_or(false)
+        }) {
+            Err(ArtifactError::UntrustedNixSignature(format!(
+                "signature for {} is revoked",
+                manifest.store_path
+            )))
         } else {
             Err(ArtifactError::UntrustedNixSignature(format!(
                 "no trusted Nix signature for {}",
@@ -1555,6 +1584,9 @@ pub struct CacheMetrics {
     /// Peer/Tier 0/Tier 1/source metrics (additive counters).
     #[serde(default)]
     pub peer: CachePeerMetrics,
+    /// Policy-gated build-through counters.
+    #[serde(default)]
+    pub build_through: CacheBuildThroughMetrics,
 }
 
 /// Usage event emitted by cache operations (metering/audit correlation).
@@ -1646,6 +1678,8 @@ pub enum CacheUsageOperation {
     Fetch,
     /// Explicit policy-gated prefetch (store or Tier 1b).
     Prefetch,
+    /// Policy-gated build-through via `exec.build`.
+    BuildThrough,
 }
 
 /// One marked/retained manifest in a GC plan.
@@ -1903,6 +1937,9 @@ pub struct CacheStatus {
     /// Rollout-aware seeding state.
     #[serde(default)]
     pub seeding: CacheSeedingStatus,
+    /// Policy-gated build-through status.
+    #[serde(default)]
+    pub build_through: CacheBuildThroughStatus,
 }
 
 /// Metadata for one local Nix store path exported as a raw NAR.

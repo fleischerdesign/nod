@@ -1092,6 +1092,33 @@ impl CacheStoragePort for LocalCacheStorage {
         read_file_range(path, offset, len)
     }
 
+    async fn write_temp_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), NodError> {
+        if !path.starts_with(&self.tmp_dir) {
+            return Err(ArtifactError::PathTraversal(format!(
+                "refusing to write non-temp path {}",
+                path.display()
+            ))
+            .into());
+        }
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| storage_error("cannot open temporary file", error))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| storage_error("cannot seek temporary file", error))?;
+        file.write_all(data)
+            .map_err(|error| storage_error("cannot write temporary file", error))?;
+        file.flush()
+            .map_err(|error| storage_error("cannot flush temporary file", error))?;
+        Ok(())
+    }
+
     async fn cleanup_tmp(&self) -> Result<(), NodError> {
         self.cleanup_tmp_sync()
     }

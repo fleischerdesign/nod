@@ -21,7 +21,7 @@ use nod_domain::ports::cache::{CacheNixExportPort, CachePeerCandidate};
 use nod_domain::time::Timestamp;
 
 use super::{
-    error_code, verify_upstream_narinfo_trust, CacheFetchRequest, CachePeerService,
+    build_through, error_code, CacheFetchRequest, CacheOperationContext, CachePeerService,
     CachePrefetchRequest, PeerDeps,
 };
 
@@ -525,6 +525,8 @@ async fn resolve_manifest_for_fetch(
     namespace: &CacheNamespace,
     store_path: &str,
     expected_hash: Option<&ArtifactHash>,
+    deriver_hint: Option<&str>,
+    context: &CacheOperationContext,
     accounting: &mut FetchAccounting,
 ) -> Result<(CacheManifest, ArtifactHash, CacheTier, Option<NodeId>), NodError> {
     if let Some(entry) = deps.cache.lookup_manifest(namespace, store_path).await? {
@@ -569,7 +571,7 @@ async fn resolve_manifest_for_fetch(
                 };
                 let result = match tokio::time::timeout(
                     timeout,
-                    client.fetch_manifest(candidate, namespace, store_path),
+                    client.fetch_manifest_with_hint(candidate, namespace, store_path, deriver_hint),
                 )
                 .await
                 {
@@ -725,6 +727,20 @@ async fn resolve_manifest_for_fetch(
             }
         }
     }
+    if build_through::build_through_allowed(deps, namespace) {
+        if let Some(entry) = build_through::execute_build_through(
+            deps,
+            namespace,
+            store_path,
+            deriver_hint,
+            context,
+            "cache.fetch",
+        )
+        .await?
+        {
+            return Ok((entry.manifest, entry.manifest_hash, CacheTier::Tier2, None));
+        }
+    }
     Err(last_error.unwrap_or_else(|| {
         NodError::artifact(
             "cache.not_found",
@@ -797,6 +813,7 @@ async fn record_import_availability(
 pub(super) async fn fetch_locked(
     deps: Arc<PeerDeps>,
     request: &CacheFetchRequest,
+    deriver_hint: Option<&str>,
     locks: &Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 ) -> Result<CacheFetchReport, NodError> {
     validate_nix_store_path(&request.store_path)?;
@@ -813,7 +830,7 @@ pub(super) async fn fetch_locked(
         let _guard = lock.lock().await;
         let started = Instant::now();
         let mut accounting = FetchAccounting::default();
-        let result = fetch_pipeline(deps.clone(), request, &mut accounting).await;
+        let result = fetch_pipeline(deps.clone(), request, deriver_hint, &mut accounting).await;
         drop(_guard);
         drop(lock);
         {
@@ -934,6 +951,7 @@ pub(super) async fn fetch_locked(
 async fn fetch_pipeline(
     deps: Arc<PeerDeps>,
     request: &CacheFetchRequest,
+    deriver_hint: Option<&str>,
     accounting: &mut FetchAccounting,
 ) -> Result<CacheFetchReport, NodError> {
     validate_nix_store_path(&request.store_path)?;
@@ -1018,7 +1036,22 @@ async fn fetch_pipeline(
             }
             continue;
         }
-        match resolve_manifest_for_fetch(&deps, &namespace, &path, None, accounting).await {
+        let path_hint = if path == request.store_path {
+            deriver_hint
+        } else {
+            None
+        };
+        match resolve_manifest_for_fetch(
+            &deps,
+            &namespace,
+            &path,
+            None,
+            path_hint,
+            &request.context,
+            accounting,
+        )
+        .await
+        {
             Ok((manifest, hash, _tier, _node)) => {
                 stack.push((path.clone(), true));
                 let references = manifest.references.clone();
@@ -1317,6 +1350,34 @@ async fn fetch_missing_arc(
 ) -> Result<(), NodError> {
     let candidates = discover_candidates(&deps, namespace, import_paths).await?;
     let mut remaining: BTreeSet<ArtifactHash> = missing.iter().copied().collect();
+    // A local namespace Tier 2 cache (for example just filled by a
+    // policy-gated build-through) can supply verified chunks without a remote
+    // peer round trip.
+    let local_candidates: Vec<ArtifactHash> = remaining.iter().copied().collect();
+    for hash in local_candidates {
+        let Some(location) = locations.get(&hash) else {
+            continue;
+        };
+        let bytes = match deps
+            .cache
+            .read_manifest_chunk(namespace, &location.manifest, location.chunk_index)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        if deps
+            .staging
+            .put_chunk(lease, &hash, &bytes, limits.max_chunk_bytes)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        if remaining.remove(&hash) {
+            accounting.record_source(CacheTier::Tier2, None, 1, bytes.len() as u64);
+        }
+    }
     let mut last_error: Option<NodError> = None;
     let max_parallel_sources = deps.options.fetch.max_parallel_sources.max(1) as usize;
     let policy = FetchSourcePolicy::from_deps(&deps);
@@ -1879,7 +1940,9 @@ async fn fetch_from_upstream(
                     "upstream cache has no narinfo for store path",
                 ));
             };
-            verify_upstream_narinfo_trust(&record.trust, &info)?;
+            deps.cache
+                .verify_upstream_narinfo_trust(namespace, &record.trust, &info)
+                .await?;
             validate_upstream_narinfo(&info, &manifest, limits)?;
             let temp = storage.create_temp_file("upstream-chunks").await?;
             let result: Result<Vec<(ArtifactHash, u64)>, NodError> = async {
@@ -2046,6 +2109,7 @@ async fn prefetch_store(
                 closure: request.closure,
                 context: request.context.clone(),
             },
+            None,
             locks,
         )
         .await?;
@@ -2150,20 +2214,29 @@ async fn prefetch_tier1b(
             }
             continue;
         }
-        let (manifest, hash, _tier, _node) =
-            match resolve_manifest_for_fetch(&deps, &namespace, &path, None, accounting).await {
-                Ok(value) => value,
-                Err(error) if request.store_paths.contains(&path) => return Err(error),
-                Err(error) => {
-                    return Err(NodError::artifact(
-                        "cache.closure",
-                        format!(
-                            "reference store path could not be resolved for prefetch: {}",
-                            error_code(&error)
-                        ),
-                    ))
-                }
-            };
+        let (manifest, hash, _tier, _node) = match resolve_manifest_for_fetch(
+            &deps,
+            &namespace,
+            &path,
+            None,
+            None,
+            &request.context,
+            accounting,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) if request.store_paths.contains(&path) => return Err(error),
+            Err(error) => {
+                return Err(NodError::artifact(
+                    "cache.closure",
+                    format!(
+                        "reference store path could not be resolved for prefetch: {}",
+                        error_code(&error)
+                    ),
+                ))
+            }
+        };
         if request.closure {
             for reference in manifest.references.iter().rev() {
                 if reference != &path && scheduled.insert(reference.clone()) {
@@ -2472,7 +2545,17 @@ impl CachePeerService {
     /// Fetches, verifies and imports a store path/closure from authorized
     /// peers or explicit upstream HTTP caches.
     pub async fn fetch(&self, request: CacheFetchRequest) -> Result<CacheFetchReport, NodError> {
-        fetch_locked(self.deps.clone(), &request, &self.fetch_locks).await
+        fetch_locked(self.deps.clone(), &request, None, &self.fetch_locks).await
+    }
+
+    /// Fetches with optional request metadata (a derivation hint for
+    /// policy-gated build-through on a miss).
+    pub async fn fetch_with_deriver(
+        &self,
+        request: CacheFetchRequest,
+        deriver: Option<&str>,
+    ) -> Result<CacheFetchReport, NodError> {
+        fetch_locked(self.deps.clone(), &request, deriver, &self.fetch_locks).await
     }
 
     /// Explicit policy-gated prefetch into the local store or Tier 1b cache.

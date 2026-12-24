@@ -11,6 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::artifact::ArtifactHash;
+use crate::cache::keys::CacheKeyState;
 use crate::cache::model::{
     CacheBackupExport, CacheBackupExportOutcome, CacheCommitOutcome, CacheConflictRecord,
     CacheDeleteCommitOutcome, CacheDeleteCommitRequest, CacheGcCommitOutcome, CacheGcCommitRequest,
@@ -129,6 +130,41 @@ pub trait CacheNixSignerPort: Send + Sync {
 
     /// Public keys of active signing keys (`<name>:<base64>`).
     fn public_keys(&self) -> Vec<String>;
+
+    /// Signs a fingerprint using only `key_names` in the supplied order.
+    ///
+    /// The default filters [`Self::sign_fingerprint`] by key name so external
+    /// signer adapters keep working; adapters that can address keys directly
+    /// (file default, KMS/HSM) should override it for exact lifecycle and
+    /// missing-key enforcement.
+    fn sign_fingerprint_for_keys(
+        &self,
+        fingerprint: &str,
+        key_names: &[String],
+    ) -> Result<Vec<String>, NodError> {
+        if key_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let allowed: std::collections::BTreeSet<&str> =
+            key_names.iter().map(String::as_str).collect();
+        let mut signatures = self.sign_fingerprint(fingerprint)?;
+        signatures.retain(|signature| {
+            signature
+                .split_once(':')
+                .is_some_and(|(name, _)| allowed.contains(name))
+        });
+        Ok(signatures)
+    }
+}
+
+/// Persisted per-namespace key lifecycle and revocation state (public data
+/// only; never secret key material).
+pub trait CacheKeyStatePort: Send + Sync {
+    /// Loads the persisted state, or `None` before initialization.
+    fn load(&self, namespace: &CacheNamespace) -> Result<Option<CacheKeyState>, NodError>;
+
+    /// Atomically replaces the persisted state for a namespace.
+    fn save(&self, namespace: &CacheNamespace, state: &CacheKeyState) -> Result<(), NodError>;
 }
 
 /// Metadata index port (embedded ACID index in infrastructure).
@@ -389,6 +425,11 @@ pub trait CacheStoragePort: Send + Sync {
         len: u64,
     ) -> Result<Vec<u8>, NodError>;
 
+    /// Writes a byte range into a temporary file created by
+    /// `create_temp_file` (used by verified streaming assembly).
+    async fn write_temp_range(&self, path: &Path, offset: u64, data: &[u8])
+        -> Result<(), NodError>;
+
     /// Cleans temporary/staging files older than their TTL or all on startup.
     async fn cleanup_tmp(&self) -> Result<(), NodError>;
 
@@ -579,6 +620,8 @@ pub struct CachePorts {
     pub nix_export: Option<Arc<dyn CacheNixExportPort>>,
     /// Optional signer.
     pub signer: Option<Arc<dyn CacheNixSignerPort>>,
+    /// Key lifecycle/revocation state store.
+    pub key_state: Option<Arc<dyn CacheKeyStatePort>>,
     /// Clock.
     pub clock: Arc<dyn CacheClockPort>,
     /// Usage sink.

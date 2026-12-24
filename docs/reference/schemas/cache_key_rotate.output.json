@@ -1,0 +1,362 @@
+{
+  "$defs": {
+    "CacheKeyRevocation": {
+      "additionalProperties": false,
+      "description": "A revoked Nix signing/trusted key identifier for a namespace.",
+      "properties": {
+        "key_name": {
+          "description": "Nix key name / key id (`<name>` from `<name>:<base64>`).",
+          "type": "string"
+        },
+        "public_key": {
+          "default": null,
+          "description": "Optional public key pinned at revocation time (`<name>:<base64>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Bounded safe reason label.",
+          "type": "string"
+        },
+        "revoked_at": {
+          "description": "Revocation timestamp.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_name",
+        "revoked_at",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "CacheKeysReport": {
+      "additionalProperties": false,
+      "description": "Operator-facing key/keyring status (no secret material).",
+      "properties": {
+        "active_keys": {
+          "default": [],
+          "description": "Active signing key ids (primary first).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "keys": {
+          "default": [],
+          "description": "Loaded keys and lifecycle flags.",
+          "items": {
+            "$ref": "#/$defs/CacheSigningKeyRecord"
+          },
+          "type": "array"
+        },
+        "namespace": {
+          "$ref": "#/$defs/CacheNamespace",
+          "description": "Namespace reported."
+        },
+        "primary_key": {
+          "default": null,
+          "description": "Primary signing key id, when set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retired_keys": {
+          "default": [],
+          "description": "Retired signing key ids.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "revoked_keys": {
+          "default": [],
+          "description": "Revoked key records.",
+          "items": {
+            "$ref": "#/$defs/CacheKeyRevocation"
+          },
+          "type": "array"
+        },
+        "signer_available": {
+          "description": "Whether a generic Nix signer is bound.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "namespace",
+        "signer_available"
+      ],
+      "type": "object"
+    },
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "CacheSigningKeyRecord": {
+      "additionalProperties": false,
+      "description": "One loaded signing key with lifecycle flags (public data only).",
+      "properties": {
+        "active": {
+          "default": false,
+          "description": "Whether this key is in the active signing set.",
+          "type": "boolean"
+        },
+        "key_name": {
+          "description": "Key id/name.",
+          "type": "string"
+        },
+        "loaded": {
+          "default": false,
+          "description": "Whether key material is currently loaded by the signer.",
+          "type": "boolean"
+        },
+        "primary": {
+          "default": false,
+          "description": "Whether this key is the primary signing key.",
+          "type": "boolean"
+        },
+        "public_key": {
+          "description": "Public key (`<name>:<base64>`).",
+          "type": "string"
+        },
+        "retired": {
+          "default": false,
+          "description": "Whether this key was retired from signing.",
+          "type": "boolean"
+        },
+        "revoked": {
+          "default": false,
+          "description": "Whether this key is revoked for the namespace.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key_name",
+        "public_key"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/CacheKeysReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

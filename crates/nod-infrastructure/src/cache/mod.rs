@@ -3,11 +3,13 @@
 //! opt-in HTTP binary-cache frontend.
 
 pub mod availability;
+pub mod build_executor;
 pub mod compression;
 pub mod fastcdc;
 pub mod http;
 pub mod index;
 pub mod iroh_peer;
+pub mod key_state;
 pub mod nar;
 pub mod nix_export;
 pub mod peer_cache;
@@ -18,9 +20,11 @@ pub mod staging;
 pub mod storage;
 pub mod upstream_http;
 
+pub use build_executor::IrohCacheBuildExecutor;
 pub use http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 pub use index::RedbCacheIndex;
 pub use iroh_peer::IrohCachePeerClient;
+pub use key_state::FileCacheKeyStateStore;
 pub use nix_export::LocalCacheNixExport;
 pub use peer_cache::LocalPeerCache;
 pub use peer_directory::ConfiguredCachePeerDiscovery;

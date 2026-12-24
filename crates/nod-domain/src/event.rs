@@ -392,6 +392,74 @@ pub enum Event {
         /// Tier 1b evictions triggered.
         evictions: u64,
     },
+    /// Policy-gated build-through completed and filled Tier 2.
+    CacheBuildThroughCompleted {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Builder node id hex.
+        builder_node_id: String,
+        /// Manifests ingested.
+        manifests: u64,
+        /// Chunks ingested.
+        chunks: u64,
+        /// Bytes ingested.
+        bytes: u64,
+        /// Total latency in milliseconds.
+        latency_ms: u64,
+    },
+    /// Build-through output was rejected by trust/policy or validation.
+    CacheBuildThroughRejected {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Builder node id hex, when known.
+        builder_node_id: Option<String>,
+        /// Safe rejection reason label.
+        reason: String,
+    },
+    /// Build-through failed (builder error, timeout, negative cache, bounds).
+    CacheBuildThroughFailed {
+        /// Namespace.
+        namespace: String,
+        /// Store path hash part.
+        store_path_hash: String,
+        /// Builder node id hex, when known.
+        builder_node_id: Option<String>,
+        /// Safe failure reason label.
+        reason: String,
+        /// Total latency in milliseconds.
+        latency_ms: u64,
+    },
+    /// Cache signing keys rotated into overlap with a new primary.
+    CacheKeysRotated {
+        /// Namespace.
+        namespace: String,
+        /// New primary key id.
+        new_key: String,
+        /// Active signing key ids after the change.
+        active_keys: Vec<String>,
+    },
+    /// A cache signing key was retired from signing.
+    CacheKeysRetired {
+        /// Namespace.
+        namespace: String,
+        /// Retired key id.
+        key_name: String,
+        /// Active signing key ids after the change.
+        active_keys: Vec<String>,
+    },
+    /// A cache key id/trusted Nix key was revoked for a namespace.
+    CacheKeyRevoked {
+        /// Namespace.
+        namespace: String,
+        /// Revoked key id.
+        key_name: String,
+        /// Safe reason label.
+        reason: String,
+    },
 }
 
 impl Event {
@@ -431,6 +499,12 @@ impl Event {
             Event::CachePeerCacheEvicted { .. } => "cache_peer_cache_evicted",
             Event::CachePeerFallback { .. } => "cache_peer_fallback",
             Event::CachePrefetchCompleted { .. } => "cache_prefetch_completed",
+            Event::CacheBuildThroughCompleted { .. } => "cache_build_through_completed",
+            Event::CacheBuildThroughRejected { .. } => "cache_build_through_rejected",
+            Event::CacheBuildThroughFailed { .. } => "cache_build_through_failed",
+            Event::CacheKeysRotated { .. } => "cache_keys_rotated",
+            Event::CacheKeysRetired { .. } => "cache_keys_retired",
+            Event::CacheKeyRevoked { .. } => "cache_key_revoked",
         }
     }
 }

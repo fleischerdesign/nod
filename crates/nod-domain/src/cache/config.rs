@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::{parse_nix_public_key, validate_nix_store_path};
+use crate::cache::keys::{validate_derivation_path, validate_key_name};
 use crate::cache::model::{
     CacheCompression, CacheLimits, CacheNamespace, CacheNamespaceRecord, CacheQuota,
     CacheTrustPolicy, ChunkPoolMode, ChunkingSpec, ConflictPolicy, ProofOfPossessionPolicy,
@@ -17,6 +18,7 @@ use crate::cache::model::{
     DEFAULT_MAX_CACHE_MANIFEST_BYTES, DEFAULT_MAX_NARINFO_BYTES, DEFAULT_MAX_NAR_BYTES,
 };
 use crate::cache::peer::CachePeerCacheEvictionPolicy;
+use crate::capability::NodeCapabilityId;
 use crate::errors::NodError;
 use crate::identity::NodeId;
 use crate::node_config::{HttpCacheConfig, StateConfig};
@@ -60,6 +62,16 @@ pub const DEFAULT_CACHE_SEEDING_MAX_CHUNKS_PER_PEER: u32 = 64;
 pub const DEFAULT_CACHE_SEEDING_PARALLEL_CHUNKS_PER_PEER: u32 = 4;
 /// Default prefetch root path bound per run.
 pub const DEFAULT_CACHE_PREFETCH_MAX_PATHS: u32 = 256;
+/// Default build-through concurrent build cap.
+pub const DEFAULT_CACHE_BUILD_THROUGH_MAX_CONCURRENCY: u32 = 2;
+/// Default build-through timeout (10 minutes).
+pub const DEFAULT_CACHE_BUILD_THROUGH_TIMEOUT_SECS: u64 = 600;
+/// Default build-through negative-cache TTL (60 seconds).
+pub const DEFAULT_CACHE_BUILD_THROUGH_NEGATIVE_TTL_SECS: u64 = 60;
+/// Default build-through negative-cache entry bound.
+pub const DEFAULT_CACHE_BUILD_THROUGH_NEGATIVE_MAX_ENTRIES: u32 = 256;
+/// Default build-through closure traversal recursion budget.
+pub const DEFAULT_CACHE_BUILD_THROUGH_RECURSION_BUDGET: u32 = 32;
 
 /// Strict `[cache]` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -111,6 +123,12 @@ pub struct CacheConfig {
     /// signing).
     #[serde(default)]
     pub signing_key_paths: Vec<PathBuf>,
+    /// Primary/overlap key selection for server-side signing rotation.
+    #[serde(default)]
+    pub signing: CacheSigningConfig,
+    /// Optional policy-gated build-through on cache misses (`[cache.build_through]`).
+    #[serde(default)]
+    pub build_through: CacheBuildThroughConfig,
     /// Optional explicit upstream HTTP binary cache base URLs for read-through.
     #[serde(default)]
     pub upstream_http_caches: Vec<HttpCacheConfig>,
@@ -165,6 +183,8 @@ impl Default for CacheConfig {
             seeding: CacheSeedingConfig::default(),
             prefetch: CachePrefetchConfig::default(),
             signing_key_paths: Vec::new(),
+            signing: CacheSigningConfig::default(),
+            build_through: CacheBuildThroughConfig::default(),
             upstream_http_caches: Vec::new(),
             chunking: CacheChunkingConfig::default(),
             quota: CacheQuotaConfig::default(),
@@ -229,6 +249,8 @@ impl CacheConfig {
         self.peer.validate()?;
         self.seeding.validate()?;
         self.prefetch.validate()?;
+        self.signing.validate()?;
+        self.build_through.validate()?;
         self.http.validate()?;
         Ok(())
     }
@@ -1113,6 +1135,339 @@ impl CachePrefetchConfig {
     }
 }
 
+/// `[cache.signing]` primary/overlap signing-key selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSigningConfig {
+    /// Preferred active signing key id (defaults to the first loaded key).
+    #[serde(default)]
+    pub primary_key: Option<String>,
+    /// Additional active overlap/secondary key ids kept alongside the primary.
+    #[serde(default)]
+    pub overlap_keys: Vec<String>,
+}
+
+impl CacheSigningConfig {
+    /// Validates key-name syntax and uniqueness.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if let Some(primary) = &self.primary_key {
+            validate_key_name(primary)
+                .map_err(|error| NodError::config(format!("cache.signing.primary_key: {error}")))?;
+        }
+        let mut seen = BTreeSet::new();
+        for key in &self.overlap_keys {
+            validate_key_name(key).map_err(|error| {
+                NodError::config(format!("cache.signing.overlap_keys: {error}"))
+            })?;
+            if !seen.insert(key.as_str()) {
+                return Err(NodError::config(
+                    "cache.signing.overlap_keys contains duplicates",
+                ));
+            }
+            if self.primary_key.as_deref() == Some(key.as_str()) {
+                return Err(NodError::config(
+                    "cache.signing.overlap_keys must not repeat primary_key",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any explicit primary/overlap configuration was supplied.
+    pub fn is_configured(&self) -> bool {
+        self.primary_key.is_some() || !self.overlap_keys.is_empty()
+    }
+}
+
+/// One explicitly trusted builder entry for `[cache.build_through]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheBuildBuilderConfig {
+    /// Builder node identity (64 lowercase hex Ed25519 public key).
+    pub node_id: String,
+    /// Explicit Iroh endpoint ticket for the builder.
+    pub endpoint: String,
+    /// Capabilities required from the builder before dispatch (`exec.build` and
+    /// `store.serve` are required for build-through output retrieval).
+    #[serde(default = "default_build_builder_capabilities")]
+    pub capabilities: Vec<String>,
+    /// Namespaces this builder may build for (empty = all build-through namespaces).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Per-builder concurrent build cap (`None` uses global cap).
+    #[serde(default)]
+    pub max_concurrent_builds: Option<u32>,
+    /// Per-builder requests/second cap (0/None = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: Option<u32>,
+    /// Per-builder timeout override in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+fn default_build_builder_capabilities() -> Vec<String> {
+    vec!["exec.build".to_string(), "store.serve".to_string()]
+}
+
+impl CacheBuildBuilderConfig {
+    /// Validates identity, endpoint, capabilities, namespaces and caps.
+    pub fn validate(&self) -> Result<(), NodError> {
+        NodeId::parse_hex(&self.node_id)
+            .map_err(|error| NodError::config(format!("cache.build_through.builders: {error}")))?;
+        if self.endpoint.is_empty()
+            || self.endpoint.len() > 512
+            || self
+                .endpoint
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(NodError::config(
+                "cache.build_through.builders.endpoint must be a bounded ticket token",
+            ));
+        }
+        let mut capabilities = BTreeSet::new();
+        for capability in &self.capabilities {
+            NodeCapabilityId::parse(capability).map_err(|error| {
+                NodError::config(format!(
+                    "cache.build_through.builders.capabilities: {error}"
+                ))
+            })?;
+            if !capabilities.insert(capability.as_str()) {
+                return Err(NodError::config(
+                    "cache.build_through.builders.capabilities contains duplicates",
+                ));
+            }
+        }
+        if !capabilities.contains("exec.build") || !capabilities.contains("store.serve") {
+            return Err(NodError::config(
+                "cache.build_through.builders.capabilities must include `exec.build` and `store.serve`",
+            ));
+        }
+        let mut namespaces = BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = CacheNamespace::parse(namespace).map_err(|error| {
+                NodError::config(format!("cache.build_through.builders.namespaces: {error}"))
+            })?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(
+                    "cache.build_through.builders.namespaces contains duplicates",
+                ));
+            }
+        }
+        if let Some(max) = self.max_concurrent_builds {
+            if max == 0 || max > 64 {
+                return Err(NodError::config(
+                    "cache.build_through.builders.max_concurrent_builds must be 1..=64",
+                ));
+            }
+        }
+        if let Some(timeout) = self.timeout_secs {
+            if timeout == 0 {
+                return Err(NodError::config(
+                    "cache.build_through.builders.timeout_secs must be greater than zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[cache.build_through]` policy-gated build-through configuration.
+///
+/// Disabled by default and default-deny: only explicitly configured trusted
+/// builders and allowed namespaces may be triggered by an authorized cache miss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheBuildThroughConfig {
+    /// Enable policy-gated build-through on cache misses.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Namespaces allowed to trigger build-through (required when enabled).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Explicit trusted builder nodes.
+    #[serde(default)]
+    pub builders: Vec<CacheBuildBuilderConfig>,
+    /// Maximum concurrent builds across all builders.
+    #[serde(default = "default_build_concurrency")]
+    pub max_concurrent_builds: u32,
+    /// Global build-through requests/second cap (0 = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: u32,
+    /// Build-through timeout in seconds.
+    #[serde(default = "default_build_timeout")]
+    pub timeout_secs: u64,
+    /// Failed-build negative-cache TTL in seconds.
+    #[serde(default = "default_build_negative_ttl")]
+    pub negative_cache_ttl_secs: u64,
+    /// Maximum retained negative-cache entries.
+    #[serde(default = "default_build_negative_max")]
+    pub negative_cache_max_entries: u32,
+    /// Maximum closure traversal depth when verifying built outputs.
+    #[serde(default = "default_build_recursion_budget")]
+    pub recursion_budget: u32,
+    /// Explicit deriver allowlist (empty = any valid deriver under trust policy).
+    #[serde(default)]
+    pub allowed_derivers: Vec<String>,
+    /// Explicit output store-path allowlist (empty = any path under trust policy).
+    #[serde(default)]
+    pub allowed_store_paths: Vec<String>,
+    /// Minimum free cache-storage bytes required before dispatch.
+    #[serde(default)]
+    pub min_free_bytes: u64,
+    /// Sign built outputs with active cache signing keys.
+    #[serde(default = "default_true")]
+    pub sign_outputs: bool,
+}
+
+fn default_build_concurrency() -> u32 {
+    DEFAULT_CACHE_BUILD_THROUGH_MAX_CONCURRENCY
+}
+
+fn default_build_timeout() -> u64 {
+    DEFAULT_CACHE_BUILD_THROUGH_TIMEOUT_SECS
+}
+
+fn default_build_negative_ttl() -> u64 {
+    DEFAULT_CACHE_BUILD_THROUGH_NEGATIVE_TTL_SECS
+}
+
+fn default_build_negative_max() -> u32 {
+    DEFAULT_CACHE_BUILD_THROUGH_NEGATIVE_MAX_ENTRIES
+}
+
+fn default_build_recursion_budget() -> u32 {
+    DEFAULT_CACHE_BUILD_THROUGH_RECURSION_BUDGET
+}
+
+impl Default for CacheBuildThroughConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            namespaces: Vec::new(),
+            builders: Vec::new(),
+            max_concurrent_builds: default_build_concurrency(),
+            max_requests_per_sec: 0,
+            timeout_secs: default_build_timeout(),
+            negative_cache_ttl_secs: default_build_negative_ttl(),
+            negative_cache_max_entries: default_build_negative_max(),
+            recursion_budget: default_build_recursion_budget(),
+            allowed_derivers: Vec::new(),
+            allowed_store_paths: Vec::new(),
+            min_free_bytes: 0,
+            sign_outputs: true,
+        }
+    }
+}
+
+impl CacheBuildThroughConfig {
+    /// Validates namespaces, builders, allowlists and bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let mut namespaces = BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = CacheNamespace::parse(namespace).map_err(|error| {
+                NodError::config(format!("cache.build_through.namespaces: {error}"))
+            })?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(
+                    "cache.build_through.namespaces contains duplicates",
+                ));
+            }
+        }
+        if self.enabled && self.namespaces.is_empty() {
+            return Err(NodError::config(
+                "cache.build_through.namespaces must not be empty when cache.build_through.enabled = true",
+            ));
+        }
+        let mut builder_ids = BTreeSet::new();
+        for builder in &self.builders {
+            builder.validate()?;
+            let id = NodeId::parse_hex(&builder.node_id)
+                .map_err(|error| NodError::config(error.to_string()))?;
+            if !builder_ids.insert(id) {
+                return Err(NodError::config(
+                    "cache.build_through.builders contains duplicate node_id",
+                ));
+            }
+            for namespace in &builder.namespaces {
+                let parsed = CacheNamespace::parse(namespace).map_err(|error| {
+                    NodError::config(format!("cache.build_through.builders.namespaces: {error}"))
+                })?;
+                if !namespaces.contains(&parsed) {
+                    return Err(NodError::config(
+                        "cache.build_through.builders.namespaces must be allowed by cache.build_through.namespaces",
+                    ));
+                }
+            }
+        }
+        if self.enabled && self.builders.is_empty() {
+            return Err(NodError::config(
+                "cache.build_through.builders must not be empty when cache.build_through.enabled = true",
+            ));
+        }
+        if self.max_concurrent_builds == 0 || self.max_concurrent_builds > 64 {
+            return Err(NodError::config(
+                "cache.build_through.max_concurrent_builds must be 1..=64",
+            ));
+        }
+        if self.timeout_secs == 0 {
+            return Err(NodError::config(
+                "cache.build_through.timeout_secs must be greater than zero",
+            ));
+        }
+        if self.negative_cache_ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.build_through.negative_cache_ttl_secs must be greater than zero",
+            ));
+        }
+        if self.negative_cache_max_entries == 0 || self.negative_cache_max_entries > 100_000 {
+            return Err(NodError::config(
+                "cache.build_through.negative_cache_max_entries must be 1..=100000",
+            ));
+        }
+        if self.recursion_budget == 0 || self.recursion_budget > 256 {
+            return Err(NodError::config(
+                "cache.build_through.recursion_budget must be 1..=256",
+            ));
+        }
+        let mut derivers = BTreeSet::new();
+        for deriver in &self.allowed_derivers {
+            validate_derivation_path(deriver).map_err(|error| {
+                NodError::config(format!("cache.build_through.allowed_derivers: {error}"))
+            })?;
+            if !derivers.insert(deriver.as_str()) {
+                return Err(NodError::config(
+                    "cache.build_through.allowed_derivers contains duplicates",
+                ));
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for path in &self.allowed_store_paths {
+            validate_nix_store_path(path).map_err(|error| {
+                NodError::config(format!("cache.build_through.allowed_store_paths: {error}"))
+            })?;
+            if !paths.insert(path.as_str()) {
+                return Err(NodError::config(
+                    "cache.build_through.allowed_store_paths contains duplicates",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parsed allowed namespaces.
+    pub fn parsed_namespaces(&self) -> Result<BTreeSet<CacheNamespace>, NodError> {
+        self.namespaces
+            .iter()
+            .map(|value| {
+                CacheNamespace::parse(value).map_err(|error| {
+                    NodError::config(format!("cache.build_through.namespaces: {error}"))
+                })
+            })
+            .collect()
+    }
+}
+
 /// `[cache.http]` opt-in HTTP binary-cache listener configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1437,6 +1792,92 @@ mod tests {
         assert!(parsed.cache.prefetch.allow_tier1b);
         assert!(NodeConfig::parse("[cache.peer]\nenabled = true\n").is_err());
         assert!(NodeConfig::parse("[cache.peer]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn signing_and_build_through_config_strict_parse_and_validate() {
+        let defaults = CacheConfig::default();
+        assert!(!defaults.signing.is_configured());
+        assert!(!defaults.build_through.enabled);
+        assert_eq!(defaults.build_through.max_concurrent_builds, 2);
+        assert_eq!(defaults.build_through.timeout_secs, 600);
+        assert_eq!(defaults.build_through.negative_cache_ttl_secs, 60);
+        assert_eq!(defaults.build_through.recursion_budget, 32);
+        assert!(defaults.build_through.sign_outputs);
+        defaults.validate().unwrap();
+        let node_id =
+            NodeId::parse_hex("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c")
+                .unwrap()
+                .to_hex();
+        let parsed = NodeConfig::parse(&format!(
+            "[cache]\nenabled = true\n[cache.signing]\nprimary_key = \"cache-1\"\noverlap_keys = [\"cache-2\"]\n[cache.build_through]\nenabled = true\nnamespaces = [\"default\"]\nallowed_derivers = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-build.drv\"]\nallowed_store_paths = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-out\"]\n[[cache.build_through.builders]]\nnode_id = \"{node_id}\"\nendpoint = \"nod-iroh:v1:ticket\"\nnamespaces = [\"default\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(parsed.cache.signing.primary_key.as_deref(), Some("cache-1"));
+        assert_eq!(parsed.cache.signing.overlap_keys, vec!["cache-2"]);
+        assert!(parsed.cache.build_through.enabled);
+        assert_eq!(parsed.cache.build_through.builders.len(), 1);
+        assert_eq!(
+            parsed.cache.build_through.builders[0].capabilities,
+            vec!["exec.build", "store.serve"]
+        );
+        // Strict unknown fields rejected in each new section.
+        assert!(NodeConfig::parse("[cache.signing]\nunknown = 1\n").is_err());
+        assert!(NodeConfig::parse("[cache.build_through]\nunknown = 1\n").is_err());
+        assert!(NodeConfig::parse(&format!(
+            "[cache.build_through]\nenabled = true\nnamespaces = [\"default\"]\n[[cache.build_through.builders]]\nnode_id = \"{node_id}\"\nendpoint = \"ticket\"\nunknown = 1\n"
+        ))
+        .is_err());
+        // Cross-field validation failures.
+        let bad = CacheConfig {
+            signing: CacheSigningConfig {
+                primary_key: Some("same".into()),
+                overlap_keys: vec!["same".into()],
+            },
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.enabled = true;
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.enabled = true;
+        bad.build_through.namespaces = vec!["default".into()];
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.enabled = true;
+        bad.build_through.namespaces = vec!["default".into()];
+        bad.build_through.builders = vec![CacheBuildBuilderConfig {
+            node_id: node_id.clone(),
+            endpoint: "ticket".into(),
+            capabilities: vec!["exec.build".into()],
+            namespaces: vec!["default".into()],
+            max_concurrent_builds: None,
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }];
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.allowed_derivers =
+            vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-out".into()];
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.builders = vec![CacheBuildBuilderConfig {
+            node_id: node_id.clone(),
+            endpoint: "ticket".into(),
+            capabilities: vec!["exec.build".into(), "store.serve".into()],
+            namespaces: vec!["other".into()],
+            max_concurrent_builds: None,
+            max_requests_per_sec: None,
+            timeout_secs: None,
+        }];
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.recursion_budget = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = CacheConfig::default();
+        bad.build_through.negative_cache_max_entries = 0;
+        assert!(bad.validate().is_err());
     }
 
     #[test]

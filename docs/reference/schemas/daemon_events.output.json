@@ -1515,6 +1515,277 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Policy-gated build-through completed and filled Tier 2.",
+          "properties": {
+            "data": {
+              "properties": {
+                "builder_node_id": {
+                  "description": "Builder node id hex.",
+                  "type": "string"
+                },
+                "bytes": {
+                  "description": "Bytes ingested.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks": {
+                  "description": "Chunks ingested.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "latency_ms": {
+                  "description": "Total latency in milliseconds.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "manifests": {
+                  "description": "Manifests ingested.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "builder_node_id",
+                "manifests",
+                "chunks",
+                "bytes",
+                "latency_ms"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_build_through_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build-through output was rejected by trust/policy or validation.",
+          "properties": {
+            "data": {
+              "properties": {
+                "builder_node_id": {
+                  "description": "Builder node id hex, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe rejection reason label.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_build_through_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build-through failed (builder error, timeout, negative cache, bounds).",
+          "properties": {
+            "data": {
+              "properties": {
+                "builder_node_id": {
+                  "description": "Builder node id hex, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "latency_ms": {
+                  "description": "Total latency in milliseconds.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe failure reason label.",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "description": "Store path hash part.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "store_path_hash",
+                "reason",
+                "latency_ms"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_build_through_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Cache signing keys rotated into overlap with a new primary.",
+          "properties": {
+            "data": {
+              "properties": {
+                "active_keys": {
+                  "description": "Active signing key ids after the change.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "new_key": {
+                  "description": "New primary key id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "new_key",
+                "active_keys"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_keys_rotated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A cache signing key was retired from signing.",
+          "properties": {
+            "data": {
+              "properties": {
+                "active_keys": {
+                  "description": "Active signing key ids after the change.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "key_name": {
+                  "description": "Retired key id.",
+                  "type": "string"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "key_name",
+                "active_keys"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_keys_retired",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A cache key id/trusted Nix key was revoked for a namespace.",
+          "properties": {
+            "data": {
+              "properties": {
+                "key_name": {
+                  "description": "Revoked key id.",
+                  "type": "string"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe reason label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "key_name",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_key_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

@@ -1454,28 +1454,27 @@ pub enum CacheCommands {
     },
     /// Fetch and import a cached store path or closure over Iroh/upstream
     Fetch {
-        /// Nix store path to fetch
-        #[arg(long = "path", value_name = "PATH")]
-        store_path: String,
-        /// Fetch only the path (references must already exist locally)
-        #[arg(long)]
-        no_closure: bool,
-        /// Namespace (defaults to the configured namespace)
-        #[arg(long)]
-        namespace: Option<String>,
-        /// Approval id when policy requires one
-        #[arg(long)]
-        approval_id: Option<String>,
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
-        /// Strict node configuration TOML file
-        #[arg(long, value_name = "PATH")]
-        node_config: Option<PathBuf>,
+        /// Fetch arguments (--path PATH, --deriver DRV, --no-closure, --namespace NAME, --approval-id ID, --flake PATH, --node-config PATH)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
     },
     /// Explicitly prefetch store paths or closures into the local store or Tier 1b peer cache
     Prefetch {
         /// Prefetch arguments (--path PATH repeatable, --target store|tier1b, --no-closure, --namespace NAME, --approval-id ID, --flake PATH, --node-config PATH)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    /// Manage cache signing keys (status|rotate|retire|revoke)
+    Keys {
+        /// Keys arguments (status|rotate|retire|revoke with --new-key/--key/--public-key/--reason/--namespace/--approval-id/--flake/--node-config)
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,

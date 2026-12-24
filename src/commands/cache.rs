@@ -401,12 +401,87 @@ pub async fn execute_peers(
     Ok(())
 }
 
+/// Parsed arguments for the raw `nod cache fetch` leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchCliArgs {
+    pub store_path: String,
+    pub deriver: Option<String>,
+    pub no_closure: bool,
+    pub namespace: Option<String>,
+    pub approval_id: Option<String>,
+    pub flake: String,
+    pub node_config: Option<std::path::PathBuf>,
+}
+
+/// Parses the raw argument tail of `nod cache fetch` (kept out of the top
+/// Clap enum to keep CLI parsing stack usage bounded).
+pub fn parse_fetch_cli_args(args: &[String]) -> Result<FetchCliArgs, ApiError> {
+    let mut store_path: Option<String> = None;
+    let mut deriver: Option<String> = None;
+    let mut no_closure = false;
+    let mut namespace = None;
+    let mut approval_id = None;
+    let mut flake = ".".to_string();
+    let mut node_config = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = &args[index];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, ApiError> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).cloned().ok_or_else(|| {
+                ApiError::invalid_input(format!("cache fetch {name} requires a value"))
+            })
+        };
+        match flag {
+            "--path" => store_path = Some(take_value("--path")?),
+            "--deriver" => deriver = Some(take_value("--deriver")?),
+            "--no-closure" => no_closure = true,
+            "--namespace" => namespace = Some(take_value("--namespace")?),
+            "--approval-id" => approval_id = Some(take_value("--approval-id")?),
+            "--flake" => flake = take_value("--flake")?,
+            "--node-config" => {
+                node_config = Some(std::path::PathBuf::from(take_value("--node-config")?))
+            }
+            "--help" | "-h" => {
+                return Err(ApiError::invalid_input(
+                    "usage: nod cache fetch --path PATH [--deriver DRV] [--no-closure] [--namespace NAME] [--approval-id ID] [--flake PATH] [--node-config PATH]",
+                ))
+            }
+            other => {
+                return Err(ApiError::invalid_input(format!(
+                    "unknown cache fetch argument `{other}`"
+                )))
+            }
+        }
+        index += 1;
+    }
+    let store_path =
+        store_path.ok_or_else(|| ApiError::invalid_input("cache fetch requires --path"))?;
+    Ok(FetchCliArgs {
+        store_path,
+        deriver,
+        no_closure,
+        namespace,
+        approval_id,
+        flake,
+        node_config,
+    })
+}
+
 /// Executes `nod cache fetch`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_cache_fetch(
     governance: &crate::commands::wiring::Governance,
     flake_path: &Path,
     store_path: String,
+    deriver: Option<String>,
     no_closure: bool,
     namespace: Option<String>,
     approval_id: Option<String>,
@@ -423,6 +498,7 @@ pub async fn execute_cache_fetch(
         CacheFetchInput {
             namespace,
             store_path: store_path.clone(),
+            deriver,
             closure: !no_closure,
             approval_id,
         },
@@ -573,6 +649,203 @@ pub async fn execute_cache_prefetch(
             println!(
                 "  source {:?} node={:?} chunks={} bytes={}",
                 source.tier, source.node_id, source.chunks, source.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parsed arguments for the raw `nod cache keys` leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysCliArgs {
+    pub action: String,
+    pub namespace: Option<String>,
+    pub approval_id: Option<String>,
+    pub new_key: Option<String>,
+    pub key: Option<String>,
+    pub public_key: Option<String>,
+    pub reason: Option<String>,
+    pub flake: String,
+    pub node_config: Option<std::path::PathBuf>,
+}
+
+/// Parses `nod cache keys` raw arguments (`status|rotate|retire|revoke`).
+pub fn parse_keys_cli_args(args: &[String]) -> Result<KeysCliArgs, ApiError> {
+    let mut parsed = KeysCliArgs {
+        action: "status".to_string(),
+        namespace: None,
+        approval_id: None,
+        new_key: None,
+        key: None,
+        public_key: None,
+        reason: None,
+        flake: ".".to_string(),
+        node_config: None,
+    };
+    let mut index = 0usize;
+    if let Some(first) = args.first() {
+        if matches!(first.as_str(), "status" | "rotate" | "retire" | "revoke") {
+            parsed.action = first.clone();
+            index = 1;
+        } else if !first.starts_with('-') {
+            return Err(ApiError::invalid_input(format!(
+                "unknown cache keys action `{first}` (expected status|rotate|retire|revoke)"
+            )));
+        }
+    }
+    while index < args.len() {
+        let raw = &args[index];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, ApiError> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).cloned().ok_or_else(|| {
+                ApiError::invalid_input(format!("cache keys {name} requires a value"))
+            })
+        };
+        match flag {
+            "--new-key" => parsed.new_key = Some(take_value("--new-key")?),
+            "--key" => parsed.key = Some(take_value("--key")?),
+            "--public-key" => parsed.public_key = Some(take_value("--public-key")?),
+            "--reason" => parsed.reason = Some(take_value("--reason")?),
+            "--namespace" => parsed.namespace = Some(take_value("--namespace")?),
+            "--approval-id" => parsed.approval_id = Some(take_value("--approval-id")?),
+            "--flake" => parsed.flake = take_value("--flake")?,
+            "--node-config" => {
+                parsed.node_config = Some(std::path::PathBuf::from(take_value("--node-config")?))
+            }
+            "--help" | "-h" => {
+                return Err(ApiError::invalid_input(
+                    "usage: nod cache keys [status] | rotate --new-key ID | retire --key ID | revoke --key ID [--public-key KEY] [--reason WHY] [--namespace NAME] [--approval-id ID] [--flake PATH] [--node-config PATH]",
+                ))
+            }
+            other => {
+                return Err(ApiError::invalid_input(format!(
+                    "unknown cache keys argument `{other}`"
+                )))
+            }
+        }
+        index += 1;
+    }
+    match parsed.action.as_str() {
+        "rotate" if parsed.new_key.is_none() => Err(ApiError::invalid_input(
+            "cache keys rotate requires --new-key",
+        )),
+        "retire" | "revoke" if parsed.key.is_none() => Err(ApiError::invalid_input(format!(
+            "cache keys {} requires --key",
+            parsed.action
+        ))),
+        _ => Ok(parsed),
+    }
+}
+
+/// Executes `nod cache keys ...`.
+pub async fn execute_keys(
+    governance: &crate::commands::wiring::Governance,
+    flake_path: &Path,
+    args: &KeysCliArgs,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    use crate::application::catalog::CapabilityId;
+    use crate::application::operations::cache::{
+        cache_key_retire, cache_key_revoke, cache_key_rotate, cache_keys, CacheKeyRetireInput,
+        CacheKeyRevokeInput, CacheKeyRotateInput, CacheKeysInput,
+    };
+    let runtime =
+        cache_runtime_support::start(governance, flake_path, args.node_config.as_deref(), output)
+            .await?;
+    let ctx = runtime.ctx.clone();
+    let (capability, result) = match args.action.as_str() {
+        "status" => (
+            CapabilityId::CacheKeys,
+            cache_keys(
+                &ctx,
+                CacheKeysInput {
+                    namespace: args.namespace.clone(),
+                },
+            )
+            .await,
+        ),
+        "rotate" => (
+            CapabilityId::CacheKeyRotate,
+            cache_key_rotate(
+                &ctx,
+                CacheKeyRotateInput {
+                    namespace: args.namespace.clone(),
+                    new_key: args.new_key.clone().unwrap_or_default(),
+                    approval_id: args.approval_id.clone(),
+                },
+            )
+            .await,
+        ),
+        "retire" => (
+            CapabilityId::CacheKeyRetire,
+            cache_key_retire(
+                &ctx,
+                CacheKeyRetireInput {
+                    namespace: args.namespace.clone(),
+                    key: args.key.clone().unwrap_or_default(),
+                    approval_id: args.approval_id.clone(),
+                },
+            )
+            .await,
+        ),
+        "revoke" => (
+            CapabilityId::CacheKeyRevoke,
+            cache_key_revoke(
+                &ctx,
+                CacheKeyRevokeInput {
+                    namespace: args.namespace.clone(),
+                    key_name: args.key.clone().unwrap_or_default(),
+                    public_key: args.public_key.clone(),
+                    reason: args.reason.clone().unwrap_or_else(|| "revoked".to_string()),
+                    approval_id: args.approval_id.clone(),
+                },
+            )
+            .await,
+        ),
+        other => {
+            runtime.shutdown().await;
+            return Err(ApiError::invalid_input(format!(
+                "unknown cache keys action `{other}`"
+            )));
+        }
+    };
+    runtime.shutdown().await;
+    let report = result?;
+    if output.is_machine() {
+        output.emit_success(capability.as_str(), &report)?;
+    } else {
+        println!(
+            "namespace {}: signer_available={} primary={} active=[{}] retired=[{}] revoked={}",
+            report.namespace,
+            report.signer_available,
+            report.primary_key.as_deref().unwrap_or("-"),
+            report.active_keys.join(","),
+            report.retired_keys.join(","),
+            report.revoked_keys.len()
+        );
+        for key in &report.keys {
+            println!(
+                "  key {} active={} primary={} retired={} revoked={} loaded={} public={}",
+                key.key_name,
+                key.active,
+                key.primary,
+                key.retired,
+                key.revoked,
+                key.loaded,
+                key.public_key
+            );
+        }
+        for revocation in &report.revoked_keys {
+            println!(
+                "  revoked {} at {} reason={}",
+                revocation.key_name, revocation.revoked_at, revocation.reason
             );
         }
     }
@@ -1009,6 +1282,68 @@ mod tests {
             async fn optimize_store(&self, host: &HostEntity) -> Result<StoreOptimizeReport, NodError>;
             async fn push_cache(&self, host: &HostEntity, closure: &Path, cache_uri: &str) -> Result<CachePushReport, NodError>;
         }
+    }
+
+    #[test]
+    fn fetch_cli_parser_handles_deriver_and_validation() {
+        let parsed = parse_fetch_cli_args(&[
+            "--path".into(),
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            "--deriver=/nix/store/1123456789abcdfghijklmnpqrsvwxyz-root.drv".into(),
+            "--no-closure".into(),
+            "--namespace".into(),
+            "acme".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.store_path,
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"
+        );
+        assert_eq!(
+            parsed.deriver.as_deref(),
+            Some("/nix/store/1123456789abcdfghijklmnpqrsvwxyz-root.drv")
+        );
+        assert!(parsed.no_closure);
+        assert_eq!(parsed.namespace.as_deref(), Some("acme"));
+        assert!(parse_fetch_cli_args(&[]).is_err());
+        assert!(parse_fetch_cli_args(&["--path".into()]).is_err());
+        assert!(parse_fetch_cli_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn keys_cli_parser_handles_actions_and_validation() {
+        let parsed = parse_keys_cli_args(&[]).unwrap();
+        assert_eq!(parsed.action, "status");
+        let parsed = parse_keys_cli_args(&[
+            "rotate".into(),
+            "--new-key".into(),
+            "key-new-2".into(),
+            "--approval-id=approval-1".into(),
+            "--namespace".into(),
+            "default".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.action, "rotate");
+        assert_eq!(parsed.new_key.as_deref(), Some("key-new-2"));
+        assert_eq!(parsed.approval_id.as_deref(), Some("approval-1"));
+        let parsed = parse_keys_cli_args(&[
+            "revoke".into(),
+            "--key".into(),
+            "key-old-1".into(),
+            "--public-key".into(),
+            "key-old-1:AAAA".into(),
+            "--reason".into(),
+            "compromised".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.action, "revoke");
+        assert_eq!(parsed.key.as_deref(), Some("key-old-1"));
+        assert_eq!(parsed.reason.as_deref(), Some("compromised"));
+        assert!(parse_keys_cli_args(&["rotate".into()]).is_err());
+        assert!(parse_keys_cli_args(&["retire".into()]).is_err());
+        assert!(parse_keys_cli_args(&["revoke".into()]).is_err());
+        assert!(parse_keys_cli_args(&["unknown".into()]).is_err());
+        assert!(parse_keys_cli_args(&["status".into(), "--unknown".into()]).is_err());
     }
 
     #[tokio::test]

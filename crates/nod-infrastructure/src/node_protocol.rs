@@ -703,6 +703,7 @@ async fn handle_server_stream(
                     request_id: request.request_id.clone(),
                     namespace: request.namespace.clone(),
                     store_path: request.store_path.clone(),
+                    deriver: request.deriver.clone(),
                 };
                 match handler.peer_manifest(session.peer_node_id, query).await {
                     Ok(data) => {
