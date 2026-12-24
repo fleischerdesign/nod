@@ -54,7 +54,9 @@
 - `store.pull`, `store.serve`, `cache.serve`, `cache.peer` and
   `cache.prefetch` catalog/capability surfaces. Cache engine, Tier 0/1/1b/2
   peer tiers, rollout-aware seeding and explicit prefetch are implemented;
-  I10c hardening items above remain deferred.
+  I10c-2 S3 storage, scrub/repair, failure/property/fuzz/model tests,
+  `vm-cache-fleet` and cache benchmarks are implemented as well; cache TLS
+  termination remains a reverse-proxy deployment concern.
 
 ### Security, policy, approvals, authority and audit
 - Ed25519 node identity/enrollment/rotation/revocation lifecycle, trust
@@ -81,7 +83,7 @@
 - Exhaustive CLI leaf policy classification from one metadata registry;
   CLI-only `cli_*` capabilities (host-agnostic evaluation, approval refusal,
   mutating CLI audit) and catalog/control already-enforced mapping.
-- Catalog-driven MCP: 33 catalog operations, 32 tools, 18 read-only tools,
+- Catalog-driven MCP: 51 catalog operations, 50 tools, 23 read-only tools,
   schema/annotation derivation, resources `nod://guide` and
   `nod://capabilities`, progress tokens, per-call policy reload and agent
   token resolution; no shell/exec/SSH/repl/dashboard tools, MCP Tasks or
@@ -97,7 +99,7 @@
   observation CLI.
 
 ### Machine interface and operations
-- One catalog of 33 operations exposed through CLI and MCP (32 MCP tools, 18
+- One catalog of 51 operations exposed through CLI and MCP (50 MCP tools, 23
   read-only), standard envelopes, deterministic exit codes 0–4 and committed
   JSON Schema snapshots.
 - Daemon status/metrics/ownership/events/trigger/pause/resume/reload/drain,
@@ -123,19 +125,23 @@
 
 ## Deferred / future roadmap
 
-- **I10c peer caching hardening** (remaining future work): I10b1 Tier 0
-  local Nix-store serving/GC-root leases, Tier 1 staging, explicit grants and
-  multi-source fallback plus I10b2 optional hard-quota evictable Tier 1b
-  `cache.peer` cache (no pins), coordinator/configured TTL availability hints,
-  earlier-wave/previous-generation preference with per-peer load caps,
-  `cache_prefetch`/`nod cache prefetch` and `vm-cache-rollout` verification
-  are implemented. I10c-1 adds policy-gated build-through via trusted
-  `exec.build` builders (`vm-cache-build`), cache signing-key rotation
-  overlap/retirement/revocation (`cache_keys*`, `nod cache keys`, VM HTTP
-  verification) and schemas/docs updates. Still deferred (I10c-2): S3 backend,
-  cache TLS termination, xz/bzip2 codecs, failure-injection/fuzz/model/soak
-  campaigns, extra benchmarks and the Writer docs pass. Do not treat deferred
-  items as shipped.
+- **I10c peer caching hardening**: I10b1 Tier 0 local Nix-store serving/GC-root
+  leases, Tier 1 staging, explicit grants and multi-source fallback plus I10b2
+  optional hard-quota evictable Tier 1b `cache.peer` cache (no pins),
+  coordinator/configured TTL availability hints, earlier-wave/previous-
+  generation preference with per-peer load caps, `cache_prefetch`/`nod cache
+  prefetch` and `vm-cache-rollout` verification are implemented. I10c-1 adds
+  policy-gated build-through via trusted `exec.build` builders
+  (`vm-cache-build`), cache signing-key rotation overlap/retirement/revocation
+  (`cache_keys*`, `nod cache keys`, VM HTTP verification). I10c-2 adds
+  optional S3-compatible object storage/conformance, non-destructive
+  `cache_scrub` and approval-gated `cache_repair` with periodic daemon scrub,
+  failure-injection/property/model/fuzz tests, `vm-cache-fleet` multi-node VM
+  verification and cache/HTTP-vs-native/Iroh benchmarks; schemas and docs are
+  synchronized. Remaining future work: cache TLS termination (reverse proxy
+  expected), xz/bzip2 codecs, multi-writer S3 coordination beyond
+  single-writer-per-namespace/rebuildable-index, cargo-fuzz/soak workspace and
+  the full Writer documentation pass.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,
   hosted artifact/build service, secret vault, policy-signing service,

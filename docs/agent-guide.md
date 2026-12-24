@@ -33,7 +33,7 @@ A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
 `cache.push`, `cache.verify`, `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`,
 `cache.delete`, `cache.rebuild`, `cache.fetch`, `cache.peers`, `cache.peer`,
-`cache.prefetch`, `cache.keys`, plus
+`cache.prefetch`, `cache.keys`, `cache.scrub`, `cache.repair`, plus
 plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
 declares version, protocol features, requirements (nix, systemd, root,
 network, architecture, provider binary/plugin version, open transport and
@@ -113,6 +113,10 @@ rejected:
   `[cache.prefetch]` explicit policy-gated prefetch targets,
   `[cache.signing]` primary/overlap signing-key selection,
   `[cache.build_through]` explicit trusted builder `exec.build` policy,
+  `[cache.storage]` optional S3-compatible object backend (`[cache.storage.s3]`
+  strict endpoint/bucket/prefix/region/path-style/credential file-or-env refs/
+  timeouts/retries/multipart/read-your-writes bounds, local default),
+  `[cache.scrub]` opt-in periodic scrub schedule/verify-variants/auto-repair,
   `[cache.http]` opt-in HTTP listener/auth/limits, optional server signing key
   paths and explicit upstream HTTP cache URLs for read-through fallback);
   `[store.serve]` Tier 0 on-demand local-store serving (`enabled`, namespace
@@ -222,7 +226,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/` public key lifecycle/revocation state (0660), `tmp/` and `tier0-gc-root-leases/` temporary export roots |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/` public key lifecycle/revocation state (0660), `tmp/` and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
 
 ## Discovery
 
@@ -239,7 +243,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **49 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **51 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -250,8 +254,8 @@ The v1 catalog contains **49 operations**: `capabilities_list`, `fleet_status`,
 `store_serve`, `cache_serve`, `cache_status`, `cache_push`, `cache_verify`,
 `cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete`,
 `cache_rebuild_index`, `cache_peers`, `cache_fetch`, `cache_prefetch`,
-`cache_keys`, `cache_key_rotate`, `cache_key_retire` and `cache_key_revoke`.
-They are also the MCP tool names.
+`cache_keys`, `cache_key_rotate`, `cache_key_retire`, `cache_key_revoke`,
+`cache_scrub` and `cache_repair`. They are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -594,7 +598,7 @@ Remote execution is capability-routed, not SSH: local node capabilities
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
 `git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
 `cache.serve`, `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
-`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, `cache.keys`, optional
+`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, `cache.keys`, `cache.scrub`, `cache.repair`, optional
 `exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
 capability/transport errors and never fall back to a weaker executor.
@@ -804,7 +808,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (48 tools; 22
+- **Tools**: all catalog operations except `capabilities_list` (50 tools; 23
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -929,6 +933,8 @@ nod cache keys status --node-config /etc/nod/node.toml --json
 nod cache keys rotate --new-key cache-key-2 --node-config /etc/nod/node.toml --json
 nod cache keys retire --key cache-key-1 --node-config /etc/nod/node.toml --json
 nod cache keys revoke --key old-key [--public-key old-key:...] --reason compromised --node-config /etc/nod/node.toml --json
+nod cache scrub [--path /nix/store/...-toplevel] [--skip-variants] --node-config /etc/nod/node.toml --json
+nod cache repair --dry-run --node-config /etc/nod/node.toml --json
 ```
 
 `cache status` and `cache peers` include Tier 1b quota/used/chunks/manifests/
@@ -944,6 +950,17 @@ build-through on a configured cache node; no local implicit build occurs.
 while private signing keys stay 0600; rotation overlap signs with old+new,
 retirement removes old server signatures on rewritten narinfos, and
 revocation rejects revoked signatures before serve/import/build-through.
+`cache scrub` reports non-destructive integrity findings; `cache repair`
+plans or executes recovery (`--dry-run`, policy/approval gated) by rewriting
+manifest objects from the embedded index, removing corrupt variants,
+quarantining/deleting corrupt chunks, cleaning isolated-pool orphans and
+marking unrecoverable paths unavailable with tombstones. Status metrics
+include scrub runs/issues/repairs/quarantined counts; outcomes emit
+`cache_scrub_completed`/`cache_repair_completed` events and audit entries.
+With `[cache.storage] backend = "s3"` objects live in the bucket under
+conditional writes/ETag verification/bounded read-your-writes checks while
+the local state keeps the rebuildable index, staging/temp and key state; a
+namespace index is single-writer and rebuildable from stored objects.
 
 ## Intentionally not exposed
 

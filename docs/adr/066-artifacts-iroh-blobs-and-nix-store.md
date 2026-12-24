@@ -133,10 +133,13 @@ temporary GC-root leases, bounded Tier 1 staging, explicit peer namespace
 grants, multi-source fetch with explicit upstream HTTP read-through and the
 `nod cache peers`/`nod cache fetch` surfaces; I10b2 adds Tier 1b/wave seeding
 and I10c-1 adds policy-gated `exec.build` build-through plus signing-key
-rotation/revocation. S3/object storage, failure-injection/fuzz/model/soak
-campaigns, cache TLS termination, xz/bzip2 codecs, extra benchmarks and the
-Writer docs pass remain deferred to I10c-2; documentation must not present
-deferred items as implemented.
+rotation/revocation; I10c-2 adds optional S3-compatible object storage
+behind the storage port, non-destructive scrub and approval-gated repair,
+failure-injection/property/model/fuzz tests, `vm-cache-fleet` and cache
+benchmarks. Cache TLS termination remains expected at a reverse proxy;
+xz/bzip2 codecs, multi-writer S3 coordination beyond single-writer-per-
+namespace/rebuildable-index semantics, soak/fuzz workspaces and the full
+Writer documentation pass remain future work.
 
 ## Consequences
 
@@ -149,8 +152,11 @@ deferred items as implemented.
   failures and partial transfers have bounded, typed handling and cleanup.
 - The Nix store remains canonical after import; temp payloads/GC roots are
   managed explicitly.
-- Cache tiers from the I10 brief remain future work and must be documented as
-  planned, not available.
+- Cache tiers from the I10 brief are implemented with on-demand Tier 0,
+  bounded Tier 1 staging/1b peer cache, retained Tier 2 with optional
+  S3-compatible objects, policy-gated build-through, signed manifests and
+  scrub/repair; cache TLS termination stays at a reverse proxy and no
+  multi-writer S3 linearizability is claimed.
 
 ## Rejected alternatives
 

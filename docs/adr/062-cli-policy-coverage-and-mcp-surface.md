@@ -6,6 +6,8 @@
 - **Refines:** ADR-047 (machine interface contract), ADR-049 (MCP adapter), ADR-051 (governance policy)
 - **Related:** ADR-058 (agent credentials), ADR-059 (policy composition), [cli-policy-and-mcp-surface.spec.md](../spec/cli-policy-and-mcp-surface.spec.md), [mcp-server.spec.md](../spec/mcp-server.spec.md)
 
+> Historical count note: this ADR recorded 33 operations, 32 MCP tools and 18 read-only tools at its decision time; later I10 cache additions bring the current catalog to 51 operations, 50 MCP tools and 23 read-only tools.
+
 ## Context
 
 ADR-051 authorized catalog operations, but many CLI leaves are not catalog

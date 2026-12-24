@@ -1,8 +1,8 @@
 # nod — Real NixOS VM Verification Specification
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
-> `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer` and
-> `vm-cache-rollout`. VM checks use
+> `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
+> `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`. VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
 
@@ -11,8 +11,9 @@
 - `providers`: builds and checks the provider packages and manifests.
 - `module-eval`: evaluates the NixOS module and asserts rendered `nod-daemon`
   unit flags, permissions, generated `node.toml` (including `transport.iroh`,
-  `transport.tls_fallback`, `artifacts`, `audit.forward` and relay TLS roots)
-  and default/disabled module assertions.
+  `transport.tls_fallback`, `artifacts`, `cache` including storage/scrub
+  options, `audit.forward` and relay TLS roots) and default/disabled module
+  assertions.
 - `vm-daemon`: boots one NixOS VM with systemd and the module. It verifies the
   service user/group, socket mode 0660, private/shared state modes, node key
   generation with 0600, a ready direct-only Iroh transport, no `openssh`
@@ -49,6 +50,17 @@
   under quota falls back to Tier 2, oversize admission fails closed, no pins
   or duplicate storage appear, and the stock opt-in HTTP frontend remains
   unaffected.
+- `vm-cache-build`: boots builder, cache and target VMs over direct Iroh and
+  verifies policy-gated build-through via a trusted builder `exec.build`
+  capability, Tier 2 ingest/serve without importing on the cache node, stock
+  HTTP signature verification and untrusted-builder refusal.
+- `vm-cache-fleet`: boots builder, cache, target and relay VMs over direct Iroh
+  plus a local manual-TLS relay. It verifies prefetch into the cache store,
+  policy-gated build-through of an unbuilt derivation, signed manifests and
+  stock `nix copy --from` over HTTP, pins and closure-aware GC, direct
+  reconnect fetch, offline cache fallback to the builder Tier 0 source, a
+  relay-only fetch with loopback-bound endpoints, and cleanup of staging/tmp
+  state.
 - `vm-artifacts`: boots source and target VMs with separate Nix store roots and
   verifies real Nix store path export, `iroh-blobs` transfer, BLAKE3/Nix
   signature verification, import, GC root creation and idempotent replay over

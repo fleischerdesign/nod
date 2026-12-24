@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 32 tools
+    Then there are 50 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -175,7 +175,7 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 18 tools
+    And there are 23 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
       `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
       `cache_serve`, `daemon_trigger`, `daemon_pause`, `daemon_resume`,
@@ -220,7 +220,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 33 catalog operations in deterministic order
+    And it lists the 51 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts

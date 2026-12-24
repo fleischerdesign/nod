@@ -18,6 +18,8 @@ root in the Nix dev shell unless noted.
 | Cache peer serving/staging/fetch (I10b1) | Tier 0 deterministic on-demand NAR export/chunking parity with upload scan, temporary GC-root lease lifecycle/crash cleanup/tamper refusal, zero persistent chunk duplication, explicit namespace grants/default-deny, rate/concurrency/export caps, bounded manifest metadata; Tier 1 hard quota/refcount/shared chunks/TTL/startup cleanup/purge-after-import/resume; multi-source fetch local-store skip, availability TTL/source selection, quarantine/backoff, corrupt/offline fallback, explicit upstream HTTP read-through, per-source manifest alignment, staging cleanup, metrics/events/audit; strict `[store.serve]`/`[cache.stage]`/`[cache.fetch]`/peer grant config + NixOS module mirroring, CLI `cache peers`/`cache fetch`, catalog/MCP/classification, schema snapshots | `crates/nod-domain/src/cache/peer.rs`, `crates/nod-domain/src/cache/config.rs`, `crates/nod-application/src/cache_peer/*`, `crates/nod-infrastructure/src/cache/{staging,upstream_http,peer_directory,iroh_peer,nix_export}.rs`, `crates/nod-infrastructure/src/node_protocol.rs`, `crates/nod-infrastructure/tests/cache_peer_integration.rs`, `crates/nod-testkit/tests/cache_peer_iroh.rs`, `tests/nixos/vm-cache-peer.nix`, `flake.nix` |
 | Cache rollout seeding + Tier 1b peer cache (I10b2) | TTL-bound availability records with fail-closed expiry/clock-skew clamping and offline/revocation purge; coordinator worker snapshot hints and hint port; earlier-wave Tier 0 preference with bounded per-peer chunks/concurrency, deterministic load demotion/fallback to Tier 1b/Tier 2/upstream, rollback previous-generation Tier 0 then Tier 2; Tier 1b hard quota, LRU/FIFO eviction, no pins, active-read-safe eviction, startup/crash/temp/corruption cleanup, shared 2770/0660 permissions, namespace isolation, export/delete/rebuild hooks; authorized prefetch (store/Tier 1b) policy/approval/audit/event/usage metering with zero import for Tier 1b; CLI `cache prefetch`/status/peers; catalog `cache_prefetch`, schemas, strict config + NixOS module mirroring/assertions | `crates/nod-domain/src/cache/{peer,config}.rs`, `crates/nod-domain/src/coordinator.rs`, `crates/nod-application/src/cache_peer/*`, `crates/nod-application/src/operations/cache.rs`, `crates/nod-coordinator/src/worker.rs`, `crates/nod-coordinator/tests/cache_availability.rs`, `crates/nod-infrastructure/src/cache/{peer_cache,availability,runtime,peer_directory}.rs`, `crates/nod-infrastructure/tests/cache_peer_integration.rs`, `crates/nod-testkit/tests/cache_peer_iroh.rs`, `modules/nixos/default.nix`, `flake.nix` |
 | Cache build-through + key lifecycle (I10c-1) | Policy-gated build-through config/allowlists/trusted builders (`exec.build` + `store.serve`) with bounded global/per-builder concurrency, rate limits, timeout, recursion/in-flight guard, negative cache TTL/size, disk preflight, zero-trust builder manifest/provenance/trust/revocation/closure/chunk/NAR verification, conflict guard, Tier 2 ingest/signing/usage/audit/events/metrics, status surface; generic signer lifecycle persistence (`<cache>/keys/<namespace>.json` 0660 public-only), primary/overlap rotation, retirement, fail-closed revocation before serve/import/build-through, non-leakage, atomic persistence; catalog `cache_keys`/`cache_key_rotate`/`cache_key_retire`/`cache_key_revoke`, CLI `cache keys`, `cache fetch --deriver`, strict config/NixOS module mirror, schemas | `crates/nod-domain/src/cache/{keys,build_through,config,model,peer}.rs`, `crates/nod-domain/src/{capability,event}.rs`, `crates/nod-domain/src/ports/{cache,cache_peer}.rs`, `crates/nod-application/src/cache.rs`, `crates/nod-application/src/cache_peer/{mod,fetch,build_through}.rs`, `crates/nod-application/src/operations/cache.rs`, `crates/nod-application/src/catalog.rs`, `crates/nod-infrastructure/src/cache/{signer,key_state,build_executor,iroh_peer,runtime,storage}.rs`, `crates/nod-infrastructure/tests/{cache_keys_integration,cache_peer_integration}.rs`, `crates/nod-testkit/tests/cache_peer_iroh.rs`, `tests/nixos/vm-cache-build.nix`, `tests/nixos/vm-cache.nix`, `modules/nixos/default.nix`, `flake.nix` |
+| Cache object storage + scrub/repair + hardening (I10c-2) | Optional S3-compatible object backend behind the cache storage port: strict `[cache.storage]`/`[cache.storage.s3]` config with 0600 credential-file or env-var reference pairs (no inline secrets), shared local+S3 storage conformance, conditional PUT `If-None-Match: *`, ETag/size verification, retries/backoff on 408/429/5xx and transport/timeout, multipart upload with part retry/abort, bounded read-your-writes HEAD checks, typed auth/not-found/timeout/ETag/truncation/error mapping, deterministic offline S3 test server and integration push/verify/narinfo/variant/rebuild-index/fetch/HTTP serve; non-destructive `cache scrub` and destructive approval-gated `cache repair` (dry-run, manifest object rewrite from embedded index, corrupt variant removal, corrupt/manifest chunk quarantine, isolated orphan cleanup, unavailable-path delete/tombstone, metrics/events/usage/audit), periodic opt-in daemon scrub, strict `[cache.scrub]` config/NixOS module mirror; failure injection (write failure/no orphans, GC commit-before-delete failure, crash-before-commit TTL cleanup, disk-full/truncated NAR fail-closed, key-state save rollback), property/model/fuzz harness (FastCDC, manifest canonical sign/tamper, narinfo edges, NAR verify/scan/variant parity, index rebuild, upload/GC/pin state machines, key parsing, seeded parser/HTTP fuzz) | `crates/nod-domain/src/cache/{storage,scrub,config,model,event,capability}.rs`, `crates/nod-domain/src/ports/cache.rs`, `crates/nod-application/src/{cache.rs,operations/cache.rs,catalog.rs}`, `crates/nod-infrastructure/src/cache/{object_backend,s3_backend,storage,index,runtime,http}.rs`, `crates/nod-testkit/src/{s3_server,storage_conformance}.rs`, `crates/nod-testkit/tests/{storage_conformance,s3_cache_integration}.rs`, `crates/nod-infrastructure/tests/{cache_engine_integration,cache_failure_injection,cache_properties,cache_fuzz_harness}.rs`, `src/commands/{cache,cli_policy}.rs`, `modules/nixos/default.nix`, `flake.nix` |
+| Multi-node cache fleet VM (I10c-2) | Four offline VMs over real `/nix/store` and Iroh: trusted builder (`exec.build` + `store.serve`), Tier 2 cache node (policy-gated build-through, prefetch, opt-in stock Nix HTTP, pins + closure-aware GC, scrub), target node and local self-hosted TLS relay; deterministic prefetch before rollout, build-through miss to trusted builder, pins/GC keeping pinned closures and removing unpinned build output, stock Nix `nix copy --from` with cache signature verification, direct reconnect fetch and offline cache fallback to Tier 0 builder, relay-only fetch with loopback-bound endpoints, bounded cleanup, no public relays/SSH | `tests/nixos/vm-cache-fleet.nix`, `flake.nix` |
 | Source bundle verification | Git bundle import with correct/wrong expected commit and dirty destination refusal; local repository snapshot checks | `crates/nod-infrastructure/tests/property_source_bundle.rs`, `crates/nod-infrastructure/src/source.rs` tests |
 | Transport conformance | Identical suite over in-process, UDS, Iroh direct loopback, Iroh local self-hosted relay and TLS fallback; Iroh reconnect/limits/idle/relay outage/failover | `crates/nod-testkit/tests/transport_conformance.rs`, `iroh_transport.rs`, `tls_fallback_conformance.rs` |
 | 2–3 nodes + coordinator over Iroh | Direct topology presence/heartbeat/desired-state offline queue/reconnect/fleet routing/lease conflict/stale epoch/revocation/default-deny/tenant isolation/audit; customer-gateway `coordinate.apply` topology; TLS fallback path; artifact/secret test ports | `crates/nod-coordinator/tests/coordinator_iroh.rs` |
@@ -31,8 +33,8 @@ root in the Nix dev shell unless noted.
 | VM cache peer | Three VMs over direct Iroh: real `/nix/store` Tier 0 serving from source/peer, on-demand fetch/import and local-store skip, GC-root lease survives `nix-store --gc` during active export then releases (source GC collects; target persistent root survives target GC), no persistent duplicate chunks/staging returns to zero, corrupt Tier 2 peer cache rejected with explicit upstream HTTP fallback, trusted peer without namespace grant default-denied, stock Nix HTTP cache frontend unaffected, persisted peer metrics/CLI `cache peers` | `tests/nixos/vm-cache-peer.nix`, `flake.nix` |
 | VM cache rollout | Four VMs over direct-only Iroh (`canary`/`cache`/`tier2`/`target`): real `/nix/store` canary Tier 0, coordinator-snapshot presence hints drive earlier-wave wave-2 Tier 0 preference (`wave_seeding_hits`/10000 bps) and previous-generation rollback Tier 0 then Tier 2 fallback after `nix-store --gc`; Tier 1b prefetch serves a target without importing on the cache node, then hard-quota eviction triggers Tier 2 fallback, oversize quota rejection fail-closed, no pins, zero Tier 2/staging duplicate bytes, stock opt-in HTTP frontend unaffected, no public relays | `tests/nixos/vm-cache-rollout.nix`, `flake.nix` |
 | VM cache build | Three VMs over direct-only Iroh: real Nix derivation built on a trusted builder through the `exec.build` capability with explicit builder daemon policy, cache node Tier 2 miss (target `cache fetch --deriver`) triggers build-through, fetches authorized Tier 0 output, verifies/ingests in Tier 2 and serves the target without importing on the cache node; stock opt-in HTTP frontend stays unaffected and a real stock Nix copy verifies the server signature for the built output; trusted-builder identity mismatch is refused before caching anything; bounded cleanup, no SSH/relays | `tests/nixos/vm-cache-build.nix`, `flake.nix` |
-| Module/package checks | `providers`, `module-eval` (daemon flags, node config including relay TLS roots/artifacts/audit forwarding/cache peer+seeding+prefetch+signing+build-through options), VM checks (`vm-cache-build`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache`) | `flake.nix`, `modules/nixos/default.nix` |
-| Performance | Ignored release baselines for transport latency/throughput, streams, coordinator operations, audit/policy overhead, large blob transfer and RSS; documented methodology/results | `crates/nod-coordinator/tests/performance.rs`, `crates/nod-infrastructure/tests/performance.rs`, `docs/performance/iroh-baseline.md` |
+| Module/package checks | `providers`, `module-eval` (daemon flags, node config including relay TLS roots/artifacts/audit forwarding/cache peer+seeding+prefetch+signing+build-through+storage+scrub options and defaults), VM checks (`vm-cache-build`, `vm-cache-fleet`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache`) | `flake.nix`, `modules/nixos/default.nix` |
+| Performance | Ignored baselines for transport latency/throughput, streams, coordinator operations, audit/policy overhead, large blob transfer and RSS; cache benchmark suite for cold/warm large push/pull, duplicate dedup ratio, many small paths, reference closure fetch, concurrent clients, RSS and loopback HTTP variant serving vs native chunk fetch; Iroh direct vs local-relay Tier 0 fetch; documented methodology/results | `crates/nod-coordinator/tests/performance.rs`, `crates/nod-infrastructure/tests/performance.rs`, `crates/nod-testkit/tests/{cache_benchmark,cache_peer_iroh}.rs`, `crates/nod-application/src/cache_peer/fetch.rs`, `docs/performance/{iroh-baseline,cache-benchmark}.md` |
 | No SSH / opt-in listener only | Core/config/module/test audit; `ssh://`/`git+ssh://` store URIs rejected; legacy config fields rejected; package closure checked for `openssh` in VM; no SSH adapter; no inbound TCP listener by default (only explicit `[cache.http]` listener) | `crates/nod-infrastructure/src/deployment/local_deployer.rs` tests, `crates/nod-domain/src/config.rs`/`toml_config.rs` rejection tests, `crates/nod-domain/src/cache/config.rs` tests, `tests/nixos/vm-daemon.nix`, `tests/nixos/vm-cache.nix` |
 | Security governance (H1–H6/I6) | Agent credential hashing/owner/revocation, actor `agent:` patterns, policy composition/conjunction/platform layer/reload, daemon-mediated approvals/requests/assertions, signed audit chain/tamper/head anchor/forwarding, CLI policy classification and MCP counts/annotations | `crates/nod-domain/src/agent.rs`/`governance.rs`, `crates/nod-application/src/{agent,approval,audit,remote_security,governance}.rs`, `crates/nod-infrastructure/src/{state/audit_store.rs,state/approval_store.rs,state/agent_store.rs,config/policy.rs}`, `src/commands/cli_policy.rs`, `tests/mcp_server.rs`, `tests/daemon_control.rs`, `tests/cli_contract.rs`, `tests/nixos/vm-daemon.nix` |
 | Documentation handoff (I9) | ADRs 058–070, new/updated subsystem specs, README/architecture/roadmap, configuration reference, embedded agent guide, provider authoring and this matrix | `docs/adr/058`–`070`, `docs/spec/`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/architecture/` |
@@ -43,9 +45,11 @@ root in the Nix dev shell unless noted.
   usage/metering ports are implemented in core; platform billing/overage,
   tenant provisioning/AuthN, hosted UI/DB/queues and per-provider S3 remain in
   the later SaaS service (I10b/I10c/separate repo).
-- **Fuzz targets**: the repository had no cargo-fuzz infrastructure; deterministic
-  bounded property tests were added instead. A future `fuzz/` workspace can reuse
-  the same entry points without changing the normal gate.
+- **Fuzz targets**: the repository has no cargo-fuzz infrastructure; deterministic
+  bounded property tests and a seeded fuzz harness (`cache_fuzz_harness.rs` over
+  chunk/manifest/narinfo/NAR/index/HTTP framing entry points) were added instead.
+  A future `fuzz/` workspace/soak campaign can reuse the same entry points
+  without changing the normal gate.
 - **Public relay / WAN benchmarks**: tests use loopback and local self-hosted
   relays only; no public relays are contacted. Performance numbers are loopback
   baseline measurements, not WAN/relay benchmarks.
@@ -70,33 +74,45 @@ root in the Nix dev shell unless noted.
   architecture/roadmap, provider authoring and the embedded
   `docs/agent-guide.md`; obsolete SSH/agentless specs were removed and
   historical ADRs annotated.
-- **I10b2/I10c-1 peer serving/rollout/build-through scope**: Tier 0 on-demand
-  serving with GC-root leases, bounded Tier 1 staging, explicit trusted peer
-  grants, multi-source fetch with Tier 0/Tier 1b/Tier 2/upstream fallback,
-  coordinator/configured availability hints, earlier-wave/previous-generation
-  source preference and load caps, policy-gated `cache_prefetch`/`nod cache
-  prefetch`, optional hard-quota evictable Tier 1b `cache.peer` cache (no
-  pins), policy-gated build-through via trusted `exec.build`/`store.serve`
-  builders with zero-trust verification/negative cache/limits, and Nix signing
-  key rotation overlap/retirement/revocation with public-only persisted
-  lifecycle state are implemented and verified by unit/integration/Iroh tests
-  plus `vm-cache-rollout`, `vm-cache-build` and `vm-cache`. Deferred (I10c-2):
-  S3 backend/conformance, failure-injection/fuzz/model/soak campaigns,
-  multi-node VM hardening, cache TLS termination (reverse proxy expected),
-  xz/bzip2 codecs, extra benchmarks and the Writer docs pass as scoped in
-  `/tmp/opencode/nod-cache-design.md`.
-- **Cache rollout benchmark notes (manual/ignored, debug build)**: On
-  `hom-wrk-01` (Linux 6.18 x86_64, 8 cores, Rust 1.97.1, Lix 2.95.4,
-  loopback Iroh / in-process Nix test stores, 2026-12-24):
-  `cargo test -p nod-application --lib cache_peer::fetch::tests::benchmark_rollout_policy -- --ignored --nocapture`
-  measured ~5740 ns per policy selection (200k iterations), 10,000 chunks
-  over 4 peers capped at 64/peer in 40 rounds with max bucket 64 and 13 ms
-  total assignment (modeled wave hit ratio 9000 bps). In-process debug fetch
-  of the tiny Nix fixture closure (dominated by Nix CLI import, cold target
-  stores): wave-1 Tier 0 766 ms (4/4 chunks wave hits, 10000 bps), Tier 1b
-  482 ms, Tier 2 494 ms, upstream HTTP 630 ms. Real loopback Iroh public
-  direct vs local self-hosted relay Tier 0 fetch (3 chunks) measured 1131 ms
-  vs 1195 ms (`cargo test -p nod-testkit --test cache_peer_iroh
+- **I10b2/I10c-1/I10c-2 cache scope**: Tier 0 on-demand serving with GC-root
+  leases, bounded Tier 1 staging, explicit trusted peer grants, multi-source
+  fetch with Tier 0/Tier 1b/Tier 2/upstream fallback, coordinator/configured
+  availability hints, earlier-wave/previous-generation source preference and
+  load caps, policy-gated `cache_prefetch`/`nod cache prefetch`, optional
+  hard-quota evictable Tier 1b `cache.peer` cache (no pins), policy-gated
+  build-through via trusted `exec.build`/`store.serve` builders with
+  zero-trust verification/negative cache/limits, Nix signing key
+  rotation/retirement/revocation with public-only persisted lifecycle state,
+  optional S3-compatible object storage behind the storage port with
+  conformance/conditional writes/ETag/read-your-writes/error mapping and
+  index rebuild, non-destructive `cache scrub` + destructive approval-gated
+  `cache repair` with periodic daemon schedule and NixOS module options,
+  failure-injection/property/model/fuzz tests, multi-node `vm-cache-fleet`
+  verification and the ignored cache/HTTP-vs-native/Iroh benchmark suite are
+  implemented. Remaining future work: cache TLS termination (reverse proxy
+  expected), xz/bzip2 codecs, multi-writer S3 coordination beyond the
+  documented single-writer-per-namespace/rebuildable-index contract, a
+  cargo-fuzz workspace/soak campaign and the full Writer documentation pass.
+- **Cache benchmark notes (manual/ignored, release build)**: Measured on
+  `hom-wrk-01` (Linux 6.18.68, 8 logical CPUs, Rust 1.97.1, Lix 2.95.4,
+  loopback, 2026-12-24) and documented with methodology/limits in
+  `docs/performance/cache-benchmark.md`. Cache engine suite
+  (`cargo test --release -p nod-testkit --test cache_benchmark -- --ignored
+  --nocapture`): 8 MiB synthetic NAR cold push 111.6 ms / 71.7 MiB/s, warm
+  idempotent push 72.8 ms / 109.9 MiB/s, four-path duplicate dedup ratio
+  3.98x (33.6 MB logical / 8.42 MB physical), cold pull 84.6 ms / 94.6 MiB/s,
+  warm local-store skip 0.32 ms, 200 small paths push 1,056 ms (5.28 ms/path,
+  189.3 ops/s), 100 small fetch 159 ms (1.59 ms/path, 627.1 ops/s), 64-path
+  closure fetch 109 ms / 36.8 MiB/s, 8 concurrent clients 82.3 MiB/s
+  (1.22x vs sequential 67.7 MiB/s), loopback HTTP variant GET 4.48 ms /
+  1,785.5 MiB/s wire vs in-process native fetch 83.1 ms / 96.3 MiB/s for the
+  same NAR (different work; not a substitution comparison). Real 3-chunk Nix
+  fixture Iroh Tier 0 fetch: direct 594.81 ms vs local relay 593.21 ms
+  (`cargo test --release -p nod-testkit --test cache_peer_iroh
   benchmark_direct_vs_local_relay_tier0_fetch -- --ignored --nocapture`).
-  Numbers are debug-build local measurements for methodology comparison, not
-  WAN/SLA claims.
+  Rollout policy selection 1,549 ns/op and 10k chunks over 4 peers/64 cap in
+  1 ms (`cargo test --release -p nod-application --lib
+  cache_peer::fetch::tests::benchmark_rollout_policy_selection_and_canary_partition
+  -- --ignored --nocapture`). RSS deltas and limitations are in the benchmark
+  document; these are loopback baselines, not WAN/SLA claims.
+  S3 storage is conformance/integration-verified but not benchmarked here.

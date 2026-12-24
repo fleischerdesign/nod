@@ -157,8 +157,10 @@ read-only catalog operations and the CLI.
   (Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
   staging, explicit peer grants, multi-source fetch and explicit upstream HTTP
   read-through), I10b2 Tier 1b/wave seeding/rollout hints and I10c-1
-  policy-gated build-through/key rotation/revocation are implemented; S3
-  storage and hardening campaigns remain I10c-2.
+  policy-gated build-through/key rotation/revocation plus I10c-2 optional
+  S3-compatible object storage, non-destructive scrub/approval-gated repair,
+  failure-injection/property/model/fuzz tests, `vm-cache-fleet` and benchmarks
+  are implemented; cache TLS termination stays at a reverse proxy.
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
   implemented in this repository.

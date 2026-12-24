@@ -92,7 +92,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
 | `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
 | `[artifacts]` | `enabled` (default false), `cache_dir`, `nix_store_root`, `max_blob_bytes` (8 GiB), `max_chunk_bytes` (<=1 MiB), `max_chunks` (100000), `max_closure_paths` (100000), `max_parallel_pulls` (1..=64, default 4), `max_manifest_bytes` (64 MiB), `require_manifest_signature` (true), `require_nix_signatures` (true), `trusted_nodes` (64-hex), `trusted_nix_public_keys` (`name:base64`), `serve_store_paths` (validated Nix store paths), optional `http_cache {base_url, timeout_secs}` |
-| `[cache]` | `enabled` (false), `namespace` (`default`), `cache_dir`, `chunk_pool` (`isolated`\|`shared`), `compression` (`zstd`\|`none`), `compression_level` (1..=22), `default_compression` (`zstd`\|`none`), `upload_txn_ttl_secs`, `gc_grace_secs`, `stage {max_bytes (256 MiB),max_disk_percent (1..=90),ttl_secs (3600),max_concurrent_transfers (1..=64),cleanup_interval_secs}`, `fetch {max_parallel_chunks (1..=64),max_parallel_sources (1..=16),availability_ttl_secs,availability_max_entries (1..=100000),request_timeout_secs,quarantine_secs}`, `signing_key_paths` (0600 key files), `signing {primary_key,overlap_keys}` (rotation lifecycle selection), `build_through` (see below; off by default), `upstream_http_caches` (explicit read-through fallback URLs), `chunking {min,avg,max}` (`fastcdc-v1`), `quota {max_bytes,max_manifests,max_chunks,max_pins}`, `limits {max_nar_bytes,max_chunk_bytes,max_chunks,max_manifest_bytes,max_narinfo_bytes,max_closure_paths}`, `trust {trusted_nix_keys,trusted_builders,require_manifest_signature,require_nix_signatures,allow_unsigned,conflict_policy,proof_of_possession,require_closure_complete}`, `http {enabled=false,listen=IP:port,read_policy (`public`\|`authenticated`),auth_file,allow_agent_tokens,max_body_bytes,rate_limit_per_sec,max_concurrent_requests,staging_ttl_secs,priority}` |
+| `[cache]` | `enabled` (false), `namespace` (`default`), `cache_dir`, `chunk_pool` (`isolated`\|`shared`), `compression` (`zstd`\|`none`), `compression_level` (1..=22), `default_compression` (`zstd`\|`none`), `upload_txn_ttl_secs`, `gc_grace_secs`, `stage {max_bytes (256 MiB),max_disk_percent (1..=90),ttl_secs (3600),max_concurrent_transfers (1..=64),cleanup_interval_secs}`, `fetch {max_parallel_chunks (1..=64),max_parallel_sources (1..=16),availability_ttl_secs,availability_max_entries (1..=100000),request_timeout_secs,quarantine_secs}`, `signing_key_paths` (0600 key files), `signing {primary_key,overlap_keys}` (rotation lifecycle selection), `build_through` (see below; off by default), `upstream_http_caches` (explicit read-through fallback URLs), `storage {backend (local\|s3), s3 {endpoint,bucket,prefix,region,path_style,access_key_id_file,secret_access_key_file,access_key_id_env,secret_access_key_env,timeout_secs,connect_timeout_secs,max_retries,retry_backoff_ms,multipart_threshold_bytes,multipart_part_size_bytes,read_your_writes}}` (S3-compatible optional object backend; local default; credentials are file paths or env variable names only), `scrub {enabled=false,interval_secs (1..=2592000, default 86400),verify_variants=true,auto_repair=false}`, `chunking {min,avg,max}` (`fastcdc-v1`), `quota {max_bytes,max_manifests,max_chunks,max_pins}`, `limits {max_nar_bytes,max_chunk_bytes,max_chunks,max_manifest_bytes,max_narinfo_bytes,max_closure_paths}`, `trust {trusted_nix_keys,trusted_builders,require_manifest_signature,require_nix_signatures,allow_unsigned,conflict_policy,proof_of_possession,require_closure_complete}`, `http {enabled=false,listen=IP:port,read_policy (`public`\|`authenticated`),auth_file,allow_agent_tokens,max_body_bytes,rate_limit_per_sec,max_concurrent_requests,staging_ttl_secs,priority}` |
 | `[store.serve]` | Tier 0 on-demand local-store peer serving: `enabled` (false), `namespaces` (required non-empty when enabled; explicit cache namespaces), `allow_store_paths` (validated Nix store paths; empty allows any valid local path in an allowed namespace), `max_concurrent_exports` (1..=64, default 4), `max_requests_per_sec` (0 = unlimited), `max_bandwidth_bytes_per_sec` (0 = unlimited), `manifest_cache_entries` (1..=4096, default 256), optional absolute `temp_dir` |
 | `[audit.forward]` | optional `peer` (configured `[peers.<name>]` with an endpoint; unset disables), `interval_secs` (default 5), `max_records` (default 64, 1..=1024), `retry_backoff_secs` (default 5), `max_backoff_secs` (default 300, >= initial) |
 
@@ -197,9 +197,9 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 49 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 48 tools (all except
-  `capabilities_list`), 22 read-only tools under `--read-only`; no shell/exec/
+- 51 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 50 tools (all except
+  `capabilities_list`), 23 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport.
 - CLI-only leaves are classified exhaustively under `cli_*` capabilities
   (`cli_build`, `cli_check`, `cli_exec`, `cli_dashboard`, `cli_inputs`,
@@ -278,8 +278,48 @@ controls. Defaults keep all optional caching opt-in and fail-closed:
   with active keys while preserving non-revoked incoming/client signatures;
   revoked key ids/trusted Nix keys fail closed before serve/import/build-through.
 
+## Object storage, scrub and repair configuration (I10c-2)
+
+- **Storage backend** (`[cache.storage]`, default `backend = "local"`): `s3`
+  selects an optional S3-compatible object backend behind the same
+  `CacheStoragePort`/object conformance contract. `[cache.storage.s3]` is
+  strict and validated: `endpoint` (http/https URL), `bucket`, optional
+  `prefix` (safe object-key prefix), `region` (default `us-east-1`),
+  `path_style`, exactly one credential pair — either absolute 0600
+  `access_key_id_file` + `secret_access_key_file` or
+  `access_key_id_env` + `secret_access_key_env` (never inline secrets; S3
+  fields must stay default when backend is local) — request/connect timeouts,
+  retry count/backoff, multipart threshold/part size (>= 5 MiB) and
+  `read_your_writes` (default true). Chunk/manifest/variant objects are
+  content-addressed and written with conditional `If-None-Match: *`; ETag/size
+  is verified on PUT/HEAD/multipart, bounded retries cover 408/429/5xx and
+  transport/timeouts, and `read_your_writes` confirms newly written objects
+  with bounded HEAD retries. Errors map to typed `cache.s3.*`/auth/timeout
+  codes. The local state root keeps only the rebuildable metadata index,
+  staging/temp and key state; immutable objects live in the bucket. A
+  namespace index is single-writer at a time and rebuildable from stored
+  manifests/chunks via `cache rebuild-index`; multi-writer coordination is not
+  claimed.
+- **Scrub and repair** (`[cache.scrub]`): daemon periodic scrub is opt-in
+  (`enabled` default false, `interval_secs` default 86400 with
+  bounds 1..=2592000, `verify_variants` default true, `auto_repair` default
+  false). Catalog operations `cache_scrub`
+  (read-only, non-destructive integrity scan of manifests, chunks, variants
+  and orphan object/index consistency) and `cache_repair` (destructive,
+  policy/approval/audit/event gated; `--dry-run` supported) are exposed as
+  `nod cache scrub` / `nod cache repair`. Repair rewrites missing/corrupt
+  manifest objects from the embedded index, removes corrupt variants
+  (regenerated lazily), quarantines/deletes corrupt chunk objects, removes
+  orphan objects (isolated pool) and deletes/tombstones paths that cannot be
+  recovered; affected paths re-fetch from reachable peers/upstream on demand.
+  Metrics (`scrub_runs`, `scrub_issues`, `scrub_repairs`, `scrub_quarantined`),
+  `cache_scrub_completed`/`cache_repair_completed` events and audit entries
+  surface outcomes. Cache TLS termination remains expected at a reverse proxy;
+  xz/bzip2 codecs are not included.
+
 The generated node-config schema is `docs/reference/schemas/node-config.schema.json`;
 the NixOS module mirrors these options and enforces the same non-empty
 namespace/target assertions. Verification checks are `vm-cache-rollout`,
-`vm-cache-build` (real build-through over Iroh) and `vm-cache` (real HTTP
-rotation/revocation), plus `vm-cache-peer` for Tier 0/Tier 1/Tier 2/HTTP.
+`vm-cache-build` (real build-through over Iroh), `vm-cache-fleet` (multi-node
+direct/relay/prefetch/build-through/pins/GC/offline/HTTP) and `vm-cache` (real
+HTTP rotation/revocation), plus `vm-cache-peer` for Tier 0/Tier 1/Tier 2/HTTP.

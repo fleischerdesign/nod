@@ -3,9 +3,9 @@
 > Gherkin feature specification for ADR-066
 > (`../adr/066-artifacts-iroh-blobs-and-nix-store.md`): manifests, chunking/
 > verification, trust policy, `iroh-blobs` serving/pull, Nix NAR export/import,
-> store/cache capabilities and configuration. I10b1 peer cache serving
-> (Tier 0/Tier 1 staging/fetch) is covered below; deferred I10b2/I10c tiers
-> are noted as planned. Scenarios are observable
+> store/cache capabilities and configuration. I10b1/I10b2 peer cache serving,
+> rollout/prefetch and I10c build-through/storage/scrub hardening are covered
+> below. Scenarios are observable
 > against domain/application artifact services and integration tests with real
 > Nix stores; real network is not required.
 
@@ -208,11 +208,54 @@ Feature: Authorized peers serve and fetch cache closures by tier
 ```
 
 ```gherkin
-@artifacts @cache @roadmap
-Feature: Deferred I10c-2 cache work remains planned
+@artifacts @cache @storage @scrub @adr-066
+Feature: Optional S3-compatible object storage, scrub and cache hardening
 
-  Scenario: deferred scope is not claimed
-    Then Tier 2 object storage/S3, failure-injection/fuzz/model/soak
-      campaigns, multi-node VM hardening, cache TLS termination, xz/bzip2
-      codecs, extra benchmarks and the Writer docs pass remain future work
+  Scenario: optional S3-compatible object storage
+    Given `[cache.storage] backend = "local"` (default) or `"s3"` with strict
+      `[cache.storage.s3]` endpoint/bucket/prefix/region/path-style, file or
+      environment credential references (no inline secrets), timeout/retry and
+      multipart/read-your-writes bounds
+    When the cache runtime opens its storage port
+    Then chunk/manifest/variant objects live through the shared storage
+      conformance contract with conditional `If-None-Match: *` writes,
+      ETag/size verification, bounded retry/backoff, multipart part retry/abort
+      and read-your-writes HEAD confirmation
+    And failures map to typed `cache.s3.*`, auth or timeout errors without
+      leaking credentials; local state keeps only rebuildable index, staging,
+      temp and key state with single-writer-per-namespace semantics documented
+    And `cache verify`, narinfo/variant generation, HTTP serving,
+      `cache rebuild-index` and fetch work transparently over S3
+
+  Scenario: scrub and repair
+    Given `[cache.scrub]` optional periodic schedule (`enabled` false,
+      `interval_secs`, `verify_variants`, `auto_repair`) and the
+      `cache_scrub` (read-only) / `cache_repair` (destructive, approval-gated)
+      catalog operations and CLI leaves
+    When scrub scans manifests/chunks/variants/object-index consistency
+    Then it is non-destructive, reports issues/metrics/events and fails closed
+      on findings
+    And repair can dry-run or execute manifest object rewrite from the
+      embedded index, corrupt variant removal, corrupt chunk quarantining/
+      deletion, isolated orphan cleanup and unavailable-path delete/tombstone,
+      recording audit/usage/events without touching safe paths
+
+  Scenario: failure injection, properties, fuzz and model checking
+    Then deterministic tests cover write failure/no orphans, GC
+      commit-before-delete failure, crash-before-commit TTL cleanup, disk-full/
+      truncated NAR fail-closed and key-state rollback
+    And deterministic property/model/fuzz tests cover FastCDC boundaries,
+      manifest canonicalization/signing/tamper, narinfo edge cases, NAR
+      reconstruction/verification parity, index rebuild, upload/GC/pin state
+      machines, key parsing and seeded parser/HTTP framing without panics
+
+  Scenario: multi-node fleet VM and benchmarks
+    Then `vm-cache-fleet` verifies four offline VMs over real `/nix/store`
+      and Iroh direct plus local self-hosted relay: prefetch, build-through,
+      pins/GC, stock HTTP signatures, offline fallback and relay-only fetch
+    And ignored benchmark harnesses record cold/warm push/pull, dedup ratio,
+      many small paths, closure fetch, concurrent clients, RSS and HTTP vs
+      native/Iroh methodology/numbers
+    And cache TLS termination remains expected at a reverse proxy, xz/bzip2
+      codecs and full Writer docs/soak/fuzz workspace remain future work
 ```

@@ -315,7 +315,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 33 operations
+    And the data contains 51 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags

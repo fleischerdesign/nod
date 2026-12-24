@@ -10,14 +10,15 @@ Remote node communication uses the transport-neutral **nod node protocol over Ir
 - **Open capability model**: validated capability descriptors and explicit enablement; plugin/provider capability descriptors; open roles/labels/tags, secret-backend descriptors (built-in `sops`/`agenix` as data), topology/inventory format registry, init templates and artifact kinds/transports; strict current config schemas with no legacy aliases.
 - **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
 - **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, signed manifests, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
+- **Namespace cache and peer mesh**: FastCDC/BLAKE3 cache engine with zstd/none variants, Nix-compatible HTTP read/write frontend, signing/trust/conflict handling, pins/GC/rebuild, Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1 staging, optional Tier 1b peer cache, Tier 2 cache nodes and rollout-aware prefetch/fetch, policy-gated `exec.build` build-through, optional S3-compatible object storage, and non-destructive `cache scrub` with policy/approval-gated `cache repair`.
 - **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`. Build placement honors `--builder` > `.nod.toml` `build_host` > flake `config.nod.build.buildHost` > the target's `exec.build` > local; inspection resolves closures without building and deployments realize only the drift set per builder group.
 - **Remote security**: Ed25519 node identity, enrollment/rotation/revocation, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and strict policy conjunction across mandatory system, local and signed platform layers with atomic fail-closed reload.
 - **Agent credentials**: per-agent `nod agent add|list|revoke|rotate` tokens (hashed in daemon-private state, optional owner binding), `agent:` actors and `NOD_AGENT_TOKEN` authentication for CLI/MCP through the daemon.
 - **Governance and audit**: single-use daemon-mediated approvals and pending requests, private/shared state layout, node-signed Ed25519 SHA-256 hash-chained audit log with head anchor, offline forwarding buffer with acknowledged batches, and `nod audit --verify`.
 - **Coordinator worker library**: node registry/presence, offline desired-state queue, lease/conflict tracking, fleet capability routing, audit collection and artifact/secret test ports; `nod coordinator status|nodes|queue|leases` observes a persisted snapshot. This is a generic library/harness, not a SaaS product.
 - **Providers**: manifest-driven provider protocol with JSON Schema 2020-12 settings validation, generic optional operations and a generic HTTP provider (`nod-provider-http`).
-- **Machine interface**: one capability catalog (33 operations) for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
-- **Offline/self-hosted**: no license gate, phone-home or mandatory SaaS connection; local UDS control, local/Iroh direct or self-hosted relay operation, and deterministic loopback/local-relay tests. Peer-caching tiers from the cache design (I10) are planned, not implemented.
+- **Machine interface**: one capability catalog (51 operations) for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
+- **Offline/self-hosted**: no license gate, phone-home or mandatory SaaS connection; local UDS control, local/Iroh direct or self-hosted relay operation, and deterministic loopback/local-relay tests. Cache storage backends, endpoint tiers, scrub/repair and multi-node VM/benchmark verification are implemented; cache TLS termination remains expected at a reverse proxy.
 
 ## CLI overview
 
@@ -49,7 +50,7 @@ nod --policy policy.toml switch web-01 --plan-hash sha256:... --approval-id <ID>
 # Flake, store, providers and diagnostics
 nod inputs | nod metadata | nod update | nod check
 nod generations | nod gc | nod copy | nod store pull|serve | nod store optimize
-nod cache push | nod cache serve
+nod cache status|push|fetch|prefetch|verify|scrub|repair|gc|pin|unpin|keys|peers|serve
 nod secrets check | nod secrets rekey
 nod provider list|inspect|schema|test|status|adopt
 nod reconcile <provider> [--apply] [--rollback] [--plan-hash HASH] [--approval-id ID]
@@ -84,7 +85,7 @@ The NixOS module renders one `nod-daemon` systemd unit with private/shared state
 nod mcp [--flake PATH] [--read-only]
 ```
 
-Catalog-driven stdio MCP server: 32 tools (all catalog operations except `capabilities_list`), 18 read-only tools with `--read-only`, resources `nod://guide` and `nod://capabilities`, progress notifications for supplied progress tokens, and no shell/exec/SSH tools, HTTP/SSE transport or MCP Tasks.
+Catalog-driven stdio MCP server: 50 tools (all catalog operations except `capabilities_list`), 23 read-only tools with `--read-only`, resources `nod://guide` and `nod://capabilities`, progress notifications for supplied progress tokens, and no shell/exec/SSH tools, HTTP/SSE transport or MCP Tasks.
 
 ## Quality gate and verification
 
@@ -96,7 +97,7 @@ nix build .#default --no-link
 nix flake check
 ```
 
-`nix flake check` runs provider checks, `module-eval`, `vm-daemon`, `vm-fleet` and `vm-artifacts` (`pkgs.testers.nixosTest`). VM tests are deterministic/offline and use loopback/local self-hosted relays only; they exercise systemd/state/identity, direct and local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS fallback, coordinator/gateway topology, policy/approvals/audit and no-SSH package checks. Performance baseline methodology and numbers live in `docs/performance/iroh-baseline.md`; verification matrix coverage and deferrals are tracked in `docs/verification-matrix.md`.
+`nix flake check` runs provider checks, `module-eval` and the deterministic offline `vm-daemon`, `vm-fleet`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests (`pkgs.testers.nixosTest`). VM tests use loopback/local self-hosted relays only and exercise systemd/state/identity, direct/local-relay Iroh fleet deployment/rollback/lock, artifact transfer, TLS fallback, coordinator/gateway topology, cache HTTP/peer/build-through/rollout/fleet flows, policy/approvals/audit and no-SSH package checks. Performance baseline methodology and numbers live in `docs/performance/iroh-baseline.md` and `docs/performance/cache-benchmark.md`; verification matrix coverage and deferrals are tracked in `docs/verification-matrix.md`.
 
 ## Architecture
 

@@ -92,8 +92,49 @@ briefs `/tmp/opencode/nod-cache-peer-design.md` and
 - **Verification**: real Iroh builder-capability/cache integration test,
   in-process Nix fixture build-through/quota/rate/recursion/trust tests,
   rotation/revocation integration tests, `vm-cache-build` (real Nix
-  `exec.build` + build-through + stock HTTP + untrusted builder) and
-  `vm-cache` extension (real Nix HTTP rotation/revocation).
+  `exec.build` + build-through + stock HTTP + untrusted builder), `vm-cache`
+  extension (real Nix HTTP rotation/revocation) and `vm-cache-fleet`
+  (multi-node prefetch/build-through/pins/GC/offline/relay/HTTP).
+
+## I10c-2 storage, scrub and hardening extensions
+
+- **Optional object storage** (`[cache.storage]`): `backend = "local"`
+  (default) or `"s3"` with strict `[cache.storage.s3]` endpoint/bucket/
+  prefix/region/path-style and 0600 credential-file or env-var reference pairs
+  (no inline secrets), timeout/retry/backoff/multipart/read-your-writes
+  bounds. Objects live behind the shared cache storage port with conditional
+  `If-None-Match: *` writes, ETag/size verification, bounded retries on
+  408/429/5xx/transport failures, multipart part retry/abort, bounded HEAD
+  confirmation and typed error mapping; local state keeps the rebuildable
+  redb index, staging, temporary files and key state. A namespace index is
+  single-writer at a time and rebuildable via `cache rebuild-index`; no
+  multi-writer linearizability is claimed. A deterministic offline S3 test
+  server in `nod-testkit` exercises conditional writes, pagination, range
+  reads, multipart, fault injection and secret non-leakage; local and S3
+  backends share one conformance suite and S3 integration covers push,
+  verify, narinfo/variant generation, index rebuild, fetch/import and HTTP
+  serving.
+- **Scrub/repair**: `[cache.scrub]` opt-in periodic daemon schedule
+  (`enabled` default false, `interval_secs`, `verify_variants`,
+  `auto_repair`); catalog `cache_scrub` (read-only) and `cache_repair`
+  (destructive, policy/approval/audit/event/usage gated) with `nod cache
+  scrub|repair` CLI. Scrub is non-destructive and reports orphan/manifest/
+  chunk/variant consistency issues. Repair (`--dry-run` supported) rewrites
+  missing/corrupt manifest objects from the embedded index, removes corrupt
+  variants for lazy regeneration, quarantines/deletes corrupt chunk/manifest
+  objects, cleans isolated-pool orphans and deletes/tombstones unrecoverable
+  paths; metrics `scrub_runs`/`scrub_issues`/`scrub_repairs`/
+  `scrub_quarantined` and events/audit expose outcomes.
+- **Hardening and verification**: failure-injection tests (write failure no
+  orphans, GC commit-before-delete failure, crash-before-commit TTL cleanup,
+  disk-full/truncated NAR fail-closed, key-state rollback), property/model
+  tests (FastCDC parity, manifests, narinfo, NAR, index rebuild, upload/GC/pin
+  state machines, keys) and a seeded parser/HTTP framing fuzz harness.
+  `tests/nixos/vm-cache-fleet.nix` runs four offline VMs over real Nix stores
+  and Iroh direct + local relay for prefetch, build-through, pins/GC, stock
+  HTTP signatures, offline fallback and relay-only fetch. Ignored benchmark
+  harnesses and documented methodology/numbers are in
+  `docs/performance/cache-benchmark.md` and `docs/performance/iroh-baseline.md`.
 
 ## Invariants and verification
 
