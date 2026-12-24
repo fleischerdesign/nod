@@ -230,7 +230,7 @@ in
             "systemd-run --unit=" + unit + " --collect "
             "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
             f"{nod} daemon --flake {flake} --node-config {config_path} "
-            f"--socket {socket} --state-dir /var/lib/nod --all --interval 3600 --gate-interval 0"
+            f"--socket {socket} --state-dir /var/lib/nod"
         )
         machine.wait_until_succeeds(f"test -S {socket}", timeout=90)
         snapshot = wait_for_daemon(machine, socket, f"{unit} daemon")

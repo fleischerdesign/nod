@@ -235,7 +235,7 @@ in
     assert len(manifest_hash) == 64, manifest_hash
 
     source.succeed(
-        f"systemd-run --unit=nod-source --collect --setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root {nod} daemon --flake {flake} --node-config /root/source-node.toml --socket /run/nod-source.sock --state-dir /var/lib/nod-source --all --interval 3600 --gate-interval 0"
+        f"systemd-run --unit=nod-source --collect --setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root {nod} daemon --flake {flake} --node-config /root/source-node.toml --socket /run/nod-source.sock --state-dir /var/lib/nod-source"
     )
     source.wait_until_succeeds("test -S /run/nod-source.sock", timeout=60)
     snapshot = wait_for_daemon(source, "/run/nod-source.sock", "source daemon running")

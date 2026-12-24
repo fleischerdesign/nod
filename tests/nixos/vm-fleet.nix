@@ -265,6 +265,7 @@ in
             "          healthChecks = { systemd = {}; };\n"
             "          hooks = {};\n"
             "          daemon = { enable = false; };\n"
+            "          node = { gitops = { all = true; }; };\n"
             "        };\n"
             "        system.build.toplevel = derivation {\n"
             "          name = \"nod-test-closure-v1\";\n"

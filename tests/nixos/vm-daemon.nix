@@ -18,7 +18,27 @@ let
       {
         inputs = {};
         outputs = { self }: {
-          nixosConfigurations = {};
+          nixosConfigurations.machine.config = {
+            nod = {
+              enable = true;
+              peerEndpoint = "machine";
+              expectedCapabilities = [];
+              build = {};
+              rollout = {};
+              healthChecks = { systemd = {}; };
+              hooks = {};
+              daemon = { enable = true; socket = "/run/nod/daemon.sock"; };
+              node = {
+                gitops = { all = true; };
+              };
+            };
+            system.build.toplevel = derivation {
+              name = "nod-vm-daemon-closure";
+              system = "x86_64-linux";
+              builder = "/bin/sh";
+              args = [ "-c" "mkdir -p $out" ];
+            };
+          };
         };
       }
     '';
@@ -130,7 +150,7 @@ in
       tags = [ "vm-test" ];
       node = {
         identity.keyPath = "/var/lib/nod/private/node.key";
-        capabilities.enabled = [ "transport.iroh" ];
+        capabilities.enabled = [ "transport.iroh" "desired.gitops" ];
         transport.iroh = {
           enabled = true;
           relayMode = "direct_only";
@@ -138,6 +158,11 @@ in
           ipv4 = true;
           ipv6 = false;
           port = 0;
+        };
+        gitops = {
+          all = true;
+          intervalSecs = 60;
+          gateIntervalSecs = 0;
         };
       };
       daemon = {
@@ -147,9 +172,6 @@ in
         policyFile = "${policyFile}";
         stateDir = "/var/lib/nod";
         socket = "/run/nod/daemon.sock";
-        interval = 60;
-        gateInterval = 0;
-        all = true;
         timeoutStopSec = 30;
       };
     };
@@ -221,6 +243,9 @@ in
     file_group = machine.succeed("stat -c '%G' /var/lib/nod/shared/sync.lock").strip()
     assert file_mode == "660", f"sync.lock mode is {file_mode}, expected 660"
     assert file_group == "nod", f"sync.lock group is {file_group}, expected nod"
+    machine.wait_until_succeeds("test -e /var/lib/nod/shared/runtime.lock")
+    runtime_mode = machine.succeed("stat -c '%a' /var/lib/nod/shared/runtime.lock").strip()
+    assert runtime_mode == "660", f"runtime.lock mode is {runtime_mode}, expected 660"
 
     status = wait_for_json(
         f"{nod} --json daemon status",

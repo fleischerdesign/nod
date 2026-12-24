@@ -413,7 +413,7 @@ in
         "systemd-run --unit=nod-cp-source --collect "
         "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
         f"{nod} daemon --flake {flake} --node-config /root/source-node.toml "
-        "--socket /run/nod-source.sock --state-dir /var/lib/nod --all --interval 3600 --gate-interval 0"
+        "--socket /run/nod-source.sock --state-dir /var/lib/nod"
     )
     source.wait_until_succeeds("test -S /run/nod-source.sock", timeout=60)
     source_snapshot = wait_for_daemon(source, "/run/nod-source.sock", "source daemon")
@@ -430,7 +430,7 @@ in
         "systemd-run --unit=nod-cp-peer --collect "
         "--setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
         f"{nod} daemon --flake {flake} --node-config /root/peer-node.toml "
-        "--socket /run/nod-peer.sock --state-dir /var/lib/nod --all --interval 3600 --gate-interval 0"
+        "--socket /run/nod-peer.sock --state-dir /var/lib/nod"
     )
     peer.wait_until_succeeds("test -S /run/nod-peer.sock", timeout=60)
     peer_snapshot = wait_for_daemon(peer, "/run/nod-peer.sock", "peer daemon")

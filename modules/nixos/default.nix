@@ -34,51 +34,30 @@ let
   configFileArg = if cfg.configFile == null then null else escapeArg cfg.configFile;
   policyFileArg = if cfg.policyFile == null then null else escapeArg cfg.policyFile;
   eventNotifyArg = if cfg.eventNotify == null then null else escapeArg cfg.eventNotify;
-  tagArg = if cfg.tag == null then null else escapeArg cfg.tag;
-  roleArg = if cfg.role == null then null else escapeArg cfg.role;
 
   flags = [
+    "--node-config"
+    "/etc/nod/node.toml"
     "--socket"
     (escapeArg cfg.socket)
-    "--flake"
-    flakePathArg
     "--state-dir"
     (escapeArg cfg.stateDir)
-    "--remote"
-    (escapeArg cfg.remote)
-    "--branch"
-    (escapeArg cfg.branch)
-    "--interval"
-    (toString cfg.interval)
-    "--gate-interval"
-    (toString cfg.gateInterval)
-    "--strategy"
-    (escapeArg cfg.strategy)
-    "--batch-size"
-    (toString cfg.batchSize)
-    "--concurrency"
-    (toString cfg.concurrency)
   ]
-  ++ [ "--node-config" "/etc/nod/node.toml" ]
+  ++ lib.optional (cfg.flakePath != null) "--flake"
+  ++ lib.optionals (cfg.flakePath != null) [ flakePathArg ]
   ++ lib.optionals (configFileArg != null) [ "--config" configFileArg ]
   ++ lib.optionals (policyFileArg != null) [ "--policy" policyFileArg ]
   ++ lib.optionals (eventNotifyArg != null) [ "--event-notify" eventNotifyArg ]
-  ++ lib.concatMap (target: [ "--target" (escapeArg target) ]) cfg.targets
-  ++ lib.optional cfg.all "--all"
-  ++ lib.optionals (tagArg != null) [ "--tag" tagArg ]
-  ++ lib.optionals (roleArg != null) [ "--role" roleArg ]
-  ++ lib.optional cfg.failFast "--fail-fast"
-  ++ lib.optional (!cfg.autoRollback) "--no-auto-rollback"
-  ++ [ "--canary-hold-secs" (toString cfg.canaryHoldSecs) ]
-  ++ lib.optional cfg.requireCanaryHealthy "--require-canary-healthy"
-  ++ lib.optional cfg.allowDowngrade "--allow-downgrade"
-  ++ lib.optional cfg.requireSignature "--require-signature"
-  ++ lib.concatMap (host: [ "--last-host" (escapeArg host) ]) cfg.lastHosts
-  ++ lib.optional cfg.reconcileProviders "--reconcile-providers"
   ++ map escapeArg cfg.extraArgs;
 
 
   node = config.nod.node;
+  gitopsHasScope = node.gitops != null
+    && (node.gitops.all || node.gitops.targets != [ ] || node.gitops.tag != null || node.gitops.role != null);
+  nodeCapabilitiesEnabled =
+    if node.gitops != null && !(builtins.elem "desired.gitops" node.capabilities.enabled)
+    then node.capabilities.enabled ++ [ "desired.gitops" ]
+    else node.capabilities.enabled;
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
   nodeIdType = lib.types.strMatching "^[0-9a-f]{64}$";
 
@@ -118,7 +97,7 @@ let
       revocation_file = node.trust.revocationFile;
     };
     capabilities = {
-      enabled = node.capabilities.enabled;
+      enabled = nodeCapabilitiesEnabled;
     };
     transport = {
       iroh = {
@@ -355,6 +334,7 @@ let
       trust_anchors = node.policy.trustAnchors;
     };
     providers = {
+      reconcile = node.providers.reconcile;
       config_dir = node.providers.configDir;
       enabled = map (provider: {
         name = provider.name;
@@ -373,8 +353,37 @@ let
     gitops = {
       remote = node.gitops.remote;
       branch = node.gitops.branch;
-      interval_secs = node.gitops.intervalSecs;
       flake_path = node.gitops.flakePath;
+      interval_secs = node.gitops.intervalSecs;
+      gate_interval_secs = node.gitops.gateIntervalSecs;
+      offline_backoff_secs = node.gitops.offlineBackoffSecs;
+      offline_backoff_max_secs = node.gitops.offlineBackoffMaxSecs;
+      gone_after_secs = node.gitops.goneAfterSecs;
+      jitter_percent = node.gitops.jitterPercent;
+      targets = node.gitops.targets;
+      all = node.gitops.all;
+      tag = node.gitops.tag;
+      role = node.gitops.role;
+      strategy = node.gitops.strategy;
+      batch_size = node.gitops.batchSize;
+      concurrency = node.gitops.concurrency;
+      fail_fast = node.gitops.failFast;
+      auto_rollback = node.gitops.autoRollback;
+      canary_hold_secs = node.gitops.canaryHoldSecs;
+      require_canary_healthy = node.gitops.requireCanaryHealthy;
+      allow_downgrade = node.gitops.allowDowngrade;
+      require_signature = node.gitops.requireSignature;
+      last_hosts = node.gitops.lastHosts;
+      build = {
+        pool = node.gitops.build.pool;
+        allow_self_build = node.gitops.build.allowSelfBuild;
+        allow_local_fallback = node.gitops.build.allowLocalFallback;
+        max_parallel = node.gitops.build.maxParallel;
+      };
+      pull = {
+        enabled = node.gitops.pull.enabled;
+        actions = node.gitops.pull.actions;
+      };
     };
   } // lib.optionalAttrs (node.coordinator != null) {
     coordinator = {
@@ -816,8 +825,8 @@ in
             type = lib.types.bool;
             default = false;
             description = ''
-              Enable the nod daemon on this host and include it in daemon
-              inventory queries.
+              Enable the nod node runtime service on this host and include it
+              in daemon inventory queries.
             '';
           };
           socket = lib.mkOption {
@@ -839,15 +848,16 @@ in
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = ''
-              Flake root; also the unit's WorkingDirectory. Required when
-              `enable` is true.
+              Optional flake root / WorkingDirectory default used by the
+              provider reconciliation loop and GitOps worker when not set in
+              `node.gitops.flakePath`. Runtime-only nodes need no flake path.
             '';
           };
           configFile = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = ''
-              Configuration file passed as `--config`.
+              Provider declaration configuration file passed as `--config`.
             '';
           };
           policyFile = lib.mkOption {
@@ -871,146 +881,8 @@ in
             type = lib.types.str;
             default = "/var/lib/nod";
             description = ''
-              Directory holding the reconciler state document and lock;
-              passed as `--state-dir`.
-            '';
-          };
-          remote = lib.mkOption {
-            type = lib.types.str;
-            default = "origin";
-            description = ''
-              Upstream Git remote name.
-            '';
-          };
-          branch = lib.mkOption {
-            type = lib.types.str;
-            default = "main";
-            description = ''
-              Target Git branch.
-            '';
-          };
-          interval = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = 60;
-            description = ''
-              Reconciliation interval in seconds.
-            '';
-          };
-          gateInterval = lib.mkOption {
-            type = lib.types.ints.unsigned;
-            default = 15;
-            description = ''
-              Remote-head check interval in seconds; 0 disables the gate.
-            '';
-          };
-          targets = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            description = ''
-              Target host specifiers; rendered as repeated `--target` flags.
-            '';
-          };
-          all = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Target every discovered host.
-            '';
-          };
-          tag = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              Target hosts carrying this tag.
-            '';
-          };
-          role = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              Target hosts with this role.
-            '';
-          };
-          strategy = lib.mkOption {
-            type = lib.types.str;
-            default = "batch";
-            description = ''
-              Rollout strategy: `all`, `canary` or `batch`.
-            '';
-          };
-          batchSize = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = 1;
-            description = ''
-              Wave size for the batch strategy.
-            '';
-          };
-          concurrency = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = 4;
-            description = ''
-              Maximum in-flight hosts.
-            '';
-          };
-          failFast = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Abort the rollout on the first failed host.
-            '';
-          };
-          autoRollback = lib.mkOption {
-            type = lib.types.bool;
-            default = true;
-            description = ''
-              Roll an unhealthy host back to its previous generation.
-            '';
-          };
-          canaryHoldSecs = lib.mkOption {
-            type = lib.types.ints.unsigned;
-            default = 0;
-            description = ''
-              Seconds to hold the canary before promoting remaining waves;
-              passed as `--canary-hold-secs`.
-            '';
-          };
-          requireCanaryHealthy = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Require the canary host to be healthy before promoting
-              remaining waves; passed as `--require-canary-healthy`.
-            '';
-          };
-          allowDowngrade = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Allow integrating a revision that is not a descendant of the
-              applied one.
-            '';
-          };
-          requireSignature = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Require a verified signature on the integrated revision.
-            '';
-          };
-          lastHosts = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            description = ''
-              Hosts deployed after every other target; rendered as repeated
-              `--last-host` flags.
-            '';
-          };
-          reconcileProviders = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = ''
-              Also reconcile the providers declared in the fleet
-              configuration.
+              Directory holding runtime state and locks; passed as
+              `--state-dir`.
             '';
           };
           environmentFiles = lib.mkOption {
@@ -1057,9 +929,11 @@ in
       };
       default = { };
       description = ''
-        Background reconciler daemon options and systemd unit rendering
-        (ADR-050). Endpoint metadata (`enable`, `socket`) is also emitted in
-        `config.nod.daemon` for fleet inventory queries.
+        Node runtime daemon service and process options. GitOps worker
+        configuration lives under `options.nod.node.gitops`; provider loop
+        reconciliation under `options.nod.node.providers.reconcile`. Endpoint
+        metadata (`enable`, `socket`) is also emitted in `config.nod.daemon`
+        for fleet inventory queries.
       '';
     };
 
@@ -2561,6 +2435,14 @@ in
           providers = lib.mkOption {
             type = lib.types.submodule {
               options = {
+                reconcile = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = ''
+                    Reconcile provider declarations in the daemon loop,
+                    independently of the GitOps worker.
+                  '';
+                };
                 configDir = lib.mkOption {
                   type = lib.types.nullOr lib.types.str;
                   default = null;
@@ -2620,28 +2502,226 @@ in
                 options = {
                   remote = lib.mkOption {
                     type = lib.types.str;
+                    default = "origin";
                     description = ''
                       Git remote name.
                     '';
                   };
                   branch = lib.mkOption {
                     type = lib.types.str;
+                    default = "main";
                     description = ''
                       Git branch to reconcile.
-                    '';
-                  };
-                  intervalSecs = lib.mkOption {
-                    type = lib.types.ints.positive;
-                    default = 60;
-                    description = ''
-                      Poll interval in seconds.
                     '';
                   };
                   flakePath = lib.mkOption {
                     type = lib.types.nullOr lib.types.str;
                     default = null;
                     description = ''
-                      Optional flake root.
+                      Optional flake root for the worker.
+                    '';
+                  };
+                  intervalSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 60;
+                    description = ''
+                      Reconciliation interval in seconds (minimum 15).
+                    '';
+                  };
+                  gateIntervalSecs = lib.mkOption {
+                    type = lib.types.ints.unsigned;
+                    default = 15;
+                    description = ''
+                      Remote-head gate interval in seconds; 0 disables it.
+                    '';
+                  };
+                  offlineBackoffSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 60;
+                    description = ''
+                      First offline retry delay in seconds.
+                    '';
+                  };
+                  offlineBackoffMaxSecs = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 1800;
+                    description = ''
+                      Maximum offline retry delay in seconds.
+                    '';
+                  };
+                  goneAfterSecs = lib.mkOption {
+                    type = lib.types.ints.unsigned;
+                    default = 86400;
+                    description = ''
+                      Seconds offline before a host is reported gone; 0 disables.
+                    '';
+                  };
+                  jitterPercent = lib.mkOption {
+                    type = lib.types.ints.between 0 50;
+                    default = 10;
+                    description = ''
+                      Random spread applied to intervals, in percent.
+                    '';
+                  };
+                  targets = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = ''
+                      Explicit target host names/globs selected by this worker.
+                    '';
+                  };
+                  all = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Select every discovered host.
+                    '';
+                  };
+                  tag = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Select hosts carrying this tag.
+                    '';
+                  };
+                  role = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Select hosts with this role.
+                    '';
+                  };
+                  strategy = lib.mkOption {
+                    type = lib.types.enum [ "all" "canary" "batch" ];
+                    default = "batch";
+                    description = ''
+                      Rollout strategy.
+                    '';
+                  };
+                  batchSize = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 1;
+                    description = ''
+                      Wave size for the batch strategy.
+                    '';
+                  };
+                  concurrency = lib.mkOption {
+                    type = lib.types.ints.positive;
+                    default = 4;
+                    description = ''
+                      Maximum in-flight hosts.
+                    '';
+                  };
+                  failFast = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Abort the rollout on the first failed host.
+                    '';
+                  };
+                  autoRollback = lib.mkOption {
+                    type = lib.types.bool;
+                    default = true;
+                    description = ''
+                      Roll an unhealthy host back to its previous generation.
+                    '';
+                  };
+                  canaryHoldSecs = lib.mkOption {
+                    type = lib.types.ints.unsigned;
+                    default = 0;
+                    description = ''
+                      Seconds to hold the canary before promoting remaining waves.
+                    '';
+                  };
+                  requireCanaryHealthy = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Require the canary to be healthy before promoting.
+                    '';
+                  };
+                  allowDowngrade = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Allow a non-descendant revision to be integrated.
+                    '';
+                  };
+                  requireSignature = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Require a verified signature on the integrated revision.
+                    '';
+                  };
+                  lastHosts = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = ''
+                      Hosts deployed after every other target.
+                    '';
+                  };
+                  build = lib.mkOption {
+                    type = lib.types.submodule {
+                      options = {
+                        pool = lib.mkOption {
+                          type = lib.types.listOf lib.types.str;
+                          default = [ ];
+                          description = ''
+                            Ordered builder selectors: exact host, `tag:<tag>`,
+                            `role:<role>`, `local`, `target`.
+                          '';
+                        };
+                        allowSelfBuild = lib.mkOption {
+                          type = lib.types.bool;
+                          default = true;
+                          description = ''
+                            Allow a target to build its own closure.
+                          '';
+                        };
+                        allowLocalFallback = lib.mkOption {
+                          type = lib.types.bool;
+                          default = true;
+                          description = ''
+                            Allow local executor fallback as final candidate.
+                          '';
+                        };
+                        maxParallel = lib.mkOption {
+                          type = lib.types.ints.positive;
+                          default = 4;
+                          description = ''
+                            Maximum concurrent builder groups.
+                          '';
+                        };
+                      };
+                    };
+                    default = { };
+                    description = ''
+                      Builder pool placement settings.
+                    '';
+                  };
+                  pull = lib.mkOption {
+                    type = lib.types.submodule {
+                      options = {
+                        enabled = lib.mkOption {
+                          type = lib.types.bool;
+                          default = false;
+                          description = ''
+                            Enable the target-side signed pull permit executor.
+                          '';
+                        };
+                        actions = lib.mkOption {
+                          type = lib.types.listOf (lib.types.enum [ "switch" "test" "boot" "rollback" ]);
+                          default = [ "switch" ];
+                          description = ''
+                            Actions accepted from signed pull permits.
+                          '';
+                        };
+                      };
+                    };
+                    default = { };
+                    description = ''
+                      Pull permit executor settings.
                     '';
                   };
                 };
@@ -2649,7 +2729,9 @@ in
             );
             default = null;
             description = ''
-              Optional local GitOps loop configuration.
+              Optional GitOps worker configuration. Presence with a scope
+              (targets/all/tag/role) enables the coordinator worker; a
+              pull-only configuration runs the target permit executor.
             '';
           };
           coordinator = lib.mkOption {
@@ -2833,7 +2915,7 @@ in
         home = cfg.stateDir;
         createHome = false;
         shell = pkgs.shadow;
-        description = "nod GitOps reconciler service user";
+        description = "nod node runtime service user";
       };
     };
 
@@ -2843,12 +2925,24 @@ in
         message = "options.nod.daemon.package must be set when options.nod.daemon.enable is true";
       }
       {
-        assertion = !cfg.enable || cfg.flakePath != null;
-        message = "options.nod.daemon.flakePath must be set when options.nod.daemon.enable is true";
-      }
-      {
         assertion = !cfg.enable || node.state.root == cfg.stateDir;
         message = "options.nod.node.state.root must match options.nod.daemon.stateDir";
+      }
+      {
+        assertion = !gitopsHasScope || node.gitops.flakePath != null || cfg.flakePath != null;
+        message = "options.nod.node.gitops scope requires node.gitops.flakePath or options.nod.daemon.flakePath";
+      }
+      {
+        assertion = node.gitops == null || gitopsHasScope || node.gitops.pull.enabled;
+        message = "options.nod.node.gitops must declare a scope (targets/all/tag/role) or enable gitops.pull";
+      }
+      {
+        assertion = node.gitops == null || !node.gitops.pull.enabled || node.authority != null;
+        message = "options.nod.node.gitops.pull.enabled requires options.nod.node.authority";
+      }
+      {
+        assertion = !node.providers.reconcile || cfg.flakePath != null || cfg.configFile != null;
+        message = "options.nod.node.providers.reconcile requires options.nod.daemon.flakePath or options.nod.daemon.configFile";
       }
       {
         assertion = !node.cache.peer.enabled || node.cache.peer.namespaces != [ ];
@@ -2913,7 +3007,7 @@ in
     ];
 
     systemd.services."nod-daemon" = lib.mkIf cfg.enable {
-      description = "Nod GitOps reconciler daemon";
+      description = "Nod node runtime daemon";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

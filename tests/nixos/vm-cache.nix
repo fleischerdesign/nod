@@ -271,7 +271,7 @@ in
         cache.succeed(
             f"systemd-run --unit={unit} --collect --setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root "
             f"{nod} daemon --flake {flake} --node-config /root/cache-node.toml "
-            f"--socket /run/{unit}.sock --state-dir /var/lib/nod --all --interval 3600 --gate-interval 0"
+            f"--socket /run/{unit}.sock --state-dir /var/lib/nod"
         )
         cache.wait_until_succeeds(f"test -S /run/{unit}.sock", timeout=60)
         wait_for_daemon(cache, f"/run/{unit}.sock", f"{unit} daemon running")
