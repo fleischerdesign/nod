@@ -17,6 +17,7 @@ use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
 use nod_domain::host::{BuilderHost, HostEntity};
 use nod_domain::node_config::{GitOpsBuildConfig, NodeConfig};
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::capability_executor::CapabilityExecutorPort;
@@ -29,6 +30,7 @@ use nod_domain::ports::evaluator::EvaluatorPort;
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::flake::FlakePort;
 use nod_domain::ports::git::GitPort;
+use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
 use nod_domain::ports::health_checker::HealthCheckerPort;
 use nod_domain::ports::input_files::InputFilePort;
 use nod_domain::ports::iso_builder::IsoBuilderPort;
@@ -36,6 +38,7 @@ use nod_domain::ports::process::ProcessRunnerPort;
 use nod_domain::ports::provider_runtime::{
     ProviderDeclarationPort, ProviderFactoryPort, ProviderStatePort,
 };
+use nod_domain::ports::pull_permit::PullPermitStatePort;
 use nod_domain::ports::secret::SecretPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::sync_lock::{RuntimeLockPort, SyncLockPort};
@@ -60,6 +63,8 @@ pub struct AppContext {
     topology_renderer: Option<Arc<dyn TopologyRendererPort>>,
     git_port: Option<Arc<dyn GitPort>>,
     sync_state: Option<Arc<dyn SyncStatePort>>,
+    gitops_rollout: Option<Arc<dyn GitOpsRolloutStatePort>>,
+    pull_permit_state: Option<Arc<dyn PullPermitStatePort>>,
     event_sink: Option<Arc<dyn EventSink>>,
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
     sync_lock: Option<Arc<dyn SyncLockPort>>,
@@ -109,6 +114,8 @@ impl AppContext {
             topology_renderer: None,
             git_port: None,
             sync_state: None,
+            gitops_rollout: None,
+            pull_permit_state: None,
             event_sink: None,
             closure_diff: None,
             sync_lock: None,
@@ -331,6 +338,51 @@ impl AppContext {
         Ok(())
     }
 
+    /// Prepares ordered artifact sources for a pull-permit target.
+    pub async fn prepare_pull_artifact_sources(
+        &self,
+        host: &HostEntity,
+        closure: &RealizedClosure,
+    ) -> Result<Vec<PullArtifactSource>, NodError> {
+        let router = self.execution_router.as_ref().ok_or_else(|| {
+            NodError::capability(
+                "capability.unavailable",
+                "pull permits require an artifact-capable execution router",
+            )
+        })?;
+        router.prepare_pull_artifact_sources(host, closure).await
+    }
+
+    /// Issues and signs a pull permit through the bound execution router.
+    pub fn issue_pull_permit(
+        &self,
+        host: &HostEntity,
+        draft: crate::rollout::PullPermitDraft,
+    ) -> Result<GitOpsPermit, NodError> {
+        let router = self.execution_router.as_ref().ok_or_else(|| {
+            NodError::gitops(
+                "gitops.permit_signer_unavailable",
+                "pull permits require a node execution router with a signing keypair",
+            )
+        })?;
+        router.issue_pull_permit(host, draft)
+    }
+
+    /// Sends a signed pull permit to `host`.
+    pub async fn send_gitops_permit(
+        &self,
+        host: &HostEntity,
+        permit: GitOpsPermit,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        let router = self.execution_router.as_ref().ok_or_else(|| {
+            NodError::capability(
+                "capability.unavailable",
+                "pull permits require an execution router",
+            )
+        })?;
+        router.send_pull_permit(host, permit).await
+    }
+
     /// Routes a capability call for `host` through the bound execution router.
     pub async fn execute_capability_for(
         &self,
@@ -436,6 +488,28 @@ impl AppContext {
         self.sync_state
             .clone()
             .ok_or_else(|| NodError::missing_binding("SyncStatePort"))
+    }
+
+    /// Registers the shared GitOps rollout state store.
+    pub fn with_gitops_rollout(mut self, value: Arc<dyn GitOpsRolloutStatePort>) -> Self {
+        self.gitops_rollout = Some(value);
+        self
+    }
+
+    /// The shared GitOps rollout state store, when bound.
+    pub fn gitops_rollout(&self) -> Option<Arc<dyn GitOpsRolloutStatePort>> {
+        self.gitops_rollout.clone()
+    }
+
+    /// Registers the target-private pull permit state store.
+    pub fn with_pull_permit_state(mut self, value: Arc<dyn PullPermitStatePort>) -> Self {
+        self.pull_permit_state = Some(value);
+        self
+    }
+
+    /// The target-private pull permit state store, when bound.
+    pub fn pull_permit_state(&self) -> Option<Arc<dyn PullPermitStatePort>> {
+        self.pull_permit_state.clone()
     }
 
     /// Registers a flake port.

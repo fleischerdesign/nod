@@ -745,6 +745,7 @@ mod operation_tests {
             state_dir: "/var/lib/nod".to_string(),
             workers: Default::default(),
             rollout: None,
+            pull: None,
             node_descriptor: Default::default(),
         }
     }

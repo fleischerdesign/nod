@@ -29,11 +29,15 @@ use crate::build_placement::{
 use crate::catalog::CapabilityId;
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
-use crate::gitops_plan::{authority_for, distribution_for, scope_for, source_for, waves_for};
+use crate::gitops_plan::{
+    authority_for_epoch, distribution_for, scope_for, source_for, validate_depends_on_scope,
+    waves_for,
+};
 use crate::governance::{
     enforce_destructive, evaluate_policy, policy_hosts, DestructiveCheck, PolicyPermit,
 };
 use crate::pipeline::state_machine::DeploymentState;
+use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::HostSelection;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
 use crate::use_cases::sync_cycle::SyncAuthorization;
@@ -51,6 +55,7 @@ use nod_domain::governance::PolicyConstraints;
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
+use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutState};
 use nod_domain::sync::{
     now_secs, HostCondition, HostMemory, RetryPolicy, SyncHostReport, SyncHostResult,
     SyncPlanEntry, SyncReport, SyncState,
@@ -189,6 +194,38 @@ impl SyncReconcilerUseCase {
             ),
         };
 
+        let rollout_store = self.ctx.gitops_rollout();
+        let mut saved_rollout: Option<GitOpsRolloutState> = None;
+        if let Some(store) = &rollout_store {
+            match store.load().await {
+                Ok(saved) => saved_rollout = saved,
+                Err(error) => {
+                    let code = match &error {
+                        NodError::GitOps { code, .. } => code.clone(),
+                        _ => "gitops.rollout_state_invalid".to_string(),
+                    };
+                    if let Some(sink) = self.ctx.event_sink() {
+                        sink.emit(Event::RolloutReset {
+                            code: code.clone(),
+                            previous_revision: None,
+                            previous_plan_hash: None,
+                            revision: None,
+                            plan_hash: None,
+                            detail: error.to_string(),
+                        });
+                    }
+                    if options.dry_run {
+                        return Err(error);
+                    }
+                    store.reset().await?;
+                    saved_rollout = None;
+                }
+            }
+        }
+        let rollout_incomplete = saved_rollout
+            .as_ref()
+            .is_some_and(|saved| saved.is_incomplete());
+
         let mut selected: Option<HostSelection> = None;
         let mut evaluated: Option<(PolicyPermit, nod_domain::time::Timestamp)> = None;
         if self.authorization.is_some() && authorization.policy.is_some() {
@@ -259,7 +296,7 @@ impl SyncReconcilerUseCase {
         // A cycle is a no-op only when the revision is unchanged *and* the last
         // applied revision proves the fleet was reconciled at it. A missing or
         // interrupted marker forces a drift check instead of an assumption.
-        let recovered = state.in_progress.is_some();
+        let recovered = state.in_progress.is_some() || rollout_incomplete;
         let revision_unchanged = remote == local_before;
         let proven_applied = state.last_applied_rev.as_deref() == Some(local_before.as_str());
 
@@ -570,6 +607,7 @@ impl SyncReconcilerUseCase {
             }
         };
 
+        validate_depends_on_scope(&hosts)?;
         let retry = RetryPolicy::from_options(options);
         // Hosts known to be away are deferred until their retry is due, so an
         // offline laptop costs no probe instead of one per cycle.
@@ -579,6 +617,12 @@ impl SyncReconcilerUseCase {
             .evaluator()
             .resolve_source_snapshot(flake_path, &head)
             .await?;
+        let plan_scope = scope_for(options);
+        let authority_epoch = nod_domain::rollout::plan_authority_epoch(
+            saved_rollout.as_ref(),
+            &source_snapshot.revision,
+            &plan_scope,
+        );
         let build_source = source_snapshot.source_path.clone();
         let evaluate_started = Instant::now();
         let inspections = inspect_hosts(
@@ -822,16 +866,90 @@ impl SyncReconcilerUseCase {
             action: "switch".to_string(),
             revision: head.clone(),
             source: source_for(&options.remote, &options.branch, &source_snapshot),
-            scope: scope_for(options),
+            scope: plan_scope,
             targets: target_plans,
             build_groups,
             distribution,
             waves,
-            authority: authority_for(self.ctx.node_config()),
+            authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             plan_hash: String::new(),
         }
         .with_hash();
-        let computed_plan_hash = gitops_plan.plan_hash.clone();
+        let mut gitops_plan = gitops_plan;
+        let mut computed_plan_hash = gitops_plan.plan_hash.clone();
+        let mut resume_state: Option<GitOpsRolloutState> = None;
+        if let Some(saved) = saved_rollout.as_ref().filter(|saved| saved.is_incomplete()) {
+            if saved.resumes_plan(&gitops_plan) {
+                if let Some(sink) = self.ctx.event_sink() {
+                    sink.emit(Event::RolloutResumed {
+                        revision: saved.revision.clone(),
+                        plan_hash: saved.plan_hash.clone(),
+                        authority_epoch: saved.authority_epoch,
+                        phase: saved.phase.as_str().to_string(),
+                        wave_index: saved.wave_index,
+                    });
+                }
+                let resumed_plan = saved
+                    .plan
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| gitops_plan.clone());
+                computed_plan_hash = resumed_plan.plan_hash.clone();
+                gitops_plan = resumed_plan;
+                resume_state = Some(saved.clone());
+            } else {
+                let detail = format!(
+                    "recomputed plan {} at revision {} does not match interrupted rollout {} at revision {}",
+                    computed_plan_hash, gitops_plan.revision, saved.plan_hash, saved.revision
+                );
+                if let Some(sink) = self.ctx.event_sink() {
+                    sink.emit(Event::RolloutReset {
+                        code: "gitops.plan_changed".to_string(),
+                        previous_revision: Some(saved.revision.clone()),
+                        previous_plan_hash: Some(saved.plan_hash.clone()),
+                        revision: Some(gitops_plan.revision.clone()),
+                        plan_hash: Some(computed_plan_hash.clone()),
+                        detail: detail.clone(),
+                    });
+                }
+                if !options.dry_run {
+                    if let Some(store) = &rollout_store {
+                        let mut aborted = saved.clone();
+                        aborted.mark_aborted(
+                            "gitops.plan_changed",
+                            detail.clone(),
+                            nod_domain::time::now(),
+                        );
+                        store.save(&aborted).await?;
+                    }
+                }
+                return Err(NodError::gitops("gitops.plan_changed", detail));
+            }
+        }
+        if resume_state.is_some() && !options.dry_run {
+            let mut remaining = Vec::new();
+            for host in changed_hosts.drain(..) {
+                if let Some(saved_host) = resume_state
+                    .as_ref()
+                    .and_then(|saved| saved.hosts.get(&host.name))
+                {
+                    if matches!(
+                        saved_host.state,
+                        GitOpsHostRolloutState::Deployed | GitOpsHostRolloutState::Unchanged
+                    ) {
+                        if !reports.iter().any(|report| report.host == host.name) {
+                            reports.push(
+                                SyncHostReport::new(host.name.clone(), SyncHostResult::Unchanged)
+                                    .with_detail("resumed: host already completed"),
+                            );
+                        }
+                        continue;
+                    }
+                }
+                remaining.push(host);
+            }
+            changed_hosts = remaining;
+        }
 
         if options.dry_run {
             for host in &changed_hosts {
@@ -883,6 +1001,21 @@ impl SyncReconcilerUseCase {
         .await
         .map_err(NodError::from)?;
 
+        if changed_hosts.is_empty() && resume_state.is_some() {
+            if let Some(store) = &rollout_store {
+                if let Some(mut saved) = resume_state.clone() {
+                    if pre_deploy_failed {
+                        saved.mark_failed(
+                            "pre-deployment evaluation failed during resumed rollout",
+                            nod_domain::time::now(),
+                        );
+                    } else {
+                        saved.mark_completed(nod_domain::time::now());
+                    }
+                    store.save(&saved).await?;
+                }
+            }
+        }
         if changed_hosts.is_empty() {
             if pre_deploy_failed {
                 // A declaration that cannot be evaluated is a failed cycle:
@@ -960,6 +1093,15 @@ impl SyncReconcilerUseCase {
                         .with_detail("not activated: --fail-fast after a pre-deployment failure"),
                 );
             }
+            if let Some(store) = &rollout_store {
+                if let Some(mut saved) = resume_state.clone() {
+                    saved.mark_failed(
+                        "not activated: --fail-fast after a pre-deployment failure",
+                        nod_domain::time::now(),
+                    );
+                    store.save(&saved).await?;
+                }
+            }
             let report = Self::pre_deployment_failure(
                 &mut state,
                 reports,
@@ -981,6 +1123,35 @@ impl SyncReconcilerUseCase {
             now,
         );
         state_store.save(&state).await?;
+
+        let rollout_state = resume_state.clone().unwrap_or_else(|| {
+            GitOpsRolloutState::from_plan_after(
+                &gitops_plan,
+                saved_rollout.as_ref(),
+                nod_domain::time::now(),
+            )
+        });
+        let rollout_recorder = rollout_store
+            .as_ref()
+            .map(|store| RolloutRecorder::new(rollout_state.clone(), Some(store.clone())));
+        if let Some(recorder) = &rollout_recorder {
+            if resume_state.is_none() {
+                recorder.save().await?;
+            }
+        }
+        let permit_authority_epoch = gitops_plan
+            .authority
+            .authority_epoch
+            .unwrap_or(authority_epoch)
+            .max(1);
+        let rollout_ctx = rollout_recorder
+            .as_ref()
+            .map(|recorder| RolloutPermitContext {
+                plan_hash: computed_plan_hash.clone(),
+                revision: gitops_plan.revision.clone(),
+                authority_epoch: permit_authority_epoch,
+                recorder: recorder.clone(),
+            });
 
         let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
         let changed_names: Vec<String> =
@@ -1005,7 +1176,7 @@ impl SyncReconcilerUseCase {
             .collect();
         let deploy_started = Instant::now();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
-            .execute_targets(targets, deployment, &build_source)
+            .execute_targets_with_rollout(targets, deployment, &build_source, rollout_ctx)
             .await?;
         let deploy_ms = Some(elapsed_ms(deploy_started));
 
@@ -1086,6 +1257,16 @@ impl SyncReconcilerUseCase {
                         .count()
                 )
             }));
+            if let Some(recorder) = &rollout_recorder {
+                recorder
+                    .mark_failed(
+                        report
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "rollout failed".to_string()),
+                    )
+                    .await?;
+            }
         } else {
             // A host that did not answer is not a failed cycle: the revision
             // reached every host that answered. `record_deployed` keeps that
@@ -1098,6 +1279,9 @@ impl SyncReconcilerUseCase {
                 state.record_success(head.clone());
             }
             report.verified = verified;
+            if let Some(recorder) = &rollout_recorder {
+                recorder.mark_completed().await?;
+            }
         }
         report.hosts.append(&mut problems);
         state_store.save(&state).await?;
@@ -1330,7 +1514,9 @@ mod tests {
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::git::GitPort;
+    use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
     use nod_domain::ports::sync_state::SyncStatePort;
+    use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState};
     use std::path::PathBuf;
 
     mock! {
@@ -2900,5 +3086,474 @@ effect = "deny"
             .detail
             .as_deref()
             .is_some_and(|detail| detail.contains("not promoted")));
+    }
+
+    fn two_host_pull_rollout_store(plan: &GitOpsPlan) -> GitOpsRolloutState {
+        let now = nod_domain::time::now();
+        let mut state = GitOpsRolloutState::from_plan(plan, now);
+        state.phase = GitOpsRolloutPhase::Activating;
+        state.wave_index = 1;
+        let a = state.hosts.get_mut("a").unwrap();
+        a.state = GitOpsHostRolloutState::Deployed;
+        a.current_closure = Some("/nix/store/a-new".into());
+        let b = state.hosts.get_mut("b").unwrap();
+        b.state = GitOpsHostRolloutState::Pending;
+        for target in &plan.targets {
+            let path = target.target_closure.clone().unwrap_or_default();
+            state.build_results.insert(
+                target.host.clone(),
+                nod_domain::rollout::GitOpsBuildResult {
+                    target: target.host.clone(),
+                    state: nod_domain::rollout::GitOpsBuildResultState::Succeeded,
+                    closure_path: Some(path),
+                    provenance: None,
+                    failure: None,
+                },
+            );
+        }
+        state
+    }
+
+    struct MemoryRolloutStore {
+        state: std::sync::Mutex<Option<GitOpsRolloutState>>,
+        error: std::sync::Mutex<Option<NodError>>,
+    }
+
+    impl MemoryRolloutStore {
+        fn new(state: Option<GitOpsRolloutState>) -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(state),
+                error: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn failing(error: NodError) -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(None),
+                error: std::sync::Mutex::new(Some(error)),
+            })
+        }
+
+        fn get(&self) -> Option<GitOpsRolloutState> {
+            self.state.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl GitOpsRolloutStatePort for MemoryRolloutStore {
+        async fn load(&self) -> Result<Option<GitOpsRolloutState>, NodError> {
+            if let Some(error) = self.error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(self.state.lock().unwrap().clone())
+        }
+        async fn save(&self, state: &GitOpsRolloutState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+        async fn reset(&self) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = None;
+            *self.error.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn two_host_options() -> SyncOptions {
+        SyncOptions {
+            targets: vec!["a".into(), "b".into()],
+            strategy: RolloutStrategy::Batch,
+            batch_size: 1,
+            ..Default::default()
+        }
+    }
+
+    fn two_hosts() -> Vec<HostEntity> {
+        vec![
+            HostEntity::new("a", "a", true),
+            HostEntity::new("b", "b", false),
+        ]
+    }
+
+    fn distinct_resolved(requests: &[ClosureRequest]) -> Vec<TargetResult<DeclaredClosure>> {
+        requests
+            .iter()
+            .map(|request| TargetResult {
+                target: request.target.clone(),
+                result: Ok(DeclaredClosure {
+                    target: request.target.clone(),
+                    drv_path: PathBuf::from(format!("/nix/store/{}.drv", request.target)),
+                    out_path: PathBuf::from(format!("/nix/store/{}-new", request.target)),
+                }),
+            })
+            .collect()
+    }
+
+    async fn compute_two_host_plan(options: &SyncOptions) -> GitOpsPlan {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+        store.expect_save().returning(|_| Ok(()));
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        evaluator.expect_realize_closures().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let mut dry = options.clone();
+        dry.dry_run = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &dry, || async { Ok(two_hosts()) })
+            .await
+            .unwrap();
+        *report.gitops_plan.expect("dry-run plan")
+    }
+
+    #[tokio::test]
+    async fn matching_incomplete_rollout_resumes_skips_completed_hosts_and_reuses_build_results() {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let saved_state = two_host_pull_rollout_store(&saved_plan);
+        let rollout_store = MemoryRolloutStore::new(Some(saved_state.clone()));
+        let saved_hash = saved_plan.plan_hash.clone();
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_realize_closures().times(0);
+        evaluator.expect_build_toplevel().times(0);
+
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, closure, action, _| {
+                host.name == "b" && closure == Path::new("/nix/store/b-new") && action == "switch"
+            })
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_gitops_rollout(rollout_store.clone())
+                .with_event_sink(sink.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(two_hosts()) })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert_eq!(report.plan_hash.as_deref(), Some(saved_hash.as_str()));
+        assert!(report.hosts.iter().any(|host| {
+            host.host == "a"
+                && host.result == SyncHostResult::Unchanged
+                && host
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("resumed"))
+        }));
+        assert!(report
+            .hosts
+            .iter()
+            .any(|host| host.host == "b" && host.result == SyncHostResult::Deployed));
+        let events = sink.events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::RolloutResumed { revision, plan_hash, phase, wave_index, .. }
+                if revision == "bbb"
+                    && plan_hash == &saved_hash
+                    && phase == "activating"
+                    && *wave_index == 1
+        )));
+        let stored = rollout_store.get().unwrap();
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.hosts["a"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(stored.wave_index, 1);
+        assert_eq!(stored.started_at, saved_state.started_at);
+    }
+
+    #[tokio::test]
+    async fn changed_plan_refuses_and_resets_interrupted_rollout() {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let saved_state = two_host_pull_rollout_store(&saved_plan);
+        let rollout_store = MemoryRolloutStore::new(Some(saved_state));
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_realize_closures().times(0);
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote.expect_deploy_and_activate().times(0);
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_gitops_rollout(rollout_store.clone())
+                .with_event_sink(sink.clone()),
+        );
+        let mut changed = options.clone();
+        changed.batch_size = 2;
+        let error = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &changed, || async { Ok(two_hosts()) })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.plan_changed"),
+            "{error:?}"
+        );
+        assert!(sink.events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            Event::RolloutReset { code, .. } if code == "gitops.plan_changed"
+        )));
+        let stored = rollout_store.get().unwrap();
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Aborted);
+        assert!(stored
+            .last_error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("gitops.plan_changed")));
+    }
+
+    #[tokio::test]
+    async fn corrupt_rollout_state_is_reset_with_typed_event_and_cycle_continues() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/new")));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let rollout_store = MemoryRolloutStore::failing(NodError::gitops(
+            "gitops.rollout_state_invalid",
+            "invalid GitOps rollout state: corrupt json",
+        ));
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(evaluator),
+                Arc::new(local),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(sync_store))
+            .with_gitops_rollout(rollout_store.clone())
+            .with_event_sink(sink.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(sink.events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            Event::RolloutReset { code, .. } if code == "gitops.rollout_state_invalid"
+        )));
+        let stored = rollout_store.get().unwrap();
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+    }
+
+    #[tokio::test]
+    async fn self_scope_reconciles_the_single_self_host() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/self-new")));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(realized(requests, "/nix/store/self-new")));
+        evaluator.expect_build_toplevel().times(0);
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/self-old"))));
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let ctx = context(git, sync_store, evaluator, deployer);
+        let self_host = HostEntity::new("self", "self", true);
+        let options = SyncOptions {
+            targets: vec!["self".into()],
+            strategy: RolloutStrategy::Batch,
+            batch_size: 1,
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![self_host.clone()])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report
+            .hosts
+            .iter()
+            .any(|host| host.host == "self" && host.result == SyncHostResult::Deployed));
+        let plan = report.gitops_plan.expect("plan");
+        assert_eq!(plan.scope.targets, vec!["self".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cross_scope_dependency_is_rejected_before_plan_building() {
+        let mut a = HostEntity::new("a", "a", true);
+        a.nod_config.depends_on = vec!["outside".into()];
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+        let evaluator = MockEvaluator::new();
+        let deployer = MockDeployer::new();
+        let ctx = context(git, sync_store, evaluator, deployer);
+        let error = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![a.clone()])
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.cross_scope_dependency"),
+            "{error:?}"
+        );
     }
 }

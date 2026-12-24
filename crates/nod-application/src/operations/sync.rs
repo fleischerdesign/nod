@@ -14,6 +14,7 @@ use crate::use_cases::sync_cycle::{self, SyncAuthorization};
 use crate::use_cases::sync_status::SyncStatusUseCase;
 use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
+use nod_domain::permit::PullPermitStatus;
 use nod_domain::sync::{SyncReport, SyncStatus};
 use nod_domain::time::now;
 
@@ -21,6 +22,40 @@ pub use crate::use_cases::sync_cycle::{record_sync_audit, select_hosts, validate
 use nod_domain::watch::SyncOptions;
 
 use super::inputs::{SyncRunInput, TargetScope};
+
+/// Input for `pull_status` (empty object).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PullStatusInput {}
+
+/// Reads the local target-side pull permit queue and latest execution result.
+pub async fn pull_status(
+    ctx: &OperationsContext,
+    _input: PullStatusInput,
+) -> Result<PullPermitStatus, ApiError> {
+    let app = ctx.app()?;
+    ctx.authorize(CapabilityId::PullStatus.as_str(), &[], now())?;
+    let enabled = app
+        .node_config()
+        .and_then(|config| config.gitops.as_ref())
+        .is_some_and(|gitops| gitops.pull.enabled);
+    let target_host = Some(app.system().hostname()).filter(|host| !host.is_empty());
+    match app.pull_permit_state() {
+        Some(store) => match store.load().await? {
+            Some(state) => Ok(state.status(enabled)),
+            None => Ok(PullPermitStatus {
+                enabled,
+                target_host,
+                ..Default::default()
+            }),
+        },
+        None => Ok(PullPermitStatus {
+            enabled,
+            target_host,
+            ..Default::default()
+        }),
+    }
+}
 
 /// Input for `sync_status`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -333,15 +368,25 @@ mod operation_tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::audit::{AuditEntry, AuditOperation};
+    use nod_domain::control::ScopeSummary;
     use nod_domain::health::HealthVerdict;
     use nod_domain::host::HostEntity;
+    use nod_domain::node_config::{GitOpsConfig, GitOpsPullAction, GitOpsPullConfig};
+    use nod_domain::permit::{
+        PullPermitExecutionRecord, PullPermitExecutionStatus, PullPermitState,
+    };
     use nod_domain::ports::audit_store::AuditStorePort;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::git::GitPort;
+    use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
+    use nod_domain::ports::pull_permit::PullPermitStatePort;
     use nod_domain::ports::sync_state::SyncStatePort;
+    use nod_domain::rollout::{
+        GitOpsHostRollout, GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
+    };
     use nod_domain::sync::{HostCondition, HostMemory, SyncHostReport, SyncHostResult, SyncState};
-    use nod_domain::time::from_unix_secs;
+    use nod_domain::time::{from_unix_secs, now};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -629,5 +674,193 @@ mod operation_tests {
             json.contains("\"health_at\":\"2023-11-14T22:14:10Z\""),
             "got: {json}"
         );
+    }
+
+    struct MemoryRollout {
+        state: GitOpsRolloutState,
+    }
+
+    #[async_trait]
+    impl GitOpsRolloutStatePort for MemoryRollout {
+        async fn load(&self) -> Result<Option<GitOpsRolloutState>, NodError> {
+            Ok(Some(self.state.clone()))
+        }
+        async fn save(&self, _: &GitOpsRolloutState) -> Result<(), NodError> {
+            Ok(())
+        }
+        async fn reset(&self) -> Result<(), NodError> {
+            Ok(())
+        }
+    }
+
+    struct MemoryPull {
+        state: PullPermitState,
+    }
+
+    #[async_trait]
+    impl PullPermitStatePort for MemoryPull {
+        async fn load(&self) -> Result<Option<PullPermitState>, NodError> {
+            Ok(Some(self.state.clone()))
+        }
+        async fn save(&self, _: &PullPermitState) -> Result<(), NodError> {
+            Ok(())
+        }
+    }
+
+    fn rollout_status_fixture() -> GitOpsRolloutState {
+        let stamp = now();
+        GitOpsRolloutState {
+            schema_version: 1,
+            revision: "abc".into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            scope: ScopeSummary {
+                targets: vec!["atlas".into()],
+                all: false,
+                tag: None,
+                role: None,
+            },
+            authority_epoch: 3,
+            phase: GitOpsRolloutPhase::Activating,
+            wave_index: 1,
+            build_groups: Vec::new(),
+            build_results: Default::default(),
+            hosts: std::collections::BTreeMap::from([(
+                "atlas".into(),
+                GitOpsHostRollout {
+                    host: "atlas".into(),
+                    state: GitOpsHostRolloutState::Pending,
+                    current_closure: None,
+                    target_closure: Some("/nix/store/new".into()),
+                    detail: None,
+                    health: None,
+                    last_permit_sequence: 2,
+                },
+            )]),
+            pending_permits: Default::default(),
+            waves: vec![vec!["atlas".into()], vec!["atlas".into()]],
+            plan: None,
+            last_error: None,
+            started_at: stamp,
+            updated_at: stamp,
+        }
+    }
+
+    fn pull_status_fixture() -> PullPermitState {
+        let stamp = now();
+        let mut state = PullPermitState::new("atlas");
+        state.authority_epoch = 2;
+        state.last_sequence = 1;
+        state.executed_permit_ids = vec!["p-1".into()];
+        state.results.push(PullPermitExecutionRecord {
+            permit_id: "p-1".into(),
+            sequence: 1,
+            action: GitOpsPullAction::Switch,
+            authority_epoch: 2,
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            target_host: "atlas".into(),
+            expected_closure: "/nix/store/new".into(),
+            status: PullPermitExecutionStatus::Succeeded,
+            stage: "completed".into(),
+            detail: None,
+            health: Some(HealthVerdict::Healthy),
+            finished_at: stamp,
+            duration_ms: Some(5),
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn sync_status_includes_rollout_and_pull_state() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head().times(0);
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+        let config = nod_domain::node_config::NodeConfig {
+            gitops: Some(GitOpsConfig {
+                pull: GitOpsPullConfig {
+                    enabled: true,
+                    actions: vec![GitOpsPullAction::Switch],
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let app = AppContext::new(
+            Arc::new(MockEvaluator::new()),
+            Arc::new(MockDeployer::new()),
+            Arc::new(MockDeployer::new()),
+        )
+        .with_git_port(Arc::new(git))
+        .with_sync_state(Arc::new(store))
+        .with_node_config(config)
+        .with_gitops_rollout(Arc::new(MemoryRollout {
+            state: rollout_status_fixture(),
+        }))
+        .with_pull_permit_state(Arc::new(MemoryPull {
+            state: pull_status_fixture(),
+        }));
+        let ctx = OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+            state_dir: PathBuf::from("/tmp/nod-test-state"),
+            ..Default::default()
+        });
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: None,
+                drift: false,
+                offline: true,
+            },
+        )
+        .await
+        .unwrap();
+        let rollout = status.rollout.as_ref().expect("rollout status");
+        assert_eq!(rollout.revision, "abc");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Activating);
+        assert_eq!(rollout.wave_index, 1);
+        assert_eq!(rollout.authority_epoch, 3);
+        assert_eq!(rollout.hosts["atlas"].last_permit_sequence, 2);
+        let pull = status.pull.as_ref().expect("pull status");
+        assert!(pull.enabled);
+        assert_eq!(pull.target_host.as_deref(), Some("atlas"));
+        assert_eq!(pull.authority_epoch, 2);
+        assert_eq!(pull.last_sequence, 1);
+        assert_eq!(pull.executed_count, 1);
+        assert_eq!(
+            pull.latest_result.as_ref().unwrap().status,
+            PullPermitExecutionStatus::Succeeded
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["rollout"]["phase"], "activating");
+        assert_eq!(json["pull"]["executed_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn pull_status_operation_reads_local_private_queue() {
+        let config = nod_domain::node_config::NodeConfig {
+            gitops: Some(GitOpsConfig {
+                pull: GitOpsPullConfig {
+                    enabled: true,
+                    actions: vec![GitOpsPullAction::Switch],
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let app = AppContext::new(
+            Arc::new(MockEvaluator::new()),
+            Arc::new(MockDeployer::new()),
+            Arc::new(MockDeployer::new()),
+        )
+        .with_node_config(config)
+        .with_pull_permit_state(Arc::new(MemoryPull {
+            state: pull_status_fixture(),
+        }));
+        let ctx = OperationsContext::new(Arc::new(app), "/repo");
+        let status = pull_status(&ctx, PullStatusInput {}).await.unwrap();
+        assert!(status.enabled);
+        assert_eq!(status.target_host.as_deref(), Some("atlas"));
+        assert_eq!(status.executed_count, 1);
+        assert_eq!(status.latest_result.as_ref().unwrap().permit_id, "p-1");
     }
 }

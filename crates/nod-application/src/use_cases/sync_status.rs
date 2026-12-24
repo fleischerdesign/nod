@@ -124,6 +124,38 @@ impl SyncStatusUseCase {
                 .collect();
         }
 
+        let (rollout, rollout_error) = match self.ctx.gitops_rollout() {
+            Some(store) => match store.load().await {
+                Ok(rollout) => (rollout, None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            None => (None, None),
+        };
+        let pull_enabled = self
+            .ctx
+            .node_config()
+            .and_then(|config| config.gitops.as_ref())
+            .is_some_and(|gitops| gitops.pull.enabled);
+        let pull = match self.ctx.pull_permit_state() {
+            Some(store) if pull_enabled => match store.load().await {
+                Ok(Some(state)) => Some(state.status(pull_enabled)),
+                Ok(None) => Some(nod_domain::permit::PullPermitStatus {
+                    enabled: pull_enabled,
+                    target_host: Some(self.ctx.system().hostname()).filter(|host| !host.is_empty()),
+                    ..Default::default()
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read pull permit state for status");
+                    Some(nod_domain::permit::PullPermitStatus {
+                        enabled: pull_enabled,
+                        target_host: Some(self.ctx.system().hostname())
+                            .filter(|host| !host.is_empty()),
+                        ..Default::default()
+                    })
+                }
+            },
+            _ => None,
+        };
         let backoff_secs = state.backoff_remaining(now_secs());
         let policy = RetryPolicy::from_options(options);
         let conditions = state
@@ -166,6 +198,9 @@ impl SyncStatusUseCase {
             conditions,
             hosts: host_statuses,
             state_error,
+            rollout,
+            rollout_error,
+            pull,
         })
     }
 }

@@ -19,8 +19,9 @@ use crate::operations::{
     apply_config_to_hosts, discover_hosts, require_selected, select_hosts, validate_scope,
     OperationsContext,
 };
+use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::{DefaultScope, TargetRequirement};
-use crate::use_cases::deploy_fleet::DeployFleetUseCase;
+use crate::use_cases::deploy_fleet::{DeployFleetUseCase, FleetSummary};
 use crate::use_cases::detect_drift::DetectDriftUseCase;
 use crate::use_cases::generate_plan::GeneratePlanUseCase;
 use crate::use_cases::rollback::RollbackUseCase;
@@ -33,6 +34,7 @@ use nod_domain::gitops::{GitOpsPlan, SourceSnapshot};
 use nod_domain::governance::{plan_hash, DeployPlanDigest, PlanHostDigest};
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
+use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutState};
 use nod_domain::time::now;
 
 use super::inputs::TargetScope;
@@ -715,22 +717,111 @@ pub async fn deploy_apply_inner(
     } else {
         None
     };
+    let any_pull = staged.iter().any(|host| {
+        host.nod_config
+            .node
+            .as_ref()
+            .and_then(|node| node.gitops.as_ref())
+            .is_some_and(|gitops| gitops.pull.enabled)
+    });
+    let rollout_store = app.gitops_rollout();
+    let needs_plan = permit.constraints.plan_required
+        || input.plan_hash.is_some()
+        || input.approval_id.is_some();
+    let mut plan_bundle: Option<(DeploymentPlan, String)> = None;
+    let mut rollout_resume: Option<GitOpsRolloutState> = None;
+    let mut previous_rollout: Option<GitOpsRolloutState> = None;
     if !dry_run {
-        let needs_plan = permit.constraints.plan_required
-            || input.plan_hash.is_some()
-            || input.approval_id.is_some();
+        if needs_plan || any_pull || rollout_store.is_some() {
+            plan_bundle = Some(
+                build_deploy_plan(
+                    ctx,
+                    &app,
+                    staged.clone(),
+                    &inventory,
+                    plan_scope.clone(),
+                    source_snapshot.as_ref(),
+                    action.clone(),
+                )
+                .await?,
+            );
+        }
+        if let (Some(store), Some((plan, hash))) = (&rollout_store, plan_bundle.as_mut()) {
+            match store.load().await {
+                Ok(Some(saved)) => {
+                    previous_rollout = Some(saved.clone());
+                    if saved.is_incomplete() {
+                        let Some(gitops_plan) = plan.gitops_plan.as_mut() else {
+                            return Err(ApiError::from(NodError::gitops(
+                                "gitops.plan_changed",
+                                "deployment plan has no GitOps plan snapshot",
+                            )));
+                        };
+                        if saved.resumes_plan(gitops_plan) {
+                            if let Some(sink) = app.event_sink() {
+                                sink.emit(nod_domain::event::Event::RolloutResumed {
+                                    revision: saved.revision.clone(),
+                                    plan_hash: saved.plan_hash.clone(),
+                                    authority_epoch: saved.authority_epoch,
+                                    phase: saved.phase.as_str().to_string(),
+                                    wave_index: saved.wave_index,
+                                });
+                            }
+                            let resumed_plan = saved
+                                .plan
+                                .as_deref()
+                                .cloned()
+                                .unwrap_or_else(|| gitops_plan.clone());
+                            *gitops_plan = resumed_plan;
+                            *hash = saved.plan_hash.clone();
+                            rollout_resume = Some(saved);
+                        } else {
+                            let detail = format!(
+                                "recomputed plan {} at revision {} does not match interrupted rollout {} at revision {}",
+                                hash, gitops_plan.revision, saved.plan_hash, saved.revision
+                            );
+                            if let Some(sink) = app.event_sink() {
+                                sink.emit(nod_domain::event::Event::RolloutReset {
+                                    code: "gitops.plan_changed".to_string(),
+                                    previous_revision: Some(saved.revision.clone()),
+                                    previous_plan_hash: Some(saved.plan_hash.clone()),
+                                    revision: Some(gitops_plan.revision.clone()),
+                                    plan_hash: Some(hash.clone()),
+                                    detail: detail.clone(),
+                                });
+                            }
+                            let mut aborted = saved.clone();
+                            aborted.mark_aborted("gitops.plan_changed", detail.clone(), now);
+                            store.save(&aborted).await?;
+                            return Err(ApiError::from(NodError::gitops(
+                                "gitops.plan_changed",
+                                detail,
+                            )));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let code = match &error {
+                        NodError::GitOps { code, .. } => code.clone(),
+                        _ => "gitops.rollout_state_invalid".to_string(),
+                    };
+                    if let Some(sink) = app.event_sink() {
+                        sink.emit(nod_domain::event::Event::RolloutReset {
+                            code: code.clone(),
+                            previous_revision: None,
+                            previous_plan_hash: None,
+                            revision: plan.gitops_plan.as_ref().map(|plan| plan.revision.clone()),
+                            plan_hash: Some(hash.clone()),
+                            detail: error.to_string(),
+                        });
+                    }
+                    store.reset().await?;
+                }
+            }
+        }
         let computed_plan_hash = if needs_plan {
-            let (_, hash) = build_deploy_plan(
-                ctx,
-                &app,
-                staged.clone(),
-                &inventory,
-                plan_scope,
-                source_snapshot.as_ref(),
-                action.clone(),
-            )
-            .await?;
-            Some(hash)
+            plan_bundle.as_ref().map(|(_, hash)| hash.clone())
         } else {
             None
         };
@@ -782,22 +873,82 @@ pub async fn deploy_apply_inner(
         .as_ref()
         .map(|snapshot| snapshot.source_path.clone())
         .unwrap_or_else(|| ctx.flake_path().to_path_buf());
-    let summary = DeployFleetUseCase::new(app)
-        .execute_placed(
-            staged,
-            &inventory,
-            BuilderOverride::None,
-            options,
-            &build_source,
-        )
-        .await?;
+    let mut remaining_staged = staged;
+    let mut resumed_outcomes: Vec<HostOutcomeDto> = Vec::new();
+    if let Some(saved) = &rollout_resume {
+        let mut keep = Vec::new();
+        for host in remaining_staged {
+            if saved.hosts.get(&host.name).is_some_and(|saved_host| {
+                matches!(
+                    saved_host.state,
+                    GitOpsHostRolloutState::Deployed | GitOpsHostRolloutState::Unchanged
+                )
+            }) {
+                resumed_outcomes.push(HostOutcomeDto {
+                    host: host.name,
+                    state: DeploymentState::Prepared,
+                    ok: true,
+                    rolled_back: false,
+                    failure: Some("resumed: host already completed".to_string()),
+                    health_verified: None,
+                    health_verdict: None,
+                    duration_ms: None,
+                });
+            } else {
+                keep.push(host);
+            }
+        }
+        remaining_staged = keep;
+    }
+    let rollout_ctx = if let (Some(store), Some((plan, hash))) =
+        (rollout_store.clone(), plan_bundle.clone())
+    {
+        if let Some(gitops_plan) = plan.gitops_plan.clone() {
+            let state = rollout_resume.clone().unwrap_or_else(|| {
+                GitOpsRolloutState::from_plan_after(&gitops_plan, previous_rollout.as_ref(), now)
+            });
+            let recorder = RolloutRecorder::new(state, Some(store));
+            if rollout_resume.is_none() {
+                recorder.save().await?;
+            }
+            Some(RolloutPermitContext {
+                plan_hash: hash,
+                revision: gitops_plan.revision.clone(),
+                authority_epoch: gitops_plan.authority.authority_epoch.unwrap_or(1).max(1),
+                recorder,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let summary = if remaining_staged.is_empty() {
+        if let Some(rollout) = &rollout_ctx {
+            rollout.recorder.mark_completed().await?;
+        }
+        FleetSummary {
+            run_id: run_id.clone(),
+            outcomes: Vec::new(),
+            aborted: false,
+            abort_reason: None,
+        }
+    } else {
+        DeployFleetUseCase::new(app.clone())
+            .execute_placed_with_rollout(
+                remaining_staged,
+                &inventory,
+                BuilderOverride::None,
+                options,
+                &build_source,
+                rollout_ctx,
+            )
+            .await?
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let outcomes: Vec<HostOutcomeDto> = summary
-        .outcomes
-        .iter()
-        .map(|outcome| outcome.to_dto())
-        .collect();
+    let mut outcomes: Vec<HostOutcomeDto> = resumed_outcomes;
+    outcomes.extend(summary.outcomes.iter().map(|outcome| outcome.to_dto()));
 
     let mut audit_error: Option<ApiError> = None;
     if !dry_run {
@@ -975,8 +1126,10 @@ mod tests {
     use nod_domain::ports::config_store::ConfigStorePort;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
+    use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
+    use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     mock! {
         FakeDeployer {}
@@ -2799,5 +2952,227 @@ namespaces = ["default"]
             plan.targets[0].declared.as_ref().unwrap().drv_path,
             "/nix/store/plan.drv"
         );
+    }
+
+    struct MemoryRolloutStore {
+        state: Mutex<Option<GitOpsRolloutState>>,
+    }
+
+    impl MemoryRolloutStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(None),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GitOpsRolloutStatePort for MemoryRolloutStore {
+        async fn load(&self) -> Result<Option<GitOpsRolloutState>, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        async fn save(&self, state: &GitOpsRolloutState) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+        async fn reset(&self) -> Result<(), NodError> {
+            *self.state.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn two_host_deploy_evaluator(builds: usize) -> MockFakeEvaluator {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts().returning(|_, _| {
+            Ok(vec![
+                HostEntity::new("a", "a", true),
+                HostEntity::new("b", "b", true),
+            ])
+        });
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from(format!("/nix/store/{}", request.target)),
+                    }),
+                })
+                .collect())
+        });
+        if builds == 0 {
+            eval.expect_build_toplevel().times(0);
+        } else {
+            eval.expect_build_toplevel()
+                .times(builds)
+                .returning(|_, host, _, _, _| Ok(PathBuf::from(format!("/nix/store/{host}"))));
+        }
+        eval
+    }
+
+    fn apply_input_for_rollout(action: DeploymentAction) -> DeployApplyInput {
+        DeployApplyInput {
+            scope: TargetScope {
+                all: true,
+                ..Default::default()
+            },
+            action: Some(action),
+            strategy: Some(RolloutStrategy::All),
+            batch_size: Some(0),
+            concurrency: Some(2),
+            fail_fast: Some(false),
+            auto_rollback: Some(false),
+            plan_hash: None,
+            approval_id: None,
+            canary_hold_secs: 0,
+            require_canary_healthy: false,
+        }
+    }
+
+    fn configured_app(
+        eval: MockFakeEvaluator,
+        local: MockFakeDeployer,
+        rollout: Arc<MemoryRolloutStore>,
+    ) -> OperationsContext {
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(local),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store))
+        .with_gitops_rollout(rollout);
+        ctx(app)
+    }
+
+    async fn seed_completed_two_host_rollout(rollout: &Arc<MemoryRolloutStore>) {
+        let eval = two_host_deploy_evaluator(2);
+        // First run records a completed plan snapshot and build results for
+        // both hosts.
+        let mut local = MockFakeDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local
+            .expect_deploy_and_activate()
+            .times(2)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let app = configured_app(eval, local, rollout.clone());
+        deploy_apply(&app, apply_input_for_rollout(DeploymentAction::Switch))
+            .await
+            .unwrap();
+        let mut state = rollout.state.lock().unwrap().clone().unwrap();
+        state.phase = GitOpsRolloutPhase::Activating;
+        state.wave_index = 0;
+        state.hosts.get_mut("a").unwrap().state = GitOpsHostRolloutState::Deployed;
+        state.hosts.get_mut("b").unwrap().state = GitOpsHostRolloutState::Pending;
+        *rollout.state.lock().unwrap() = Some(state);
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_resumes_saved_rollout_skips_completed_host_and_reuses_build() {
+        let rollout = MemoryRolloutStore::new();
+        seed_completed_two_host_rollout(&rollout).await;
+        let saved = rollout.state.lock().unwrap().clone().unwrap();
+        let eval = two_host_deploy_evaluator(0);
+        let mut local = MockFakeDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, closure, action, _| {
+                host.name == "b" && closure == Path::new("/nix/store/b") && action == "switch"
+            })
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let app = configured_app(eval, local, rollout.clone());
+        let output = deploy_apply(&app, apply_input_for_rollout(DeploymentAction::Switch))
+            .await
+            .unwrap();
+        assert_eq!(output.outcomes.len(), 2);
+        assert!(output.outcomes.iter().any(|outcome| {
+            outcome.host == "a"
+                && outcome.ok
+                && outcome
+                    .failure
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("resumed"))
+        }));
+        assert!(output
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.host == "b" && outcome.ok));
+        let stored = rollout.state.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.hosts["a"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(stored.started_at, saved.started_at);
+        assert_eq!(stored.plan_hash, saved.plan_hash);
+    }
+
+    #[tokio::test]
+    async fn deploy_apply_refuses_changed_plan_and_marks_rollout_aborted() {
+        let rollout = MemoryRolloutStore::new();
+        seed_completed_two_host_rollout(&rollout).await;
+        let eval = two_host_deploy_evaluator(0);
+        let mut local = MockFakeDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        local.expect_deploy_and_activate().times(0);
+        let app = configured_app(eval, local, rollout.clone());
+        let error = deploy_apply(&app, apply_input_for_rollout(DeploymentAction::Test))
+            .await
+            .unwrap_err();
+        assert_eq!(error.body.code, "gitops.plan_changed");
+        assert_eq!(error.body.kind, crate::contract::ErrorKind::Refused);
+        let stored = rollout.state.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Aborted);
+        assert!(stored
+            .last_error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("gitops.plan_changed")));
+    }
+
+    #[tokio::test]
+    async fn fleet_plan_rejects_cross_scope_dependency_with_typed_code() {
+        let mut eval = MockFakeEvaluator::new();
+        let mut host = HostEntity::new("atlas", "10.0.0.8", false);
+        host.nod_config.depends_on = vec!["outside".into()];
+        eval.expect_discover_hosts()
+            .returning(move |_, _| Ok(vec![host.clone()]));
+        eval.expect_resolve_closures().times(0);
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store));
+        let error = fleet_plan(
+            &ctx(app),
+            FleetPlanInput {
+                scope: TargetScope::from_host("atlas"),
+                action: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "gitops.cross_scope_dependency");
+        assert_eq!(error.body.kind, crate::contract::ErrorKind::Refused);
     }
 }

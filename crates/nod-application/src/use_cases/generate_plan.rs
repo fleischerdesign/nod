@@ -10,7 +10,10 @@ use crate::build_placement::{
     group_build_candidates, resolve_target_build_candidates, BuilderOverride, TargetBuildCandidates,
 };
 use crate::context::AppContext;
-use crate::gitops_plan::{authority_for, distribution_for, source_for, waves_for};
+use crate::gitops_plan::{
+    authority_epoch_for, authority_for_epoch, distribution_for, source_for,
+    validate_depends_on_scope, waves_for,
+};
 use nod_domain::closure::{ClosureRequest, DeclaredClosure};
 use nod_domain::control::ScopeSummary;
 use nod_domain::errors::NodError;
@@ -77,6 +80,7 @@ impl GeneratePlanUseCase {
     ) -> Result<DeploymentPlan, NodError> {
         let verbose = options.verbose;
         let action = options.action.clone();
+        validate_depends_on_scope(&hosts)?;
         let source_snapshot = match snapshot {
             Some(snapshot) => snapshot,
             None => {
@@ -275,6 +279,8 @@ impl GeneratePlanUseCase {
         let branch = gitops
             .map(|gitops| gitops.branch.as_str())
             .unwrap_or("local");
+        let authority_epoch =
+            authority_epoch_for(&self.ctx, &source_snapshot.revision, &scope).await;
         let gitops_plan = GitOpsPlan {
             schema_version: GITOPS_PLAN_SCHEMA_VERSION,
             action: options.action.to_str().to_string(),
@@ -285,7 +291,7 @@ impl GeneratePlanUseCase {
             build_groups,
             distribution,
             waves,
-            authority: authority_for(self.ctx.node_config()),
+            authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             plan_hash: String::new(),
         }
         .with_hash();

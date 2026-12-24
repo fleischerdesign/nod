@@ -1,5 +1,8 @@
 //! Pure assembly helpers for deterministic GitOps plan documents.
 
+use std::collections::BTreeSet;
+
+use crate::context::AppContext;
 use nod_domain::control::ScopeSummary;
 use nod_domain::errors::NodError;
 use nod_domain::gitops::{
@@ -10,6 +13,7 @@ use nod_domain::gitops::{
 use nod_domain::host::HostEntity;
 use nod_domain::node_config::{AuthorityKind, NodeConfig};
 use nod_domain::plan::{DeploymentOptions, DeploymentPlan, RolloutStrategy};
+use nod_domain::rollout::plan_authority_epoch as choose_authority_epoch;
 use nod_domain::watch::SyncOptions;
 
 /// Builds the serialized source identity from a resolved snapshot.
@@ -41,8 +45,19 @@ pub fn scope_for(options: &SyncOptions) -> ScopeSummary {
 
 /// Extracts rollout authority identity from node configuration.
 pub fn authority_for(node_config: Option<&NodeConfig>) -> GitOpsAuthority {
+    authority_for_epoch(node_config, None)
+}
+
+/// Extracts rollout authority identity with an explicit deterministic epoch.
+pub fn authority_for_epoch(
+    node_config: Option<&NodeConfig>,
+    authority_epoch: Option<u64>,
+) -> GitOpsAuthority {
     let Some(authority) = node_config.and_then(|config| config.authority.as_ref()) else {
-        return GitOpsAuthority::default();
+        return GitOpsAuthority {
+            authority_epoch,
+            ..GitOpsAuthority::default()
+        };
     };
     let kind = match authority.kind {
         AuthorityKind::Platform => "platform",
@@ -51,10 +66,49 @@ pub fn authority_for(node_config: Option<&NodeConfig>) -> GitOpsAuthority {
     };
     GitOpsAuthority {
         kind: Some(kind.to_string()),
-        authority_epoch: None,
+        authority_epoch,
         coordinator_node_id: authority.coordinator_node_id.clone(),
         tenant: authority.tenant.clone(),
     }
+}
+
+/// Resolves the deterministic authority epoch for a planned revision/scope.
+///
+/// Matching an incomplete rollout keeps its epoch so the recomputed plan hash
+/// can match; otherwise the epoch advances (or starts at 1).
+pub async fn authority_epoch_for(ctx: &AppContext, revision: &str, scope: &ScopeSummary) -> u64 {
+    let Some(store) = ctx.gitops_rollout() else {
+        return 1;
+    };
+    let saved = match store.load().await {
+        Ok(saved) => saved,
+        Err(_) => return 1,
+    };
+    choose_authority_epoch(saved.as_ref(), revision, scope)
+}
+
+/// Rejects `dependsOn` targets outside the selected GitOps scope.
+pub fn validate_depends_on_scope(hosts: &[HostEntity]) -> Result<(), NodError> {
+    let selected: BTreeSet<&str> = hosts.iter().map(|host| host.name.as_str()).collect();
+    for host in hosts {
+        let declared = if !host.nod_config.rollout.depends_on.is_empty() {
+            &host.nod_config.rollout.depends_on
+        } else {
+            &host.nod_config.depends_on
+        };
+        for dependency in declared {
+            if dependency == &host.name || !selected.contains(dependency.as_str()) {
+                return Err(NodError::gitops(
+                    "gitops.cross_scope_dependency",
+                    format!(
+                        "target `{}` depends on `{}` which is not a target in the selected GitOps scope",
+                        host.name, dependency
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Builds the planned wave order from the changed hosts and rollout options.

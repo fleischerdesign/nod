@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::context::AppContext;
+use crate::rollout::PullPermitDraft;
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::closure::{
@@ -17,12 +18,17 @@ use nod_domain::errors::NodError;
 use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
 use nod_domain::health::{DeploymentReport, HealthVerdict};
 use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::node_config::NodeConfig;
+use nod_domain::permit::{
+    GitOpsPermit, GitOpsPermitAck, PullArtifactSource, DEFAULT_PULL_PERMIT_TTL_SECS,
+};
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, RemoteNodePort,
 };
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::store::StorePort;
+use nod_domain::time::now;
 use nod_domain::trust::Principal;
 
 /// Routes capability requests to the local node provider or a remote node
@@ -33,6 +39,7 @@ pub struct ExecutionRouter {
     remote: Arc<dyn RemoteNodePort>,
     actor_chain: Vec<Principal>,
     local_node_config: Option<NodeConfig>,
+    permit_signer: RwLock<Option<Arc<NodeKeypair>>>,
 }
 
 impl ExecutionRouter {
@@ -43,6 +50,7 @@ impl ExecutionRouter {
             remote,
             actor_chain: vec![Principal::local_user("local", None, Vec::new())],
             local_node_config: None,
+            permit_signer: RwLock::new(None),
         }
     }
 
@@ -50,6 +58,19 @@ impl ExecutionRouter {
     pub fn with_local_node_config(mut self, config: NodeConfig) -> Self {
         self.local_node_config = Some(config);
         self
+    }
+
+    /// Binds the node keypair used to sign target-side pull permits.
+    pub fn with_node_keypair(self, keypair: Arc<NodeKeypair>) -> Self {
+        self.set_node_keypair(keypair);
+        self
+    }
+
+    /// Replaces the pull permit signing keypair after daemon identity startup.
+    pub fn set_node_keypair(&self, keypair: Arc<NodeKeypair>) {
+        if let Ok(mut slot) = self.permit_signer.write() {
+            *slot = Some(keypair);
+        }
     }
 
     /// Replaces the local executor (the daemon binds its policy/artifact-aware
@@ -579,6 +600,236 @@ impl ExecutionRouter {
         Ok(())
     }
 
+    /// Prepares ordered artifact sources for a pull-permit target.
+    ///
+    /// A local build is exported/served by the executor; a remote builder
+    /// artifact is offered directly when the target trusts the builder, or
+    /// pulled to the executor and served when only the executor is trusted.
+    pub async fn prepare_pull_artifact_sources(
+        &self,
+        host: &HostEntity,
+        closure: &RealizedClosure,
+    ) -> Result<Vec<PullArtifactSource>, NodError> {
+        let closure_str = closure.path.display().to_string();
+        let mut sources = Vec::new();
+        match &closure.provenance {
+            None => {
+                sources.push(self.executor_pull_source(host, &closure_str).await?);
+            }
+            Some(provenance) => {
+                if provenance.builder == host.name {
+                    return Err(NodError::capability(
+                        "capability.precondition",
+                        format!(
+                            "pull target '{}' built its own closure; no separate artifact source is available for a permit",
+                            host.name
+                        ),
+                    ));
+                }
+                let builder_node = provenance.builder_node_id.clone().or_else(|| {
+                    provenance
+                        .artifact
+                        .as_ref()
+                        .and_then(|artifact| artifact.serving_node_id.clone())
+                });
+                let builder_trusted = self.host_trusts_node(host, builder_node.as_deref());
+                if builder_trusted {
+                    if let Some(artifact) = &provenance.artifact {
+                        if let Some(source) =
+                            builder_pull_source(builder_node.as_deref(), artifact)?
+                        {
+                            sources.push(source);
+                        }
+                    }
+                }
+                // Executor-mediated fallback/addition: pull the builder artifact
+                // locally and serve it to a target that trusts the executor.
+                let executor_node = self.local_node_id();
+                let executor_trusted_by_target =
+                    self.host_allows_source(host, executor_node.as_deref());
+                if (sources.is_empty() || builder_trusted) && executor_trusted_by_target {
+                    if let Some(artifact) = &provenance.artifact {
+                        if self.local_trusts_node(builder_node.as_deref()) {
+                            let fallback = async {
+                                self.pull_artifact_locally(&closure_str, provenance, artifact)
+                                    .await?;
+                                self.executor_pull_source(host, &closure_str).await
+                            }
+                            .await;
+                            match fallback {
+                                Ok(source) => {
+                                    if sources.is_empty() || !builder_trusted {
+                                        sources.push(source);
+                                    } else {
+                                        // Keep the direct source first and the
+                                        // executor source as ordered fallback.
+                                        sources.push(source);
+                                    }
+                                }
+                                Err(error) if sources.is_empty() => return Err(error),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        target = %host.name,
+                                        %error,
+                                        "could not prepare executor fallback artifact source"
+                                    );
+                                }
+                            }
+                        } else if sources.is_empty() {
+                            return Err(NodError::capability(
+                                "capability.trust",
+                                format!(
+                                    "target '{}' does not trust builder '{}' and executor is not configured to trust the builder",
+                                    host.name,
+                                    provenance.builder
+                                ),
+                            ));
+                        }
+                    } else if sources.is_empty() {
+                        return Err(NodError::capability(
+                            "capability.precondition",
+                            format!(
+                                "remote builder '{}' returned no artifact metadata for pull target '{}'",
+                                provenance.builder, host.name
+                            ),
+                        ));
+                    }
+                }
+                if sources.is_empty() {
+                    return Err(NodError::capability(
+                        "capability.trust",
+                        format!(
+                            "target '{}' does not trust any permitted artifact source for closure {closure_str}",
+                            host.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if sources.is_empty() {
+            return Err(NodError::capability(
+                "capability.precondition",
+                format!("no artifact source could be prepared for closure {closure_str}"),
+            ));
+        }
+        Ok(sources)
+    }
+
+    async fn executor_pull_source(
+        &self,
+        host: &HostEntity,
+        closure: &str,
+    ) -> Result<PullArtifactSource, NodError> {
+        let served = self.serve_local_path(closure, host).await?;
+        let node_id = served
+            .serving_node_id
+            .clone()
+            .or_else(|| self.local_node_id())
+            .ok_or_else(|| {
+                NodError::capability(
+                    "capability.precondition",
+                    "executor artifact service reported no serving node id",
+                )
+            })?;
+        let parsed = NodeId::parse_hex(&node_id).map_err(|error| {
+            NodError::capability(
+                "capability.precondition",
+                format!("executor serving node id is invalid: {error}"),
+            )
+        })?;
+        let source_ticket = served.source_ticket.ok_or_else(|| {
+            NodError::artifact(
+                "artifact.unavailable",
+                "executor artifact service has no source ticket for pull permit",
+            )
+        })?;
+        Ok(PullArtifactSource {
+            node_id: parsed,
+            source_ticket,
+            manifest_hash: served.manifest_hash,
+        })
+    }
+
+    fn local_node_id(&self) -> Option<String> {
+        self.local_node_config
+            .as_ref()
+            .and_then(|config| config.identity.node_id.clone())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let node_id = self.local().descriptor().node_id;
+                (!node_id.is_empty()).then_some(node_id)
+            })
+    }
+
+    /// Builds and signs a pull permit for `host`.
+    pub fn issue_pull_permit(
+        &self,
+        host: &HostEntity,
+        draft: PullPermitDraft,
+    ) -> Result<GitOpsPermit, NodError> {
+        let keypair = self
+            .permit_signer
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| {
+                NodError::gitops(
+                    "gitops.permit_signer_unavailable",
+                    "no node keypair is bound to sign pull permits",
+                )
+            })?;
+        let now_ts = now();
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let trust = self.local_node_config.as_ref().map(|config| &config.trust);
+        let mut permit = GitOpsPermit {
+            permit_id: uuid::Uuid::new_v4().to_string(),
+            plan_hash: draft.plan_hash,
+            revision: draft.revision,
+            target_host: host.name.clone(),
+            action: draft.action,
+            expected_closure: draft.expected_closure,
+            artifact_sources: draft.artifact_sources,
+            authority_epoch: draft.authority_epoch,
+            sequence: draft.sequence,
+            tenant: trust.and_then(|trust| trust.tenant.clone()),
+            trust_domain: trust.and_then(|trust| trust.trust_domain.clone()),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(DEFAULT_PULL_PERMIT_TTL_SECS),
+            nonce: Nonce::from_bytes(bytes),
+            signer: keypair.node_id(),
+            signature: nod_domain::identity::Signature::from_bytes([0; 64]),
+        };
+        permit.sign(&keypair)?;
+        Ok(permit)
+    }
+
+    /// Sends a signed permit to a remote target through its node protocol.
+    pub async fn send_pull_permit(
+        &self,
+        host: &HostEntity,
+        permit: GitOpsPermit,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        if host.is_self {
+            return Err(NodError::capability(
+                "capability.unavailable",
+                "local pull permits are executed by the local pull worker; remote permit transport is not used",
+            ));
+        }
+        let peer = host.peer();
+        if peer.endpoint.is_none() && peer.node_id.is_none() {
+            return Err(NodError::transport(
+                "transport.unavailable",
+                format!(
+                    "pull target `{}` has no configured node id or endpoint",
+                    host.name
+                ),
+            ));
+        }
+        self.remote.send_gitops_permit(&peer, permit).await
+    }
+
     /// Whether `host`'s advertised descriptor offers `capability`.
     pub async fn host_supports_capability(
         &self,
@@ -915,7 +1166,28 @@ struct ServedPath {
     serving_node_id: Option<String>,
 }
 
-fn verify_pulled_path(result: &Value, expected: &str) -> Result<(), NodError> {
+fn builder_pull_source(
+    builder_node: Option<&str>,
+    artifact: &ArtifactTransfer,
+) -> Result<Option<PullArtifactSource>, NodError> {
+    let (Some(node_id), Some(source_ticket)) = (builder_node, artifact.source_ticket.as_deref())
+    else {
+        return Ok(None);
+    };
+    let parsed = NodeId::parse_hex(node_id).map_err(|error| {
+        NodError::capability(
+            "capability.precondition",
+            format!("builder artifact serving node id is invalid: {error}"),
+        )
+    })?;
+    Ok(Some(PullArtifactSource {
+        node_id: parsed,
+        source_ticket: source_ticket.to_string(),
+        manifest_hash: artifact.manifest_hash.clone(),
+    }))
+}
+
+pub(crate) fn verify_pulled_path(result: &Value, expected: &str) -> Result<(), NodError> {
     if let Some(imported) = result.get("nix_store_path").and_then(Value::as_str) {
         if imported != expected {
             return Err(NodError::capability(
@@ -1651,6 +1923,105 @@ mod tests {
             remote_calls[0].1["manifest_hash"],
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         );
+    }
+
+    #[tokio::test]
+    async fn pull_artifact_sources_include_direct_builder_then_executor_fallback() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let closure_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target";
+        let local_state = ScriptedState::new(
+            &["store.serve", "store.pull"],
+            &[
+                ("store.pull", json!({"nix_store_path": closure_path})),
+                (
+                    "store.serve",
+                    json!({
+                        "artifacts": [{
+                            "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                            "serving_node_id": executor_id
+                        }],
+                        "source_ticket": "ticket-executor"
+                    }),
+                ),
+            ],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(ScriptedState::new(&[], &[]))),
+        )
+        .with_local_node_config(trust_node_config(&[&builder_id], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[&builder_id, &executor_id], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: closure_path.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )),
+        };
+        let sources = router
+            .prepare_pull_artifact_sources(&target, &closure)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].node_id.to_hex(), builder_id);
+        assert_eq!(sources[0].source_ticket, "ticket-builder");
+        assert_eq!(
+            sources[0].manifest_hash,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(sources[1].node_id.to_hex(), executor_id);
+        assert_eq!(sources[1].source_ticket, "ticket-executor");
+        assert_eq!(
+            sources[1].manifest_hash,
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+        let caps: Vec<String> = local_state
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(cap, _)| cap.clone())
+            .collect();
+        assert_eq!(caps, vec!["store.pull", "store.serve"]);
+    }
+
+    #[tokio::test]
+    async fn pull_artifact_sources_fail_typed_without_permitted_source() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let closure_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target";
+        let local_state = ScriptedState::new(&["store.serve", "store.pull"], &[]);
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(ScriptedState::new(&[], &[]))),
+        )
+        .with_local_node_config(trust_node_config(&[], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: closure_path.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )),
+        };
+        let error = router
+            .prepare_pull_artifact_sources(&target, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.trust"),
+            "{error:?}"
+        );
+        assert!(local_state.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

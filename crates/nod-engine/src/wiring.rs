@@ -50,8 +50,8 @@ use nod_infrastructure::provider::process::ProcessProviderFactory;
 use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
-    DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, LocalAuditStore,
-    PrivateApprovalStore,
+    DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, JsonGitOpsRolloutStore,
+    LocalAuditStore, PrivateApprovalStore, PrivatePullPermitStore,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::provider_state::FileProviderState;
@@ -138,6 +138,8 @@ fn production_with_config(
     let state_dir = governance
         .map(|governance| governance.state_dir.clone())
         .unwrap_or_else(default_state_dir);
+    let rollout_store = Arc::new(JsonGitOpsRolloutStore::new(&state_dir));
+    let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&state_dir));
     let coordinator_snapshot_store: Arc<
         dyn nod_domain::ports::coordinator::CoordinatorSnapshotStorePort,
     > = Arc::new(FileCoordinatorSnapshotStore::new(&state_dir));
@@ -182,6 +184,8 @@ fn production_with_config(
     .with_input_files(input_files.clone())
     .with_system(system.clone())
     .with_state_dir(state_dir.clone())
+    .with_gitops_rollout(rollout_store.clone())
+    .with_pull_permit_state(pull_permit_store.clone())
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
     if let Some(service) = &artifact_service {
         inner = inner.with_artifact_service(service.clone());
@@ -226,7 +230,8 @@ fn production_with_config(
     let router = Arc::new(
         ExecutionRouter::new(local_handler.clone(), remote_client)
             .with_actor_chain(vec![Principal::from_actor(&actor)])
-            .with_local_node_config(node_config.clone()),
+            .with_local_node_config(node_config.clone())
+            .with_node_keypair(keypair.clone()),
     );
     let remote_deployer: Arc<dyn DeployerPort> = router.clone();
     let remote_store: Arc<dyn StorePort> = router.clone();
@@ -250,6 +255,8 @@ fn production_with_config(
         .with_input_files(input_files)
         .with_system(system)
         .with_state_dir(state_dir)
+        .with_gitops_rollout(rollout_store.clone())
+        .with_pull_permit_state(pull_permit_store.clone())
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_capability_executor(local_handler)
         .with_execution_router(router)
@@ -536,6 +543,9 @@ pub async fn resolve_agent_actor(mut governance: Governance) -> Result<Governanc
 pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodError> {
     Ok(ctx
         .with_git_port(Arc::new(CliGit::new()))
+        .with_state_dir(state_dir.to_path_buf())
+        .with_gitops_rollout(Arc::new(JsonGitOpsRolloutStore::new(state_dir)))
+        .with_pull_permit_state(Arc::new(PrivatePullPermitStore::new(state_dir)))
         .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir))))
 }
 

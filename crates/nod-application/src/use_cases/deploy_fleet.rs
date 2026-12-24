@@ -22,6 +22,11 @@ use crate::build_placement::{candidate_builder, resolve_target_build_candidates,
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
 use crate::pipeline::state_machine::{DeploymentEvent, DeploymentState, DeploymentStateMachine};
+use crate::rollout::{
+    pending_permit_record, provenance_to_build, realized_closure_from_build, PullPermitDraft,
+    PullPollPolicy, RolloutPermitContext,
+};
+use nod_domain::capability::builtin;
 use nod_domain::closure::{BuildPlacement, ClosureRequest, RealizedClosure};
 use nod_domain::deployment::HostOutcomeDto;
 use nod_domain::errors::NodError;
@@ -29,10 +34,16 @@ use nod_domain::event::{Event, RunId};
 use nod_domain::gitops::{GitOpsBuildCandidate, GitOpsBuildCandidateKind};
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
+use nod_domain::node_config::GitOpsPullAction;
+use nod_domain::permit::{GitOpsPermit, PullPermitExecutionStatus, PullPermitStatus};
 use nod_domain::plan::{
     DeploymentAction, DeploymentOptions, DeploymentPlan, DeploymentTarget, RolloutStrategy,
 };
+use nod_domain::rollout::{
+    GitOpsBuildResult, GitOpsBuildResultState, GitOpsHostRolloutState, GitOpsRolloutPhase,
+};
 
+use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -144,12 +155,22 @@ type PendingBuildGroup = (Vec<GitOpsBuildCandidate>, Vec<ClosureRequest>);
 /// Fleet deployment policy executor (ADR-005).
 pub struct DeployFleetUseCase {
     ctx: Arc<AppContext>,
+    pull_poll: PullPollPolicy,
 }
 
 impl DeployFleetUseCase {
     /// Builds the use case over a seeded context.
     pub fn new(ctx: Arc<AppContext>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            pull_poll: PullPollPolicy::default(),
+        }
+    }
+
+    /// Overrides permit polling timeout/interval (tests use a short policy).
+    pub fn with_pull_poll_policy(mut self, policy: PullPollPolicy) -> Self {
+        self.pull_poll = policy;
+        self
     }
 
     /// Runs `options` over `hosts`, resolving each target's build placement
@@ -184,6 +205,20 @@ impl DeployFleetUseCase {
         options: DeploymentOptions,
         flake_path: &Path,
     ) -> Result<FleetSummary, NodError> {
+        self.execute_placed_with_rollout(hosts, inventory, over, options, flake_path, None)
+            .await
+    }
+
+    /// Like [`Self::execute_placed`], carrying optional rollout state/permit context.
+    pub async fn execute_placed_with_rollout(
+        &self,
+        hosts: Vec<HostEntity>,
+        inventory: &[HostEntity],
+        over: BuilderOverride,
+        options: DeploymentOptions,
+        flake_path: &Path,
+        rollout: Option<RolloutPermitContext>,
+    ) -> Result<FleetSummary, NodError> {
         if hosts.is_empty() {
             return Err(NodError::config("no hosts targeted for deployment"));
         }
@@ -193,7 +228,9 @@ impl DeployFleetUseCase {
                 .into_iter()
                 .map(DeploymentTarget::local)
                 .collect::<Vec<_>>();
-            return self.execute_targets(targets, options, flake_path).await;
+            return self
+                .execute_targets_with_rollout(targets, options, flake_path, None)
+                .await;
         }
 
         let resolved = resolve_target_build_candidates(
@@ -213,7 +250,8 @@ impl DeployFleetUseCase {
                 DeploymentTarget::new(host, None, placement).with_candidates(candidates)
             })
             .collect();
-        self.execute_targets(targets, options, flake_path).await
+        self.execute_targets_with_rollout(targets, options, flake_path, rollout)
+            .await
     }
 
     /// Runs `options` over runtime targets that already carry an optional
@@ -223,6 +261,19 @@ impl DeployFleetUseCase {
         targets: Vec<DeploymentTarget>,
         options: DeploymentOptions,
         flake_path: &Path,
+    ) -> Result<FleetSummary, NodError> {
+        self.execute_targets_with_rollout(targets, options, flake_path, None)
+            .await
+    }
+
+    /// Runs `options` over targets while persisting/reading rollout state and
+    /// issuing pull permits for pull-mode targets.
+    pub async fn execute_targets_with_rollout(
+        &self,
+        targets: Vec<DeploymentTarget>,
+        options: DeploymentOptions,
+        flake_path: &Path,
+        rollout: Option<RolloutPermitContext>,
     ) -> Result<FleetSummary, NodError> {
         if targets.is_empty() {
             return Err(NodError::config("no hosts targeted for deployment"));
@@ -260,12 +311,29 @@ impl DeployFleetUseCase {
         };
 
         emit_started(&self.ctx, &run_id, &options, &host_names);
-        let realized = self.build_targets(&targets, &options, flake_path).await?;
+        if let Some(rollout) = &rollout {
+            rollout
+                .recorder
+                .set_phase(GitOpsRolloutPhase::Building)
+                .await?;
+        }
+        let realized = self
+            .build_targets(&targets, &options, flake_path, rollout.as_ref())
+            .await?;
 
         if options.action == DeploymentAction::Build {
             let summary = self.build_outcomes(&targets, &realized, &options, run_id.clone());
             for outcome in &summary.outcomes {
                 emit_host_state(&self.ctx, &run_id, &outcome.host_name, &outcome.state);
+            }
+            if let Some(rollout) = &rollout {
+                self.record_outcomes(&targets, &summary.outcomes, rollout)
+                    .await?;
+                if summary.outcomes.iter().all(|outcome| outcome.ok) {
+                    rollout.recorder.mark_completed().await?;
+                } else {
+                    rollout.recorder.mark_failed("build action failed").await?;
+                }
             }
             emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
             return Ok(summary);
@@ -290,11 +358,33 @@ impl DeployFleetUseCase {
                 aborted: true,
                 abort_reason: Some("pre-deployment build failure".to_string()),
             };
+            if let Some(rollout) = &rollout {
+                self.record_outcomes(&targets, &summary.outcomes, rollout)
+                    .await?;
+                rollout
+                    .recorder
+                    .mark_failed("pre-deployment build failure")
+                    .await?;
+            }
             emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
             return Ok(summary);
         }
 
         let hosts: Vec<HostEntity> = targets.iter().map(|target| target.host.clone()).collect();
+        let (starting_wave, persisted_waves) = if let Some(rollout) = &rollout {
+            rollout
+                .recorder
+                .set_phase(GitOpsRolloutPhase::Activating)
+                .await?;
+            let snapshot = rollout.recorder.snapshot().await;
+            (
+                snapshot.wave_index,
+                snapshot.waves.len().max(wave_indices.len()),
+            )
+        } else {
+            (0, wave_indices.len())
+        };
+        let total_waves = persisted_waves;
         let mut summary = FleetSummary {
             run_id: run_id.clone(),
             outcomes: Vec::new(),
@@ -306,8 +396,22 @@ impl DeployFleetUseCase {
         // `dependsOn`/wave ordering, the canary promotion gate below, and
         // policy approvals/windows. No separate environment registry is needed.
         for (wave_index, wave) in wave_indices.iter().enumerate() {
+            if let Some(rollout) = &rollout {
+                let persisted_wave = starting_wave
+                    .saturating_add(wave_index)
+                    .min(total_waves.saturating_sub(1));
+                rollout.recorder.set_wave_index(persisted_wave).await?;
+            }
             let wave_outcomes = self
-                .run_wave(&targets, &realized, wave, options.clone(), run_id.clone())
+                .run_wave(
+                    &targets,
+                    &realized,
+                    wave,
+                    options.clone(),
+                    run_id.clone(),
+                    rollout.clone(),
+                    self.pull_poll,
+                )
                 .await;
             let mut failed = false;
             for outcome in wave_outcomes {
@@ -315,6 +419,10 @@ impl DeployFleetUseCase {
                     failed = true;
                 }
                 summary.outcomes.push(outcome);
+            }
+            if failed && options.fail_fast {
+                summary.aborted = true;
+                break;
             }
             if wave_index == 0
                 && options.strategy == RolloutStrategy::Canary
@@ -330,13 +438,86 @@ impl DeployFleetUseCase {
                     break;
                 }
             }
-            if failed && options.fail_fast {
-                summary.aborted = true;
-                break;
+        }
+        if let Some(rollout) = &rollout {
+            // Mark any target skipped by an abort so host state is explicit.
+            for target in &targets {
+                if !summary
+                    .outcomes
+                    .iter()
+                    .any(|outcome| outcome.host_name == target.host.name)
+                {
+                    let _ = rollout
+                        .recorder
+                        .set_host_state(
+                            &target.host.name,
+                            GitOpsHostRolloutState::Skipped,
+                            None,
+                            None,
+                            summary.abort_reason.clone(),
+                            None,
+                        )
+                        .await;
+                }
+            }
+            self.record_outcomes(&targets, &summary.outcomes, rollout)
+                .await?;
+            if summary.aborted || summary.outcomes.iter().any(|outcome| !outcome.ok) {
+                let detail = summary
+                    .abort_reason
+                    .clone()
+                    .unwrap_or_else(|| "one or more hosts failed".to_string());
+                rollout.recorder.mark_failed(detail).await?;
+            } else {
+                rollout.recorder.mark_completed().await?;
             }
         }
         emit_finished(&self.ctx, &run_id, &summary, Some(elapsed_ms(started)));
         Ok(summary)
+    }
+
+    async fn record_outcomes(
+        &self,
+        targets: &[DeploymentTarget],
+        outcomes: &[HostOutcome],
+        rollout: &RolloutPermitContext,
+    ) -> Result<(), NodError> {
+        for outcome in outcomes {
+            let target = targets
+                .iter()
+                .find(|target| target.host.name == outcome.host_name);
+            let target_closure = target.and_then(|target| {
+                target
+                    .declared
+                    .as_ref()
+                    .map(|declared| declared.out_path.display().to_string())
+            });
+            let host_state = match outcome.state {
+                DeploymentState::Completed => GitOpsHostRolloutState::Deployed,
+                DeploymentState::RolledBack => GitOpsHostRolloutState::RolledBack,
+                DeploymentState::Failed => GitOpsHostRolloutState::Failed,
+                DeploymentState::Prepared => GitOpsHostRolloutState::Skipped,
+                _ => GitOpsHostRolloutState::Skipped,
+            };
+            let _ = rollout
+                .recorder
+                .clear_pending_permit(&outcome.host_name)
+                .await;
+            rollout
+                .recorder
+                .set_host_state(
+                    &outcome.host_name,
+                    host_state,
+                    target_closure
+                        .clone()
+                        .filter(|_| outcome.state == DeploymentState::Completed),
+                    target_closure,
+                    outcome.failure.clone(),
+                    outcome.health_verdict.clone(),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Evaluates the canary promotion gate after the first wave deployed
@@ -412,6 +593,7 @@ impl DeployFleetUseCase {
 
     /// Runs one rollout wave; each host drives a state machine concurrently,
     /// with in-flight concurrency bounded by the semaphore.
+    #[allow(clippy::too_many_arguments)]
     async fn run_wave(
         &self,
         targets: &[DeploymentTarget],
@@ -419,6 +601,8 @@ impl DeployFleetUseCase {
         wave: &[usize],
         options: DeploymentOptions,
         run_id: RunId,
+        rollout: Option<RolloutPermitContext>,
+        pull_poll: PullPollPolicy,
     ) -> Vec<HostOutcome> {
         let mut tasks: Vec<Pin<Box<dyn Future<Output = HostOutcome> + Send>>> = Vec::new();
         for idx in wave.iter() {
@@ -433,7 +617,10 @@ impl DeployFleetUseCase {
             let host_c = target.host.clone();
             let opts_c = options.clone();
             let run_id_c = run_id.clone();
-            tasks.push(Box::pin(run_host(ctx_c, host_c, built, opts_c, run_id_c)));
+            let rollout_c = rollout.clone();
+            tasks.push(Box::pin(run_host(
+                ctx_c, host_c, built, opts_c, run_id_c, rollout_c, pull_poll,
+            )));
         }
         run_bounded(options.concurrency, tasks).await
     }
@@ -448,13 +635,41 @@ impl DeployFleetUseCase {
         targets: &[DeploymentTarget],
         options: &DeploymentOptions,
         flake_path: &Path,
+        rollout: Option<&RolloutPermitContext>,
     ) -> Result<HashMap<String, Result<RealizedClosure, NodError>>, NodError> {
         let mut results = HashMap::with_capacity(targets.len());
         // candidate key -> (candidates, requests)
         let mut groups: HashMap<BuildGroupKey, PendingBuildGroup> = HashMap::new();
         for target in targets {
+            if let Some(rollout) = rollout {
+                if let Some(result) = rollout.recorder.build_result(&target.host.name).await {
+                    if let Some(closure) = realized_closure_from_build(&result) {
+                        let matches = target
+                            .declared
+                            .as_ref()
+                            .map(|declared| declared.out_path == closure.path)
+                            .unwrap_or(true);
+                        if matches {
+                            results.insert(target.host.name.clone(), Ok(closure));
+                            continue;
+                        }
+                    }
+                }
+            }
             if let BuildPlacement::Failed(error) = &target.placement {
                 if target.candidates.is_empty() {
+                    if let Some(rollout) = rollout {
+                        rollout
+                            .recorder
+                            .record_build_result(GitOpsBuildResult {
+                                target: target.host.name.clone(),
+                                state: GitOpsBuildResultState::Failed,
+                                closure_path: None,
+                                provenance: None,
+                                failure: Some(error.to_string()),
+                            })
+                            .await?;
+                    }
                     results.insert(target.host.name.clone(), Err(error.clone()));
                     continue;
                 }
@@ -541,6 +756,21 @@ impl DeployFleetUseCase {
                     });
                     match outcome {
                         Ok(closure) => {
+                            if let Some(rollout) = rollout {
+                                rollout
+                                    .recorder
+                                    .record_build_result(GitOpsBuildResult {
+                                        target: target.clone(),
+                                        state: GitOpsBuildResultState::Succeeded,
+                                        closure_path: Some(closure.path.display().to_string()),
+                                        provenance: closure
+                                            .provenance
+                                            .as_ref()
+                                            .map(provenance_to_build),
+                                        failure: None,
+                                    })
+                                    .await?;
+                            }
                             results.insert(target, Ok(closure));
                         }
                         Err(error) => {
@@ -571,9 +801,33 @@ impl DeployFleetUseCase {
                                         "builder candidate failed; trying next candidate"
                                     );
                                 } else {
+                                    if let Some(rollout) = rollout {
+                                        rollout
+                                            .recorder
+                                            .record_build_result(GitOpsBuildResult {
+                                                target: target.clone(),
+                                                state: GitOpsBuildResultState::Failed,
+                                                closure_path: None,
+                                                provenance: None,
+                                                failure: Some(error.to_string()),
+                                            })
+                                            .await?;
+                                    }
                                     results.insert(target, Err(error));
                                 }
                             } else {
+                                if let Some(rollout) = rollout {
+                                    rollout
+                                        .recorder
+                                        .record_build_result(GitOpsBuildResult {
+                                            target: target.clone(),
+                                            state: GitOpsBuildResultState::Failed,
+                                            closure_path: None,
+                                            provenance: None,
+                                            failure: Some(error.to_string()),
+                                        })
+                                        .await?;
+                                }
                                 results.insert(target, Err(error));
                             }
                         }
@@ -778,25 +1032,69 @@ fn tick_and_emit(
 
 /// Drives one host through its ADR-003 lifecycle under a concurrency permit
 /// (acquired by [`run_bounded`]), recording its duration.
+#[allow(clippy::too_many_arguments)]
 async fn run_host(
     ctx: Arc<AppContext>,
     host: HostEntity,
     build: Result<RealizedClosure, NodError>,
     options: DeploymentOptions,
     run_id: RunId,
+    rollout: Option<RolloutPermitContext>,
+    pull_poll: PullPollPolicy,
 ) -> HostOutcome {
     let started = Instant::now();
-    let mut outcome = run_host_inner(ctx, host, build, options, run_id).await;
+    let target_closure = build
+        .as_ref()
+        .ok()
+        .map(|closure| closure.path.display().to_string());
+    let mut outcome = run_host_inner(
+        ctx.clone(),
+        host.clone(),
+        build,
+        options,
+        run_id,
+        rollout.clone(),
+        pull_poll,
+    )
+    .await;
     outcome.duration_ms = Some(elapsed_ms(started));
+    if let Some(rollout) = &rollout {
+        let _ = rollout.recorder.clear_pending_permit(&host.name).await;
+        let host_state = match outcome.state {
+            DeploymentState::Completed => GitOpsHostRolloutState::Deployed,
+            DeploymentState::RolledBack => GitOpsHostRolloutState::RolledBack,
+            DeploymentState::Failed => GitOpsHostRolloutState::Failed,
+            _ => GitOpsHostRolloutState::Skipped,
+        };
+        let current = if outcome.state == DeploymentState::Completed {
+            target_closure.clone()
+        } else {
+            None
+        };
+        let _ = rollout
+            .recorder
+            .set_host_state(
+                &host.name,
+                host_state,
+                current,
+                target_closure,
+                outcome.failure.clone(),
+                outcome.health_verdict.clone(),
+            )
+            .await;
+    }
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_host_inner(
     ctx: Arc<AppContext>,
     host: HostEntity,
     build: Result<RealizedClosure, NodError>,
     options: DeploymentOptions,
     run_id: RunId,
+    rollout: Option<RolloutPermitContext>,
+    pull_poll: PullPollPolicy,
 ) -> HostOutcome {
     let mut machine = DeploymentStateMachine::prepared();
     emit_host_state(&ctx, &run_id, &host.name, &DeploymentState::Prepared);
@@ -840,6 +1138,27 @@ async fn run_host_inner(
             return outcome;
         }
     };
+
+    if is_pull_target(&host) {
+        return run_pull_host(
+            ctx, host, closure, machine, options, run_id, rollout, pull_poll,
+        )
+        .await;
+    }
+
+    if let Some(rollout) = &rollout {
+        let _ = rollout
+            .recorder
+            .set_host_state(
+                &host.name,
+                GitOpsHostRolloutState::Prepared,
+                None,
+                Some(closure.path.display().to_string()),
+                None,
+                None,
+            )
+            .await;
+    }
 
     if let Err(error) = ctx.prepare_closure_for(&host, &closure).await {
         tick_and_emit(
@@ -899,6 +1218,8 @@ async fn run_host_inner(
                 &options,
                 &ctx,
                 &run_id,
+                rollout.as_ref(),
+                pull_poll,
             )
             .await;
             outcome.failure = Some(error.to_string());
@@ -932,6 +1253,8 @@ async fn run_host_inner(
             &options,
             &ctx,
             &run_id,
+            rollout.as_ref(),
+            pull_poll,
         )
         .await;
         outcome.health_verified = Some(false);
@@ -978,6 +1301,601 @@ async fn run_host_inner(
     outcome
 }
 
+fn is_pull_target(host: &HostEntity) -> bool {
+    host.nod_config
+        .node
+        .as_ref()
+        .and_then(|node| node.gitops.as_ref())
+        .is_some_and(|gitops| gitops.pull.enabled)
+}
+
+fn pull_action_for(action: &DeploymentAction) -> Result<GitOpsPullAction, NodError> {
+    match action {
+        DeploymentAction::Switch => Ok(GitOpsPullAction::Switch),
+        DeploymentAction::Test => Ok(GitOpsPullAction::Test),
+        DeploymentAction::Boot => Ok(GitOpsPullAction::Boot),
+        DeploymentAction::Rollback => Ok(GitOpsPullAction::Rollback),
+        other => Err(NodError::config(format!(
+            "deployment action '{}' cannot be executed through a pull permit",
+            other.to_str()
+        ))),
+    }
+}
+
+enum PullWaitOutcome {
+    Succeeded {
+        health: HealthVerdict,
+    },
+    FailedPreActivation {
+        error: NodError,
+    },
+    FailedActivation {
+        error: NodError,
+        health: Option<HealthVerdict>,
+    },
+    Timeout {
+        detail: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pull_host(
+    ctx: Arc<AppContext>,
+    host: HostEntity,
+    closure: RealizedClosure,
+    mut machine: DeploymentStateMachine,
+    options: DeploymentOptions,
+    run_id: RunId,
+    rollout: Option<RolloutPermitContext>,
+    pull_poll: PullPollPolicy,
+) -> HostOutcome {
+    let expected = closure.path.display().to_string();
+    let Some(rollout) = rollout else {
+        tick_and_emit(
+            &ctx,
+            &mut machine,
+            DeploymentEvent::TransferFail,
+            &run_id,
+            &host.name,
+        );
+        let error = NodError::gitops(
+            "gitops.pull_coordinator_missing",
+            "pull target requires a GitOps rollout context/plan hash",
+        );
+        let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+        outcome.failure = Some(error.to_string());
+        outcome.error = Some(error);
+        return outcome;
+    };
+    let action = match pull_action_for(&options.action) {
+        Ok(action) => action,
+        Err(error) => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+    };
+    let _ = rollout
+        .recorder
+        .set_host_state(
+            &host.name,
+            GitOpsHostRolloutState::Prepared,
+            None,
+            Some(expected.clone()),
+            None,
+            None,
+        )
+        .await;
+    let sources = match ctx.prepare_pull_artifact_sources(&host, &closure).await {
+        Ok(sources) => sources,
+        Err(error) => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+    };
+    let reusable = rollout
+        .recorder
+        .pending_permit(&host.name)
+        .await
+        .filter(|pending| {
+            pending.permit.action == action
+                && pending.permit.expected_closure == expected
+                && pending.permit.plan_hash == rollout.plan_hash
+                && pending.permit.authority_epoch == rollout.authority_epoch
+                && pending.permit.expires_at > nod_domain::time::now()
+        });
+    let permit = if let Some(pending) = reusable {
+        pending.permit
+    } else {
+        let _ = rollout.recorder.clear_pending_permit(&host.name).await;
+        let sequence = match rollout.recorder.next_permit_sequence(&host.name).await {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                tick_and_emit(
+                    &ctx,
+                    &mut machine,
+                    DeploymentEvent::TransferFail,
+                    &run_id,
+                    &host.name,
+                );
+                let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+                outcome.failure = Some(error.to_string());
+                outcome.error = Some(error);
+                return outcome;
+            }
+        };
+        let draft = PullPermitDraft {
+            plan_hash: rollout.plan_hash.clone(),
+            revision: rollout.revision.clone(),
+            action,
+            expected_closure: expected.clone(),
+            artifact_sources: sources,
+            authority_epoch: rollout.authority_epoch,
+            sequence,
+        };
+        let permit = match ctx.issue_pull_permit(&host, draft) {
+            Ok(permit) => permit,
+            Err(error) => {
+                tick_and_emit(
+                    &ctx,
+                    &mut machine,
+                    DeploymentEvent::TransferFail,
+                    &run_id,
+                    &host.name,
+                );
+                let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+                outcome.failure = Some(error.to_string());
+                outcome.error = Some(error);
+                return outcome;
+            }
+        };
+        if let Err(error) = rollout
+            .recorder
+            .record_pending_permit(pending_permit_record(&host.name, permit.clone()))
+            .await
+        {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+        permit
+    };
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::GitOpsPermitSent {
+            permit_id: permit.permit_id.clone(),
+            target: host.name.clone(),
+            action: permit.action.as_str().to_string(),
+            sequence: permit.sequence,
+            authority_epoch: permit.authority_epoch,
+            plan_hash: permit.plan_hash.clone(),
+        });
+    }
+    let ack = match ctx.send_gitops_permit(&host, permit.clone()).await {
+        Ok(ack) => ack,
+        Err(error) => {
+            let _ = rollout.recorder.clear_pending_permit(&host.name).await;
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            return outcome;
+        }
+    };
+    let duplicate = !ack.accepted && ack.code.as_deref() == Some("gitops.permit_duplicate");
+    if !ack.accepted && !duplicate {
+        let error = NodError::gitops(
+            ack.code
+                .clone()
+                .unwrap_or_else(|| "gitops.permit_rejected".into()),
+            ack.message
+                .clone()
+                .unwrap_or_else(|| "target rejected pull permit".into()),
+        );
+        let _ = rollout.recorder.clear_pending_permit(&host.name).await;
+        tick_and_emit(
+            &ctx,
+            &mut machine,
+            DeploymentEvent::TransferFail,
+            &run_id,
+            &host.name,
+        );
+        let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+        outcome.failure = Some(error.to_string());
+        outcome.error = Some(error);
+        return outcome;
+    }
+
+    let wait = await_pull_permit(&ctx, &host, &permit, action, &expected, pull_poll).await;
+    match wait {
+        PullWaitOutcome::Succeeded { health } => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferOk,
+                &run_id,
+                &host.name,
+            );
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::SwitchOk,
+                &run_id,
+                &host.name,
+            );
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::VerifyOk,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name, machine.state());
+            outcome.health_verified = match health {
+                HealthVerdict::Healthy | HealthVerdict::DegradedPreExisting { .. } => Some(true),
+                HealthVerdict::Unverified { .. } | HealthVerdict::PendingReboot => None,
+                HealthVerdict::Degraded { .. } => Some(false),
+            };
+            outcome.health_verdict = Some(health);
+            outcome
+        }
+        PullWaitOutcome::FailedPreActivation { error } => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferFail,
+                &run_id,
+                &host.name,
+            );
+            let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            outcome
+        }
+        PullWaitOutcome::FailedActivation { error, health } => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferOk,
+                &run_id,
+                &host.name,
+            );
+            let event = if health.is_some()
+                || error.to_string().contains("health")
+                || error.to_string().contains("verification")
+            {
+                tick_and_emit(
+                    &ctx,
+                    &mut machine,
+                    DeploymentEvent::SwitchOk,
+                    &run_id,
+                    &host.name,
+                );
+                DeploymentEvent::VerifyFail
+            } else {
+                DeploymentEvent::SwitchFail
+            };
+            let mut outcome = end_host(
+                &mut machine,
+                event,
+                &host,
+                &options,
+                &ctx,
+                &run_id,
+                Some(&rollout),
+                pull_poll,
+            )
+            .await;
+            outcome.failure = Some(error.to_string());
+            outcome.error = Some(error);
+            if let Some(verdict) = health {
+                outcome.health_verdict = Some(verdict.clone());
+                outcome.health_verified = Some(!verdict.is_failure());
+            }
+            outcome
+        }
+        PullWaitOutcome::Timeout { detail } => {
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::TransferOk,
+                &run_id,
+                &host.name,
+            );
+            tick_and_emit(
+                &ctx,
+                &mut machine,
+                DeploymentEvent::SwitchOk,
+                &run_id,
+                &host.name,
+            );
+            let error = NodError::timeout(detail.clone());
+            let mut outcome = end_host(
+                &mut machine,
+                DeploymentEvent::VerifyFail,
+                &host,
+                &options,
+                &ctx,
+                &run_id,
+                Some(&rollout),
+                pull_poll,
+            )
+            .await;
+            outcome.failure = Some(detail);
+            outcome.error = Some(error);
+            outcome
+        }
+    }
+}
+
+async fn await_pull_permit(
+    ctx: &Arc<AppContext>,
+    host: &HostEntity,
+    permit: &GitOpsPermit,
+    action: GitOpsPullAction,
+    expected: &str,
+    poll: PullPollPolicy,
+) -> PullWaitOutcome {
+    let deadline = tokio::time::Instant::now() + poll.timeout;
+    let mut last_detail = "waiting for target pull permit result".to_string();
+    loop {
+        let status = ctx
+            .execute_capability_for(
+                host,
+                builtin::EXEC_STATUS,
+                json!({ "kind": "gitops_pull", "host": host.name }),
+                None,
+            )
+            .await;
+        match status {
+            Ok(value) => match value
+                .get("pull")
+                .cloned()
+                .and_then(|raw| serde_json::from_value::<PullPermitStatus>(raw).ok())
+            {
+                Some(status) => {
+                    if let Some(result) = status
+                        .latest_result
+                        .as_ref()
+                        .filter(|result| result.permit_id == permit.permit_id)
+                    {
+                        if result.status == PullPermitExecutionStatus::Failed {
+                            let error = NodError::gitops(
+                                "gitops.pull_failed",
+                                result.detail.clone().unwrap_or_else(|| {
+                                    format!("pull permit failed at stage {}", result.stage)
+                                }),
+                            );
+                            let pre_activation = matches!(
+                                result.stage.as_str(),
+                                "pull" | "policy" | "authorization"
+                            );
+                            return if pre_activation {
+                                PullWaitOutcome::FailedPreActivation { error }
+                            } else {
+                                PullWaitOutcome::FailedActivation {
+                                    error,
+                                    health: result.health.clone(),
+                                }
+                            };
+                        }
+                        let mut closure_ok = true;
+                        if action == GitOpsPullAction::Switch {
+                            match ctx
+                                .execute_capability_for(
+                                    host,
+                                    builtin::EXEC_STATUS,
+                                    json!({ "kind": "current_closure", "host": host.name }),
+                                    None,
+                                )
+                                .await
+                            {
+                                Ok(value) => {
+                                    let current = value
+                                        .get("current_closure")
+                                        .and_then(|value| value.as_str());
+                                    closure_ok = current == Some(expected);
+                                    if !closure_ok {
+                                        last_detail = format!(
+                                            "target reports current closure {} instead of {expected}",
+                                            current.unwrap_or("none")
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    closure_ok = false;
+                                    last_detail = format!("current closure poll failed: {error}");
+                                }
+                            }
+                        }
+                        if closure_ok {
+                            match poll_target_health(ctx, host).await {
+                                Ok(verdict)
+                                    if matches!(
+                                        verdict,
+                                        HealthVerdict::Healthy
+                                            | HealthVerdict::DegradedPreExisting { .. }
+                                    ) =>
+                                {
+                                    return PullWaitOutcome::Succeeded { health: verdict };
+                                }
+                                Ok(verdict) => {
+                                    if matches!(verdict, HealthVerdict::Degraded { .. }) {
+                                        return PullWaitOutcome::FailedActivation {
+                                            error: NodError::health_check(format!(
+                                                "target health is degraded: {}",
+                                                health_verdict_label(&verdict)
+                                            )),
+                                            health: Some(verdict),
+                                        };
+                                    }
+                                    last_detail = format!(
+                                        "target health is {}",
+                                        health_verdict_label(&verdict)
+                                    );
+                                }
+                                Err(error) => {
+                                    last_detail = format!("health poll failed: {error}");
+                                }
+                            }
+                        }
+                    } else if status
+                        .pending
+                        .iter()
+                        .any(|pending| pending.permit_id == permit.permit_id)
+                    {
+                        last_detail = "permit is queued on target".to_string();
+                    } else {
+                        last_detail = "permit was not observed in target state".to_string();
+                    }
+                }
+                None => last_detail = "target returned no pull permit status".to_string(),
+            },
+            Err(error) => last_detail = format!("target status poll failed: {error}"),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return PullWaitOutcome::Timeout {
+                detail: format!(
+                    "timed out after {}s waiting for pull permit {}: {last_detail}",
+                    poll.timeout.as_secs(),
+                    permit.permit_id
+                ),
+            };
+        }
+        tokio::time::sleep(poll.interval).await;
+    }
+}
+
+async fn poll_target_health(
+    ctx: &Arc<AppContext>,
+    host: &HostEntity,
+) -> Result<HealthVerdict, NodError> {
+    let value = ctx
+        .execute_capability_for(
+            host,
+            builtin::EXEC_HEALTH,
+            json!({ "host": host.name }),
+            None,
+        )
+        .await?;
+    let raw = value.get("health").cloned().ok_or_else(|| {
+        NodError::capability(
+            "capability.precondition",
+            "target exec.health returned no health verdict",
+        )
+    })?;
+    serde_json::from_value(raw).map_err(|error| {
+        NodError::capability(
+            "capability.precondition",
+            format!("target exec.health returned an invalid verdict: {error}"),
+        )
+    })
+}
+
+async fn rollback_pull_target(
+    ctx: &Arc<AppContext>,
+    host: &HostEntity,
+    rollout: Option<&RolloutPermitContext>,
+    pull_poll: PullPollPolicy,
+) -> Result<(), NodError> {
+    let rollout = rollout.ok_or_else(|| {
+        NodError::gitops(
+            "gitops.pull_coordinator_missing",
+            "pull rollback requires a GitOps rollout context",
+        )
+    })?;
+    let sequence = rollout.recorder.next_permit_sequence(&host.name).await?;
+    let draft = PullPermitDraft {
+        plan_hash: rollout.plan_hash.clone(),
+        revision: rollout.revision.clone(),
+        action: GitOpsPullAction::Rollback,
+        expected_closure: String::new(),
+        artifact_sources: Vec::new(),
+        authority_epoch: rollout.authority_epoch,
+        sequence,
+    };
+    let permit = ctx.issue_pull_permit(host, draft)?;
+    rollout
+        .recorder
+        .record_pending_permit(pending_permit_record(&host.name, permit.clone()))
+        .await?;
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::GitOpsPermitSent {
+            permit_id: permit.permit_id.clone(),
+            target: host.name.clone(),
+            action: permit.action.as_str().to_string(),
+            sequence: permit.sequence,
+            authority_epoch: permit.authority_epoch,
+            plan_hash: permit.plan_hash.clone(),
+        });
+    }
+    let ack = ctx
+        .send_gitops_permit(host, permit.clone())
+        .await
+        .map_err(|error| {
+            NodError::rollback_failure(format!(
+                "cannot send rollback permit to '{}': {error}",
+                host.name
+            ))
+        })?;
+    let duplicate = !ack.accepted && ack.code.as_deref() == Some("gitops.permit_duplicate");
+    if !ack.accepted && !duplicate {
+        return Err(NodError::rollback_failure(format!(
+            "target '{}' rejected rollback permit: {} {}",
+            host.name,
+            ack.code.as_deref().unwrap_or("gitops.permit_rejected"),
+            ack.message.as_deref().unwrap_or("")
+        )));
+    }
+    match await_pull_permit(
+        ctx,
+        host,
+        &permit,
+        GitOpsPullAction::Rollback,
+        "",
+        pull_poll,
+    )
+    .await
+    {
+        PullWaitOutcome::Succeeded { .. } => Ok(()),
+        PullWaitOutcome::FailedPreActivation { error }
+        | PullWaitOutcome::FailedActivation { error, .. } => Err(NodError::rollback_failure(
+            format!("rollback permit failed: {error}"),
+        )),
+        PullWaitOutcome::Timeout { detail } => Err(NodError::rollback_failure(detail)),
+    }
+}
+
 /// Builds a failed outcome carrying the build error.
 fn failed_outcome(host_name: &str, error: &NodError) -> HostOutcome {
     let mut outcome = HostOutcome::new(host_name, DeploymentState::Failed);
@@ -1018,6 +1936,7 @@ async fn run_bounded(
 }
 
 /// Advances to `RollbackTriggered`, then rolls back when enabled (ADR-003).
+#[allow(clippy::too_many_arguments)]
 async fn end_host(
     machine: &mut DeploymentStateMachine,
     event: DeploymentEvent,
@@ -1025,6 +1944,8 @@ async fn end_host(
     options: &DeploymentOptions,
     ctx: &Arc<AppContext>,
     run_id: &RunId,
+    rollout: Option<&RolloutPermitContext>,
+    pull_poll: PullPollPolicy,
 ) -> HostOutcome {
     debug_assert!(
         matches!(
@@ -1034,9 +1955,12 @@ async fn end_host(
         "pre-activation failures must not enter the rollback path"
     );
     tick_and_emit(ctx, machine, event, run_id, &host.name);
-    let deployer = ctx.deployer_for(host);
     if options.auto_rollback {
-        let rollback = deployer.rollback(host).await;
+        let rollback = if is_pull_target(host) {
+            rollback_pull_target(ctx, host, rollout, pull_poll).await
+        } else {
+            ctx.deployer_for(host).rollback(host).await
+        };
         if rollback.is_ok() {
             tick_and_emit(
                 ctx,
@@ -1057,6 +1981,7 @@ async fn end_host(
     );
     HostOutcome::new(host.name.clone(), machine.state())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2457,5 +3382,732 @@ mod tests {
         assert!(max > 1, "builder groups should overlap: {max}");
         assert!(max <= 2, "build_max_parallel must bound groups: {max}");
         assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    mod pull_tests_extra {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        use crate::execution::ExecutionRouter;
+        use crate::rollout::RolloutRecorder;
+        use nod_domain::capability::NodeDescriptor;
+        use nod_domain::control::ScopeSummary;
+        use nod_domain::event::Event;
+        use nod_domain::host::NodePeer;
+        use nod_domain::identity::{NodeId, NodeKeypair};
+        use nod_domain::node_config::{
+            AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullConfig, NodeConfig,
+        };
+        use nod_domain::permit::{
+            GitOpsPermit, GitOpsPermitAck, PullPermitExecutionRecord, PullPermitExecutionStatus,
+            PullPermitPendingSummary, PullPermitStatus,
+        };
+        use nod_domain::ports::capability_executor::{
+            CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest,
+            CapabilityResult, RemoteNodePort,
+        };
+        use nod_domain::ports::events::EventSink;
+        use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
+        use nod_domain::rollout::{
+            GitOpsHostRollout, GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
+        };
+
+        #[derive(Default)]
+        struct MemoryRolloutStore {
+            state: StdMutex<Option<GitOpsRolloutState>>,
+        }
+
+        #[async_trait]
+        impl GitOpsRolloutStatePort for MemoryRolloutStore {
+            async fn load(&self) -> Result<Option<GitOpsRolloutState>, NodError> {
+                Ok(self.state.lock().unwrap().clone())
+            }
+            async fn save(&self, state: &GitOpsRolloutState) -> Result<(), NodError> {
+                *self.state.lock().unwrap() = Some(state.clone());
+                Ok(())
+            }
+            async fn reset(&self) -> Result<(), NodError> {
+                *self.state.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        struct RecordingSink {
+            events: StdMutex<Vec<Event>>,
+        }
+
+        impl EventSink for RecordingSink {
+            fn emit(&self, event: Event) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        struct DummyLocalExecutor;
+
+        #[async_trait]
+        impl CapabilityExecutorPort for DummyLocalExecutor {
+            async fn execute_capability(
+                &self,
+                _request: CapabilityRequest,
+                _progress: Option<CapabilityProgressCallback>,
+            ) -> Result<CapabilityResult, NodError> {
+                Err(NodError::internal("local executor is not expected"))
+            }
+            fn descriptor(&self) -> NodeDescriptor {
+                NodeDescriptor {
+                    node_id: "e".repeat(64),
+                    ..Default::default()
+                }
+            }
+        }
+
+        struct PullBuildEvaluator {
+            expected: PathBuf,
+            builder_node: String,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl EvaluatorPort for PullBuildEvaluator {
+            async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+                Ok(Vec::new())
+            }
+            async fn build_toplevel<'a>(
+                &self,
+                _: &Path,
+                _: &str,
+                _: Option<String>,
+                _: Option<&'a BuilderHost>,
+                _: bool,
+            ) -> Result<PathBuf, NodError> {
+                Err(NodError::internal("build_toplevel must not be called"))
+            }
+            async fn realize_closures<'a>(
+                &self,
+                _: &Path,
+                requests: &[ClosureRequest],
+                _: Option<&'a BuilderHost>,
+                _: bool,
+            ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(requests
+                    .iter()
+                    .map(|request| TargetResult {
+                        target: request.target.clone(),
+                        result: Ok(RealizedClosure {
+                            target: request.target.clone(),
+                            path: self.expected.clone(),
+                            provenance: Some(nod_domain::closure::ClosureProvenance {
+                                builder: "builder-a".into(),
+                                builder_node_id: Some(self.builder_node.clone()),
+                                artifact: Some(nod_domain::closure::ArtifactTransfer {
+                                    manifest_hash: format!("sha256:{}", "b".repeat(64)),
+                                    source_ticket: Some("nod-iroh:v1:builder".into()),
+                                    serving_node_id: Some(self.builder_node.clone()),
+                                    artifact_id: None,
+                                }),
+                            }),
+                        }),
+                    })
+                    .collect())
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PullBehavior {
+            Success,
+            Pending,
+            PreActivationFailure,
+            ActivationFailureThenRollback,
+            DuplicateAckThenSuccess,
+        }
+
+        struct ScriptedRemote {
+            behavior: StdMutex<PullBehavior>,
+            permits: StdMutex<Vec<GitOpsPermit>>,
+            send_error: StdMutex<Option<NodError>>,
+            status_polls: AtomicUsize,
+            health_polls: AtomicUsize,
+        }
+
+        impl ScriptedRemote {
+            fn new(behavior: PullBehavior) -> Arc<Self> {
+                Arc::new(Self {
+                    behavior: StdMutex::new(behavior),
+                    permits: StdMutex::new(Vec::new()),
+                    send_error: StdMutex::new(None),
+                    status_polls: AtomicUsize::new(0),
+                    health_polls: AtomicUsize::new(0),
+                })
+            }
+
+            fn permits(&self) -> Vec<GitOpsPermit> {
+                self.permits.lock().unwrap().clone()
+            }
+
+            fn latest_permit(&self) -> Option<GitOpsPermit> {
+                self.permits.lock().unwrap().last().cloned()
+            }
+
+            fn record_result(
+                permit: &GitOpsPermit,
+                status: PullPermitExecutionStatus,
+                stage: &str,
+                detail: Option<String>,
+                health: Option<HealthVerdict>,
+            ) -> PullPermitExecutionRecord {
+                PullPermitExecutionRecord {
+                    permit_id: permit.permit_id.clone(),
+                    sequence: permit.sequence,
+                    action: permit.action,
+                    authority_epoch: permit.authority_epoch,
+                    plan_hash: permit.plan_hash.clone(),
+                    target_host: permit.target_host.clone(),
+                    expected_closure: permit.expected_closure.clone(),
+                    status,
+                    stage: stage.into(),
+                    detail,
+                    health,
+                    finished_at: nod_domain::time::now(),
+                    duration_ms: Some(1),
+                }
+            }
+
+            fn pull_status(&self) -> PullPermitStatus {
+                let behavior = *self.behavior.lock().unwrap();
+                let Some(permit) = self.latest_permit() else {
+                    return PullPermitStatus {
+                        enabled: true,
+                        target_host: Some("target-a".into()),
+                        ..Default::default()
+                    };
+                };
+                let pending = vec![PullPermitPendingSummary {
+                    permit_id: permit.permit_id.clone(),
+                    sequence: permit.sequence,
+                    action: permit.action,
+                    plan_hash: permit.plan_hash.clone(),
+                    target_host: permit.target_host.clone(),
+                    expected_closure: permit.expected_closure.clone(),
+                    authority_epoch: permit.authority_epoch,
+                    issued_at: permit.issued_at,
+                    expires_at: permit.expires_at,
+                }];
+                match behavior {
+                    PullBehavior::Pending => PullPermitStatus {
+                        enabled: true,
+                        target_host: Some("target-a".into()),
+                        authority_epoch: permit.authority_epoch,
+                        last_sequence: permit.sequence,
+                        pending,
+                        latest_result: None,
+                        executed_count: 0,
+                        updated_at: None,
+                    },
+                    PullBehavior::Success | PullBehavior::DuplicateAckThenSuccess => {
+                        PullPermitStatus {
+                            enabled: true,
+                            target_host: Some("target-a".into()),
+                            authority_epoch: permit.authority_epoch,
+                            last_sequence: permit.sequence,
+                            pending: Vec::new(),
+                            latest_result: Some(Self::record_result(
+                                &permit,
+                                PullPermitExecutionStatus::Succeeded,
+                                "completed",
+                                None,
+                                Some(HealthVerdict::Healthy),
+                            )),
+                            executed_count: 1,
+                            updated_at: None,
+                        }
+                    }
+                    PullBehavior::PreActivationFailure => PullPermitStatus {
+                        enabled: true,
+                        target_host: Some("target-a".into()),
+                        authority_epoch: permit.authority_epoch,
+                        last_sequence: permit.sequence,
+                        pending: Vec::new(),
+                        latest_result: Some(Self::record_result(
+                            &permit,
+                            PullPermitExecutionStatus::Failed,
+                            "policy",
+                            Some("policy.denied: local policy refused".into()),
+                            None,
+                        )),
+                        executed_count: 1,
+                        updated_at: None,
+                    },
+                    PullBehavior::ActivationFailureThenRollback => {
+                        if permit.action == GitOpsPullAction::Rollback {
+                            PullPermitStatus {
+                                enabled: true,
+                                target_host: Some("target-a".into()),
+                                authority_epoch: permit.authority_epoch,
+                                last_sequence: permit.sequence,
+                                pending: Vec::new(),
+                                latest_result: Some(Self::record_result(
+                                    &permit,
+                                    PullPermitExecutionStatus::Succeeded,
+                                    "completed",
+                                    None,
+                                    Some(HealthVerdict::Healthy),
+                                )),
+                                executed_count: 1,
+                                updated_at: None,
+                            }
+                        } else {
+                            PullPermitStatus {
+                                enabled: true,
+                                target_host: Some("target-a".into()),
+                                authority_epoch: permit.authority_epoch,
+                                last_sequence: permit.sequence,
+                                pending: Vec::new(),
+                                latest_result: Some(Self::record_result(
+                                    &permit,
+                                    PullPermitExecutionStatus::Failed,
+                                    "activation",
+                                    Some("deployment: activation failed".into()),
+                                    None,
+                                )),
+                                executed_count: 1,
+                                updated_at: None,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[async_trait]
+        impl RemoteNodePort for ScriptedRemote {
+            async fn execute_capability(
+                &self,
+                _peer: &NodePeer,
+                request: CapabilityRequest,
+                _progress: Option<CapabilityProgressCallback>,
+            ) -> Result<CapabilityResult, NodError> {
+                let result = match request.capability.as_str() {
+                    builtin::EXEC_STATUS => {
+                        let kind = request
+                            .arguments
+                            .get("kind")
+                            .and_then(serde_json::Value::as_str);
+                        match kind {
+                            Some("gitops_pull") => {
+                                self.status_polls.fetch_add(1, Ordering::SeqCst);
+                                json!({ "host": "target-a", "pull": self.pull_status() })
+                            }
+                            Some("current_closure") => {
+                                let closure = self.latest_permit().and_then(|permit| {
+                                    (permit.action == GitOpsPullAction::Switch
+                                        && *self.behavior.lock().unwrap()
+                                            != PullBehavior::ActivationFailureThenRollback
+                                        && *self.behavior.lock().unwrap() != PullBehavior::Pending)
+                                        .then_some(permit.expected_closure)
+                                });
+                                json!({ "host": "target-a", "current_closure": closure })
+                            }
+                            _ => json!({ "host": "target-a" }),
+                        }
+                    }
+                    builtin::EXEC_HEALTH => {
+                        self.health_polls.fetch_add(1, Ordering::SeqCst);
+                        json!({ "host": "target-a", "health": HealthVerdict::Healthy })
+                    }
+                    builtin::STORE_SERVE | builtin::STORE_PULL => {
+                        return Err(NodError::capability(
+                            "capability.unavailable",
+                            "the target does not serve or pull during coordinator tests",
+                        ))
+                    }
+                    other => {
+                        return Err(NodError::capability(
+                            "capability.unavailable",
+                            format!("unexpected capability {other}"),
+                        ))
+                    }
+                };
+                Ok(CapabilityResult {
+                    result,
+                    duration_ms: Some(1),
+                })
+            }
+
+            async fn descriptor(&self, _peer: &NodePeer) -> Result<NodeDescriptor, NodError> {
+                Ok(NodeDescriptor::default())
+            }
+
+            async fn send_gitops_permit(
+                &self,
+                _peer: &NodePeer,
+                permit: GitOpsPermit,
+            ) -> Result<GitOpsPermitAck, NodError> {
+                if let Some(error) = self.send_error.lock().unwrap().clone() {
+                    return Err(error);
+                }
+                self.permits.lock().unwrap().push(permit.clone());
+                if *self.behavior.lock().unwrap() == PullBehavior::DuplicateAckThenSuccess {
+                    return Ok(GitOpsPermitAck::rejected(
+                        &permit,
+                        "gitops.permit_duplicate",
+                        "permit id is already queued",
+                    ));
+                }
+                Ok(GitOpsPermitAck::accepted(&permit))
+            }
+        }
+
+        fn pull_config(trusted: &[NodeId]) -> NodeConfig {
+            let mut config = NodeConfig::default();
+            config.capabilities.enabled = [
+                nod_domain::capability::builtin::DESIRED_GITOPS,
+                nod_domain::capability::builtin::STORE_PULL,
+                nod_domain::capability::builtin::STORE_SERVE,
+                nod_domain::capability::builtin::EXEC_ACTIVATE,
+                nod_domain::capability::builtin::EXEC_ROLLBACK,
+                nod_domain::capability::builtin::EXEC_HEALTH,
+                nod_domain::capability::builtin::EXEC_STATUS,
+            ]
+            .iter()
+            .map(|capability| nod_domain::capability::NodeCapabilityId::parse(capability).unwrap())
+            .collect();
+            config.artifacts.enabled = true;
+            config.artifacts.trusted_nodes = trusted.iter().map(NodeId::to_hex).collect();
+            config.gitops = Some(GitOpsConfig {
+                pull: GitOpsPullConfig {
+                    enabled: true,
+                    actions: vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
+                },
+                ..Default::default()
+            });
+            config.authority = Some(AuthorityConfig {
+                kind: AuthorityKind::LocalGitops,
+                coordinator_node_id: None,
+                tenant: None,
+            });
+            config
+        }
+
+        fn pull_host(builder: &NodeKeypair) -> HostEntity {
+            let mut host = HostEntity::new("target-a", "nod-iroh:v1:target", false);
+            host.peer_endpoint = "nod-iroh:v1:target".into();
+            host.node_id = Some(NodeId::parse_hex(&"c".repeat(64)).unwrap());
+            host.nod_config.node = Some(pull_config(&[builder.node_id()]));
+            host
+        }
+
+        fn rollout_state(plan_hash: &str) -> GitOpsRolloutState {
+            let now = nod_domain::time::now();
+            let mut hosts = BTreeMap::new();
+            hosts.insert(
+                "target-a".into(),
+                GitOpsHostRollout {
+                    host: "target-a".into(),
+                    state: GitOpsHostRolloutState::Pending,
+                    current_closure: None,
+                    target_closure: None,
+                    detail: None,
+                    health: None,
+                    last_permit_sequence: 0,
+                },
+            );
+            GitOpsRolloutState {
+                schema_version: 1,
+                revision: "rev1".into(),
+                plan_hash: plan_hash.into(),
+                scope: ScopeSummary {
+                    targets: vec!["target-a".into()],
+                    all: false,
+                    tag: None,
+                    role: None,
+                },
+                authority_epoch: 1,
+                phase: GitOpsRolloutPhase::Planned,
+                wave_index: 0,
+                build_groups: Vec::new(),
+                build_results: Default::default(),
+                hosts,
+                pending_permits: Default::default(),
+                waves: vec![vec!["target-a".into()]],
+                plan: None,
+                last_error: None,
+                started_at: now,
+                updated_at: now,
+            }
+        }
+
+        struct PullTestHarness {
+            ctx: Arc<AppContext>,
+            remote: Arc<ScriptedRemote>,
+            store: Arc<MemoryRolloutStore>,
+            events: Arc<RecordingSink>,
+            expected: String,
+            builder: NodeKeypair,
+            build_calls: Arc<AtomicUsize>,
+        }
+
+        fn harness(behavior: PullBehavior) -> PullTestHarness {
+            let authority = NodeKeypair::from_secret_bytes([91; 32]);
+            let builder = NodeKeypair::from_secret_bytes([92; 32]);
+            let expected = format!("/nix/store/{}", "0".repeat(32) + "-target-a");
+            let remote = ScriptedRemote::new(behavior);
+            let local_config = pull_config(&[builder.node_id()]);
+            let router = Arc::new(
+                ExecutionRouter::new(Arc::new(DummyLocalExecutor), remote.clone())
+                    .with_local_node_config(local_config)
+                    .with_node_keypair(Arc::new(authority)),
+            );
+            let build_calls = Arc::new(AtomicUsize::new(0));
+            let evaluator = Arc::new(PullBuildEvaluator {
+                expected: PathBuf::from(&expected),
+                builder_node: builder.node_id().to_hex(),
+                calls: build_calls.clone(),
+            });
+            let events = Arc::new(RecordingSink {
+                events: StdMutex::new(Vec::new()),
+            });
+            let ctx = Arc::new(
+                AppContext::new(
+                    evaluator,
+                    Arc::new(MockFakeDeployer::new()),
+                    Arc::new(MockFakeDeployer::new()),
+                )
+                .with_execution_router(router)
+                .with_event_sink(events.clone())
+                .with_node_config(pull_config(&[builder.node_id()])),
+            );
+            let store = Arc::new(MemoryRolloutStore::default());
+            PullTestHarness {
+                ctx,
+                remote,
+                store,
+                events,
+                expected,
+                builder,
+                build_calls,
+            }
+        }
+
+        fn rollout_ctx(harness: &PullTestHarness) -> RolloutPermitContext {
+            let state = harness
+                .store
+                .state
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| rollout_state("sha256:rollout-plan"));
+            let recorder = RolloutRecorder::new(state, Some(harness.store.clone()));
+            RolloutPermitContext {
+                plan_hash: "sha256:rollout-plan".into(),
+                revision: "rev1".into(),
+                authority_epoch: 1,
+                recorder,
+            }
+        }
+
+        fn fast_poll() -> PullPollPolicy {
+            PullPollPolicy {
+                timeout: Duration::from_millis(80),
+                interval: Duration::from_millis(5),
+            }
+        }
+
+        async fn run_pull(
+            harness: &PullTestHarness,
+            action: DeploymentAction,
+            auto_rollback: bool,
+        ) -> FleetSummary {
+            let mut options = options_with(action);
+            options.auto_rollback = auto_rollback;
+            DeployFleetUseCase::new(harness.ctx.clone())
+                .with_pull_poll_policy(fast_poll())
+                .execute_targets_with_rollout(
+                    vec![DeploymentTarget::new(
+                        pull_host(&harness.builder),
+                        None,
+                        BuildPlacement::Local,
+                    )],
+                    options,
+                    Path::new("/flake"),
+                    Some(rollout_ctx(harness)),
+                )
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn pull_target_sends_permit_polls_and_completes_rollout() {
+            let harness = harness(PullBehavior::Success);
+            let summary = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert_eq!(summary.outcomes.len(), 1);
+            assert_eq!(summary.outcomes[0].state, DeploymentState::Completed);
+            assert!(summary.outcomes[0].ok);
+            let permits = harness.remote.permits();
+            assert_eq!(permits.len(), 1);
+            let permit = &permits[0];
+            assert_eq!(permit.action, GitOpsPullAction::Switch);
+            assert_eq!(permit.plan_hash, "sha256:rollout-plan");
+            assert_eq!(permit.authority_epoch, 1);
+            assert_eq!(permit.sequence, 1);
+            assert_eq!(permit.expected_closure, harness.expected);
+            assert_eq!(permit.artifact_sources.len(), 1);
+            assert_eq!(
+                permit.artifact_sources[0].node_id,
+                harness.builder.node_id()
+            );
+            assert_eq!(
+                permit.artifact_sources[0].source_ticket,
+                "nod-iroh:v1:builder"
+            );
+            assert_eq!(
+                permit.artifact_sources[0].manifest_hash,
+                format!("sha256:{}", "b".repeat(64))
+            );
+            assert!(harness.remote.status_polls.load(Ordering::SeqCst) >= 1);
+            assert!(harness.remote.health_polls.load(Ordering::SeqCst) >= 1);
+            let state = harness.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.phase, GitOpsRolloutPhase::Completed);
+            assert_eq!(
+                state.hosts["target-a"].state,
+                GitOpsHostRolloutState::Deployed
+            );
+            assert!(state.pending_permits.is_empty());
+            assert_eq!(state.hosts["target-a"].last_permit_sequence, 1);
+            assert!(harness
+                .events
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(
+                    event,
+                    Event::GitOpsPermitSent { permit_id, target, .. }
+                        if permit_id == &permit.permit_id && target == "target-a"
+                )));
+        }
+
+        #[tokio::test]
+        async fn pull_target_duplicate_ack_continues_polling_to_completion() {
+            let harness = harness(PullBehavior::DuplicateAckThenSuccess);
+            let summary = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert!(
+                summary.outcomes[0].ok,
+                "duplicate ack is an idempotent retry: {:?}",
+                summary.outcomes[0]
+            );
+            assert_eq!(harness.remote.permits().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn pull_target_preactivation_failure_does_not_rollback() {
+            let harness = harness(PullBehavior::PreActivationFailure);
+            let summary = run_pull(&harness, DeploymentAction::Switch, true).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+            assert!(!summary.outcomes[0].ok);
+            let permits = harness.remote.permits();
+            assert_eq!(
+                permits.len(),
+                1,
+                "no rollback permit for a pre-activation failure"
+            );
+            assert_eq!(permits[0].action, GitOpsPullAction::Switch);
+            let state = harness.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.phase, GitOpsRolloutPhase::Failed);
+            assert!(state.pending_permits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn pull_target_activation_failure_sends_rollback_permit() {
+            let harness = harness(PullBehavior::ActivationFailureThenRollback);
+            let summary = run_pull(&harness, DeploymentAction::Switch, true).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::RolledBack);
+            assert!(summary.outcomes[0].failure.is_some());
+            let permits = harness.remote.permits();
+            assert_eq!(
+                permits.len(),
+                2,
+                "activation failure triggers a rollback permit"
+            );
+            assert_eq!(permits[0].action, GitOpsPullAction::Switch);
+            assert_eq!(permits[1].action, GitOpsPullAction::Rollback);
+            assert_eq!(permits[1].sequence, 2);
+            assert_eq!(permits[1].expected_closure, "");
+            assert!(permits[1].artifact_sources.is_empty());
+            let state = harness.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                state.hosts["target-a"].state,
+                GitOpsHostRolloutState::RolledBack
+            );
+            assert_eq!(state.hosts["target-a"].last_permit_sequence, 2);
+        }
+
+        #[tokio::test]
+        async fn pull_target_timeout_fails_without_silent_success() {
+            let harness = harness(PullBehavior::Pending);
+            let summary = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+            assert!(summary.outcomes[0]
+                .failure
+                .as_deref()
+                .is_some_and(|detail| detail.contains("timed out")));
+            assert!(harness.remote.status_polls.load(Ordering::SeqCst) >= 1);
+            let state = harness.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.phase, GitOpsRolloutPhase::Failed);
+            assert!(state.pending_permits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn pull_target_offline_is_retried_on_next_cycle() {
+            let harness = harness(PullBehavior::Success);
+            *harness.remote.send_error.lock().unwrap() =
+                Some(NodError::transport("transport.unavailable", "offline"));
+            let first = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert_eq!(first.outcomes[0].state, DeploymentState::Failed);
+            assert!(harness.remote.permits().is_empty());
+            let builds_after_first = harness.build_calls.load(Ordering::SeqCst);
+            assert_eq!(builds_after_first, 1);
+            let state = harness.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.phase, GitOpsRolloutPhase::Failed);
+            assert!(state.pending_permits.is_empty());
+            *harness.remote.send_error.lock().unwrap() = None;
+            let second = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert_eq!(second.outcomes[0].state, DeploymentState::Completed);
+            assert_eq!(harness.remote.permits().len(), 1);
+            assert_eq!(
+                harness.remote.permits()[0].sequence,
+                2,
+                "sequence stays monotonic across retries"
+            );
+            assert_eq!(
+                harness.build_calls.load(Ordering::SeqCst),
+                1,
+                "persisted build result is reused on retry"
+            );
+        }
+
+        #[tokio::test]
+        async fn pull_target_unsupported_protocol_fails_before_side_effect() {
+            let harness = harness(PullBehavior::Success);
+            *harness.remote.send_error.lock().unwrap() = Some(NodError::capability(
+                "capability.version_mismatch",
+                "peer did not negotiate gitops-permit-v1",
+            ));
+            let summary = run_pull(&harness, DeploymentAction::Switch, false).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+            assert_eq!(harness.remote.status_polls.load(Ordering::SeqCst), 0);
+            assert_eq!(harness.remote.health_polls.load(Ordering::SeqCst), 0);
+            assert!(harness.remote.permits().is_empty());
+        }
+
+        #[tokio::test]
+        async fn pull_target_test_action_uses_permit_without_current_closure_wait() {
+            let harness = harness(PullBehavior::Success);
+            let summary = run_pull(&harness, DeploymentAction::Test, false).await;
+            assert!(summary.outcomes[0].ok, "{:?}", summary.outcomes[0]);
+            assert_eq!(harness.remote.permits()[0].action, GitOpsPullAction::Test);
+        }
     }
 }

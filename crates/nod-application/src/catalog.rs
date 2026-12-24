@@ -41,10 +41,11 @@ use crate::operations::provider::{
 use crate::operations::store::{
     CacheServeInput, CacheServeOutput, StorePullInput, StoreServeInput, StoreServeOutput,
 };
-use crate::operations::sync::SyncStatusInput;
+use crate::operations::sync::{PullStatusInput, SyncStatusInput};
 use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
 use nod_domain::event::EventsPage;
+use nod_domain::permit::PullPermitStatus;
 use nod_domain::ports::approval_store::{ApprovalRequest, ApprovalTargetPolicy};
 use nod_domain::sync::{SyncReport, SyncStatus};
 
@@ -246,6 +247,22 @@ define_catalog! {
         input_schema: || schema_of::<SyncStatusInput>(),
         output_schema: || envelope_schema::<SyncStatus>(),
     }, handler: crate::operations::sync::sync_status, input: SyncStatusInput, output: SyncStatus;
+    PullStatus => "pull_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Pull status",
+        description: "Read the local target-side pull permit queue and latest execution result.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<PullStatusInput>(),
+        output_schema: || envelope_schema::<PullPermitStatus>(),
+    }, handler: crate::operations::sync::pull_status, input: PullStatusInput, output: PullPermitStatus;
     SyncPlan => "sync_plan", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Sync plan",
@@ -1654,14 +1671,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 51);
+        assert_eq!(entries.len(), 52);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 51);
+        assert_eq!(unique.len(), 52);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1697,7 +1714,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            50
+            51
         );
     }
 
@@ -1759,6 +1776,7 @@ mod tests {
             CapabilityId::CacheKeyRevoke,
             CapabilityId::CacheScrub,
             CapabilityId::CacheRepair,
+            CapabilityId::PullStatus,
         ]
         .into_iter()
         .collect();
