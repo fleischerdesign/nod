@@ -298,7 +298,8 @@ in
     target_a_id = node_id_for_key(target_a, "/root/target-a-node.key")
     target_b_id = node_id_for_key(target_b, "/root/target-b-node.key")
 
-    def builder_config(name, key, ip):
+    def builder_config(name, key, ip, trusted):
+        trusted_toml = ", ".join(f'"{item}"' for item in trusted)
         return f"""
     [identity]
     key_path = "/root/{key}"
@@ -325,7 +326,7 @@ in
     [artifacts]
     enabled = true
     require_nix_signatures = false
-    trusted_nodes = ["{control_id}"]
+    trusted_nodes = [{trusted_toml}]
 
     [store.serve]
     enabled = true
@@ -396,6 +397,12 @@ in
     [artifacts]
     enabled = true
     require_nix_signatures = false
+    trusted_nodes = [
+      "{builder_a_id}",
+      "{builder_b_id}",
+      "{target_a_id}",
+      "{target_b_id}",
+    ]
 
     [store.serve]
     enabled = true
@@ -411,17 +418,45 @@ in
     max_parallel = 2
     """
     write_file(control, "/root/control-node.toml", control_config)
-    write_file(builder_a, "/root/builder-a-node.toml", builder_config("builder-a", "builder-a-node.key", builder_a_ip))
-    write_file(builder_b, "/root/builder-b-node.toml", builder_config("builder-b", "builder-b-node.key", builder_b_ip))
+    write_file(
+        builder_a,
+        "/root/builder-a-node.toml",
+        builder_config(
+            "builder-a",
+            "builder-a-node.key",
+            builder_a_ip,
+            [control_id, target_a_id, target_b_id],
+        ),
+    )
+    write_file(
+        builder_b,
+        "/root/builder-b-node.toml",
+        builder_config(
+            "builder-b",
+            "builder-b-node.key",
+            builder_b_ip,
+            [control_id, target_a_id, target_b_id],
+        ),
+    )
     write_file(
         target_a,
         "/root/target-a-node.toml",
-        target_config("target-a", "target-a-node.key", target_a_ip, [builder_a_id, builder_b_id]),
+        target_config(
+            "target-a",
+            "target-a-node.key",
+            target_a_ip,
+            [builder_a_id, builder_b_id, control_id],
+        ),
     )
     write_file(
         target_b,
         "/root/target-b-node.toml",
-        target_config("target-b", "target-b-node.key", target_b_ip, [builder_a_id, builder_b_id]),
+        target_config(
+            "target-b",
+            "target-b-node.key",
+            target_b_ip,
+            [builder_a_id, builder_b_id, control_id],
+        ),
     )
 
     for machine, name, caps in [

@@ -84,7 +84,9 @@ declared output path and signed artifact metadata. Distribution prefers a
 direct target `store.pull` from a trusted builder artifact, falls back to
 executor pull + serve when the executor trusts the builder and the target
 trusts the executor, and fails typed before activation when no trust path
-exists.
+exists. Policies on the executor/target must grant catalog `store_pull` /
+`store_serve` (and node `store.pull` / `store.serve`); `[artifacts]
+trusted_nodes` on each receiver must list the serving node id.
 
 ## Node configuration (`node.toml` / `options.nod.node`)
 

@@ -238,7 +238,7 @@ in
     chmod +x "$out/bin/switch-to-configuration"
     """
 
-    def fleet_flake(ticket):
+    def fleet_flake(ticket, control_id):
         return (
             "{\n"
             "  description = \"nod vm fleet\";\n"
@@ -258,13 +258,16 @@ in
             "            \"exec.activate\"\n"
             "            \"exec.rollback\"\n"
             "            \"exec.health\"\n"
+            "            \"store.pull\"\n"
             "          ];\n"
             "          build = {};\n"
             "          rollout = {};\n"
             "          healthChecks = { systemd = {}; };\n"
             "          hooks = {};\n"
             "          daemon = { enable = false; };\n"
-            "          node = { gitops = { all = true; }; };\n"
+            "          node = { gitops = { all = true; }; artifacts = { enabled = true; trusted_nodes = [ \""
+            + control_id
+            + "\" ]; }; };\n"
             "        };\n"
             "        system.build.toplevel = derivation {\n"
             "          name = \"nod-test-closure-v1\";\n"
@@ -331,6 +334,7 @@ in
     [artifacts]
     enabled = true
     require_nix_signatures = false
+    trusted_nodes = ["{target_id}"]
     """
     target_config = f"""
     [identity]
@@ -419,7 +423,7 @@ in
     ticket = iroh[0]["address"]
     assert ticket.startswith("nod-iroh:v1:"), ticket
 
-    flake_text = fleet_flake(ticket)
+    flake_text = fleet_flake(ticket, control_id)
     control.succeed("mkdir -p /root/fleet")
     control.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{flake_text}\nFLAKE_EOF")
     target.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{flake_text}\nFLAKE_EOF")
@@ -602,9 +606,10 @@ in
     [artifacts]
     enabled = true
     require_nix_signatures = false
+    trusted_nodes = ["{target_id}"]
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_relay_config}\nEOF")
-    relay_flake = fleet_flake(relay_ticket)
+    relay_flake = fleet_flake(relay_ticket, control_id)
     control.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{relay_flake}\nFLAKE_EOF")
     target.succeed(f"cat > /root/fleet/flake.nix <<'FLAKE_EOF'\n{relay_flake}\nFLAKE_EOF")
     relay_switched = run_json(
