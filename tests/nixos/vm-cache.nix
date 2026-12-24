@@ -178,6 +178,10 @@ in
     cache_public = cache.succeed(
         "nix key convert-secret-to-public < /var/lib/nod/private/cache-signing.key"
     ).strip()
+    cache.succeed("nix key generate-secret --key-name cache-vm-2 > /var/lib/nod/private/cache-signing-2.key && chmod 600 /var/lib/nod/private/cache-signing-2.key")
+    cache_public_new = cache.succeed(
+        "nix key convert-secret-to-public < /var/lib/nod/private/cache-signing-2.key"
+    ).strip()
     builder.succeed("nix key generate-secret --key-name source-vm-1 > /root/source.key && chmod 600 /root/source.key")
     source_public = builder.succeed(
         "nix key convert-secret-to-public < /root/source.key"
@@ -222,14 +226,17 @@ in
     key_path = "/root/cache-node.key"
 
     [capabilities]
-    enabled = ["exec.status", "cache.serve", "cache.status", "cache.push", "cache.verify", "cache.gc", "cache.pin", "cache.unpin"]
+    enabled = ["exec.status", "cache.serve", "cache.status", "cache.push", "cache.verify", "cache.gc", "cache.pin", "cache.unpin", "cache.keys"]
 
     [cache]
     enabled = true
     namespace = "default"
-    signing_key_paths = ["/var/lib/nod/private/cache-signing.key"]
+    signing_key_paths = ["/var/lib/nod/private/cache-signing.key", "/var/lib/nod/private/cache-signing-2.key"]
     default_compression = "{default_compression}"
     gc_grace_secs = 0
+
+    [cache.signing]
+    primary_key = "cache-vm-1"
 
     [cache.chunking]
     min = 4096
@@ -558,6 +565,75 @@ in
     # Audit/events recorded cache operations in the daemon signed audit log.
     audit_log = cache.succeed("cat /var/lib/nod/private/audit.jsonl")
     assert '"cache"' in audit_log or '"operation":"cache"' in audit_log, audit_log[:1000]
+
+    # Key rotation overlap: both old and new keys sign; real Nix verifies new.
+    write_cache_config("none")
+    rotated = run_json(
+        cache,
+        f"{nod} --json cache keys rotate --node-config /root/cache-node.toml --flake {flake} --new-key cache-vm-2",
+        timeout=120,
+    )
+    assert rotated["ok"], rotated
+    assert rotated["data"]["primary_key"] == "cache-vm-2", rotated
+    assert rotated["data"]["active_keys"] == ["cache-vm-2", "cache-vm-1"], rotated
+    assert "cache-vm-2:" in " ".join(k["public_key"] for k in rotated["data"]["keys"]), rotated
+    assert cache.succeed("stat -c '%a' /var/lib/nod/shared/cache/keys/default.json").strip() == "660"
+    start_cache_daemon("nod-cache-3")
+    cli_hash = cli_artifact.rsplit("/", 1)[1][:32]
+    narinfo_rotated = cache.succeed(
+        f"curl -sS -u ci:secret {base_url}/{cli_hash}.narinfo"
+    )
+    assert "Sig: cache-vm-1:" in narinfo_rotated, narinfo_rotated
+    assert "Sig: cache-vm-2:" in narinfo_rotated, narinfo_rotated
+    target.succeed(f"test ! -e {cli_artifact}")
+    target.succeed(
+        f"nix copy --from '{base_url}' --option netrc-file /root/.netrc "
+        f"--option trusted-public-keys '{cache_public_new}' {cli_artifact}"
+    )
+    target.succeed(f"test -e {cli_artifact}/data.txt")
+    assert target.succeed(f"cat {cli_artifact}/data.txt").strip() == "pushed-by-cli"
+
+    # Retirement removes the old server signature on rewritten narinfos.
+    cache.succeed("systemctl stop nod-cache-3")
+    retired = run_json(
+        cache,
+        f"{nod} --json cache keys retire --node-config /root/cache-node.toml --flake {flake} --key cache-vm-1",
+        timeout=120,
+    )
+    assert retired["ok"], retired
+    assert retired["data"]["active_keys"] == ["cache-vm-2"], retired
+    assert retired["data"]["retired_keys"] == ["cache-vm-1"], retired
+    start_cache_daemon("nod-cache-4")
+    narinfo_retired = cache.succeed(
+        f"curl -sS -u ci:secret {base_url}/{cli_hash}.narinfo"
+    )
+    assert "Sig: cache-vm-2:" in narinfo_retired, narinfo_retired
+    assert "Sig: cache-vm-1:" not in narinfo_retired, narinfo_retired
+
+    # Revocation rejects serving stored signed paths and new imports fail-closed.
+    cache.succeed("systemctl stop nod-cache-4")
+    revoked = run_json(
+        cache,
+        f"{nod} --json cache keys revoke --node-config /root/cache-node.toml --flake {flake} "
+        f"--key source-vm-1 --public-key '{source_public}' --reason compromised",
+        timeout=120,
+    )
+    assert revoked["ok"], revoked
+    assert revoked["data"]["revoked_keys"][0]["key_name"] == "source-vm-1", revoked
+    start_cache_daemon("nod-cache-5")
+    code = cache.succeed(
+        f"curl -s -o /dev/null -w '%{{http_code}}' -u ci:secret {base_url}/{cli_hash}.narinfo"
+    ).strip()
+    assert code == "403", code
+    cache.succeed("systemctl stop nod-cache-5")
+    write_fixture(cache, "revoked", "revoked-source-nonce", "revoked-source-content")
+    revoked_artifact = cache.succeed("nix-build --no-out-link /root/fixture-revoked.nix").strip()
+    cache.succeed(f"nix store sign --key-file /root/source.key {revoked_artifact}")
+    status, out = cache.execute(
+        f"{nod} --json cache push --node-config /root/cache-node.toml --flake {flake} --path {revoked_artifact} --closure",
+        timeout=dt.timedelta(seconds=180),
+    )
+    assert status != 0, f"revoked source signature push unexpectedly succeeded: {out}"
     assert cache.succeed(
         "find /var/lib/nod/shared/cache/tmp -type f | wc -l"
     ).strip() == "0"

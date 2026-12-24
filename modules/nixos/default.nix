@@ -229,6 +229,33 @@ let
         allow_tier1b = node.cache.prefetch.allowTier1b;
         max_paths = node.cache.prefetch.maxPaths;
       };
+      signing = {
+        primary_key = node.cache.signing.primaryKey;
+        overlap_keys = node.cache.signing.overlapKeys;
+      };
+      build_through = {
+        enabled = node.cache.buildThrough.enabled;
+        namespaces = node.cache.buildThrough.namespaces;
+        builders = map (builder: {
+          node_id = builder.nodeId;
+          endpoint = builder.endpoint;
+          capabilities = builder.capabilities;
+          namespaces = builder.namespaces;
+          max_concurrent_builds = builder.maxConcurrentBuilds;
+          max_requests_per_sec = builder.maxRequestsPerSec;
+          timeout_secs = builder.timeoutSecs;
+        }) node.cache.buildThrough.builders;
+        max_concurrent_builds = node.cache.buildThrough.maxConcurrentBuilds;
+        max_requests_per_sec = node.cache.buildThrough.maxRequestsPerSec;
+        timeout_secs = node.cache.buildThrough.timeoutSecs;
+        negative_cache_ttl_secs = node.cache.buildThrough.negativeCacheTtlSecs;
+        negative_cache_max_entries = node.cache.buildThrough.negativeCacheMaxEntries;
+        recursion_budget = node.cache.buildThrough.recursionBudget;
+        allowed_derivers = node.cache.buildThrough.allowedDerivers;
+        allowed_store_paths = node.cache.buildThrough.allowedStorePaths;
+        min_free_bytes = node.cache.buildThrough.minFreeBytes;
+        sign_outputs = node.cache.buildThrough.signOutputs;
+      };
       signing_key_paths = node.cache.signingKeyPaths;
       upstream_http_caches = map (entry: {
         base_url = entry.baseUrl;
@@ -1874,6 +1901,135 @@ in
                   default = { };
                   description = "Explicit policy-gated prefetch destination rules (`[cache.prefetch]`).";
                 };
+                signing = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      primaryKey = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        description = "Preferred active Nix cache signing key id.";
+                      };
+                      overlapKeys = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Additional active overlap/secondary signing key ids kept alongside the primary.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Primary/overlap signing-key selection for rotation (`[cache.signing]`).";
+                };
+                buildThrough = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      enabled = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Enable policy-gated build-through via trusted builder `exec.build` on cache misses.";
+                      };
+                      namespaces = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Namespaces allowed to trigger build-through (required when enabled).";
+                      };
+                      builders = lib.mkOption {
+                        type = lib.types.listOf (
+                          lib.types.submodule {
+                            options = {
+                              nodeId = lib.mkOption {
+                                type = nodeIdType;
+                                description = "Trusted builder node id (64 lowercase hex).";
+                              };
+                              endpoint = lib.mkOption {
+                                type = lib.types.str;
+                                description = "Explicit builder Iroh endpoint ticket.";
+                              };
+                              capabilities = lib.mkOption {
+                                type = lib.types.listOf lib.types.str;
+                                default = [ "exec.build" "store.serve" ];
+                                description = "Capabilities required from the builder (must include exec.build and store.serve).";
+                              };
+                              namespaces = lib.mkOption {
+                                type = lib.types.listOf lib.types.str;
+                                default = [ ];
+                                description = "Namespaces this builder may build for (empty = all build-through namespaces).";
+                              };
+                              maxConcurrentBuilds = lib.mkOption {
+                                type = lib.types.nullOr (lib.types.ints.between 1 64);
+                                default = null;
+                                description = "Per-builder concurrent build cap.";
+                              };
+                              maxRequestsPerSec = lib.mkOption {
+                                type = lib.types.nullOr lib.types.ints.unsigned;
+                                default = null;
+                                description = "Per-builder requests/second cap (0 = unlimited).";
+                              };
+                              timeoutSecs = lib.mkOption {
+                                type = lib.types.nullOr lib.types.ints.positive;
+                                default = null;
+                                description = "Per-builder build timeout override in seconds.";
+                              };
+                            };
+                          }
+                        );
+                        default = [ ];
+                        description = "Explicit trusted builder nodes for build-through.";
+                      };
+                      maxConcurrentBuilds = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 2;
+                        description = "Maximum concurrent build-through operations.";
+                      };
+                      maxRequestsPerSec = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Global build-through requests/second cap (0 = unlimited).";
+                      };
+                      timeoutSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 600;
+                        description = "Build-through timeout in seconds.";
+                      };
+                      negativeCacheTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 60;
+                        description = "Failed-build negative-cache TTL in seconds.";
+                      };
+                      negativeCacheMaxEntries = lib.mkOption {
+                        type = lib.types.ints.between 1 100000;
+                        default = 256;
+                        description = "Maximum negative-cache entries.";
+                      };
+                      recursionBudget = lib.mkOption {
+                        type = lib.types.ints.between 1 256;
+                        default = 32;
+                        description = "Maximum closure traversal depth when verifying built outputs.";
+                      };
+                      allowedDerivers = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Explicit derivation store-path allowlist (empty = trust policy only).";
+                      };
+                      allowedStorePaths = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Explicit output store-path allowlist (empty = trust policy only).";
+                      };
+                      minFreeBytes = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Minimum free cache-storage bytes required before dispatch.";
+                      };
+                      signOutputs = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Sign built outputs with active cache signing keys.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Policy-gated build-through configuration (`[cache.build_through]`).";
+                };
                 signingKeyPaths = lib.mkOption {
                   type = lib.types.listOf lib.types.str;
                   default = [ ];
@@ -2549,6 +2705,18 @@ in
       {
         assertion = !node.cache.prefetch.enabled || node.cache.prefetch.allowStore || node.cache.prefetch.allowTier1b;
         message = "options.nod.node.cache.prefetch must allow store or tier1b when enabled";
+      }
+      {
+        assertion = !node.cache.buildThrough.enabled || node.cache.buildThrough.namespaces != [ ];
+        message = "options.nod.node.cache.buildThrough.namespaces must not be empty when cache.buildThrough.enabled = true";
+      }
+      {
+        assertion = !node.cache.buildThrough.enabled || node.cache.buildThrough.builders != [ ];
+        message = "options.nod.node.cache.buildThrough.builders must not be empty when cache.buildThrough.enabled = true";
+      }
+      {
+        assertion = lib.all (builder: builtins.elem "exec.build" builder.capabilities && builtins.elem "store.serve" builder.capabilities) node.cache.buildThrough.builders;
+        message = "options.nod.node.cache.buildThrough.builders capabilities must include exec.build and store.serve";
       }
     ];
 
