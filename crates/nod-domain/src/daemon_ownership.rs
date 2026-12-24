@@ -11,28 +11,35 @@ use serde::{Deserialize, Serialize};
 use crate::control::ScopeSummary;
 use crate::host::HostEntity;
 
-/// One host's declared daemon endpoint and ownership scope.
+/// One host's declared runtime daemon endpoint and optional GitOps scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeclaredDaemon {
     /// Host name in the fleet inventory.
     pub host: String,
-    /// Whether the host declares its daemon enabled.
+    /// Whether the host declares its runtime daemon enabled.
     pub enable: bool,
     /// Socket the declared daemon binds.
     pub socket: String,
-    /// Declared target scope.
-    pub scope: ScopeSummary,
+    /// Declared GitOps coordinator scope; `None` for runtime-only hosts.
+    #[serde(default)]
+    pub scope: Option<ScopeSummary>,
 }
 
 impl DeclaredDaemon {
     /// Projects a discovered fleet host onto its daemon declaration.
     pub fn from_host(host: &HostEntity) -> Self {
         let daemon = &host.nod_config.daemon;
+        let scope = host
+            .nod_config
+            .node
+            .as_ref()
+            .and_then(|node| node.gitops.as_ref())
+            .and_then(|gitops| gitops.scope_summary());
         Self {
             host: host.name.clone(),
             enable: daemon.enable,
             socket: daemon.socket.clone(),
-            scope: daemon.scope(),
+            scope,
         }
     }
 }
@@ -118,11 +125,12 @@ pub fn ownership_conflicts(
     let mut conflicts: Vec<OwnershipConflict> = declared
         .iter()
         .filter(|daemon| daemon.enable && daemon.host != self_host)
-        .filter(|daemon| scopes_overlap(actual_scope, &daemon.scope))
-        .map(|daemon| OwnershipConflict {
+        .filter_map(|daemon| daemon.scope.as_ref().map(|scope| (daemon, scope)))
+        .filter(|(_, scope)| scopes_overlap(actual_scope, scope))
+        .map(|(daemon, _)| OwnershipConflict {
             hosts: vec![self_host.to_string(), daemon.host.clone()],
             reason: format!(
-                "daemon scope on '{}' may overlap declared daemon on '{}'",
+                "GitOps scope on '{}' may overlap declared GitOps scope on '{}'",
                 self_host, daemon.host
             ),
         })
@@ -131,19 +139,22 @@ pub fn ownership_conflicts(
     conflicts
 }
 
-/// Returns all pairwise overlap conflicts among declared enabled daemons.
+/// Returns all pairwise overlap conflicts among declared GitOps scopes.
 pub fn declared_conflicts(declared: &[DeclaredDaemon]) -> Vec<OwnershipConflict> {
-    let mut enabled: Vec<&DeclaredDaemon> =
-        declared.iter().filter(|daemon| daemon.enable).collect();
-    enabled.sort_by(|left, right| left.host.cmp(&right.host));
+    let mut gitops: Vec<(&DeclaredDaemon, &ScopeSummary)> = declared
+        .iter()
+        .filter(|daemon| daemon.enable)
+        .filter_map(|daemon| daemon.scope.as_ref().map(|scope| (daemon, scope)))
+        .collect();
+    gitops.sort_by(|left, right| left.0.host.cmp(&right.0.host));
     let mut conflicts = Vec::new();
-    for (index, left) in enabled.iter().enumerate() {
-        for right in enabled.iter().skip(index + 1) {
-            if scopes_overlap(&left.scope, &right.scope) {
+    for (index, (left, left_scope)) in gitops.iter().enumerate() {
+        for (right, right_scope) in gitops.iter().skip(index + 1) {
+            if scopes_overlap(left_scope, right_scope) {
                 conflicts.push(OwnershipConflict {
                     hosts: vec![left.host.clone(), right.host.clone()],
                     reason: format!(
-                        "declared daemon scopes on '{}' and '{}' may overlap",
+                        "declared GitOps scopes on '{}' and '{}' may overlap",
                         left.host, right.host
                     ),
                 });
@@ -156,6 +167,7 @@ pub fn declared_conflicts(declared: &[DeclaredDaemon]) -> Vec<OwnershipConflict>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_config::{GitOpsConfig, NodeConfig};
 
     fn scope(targets: &[&str], all: bool, tag: Option<&str>, role: Option<&str>) -> ScopeSummary {
         ScopeSummary {
@@ -166,7 +178,7 @@ mod tests {
         }
     }
 
-    fn daemon(host: &str, enable: bool, scope: ScopeSummary) -> DeclaredDaemon {
+    fn daemon(host: &str, enable: bool, scope: Option<ScopeSummary>) -> DeclaredDaemon {
         DeclaredDaemon {
             host: host.to_string(),
             enable,
@@ -234,12 +246,12 @@ mod tests {
     }
 
     #[test]
-    fn ownership_conflicts_exclude_self_and_disabled_declarations() {
+    fn ownership_conflicts_exclude_self_and_runtime_only_hosts() {
         let declared = vec![
-            daemon("self", true, scope(&["web-01"], false, None, None)),
-            daemon("other", true, scope(&["web-01"], false, None, None)),
-            daemon("disabled", false, scope(&["web-01"], false, None, None)),
-            daemon("disjoint", true, scope(&["db-01"], false, None, None)),
+            daemon("self", true, Some(scope(&["web-01"], false, None, None))),
+            daemon("other", true, Some(scope(&["web-01"], false, None, None))),
+            daemon("runtime-only", true, None),
+            daemon("disjoint", true, Some(scope(&["db-01"], false, None, None))),
         ];
         let conflicts =
             ownership_conflicts(&declared, "self", &scope(&["web-01"], false, None, None));
@@ -248,12 +260,12 @@ mod tests {
     }
 
     #[test]
-    fn declared_conflicts_are_pairwise_sorted_and_ignore_disabled_hosts() {
+    fn declared_conflicts_are_pairwise_sorted_and_ignore_runtime_only_hosts() {
         let declared = vec![
-            daemon("zeta", true, scope(&["web-*"], false, None, None)),
-            daemon("alpha", true, scope(&["web-01"], false, None, None)),
-            daemon("disabled", false, scope(&["web-01"], false, None, None)),
-            daemon("beta", true, scope(&["db-01"], false, None, None)),
+            daemon("zeta", true, Some(scope(&["web-*"], false, None, None))),
+            daemon("alpha", true, Some(scope(&["web-01"], false, None, None))),
+            daemon("runtime", true, None),
+            daemon("beta", true, Some(scope(&["db-01"], false, None, None))),
         ];
         let conflicts = declared_conflicts(&declared);
         let pairs: Vec<Vec<String>> = conflicts
@@ -270,21 +282,35 @@ mod tests {
     }
 
     #[test]
-    fn declared_daemon_projects_host_endpoint_scope() {
+    fn declared_daemon_projects_host_endpoint_and_normalized_node_gitops_scope() {
         let mut host = HostEntity::new("atlas", "10.0.0.8", false);
         host.nod_config.daemon.enable = true;
         host.nod_config.daemon.socket = "/run/nod/atlas.sock".to_string();
-        host.nod_config.daemon.targets = vec!["web-*".to_string()];
-        host.nod_config.daemon.all = false;
-        host.nod_config.daemon.tag = Some("prod".to_string());
-        host.nod_config.daemon.role = Some("server".to_string());
+        host.nod_config.node = Some(NodeConfig {
+            gitops: Some(GitOpsConfig {
+                targets: vec!["all".to_string()],
+                tag: Some("prod".to_string()),
+                role: Some("server".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         let declared = DeclaredDaemon::from_host(&host);
         assert_eq!(declared.host, "atlas");
         assert!(declared.enable);
         assert_eq!(declared.socket, "/run/nod/atlas.sock");
         assert_eq!(
             declared.scope,
-            scope(&["web-*"], false, Some("prod"), Some("server"))
+            Some(scope(&[], true, Some("prod"), Some("server")))
         );
+    }
+
+    #[test]
+    fn runtime_only_host_has_no_scope() {
+        let mut host = HostEntity::new("builder", "10.0.0.8", false);
+        host.nod_config.daemon.enable = true;
+        let declared = DeclaredDaemon::from_host(&host);
+        assert!(declared.enable);
+        assert_eq!(declared.scope, None);
     }
 }

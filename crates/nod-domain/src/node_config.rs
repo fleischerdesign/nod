@@ -27,6 +27,7 @@ use crate::capability::{
 use crate::errors::NodError;
 use crate::host::validate_role_labels;
 use crate::identity::{NodeId, TrustAnchors};
+use crate::plan::RolloutStrategy;
 
 /// Complete node configuration document (`node.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +146,26 @@ impl NodeConfig {
         self.cache.validate()?;
         self.store.validate()?;
         self.audit.validate(&self.peers)?;
+
+        if let Some(gitops) = &self.gitops {
+            let needs_gitops_capability = gitops.has_scope() || gitops.pull.enabled;
+            if needs_gitops_capability
+                && !self
+                    .capabilities
+                    .enabled
+                    .iter()
+                    .any(|id| id.as_str() == crate::capability::builtin::DESIRED_GITOPS)
+            {
+                return Err(NodError::config(
+                    "gitops configuration requires capabilities.enabled to include desired.gitops",
+                ));
+            }
+            if gitops.pull.enabled && self.authority.is_none() {
+                return Err(NodError::config(
+                    "gitops.pull.enabled requires an [authority] configuration",
+                ));
+            }
+        }
 
         Ok(())
     }
@@ -1012,6 +1033,9 @@ impl PolicyConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProvidersConfig {
+    /// Reconcile provider declarations from the flake/config in the daemon.
+    #[serde(default)]
+    pub reconcile: bool,
     /// Directory holding provider manifests/configurations.
     #[serde(default)]
     pub config_dir: Option<PathBuf>,
@@ -1096,32 +1120,396 @@ impl ProviderNodeConfig {
 #[serde(deny_unknown_fields)]
 pub struct GitOpsConfig {
     /// Git remote name.
+    #[serde(default = "default_gitops_remote")]
     pub remote: String,
     /// Git branch to reconcile.
+    #[serde(default = "default_gitops_branch")]
     pub branch: String,
-    /// Poll interval in seconds.
-    #[serde(default = "default_gitops_interval")]
-    pub interval_secs: u64,
     /// Optional flake root.
     #[serde(default)]
     pub flake_path: Option<PathBuf>,
+    /// Reconciliation interval in seconds.
+    #[serde(default = "default_gitops_interval")]
+    pub interval_secs: u64,
+    /// Remote-head check interval in seconds (0 disables the gate).
+    #[serde(default = "default_gitops_gate_interval")]
+    pub gate_interval_secs: u64,
+    /// First retry delay in seconds for an unreachable host.
+    #[serde(default = "default_gitops_offline_backoff")]
+    pub offline_backoff_secs: u64,
+    /// Ceiling in seconds for the offline retry delay.
+    #[serde(default = "default_gitops_offline_backoff_max")]
+    pub offline_backoff_max_secs: u64,
+    /// Seconds offline before a host is reported as gone (0 disables).
+    #[serde(default = "default_gitops_gone_after")]
+    pub gone_after_secs: u64,
+    /// Random spread applied to intervals, in percent (0-50).
+    #[serde(default = "default_gitops_jitter")]
+    pub jitter_percent: u8,
+    /// Explicit target names/globs selected by this worker.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Whether every discovered host is selected.
+    #[serde(default)]
+    pub all: bool,
+    /// Tag filter selected by this worker.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Role filter selected by this worker.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Rollout strategy (`all`, `canary` or `batch`).
+    #[serde(default)]
+    pub strategy: RolloutStrategy,
+    /// Wave size for the batch strategy.
+    #[serde(default = "default_gitops_batch_size")]
+    pub batch_size: usize,
+    /// Maximum in-flight hosts.
+    #[serde(default = "default_gitops_concurrency")]
+    pub concurrency: usize,
+    /// Abort the rollout on the first failed host.
+    #[serde(default)]
+    pub fail_fast: bool,
+    /// Roll an unhealthy host back to its previous generation.
+    #[serde(default = "default_true")]
+    pub auto_rollback: bool,
+    /// Seconds to hold a canary before promoting remaining waves.
+    #[serde(default)]
+    pub canary_hold_secs: u64,
+    /// Require the canary to be healthy before promoting remaining waves.
+    #[serde(default)]
+    pub require_canary_healthy: bool,
+    /// Allow integrating a revision that is not a descendant of the applied one.
+    #[serde(default)]
+    pub allow_downgrade: bool,
+    /// Require a verified signature on the integrated revision.
+    #[serde(default)]
+    pub require_signature: bool,
+    /// Hosts that must be deployed after every other target.
+    #[serde(default)]
+    pub last_hosts: Vec<String>,
+    /// Build placement pool and bounds.
+    #[serde(default)]
+    pub build: GitOpsBuildConfig,
+    /// Target-side pull permit worker (G3 placeholder configuration).
+    #[serde(default)]
+    pub pull: GitOpsPullConfig,
+}
+
+impl Default for GitOpsConfig {
+    fn default() -> Self {
+        Self {
+            remote: default_gitops_remote(),
+            branch: default_gitops_branch(),
+            flake_path: None,
+            interval_secs: default_gitops_interval(),
+            gate_interval_secs: default_gitops_gate_interval(),
+            offline_backoff_secs: default_gitops_offline_backoff(),
+            offline_backoff_max_secs: default_gitops_offline_backoff_max(),
+            gone_after_secs: default_gitops_gone_after(),
+            jitter_percent: default_gitops_jitter(),
+            targets: Vec::new(),
+            all: false,
+            tag: None,
+            role: None,
+            strategy: RolloutStrategy::Batch,
+            batch_size: default_gitops_batch_size(),
+            concurrency: default_gitops_concurrency(),
+            fail_fast: false,
+            auto_rollback: true,
+            canary_hold_secs: 0,
+            require_canary_healthy: false,
+            allow_downgrade: false,
+            require_signature: false,
+            last_hosts: Vec::new(),
+            build: GitOpsBuildConfig::default(),
+            pull: GitOpsPullConfig::default(),
+        }
+    }
+}
+
+fn default_gitops_remote() -> String {
+    "origin".to_string()
+}
+
+fn default_gitops_branch() -> String {
+    "main".to_string()
 }
 
 fn default_gitops_interval() -> u64 {
     60
 }
 
+fn default_gitops_gate_interval() -> u64 {
+    15
+}
+
+fn default_gitops_offline_backoff() -> u64 {
+    60
+}
+
+fn default_gitops_offline_backoff_max() -> u64 {
+    1800
+}
+
+fn default_gitops_gone_after() -> u64 {
+    86400
+}
+
+fn default_gitops_jitter() -> u8 {
+    10
+}
+
+fn default_gitops_batch_size() -> usize {
+    1
+}
+
+fn default_gitops_concurrency() -> usize {
+    4
+}
+
 impl GitOpsConfig {
+    /// Whether this configuration declares a coordinator worker scope.
+    pub fn has_scope(&self) -> bool {
+        self.all || !self.targets.is_empty() || self.tag.is_some() || self.role.is_some()
+    }
+
+    /// The canonical normalized scope, or `None` when no scope is declared.
+    ///
+    /// `targets = ["all"]` normalizes to `all = true` with an empty target
+    /// list, and target lists are sorted for deterministic ownership/plan
+    /// comparisons.
+    pub fn scope_summary(&self) -> Option<crate::control::ScopeSummary> {
+        if !self.has_scope() {
+            return None;
+        }
+        let normalized_all = self.all
+            || (self.targets.len() == 1 && self.targets.first().map(String::as_str) == Some("all"));
+        let mut targets = if normalized_all {
+            Vec::new()
+        } else {
+            self.targets.clone()
+        };
+        targets.sort();
+        Some(crate::control::ScopeSummary {
+            targets,
+            all: normalized_all,
+            tag: self.tag.clone(),
+            role: self.role.clone(),
+        })
+    }
+
     fn validate(&self) -> Result<(), NodError> {
         validate_token("gitops.remote", &self.remote)?;
         validate_token("gitops.branch", &self.branch)?;
-        if self.interval_secs == 0 {
-            return Err(NodError::config(
-                "gitops.interval_secs must be greater than zero",
-            ));
-        }
         if let Some(path) = &self.flake_path {
             validate_path("gitops.flake_path", path)?;
+        }
+        if self.interval_secs < 15 {
+            return Err(NodError::config(
+                "gitops.interval_secs must be at least 15 seconds",
+            ));
+        }
+        if self.gate_interval_secs > 0 && self.gate_interval_secs < 5 {
+            return Err(NodError::config(
+                "gitops.gate_interval_secs must be 0 or at least 5 seconds",
+            ));
+        }
+        if self.jitter_percent > 50 {
+            return Err(NodError::config("gitops.jitter_percent must be at most 50"));
+        }
+        if self.offline_backoff_secs == 0 {
+            return Err(NodError::config(
+                "gitops.offline_backoff_secs must be at least 1 second",
+            ));
+        }
+        if self.offline_backoff_max_secs < self.offline_backoff_secs {
+            return Err(NodError::config(
+                "gitops.offline_backoff_max_secs must not be smaller than offline_backoff_secs",
+            ));
+        }
+        if self.concurrency == 0 {
+            return Err(NodError::config("gitops.concurrency must be at least 1"));
+        }
+        if self.batch_size == 0 {
+            return Err(NodError::config("gitops.batch_size must be at least 1"));
+        }
+        validate_non_empty_list("gitops.last_hosts", &self.last_hosts)?;
+        validate_non_empty_list("gitops.targets", &self.targets)?;
+        if self.all && !self.targets.is_empty() {
+            return Err(NodError::config(
+                "gitops.all and gitops.targets are mutually exclusive",
+            ));
+        }
+        if self.targets.iter().any(|target| target == "all") && self.targets.len() > 1 {
+            return Err(NodError::config(
+                "gitops.targets must not mix `all` with explicit targets",
+            ));
+        }
+        let mut seen_targets = std::collections::BTreeSet::new();
+        for target in &self.targets {
+            if !seen_targets.insert(target.as_str()) {
+                return Err(NodError::config(format!(
+                    "gitops.targets contains duplicate value `{target}`"
+                )));
+            }
+        }
+        if let Some(tag) = &self.tag {
+            validate_token("gitops.tag", tag)?;
+        }
+        if let Some(role) = &self.role {
+            validate_token("gitops.role", role)?;
+        }
+        if !self.has_scope() && !self.pull.enabled {
+            return Err(NodError::config(
+                "gitops must declare a coordinator scope (targets/all/tag/role) or enable gitops.pull",
+            ));
+        }
+        self.build.validate()?;
+        self.pull.validate()?;
+        Ok(())
+    }
+}
+
+/// Build pool placement settings under `[gitops.build]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitOpsBuildConfig {
+    /// Ordered builder selectors (`host`, `tag:<tag>`, `role:<role>`,
+    /// `local`, `target`).
+    #[serde(default)]
+    pub pool: Vec<String>,
+    /// Allow a target to build its own closure when no other candidate applies.
+    #[serde(default = "default_true")]
+    pub allow_self_build: bool,
+    /// Allow the executor to build locally as a final fallback.
+    #[serde(default = "default_true")]
+    pub allow_local_fallback: bool,
+    /// Maximum concurrent builder groups.
+    #[serde(default = "default_gitops_build_parallel")]
+    pub max_parallel: usize,
+}
+
+fn default_gitops_build_parallel() -> usize {
+    4
+}
+
+impl Default for GitOpsBuildConfig {
+    fn default() -> Self {
+        Self {
+            pool: Vec::new(),
+            allow_self_build: true,
+            allow_local_fallback: true,
+            max_parallel: default_gitops_build_parallel(),
+        }
+    }
+}
+
+impl GitOpsBuildConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for selector in &self.pool {
+            validate_token("gitops.build.pool", selector)?;
+            let parsed = if selector == "local" || selector == "target" {
+                selector.clone()
+            } else if let Some(tag) = selector.strip_prefix("tag:") {
+                validate_token("gitops.build.pool tag selector", tag)?;
+                selector.clone()
+            } else if let Some(role) = selector.strip_prefix("role:") {
+                validate_token("gitops.build.pool role selector", role)?;
+                selector.clone()
+            } else if selector.starts_with("tag:") || selector.starts_with("role:") {
+                return Err(NodError::config(format!(
+                    "gitops.build.pool selector `{selector}` is missing its value"
+                )));
+            } else if selector.contains(['*', '?']) {
+                return Err(NodError::config(format!(
+                    "gitops.build.pool selector `{selector}` must be an exact host, tag:<tag>, role:<role>, local or target"
+                )));
+            } else {
+                selector.clone()
+            };
+            if !seen.insert(parsed) {
+                return Err(NodError::config(format!(
+                    "gitops.build.pool contains duplicate selector `{selector}`"
+                )));
+            }
+        }
+        if self.max_parallel == 0 {
+            return Err(NodError::config(
+                "gitops.build.max_parallel must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Actions a pull executor may perform from a signed permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOpsPullAction {
+    /// Activate the new generation.
+    Switch,
+    /// Run `switch-to-configuration test`.
+    Test,
+    /// Set the default boot generation.
+    Boot,
+    /// Roll back to the previous generation.
+    Rollback,
+}
+
+impl GitOpsPullAction {
+    /// Canonical string form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GitOpsPullAction::Switch => "switch",
+            GitOpsPullAction::Test => "test",
+            GitOpsPullAction::Boot => "boot",
+            GitOpsPullAction::Rollback => "rollback",
+        }
+    }
+}
+
+/// Target-side pull permit executor configuration under `[gitops.pull]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitOpsPullConfig {
+    /// Whether the target runs the signed permit executor.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Actions accepted from signed permits.
+    #[serde(default = "default_gitops_pull_actions")]
+    pub actions: Vec<GitOpsPullAction>,
+}
+
+fn default_gitops_pull_actions() -> Vec<GitOpsPullAction> {
+    vec![GitOpsPullAction::Switch]
+}
+
+impl Default for GitOpsPullConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            actions: default_gitops_pull_actions(),
+        }
+    }
+}
+
+impl GitOpsPullConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if self.actions.is_empty() {
+            return Err(NodError::config(
+                "gitops.pull.actions must contain at least one action",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for action in &self.actions {
+            if !seen.insert(action.as_str()) {
+                return Err(NodError::config(format!(
+                    "gitops.pull.actions contains duplicate action `{}`",
+                    action.as_str()
+                )));
+            }
         }
         Ok(())
     }
@@ -1598,7 +1986,7 @@ trust_anchors = ["ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737
 revocation_file = "/etc/nod/revocations.json"
 
 [capabilities]
-enabled = ["exec.eval", "exec.status", "transport.iroh"]
+enabled = ["exec.eval", "exec.status", "transport.iroh", "desired.gitops"]
 
 [transport.iroh]
 enabled = true
@@ -1645,6 +2033,7 @@ remote = "origin"
 branch = "main"
 interval_secs = 60
 flake_path = "/srv/nod"
+targets = ["web-01"]
 
 [coordinator]
 enabled = true
@@ -1666,7 +2055,7 @@ enabled = false
 timeout_secs = 30
 "#;
         let config = NodeConfig::parse(raw).unwrap();
-        assert_eq!(config.capabilities.enabled.len(), 3);
+        assert_eq!(config.capabilities.enabled.len(), 4);
         assert_eq!(config.transport.iroh.relay_mode, IrohRelayMode::Configured);
         assert_eq!(config.labels.get("region").map(String::as_str), Some("eu"));
         assert_eq!(config.providers.enabled.len(), 1);
@@ -2129,5 +2518,92 @@ temp_dir = "/var/tmp/nod-tier0"
         ] {
             assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
         }
+    }
+    #[test]
+    fn gitops_scope_validation_normalizes_all_and_rejects_ambiguous_scopes() {
+        let valid = NodeConfig::parse(
+            r#"
+[capabilities]
+enabled = ["desired.gitops"]
+[gitops]
+targets = ["all"]
+"#,
+        )
+        .unwrap();
+        let gitops = valid.gitops.as_ref().unwrap();
+        let scope = gitops.scope_summary().unwrap();
+        assert!(scope.all);
+        assert!(scope.targets.is_empty());
+        assert_eq!(gitops.remote, "origin");
+        assert_eq!(gitops.branch, "main");
+        assert!(gitops.build.allow_self_build);
+        assert!(gitops.build.allow_local_fallback);
+        assert_eq!(gitops.build.max_parallel, 4);
+        assert_eq!(gitops.pull.actions, vec![GitOpsPullAction::Switch]);
+
+        for raw in [
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\nall = true\ntargets = [\"web-01\"]\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"all\", \"web-01\"]\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"web-01\"]\ninterval_secs = 5\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"web-01\"]\nbuild = { max_parallel = 0 }\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"web-01\"]\nbuild = { pool = [\"tag:\"] }\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"web-01\"]\nbuild = { pool = [\"web-*\"] }\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\npull = { actions = [] }\n",
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\nremote = \"origin\"\n",
+        ] {
+            assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
+        }
+        // Tag/role-only scopes select over all discovered hosts and are valid.
+        let tagged = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntag = \"prod\"\n",
+        )
+        .unwrap();
+        let scope = tagged.gitops.as_ref().unwrap().scope_summary().unwrap();
+        assert!(scope.targets.is_empty());
+        assert!(!scope.all);
+        assert_eq!(scope.tag.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn gitops_capability_and_pull_authority_are_required() {
+        let error = NodeConfig::parse("[gitops]\ntargets = [\"web-01\"]\n").unwrap_err();
+        assert!(error.to_string().contains("desired.gitops"), "{error}");
+        let error = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops.pull]\nenabled = true\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("authority"), "{error}");
+        let config = NodeConfig::parse(
+            r#"
+[capabilities]
+enabled = ["desired.gitops"]
+[authority]
+kind = "local_gitops"
+[gitops.pull]
+enabled = true
+actions = ["switch", "rollback"]
+"#,
+        )
+        .unwrap();
+        assert!(config.gitops.as_ref().unwrap().pull.enabled);
+        assert_eq!(
+            config.gitops.as_ref().unwrap().pull.actions,
+            vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback]
+        );
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\nactions = [\"destroy\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\nactions = [\"switch\", \"switch\"]\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn providers_reconcile_parses_and_defaults_false() {
+        assert!(!NodeConfig::default().providers.reconcile);
+        let config = NodeConfig::parse("[providers]\nreconcile = true\n").unwrap();
+        assert!(config.providers.reconcile);
     }
 }

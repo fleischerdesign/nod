@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::errors::NodError;
+use crate::node_config::GitOpsConfig;
 use crate::plan::RolloutStrategy;
 
 /// Options controlling interactive watch mode.
@@ -86,6 +88,96 @@ pub struct SyncOptions {
     pub plan: bool,
     /// Run once and exit rather than looping.
     pub once: bool,
+    /// Explicit builder override (`local` or a host name).
+    pub builder: Option<String>,
+    /// Ordered build pool selectors from `[gitops.build]`.
+    pub build_pool: Vec<String>,
+    /// Allow a target to build its own closure.
+    pub allow_self_build: bool,
+    /// Allow local executor fallback as the final build candidate.
+    pub allow_local_fallback: bool,
+    /// Maximum concurrent builder groups.
+    pub build_max_parallel: usize,
+}
+
+impl SyncOptions {
+    /// Whether the options carry any scope selector (GitOps worker scope).
+    pub fn has_scope(&self) -> bool {
+        self.all || !self.targets.is_empty() || self.tag.is_some() || self.role.is_some()
+    }
+
+    /// Canonicalizes `targets = ["all"]` to `all = true` and rejects ambiguous
+    /// mixes.
+    pub fn normalize_scope(&mut self) -> Result<(), NodError> {
+        if self.all && !self.targets.is_empty() {
+            return Err(NodError::config(
+                "target scope cannot combine all with explicit targets",
+            ));
+        }
+        if let Some(index) = self.targets.iter().position(|target| target == "all") {
+            if self.targets.len() > 1 {
+                return Err(NodError::config(
+                    "target scope cannot mix `all` with explicit targets",
+                ));
+            }
+            let _ = index;
+            self.all = true;
+            self.targets.clear();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for target in &self.targets {
+            if target.trim().is_empty() {
+                return Err(NodError::config("target scope names must not be empty"));
+            }
+            if !seen.insert(target.as_str()) {
+                return Err(NodError::config(format!(
+                    "target scope contains duplicate target `{target}`"
+                )));
+            }
+        }
+        self.targets.sort();
+        Ok(())
+    }
+
+    /// Applies node-config `[gitops]` defaults to these options.
+    pub fn apply_gitops_defaults(&mut self, gitops: &GitOpsConfig) {
+        self.remote = gitops.remote.clone();
+        self.branch = gitops.branch.clone();
+        self.interval_secs = gitops.interval_secs;
+        self.gate_interval_secs = gitops.gate_interval_secs;
+        self.offline_backoff_secs = gitops.offline_backoff_secs;
+        self.offline_backoff_max_secs = gitops.offline_backoff_max_secs;
+        self.gone_after_secs = gitops.gone_after_secs;
+        self.jitter_percent = gitops.jitter_percent;
+        if let Some(scope) = gitops.scope_summary() {
+            self.targets = scope.targets;
+            self.all = scope.all;
+            self.tag = scope.tag;
+            self.role = scope.role;
+        }
+        self.strategy = gitops.strategy.clone();
+        self.batch_size = gitops.batch_size;
+        self.concurrency = gitops.concurrency;
+        self.fail_fast = gitops.fail_fast;
+        self.auto_rollback = gitops.auto_rollback;
+        self.canary_hold_secs = gitops.canary_hold_secs;
+        self.require_canary_healthy = gitops.require_canary_healthy;
+        self.allow_downgrade = gitops.allow_downgrade;
+        self.require_signature = gitops.require_signature;
+        self.last_hosts = gitops.last_hosts.clone();
+        self.build_pool = gitops.build.pool.clone();
+        self.allow_self_build = gitops.build.allow_self_build;
+        self.allow_local_fallback = gitops.build.allow_local_fallback;
+        self.build_max_parallel = gitops.build.max_parallel;
+    }
+
+    /// Clears any target scope so explicit CLI scope flags replace node-config scope.
+    pub fn clear_scope(&mut self) {
+        self.targets.clear();
+        self.all = false;
+        self.tag = None;
+        self.role = None;
+    }
 }
 
 impl Default for SyncOptions {
@@ -120,6 +212,11 @@ impl Default for SyncOptions {
             dry_run: false,
             plan: false,
             once: false,
+            builder: None,
+            build_pool: Vec::new(),
+            allow_self_build: true,
+            allow_local_fallback: true,
+            build_max_parallel: 4,
         }
     }
 }
@@ -149,5 +246,35 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let parsed: SyncReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, parsed);
+    }
+    #[test]
+    fn gitops_defaults_overlay_sync_options_and_scope_normalizes() {
+        let gitops = crate::node_config::GitOpsConfig {
+            remote: "upstream".into(),
+            branch: "prod".into(),
+            interval_secs: 30,
+            gate_interval_secs: 10,
+            targets: vec!["all".into()],
+            strategy: RolloutStrategy::Canary,
+            batch_size: 2,
+            concurrency: 3,
+            auto_rollback: false,
+            last_hosts: vec!["db".into()],
+            ..Default::default()
+        };
+        let mut options = SyncOptions::default();
+        options.apply_gitops_defaults(&gitops);
+        options.normalize_scope().unwrap();
+        assert_eq!(options.remote, "upstream");
+        assert_eq!(options.branch, "prod");
+        assert_eq!(options.interval_secs, 30);
+        assert_eq!(options.gate_interval_secs, 10);
+        assert!(options.all);
+        assert!(options.targets.is_empty());
+        assert_eq!(options.strategy, RolloutStrategy::Canary);
+        assert_eq!(options.batch_size, 2);
+        assert_eq!(options.concurrency, 3);
+        assert!(!options.auto_rollback);
+        assert_eq!(options.last_hosts, vec!["db".to_string()]);
     }
 }

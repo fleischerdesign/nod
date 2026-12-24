@@ -101,42 +101,17 @@ pub struct HooksConfig {
     pub post_switch_hook: Option<String>,
 }
 
-/// Daemon endpoint metadata and declared ownership scope carried by the host
-/// `config.nod.daemon` (ADR-050). It tells clients where the host's daemon
-/// listens and declares which hosts that daemon is responsible for.
+/// Daemon endpoint metadata carried by the host `config.nod.daemon`
+/// (ADR-050). GitOps worker scopes live under `nod.node.gitops`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonEndpointConfig {
-    /// Whether the host's daemon participates in fleet inventory queries.
+    /// Whether the host's runtime daemon participates in fleet inventory queries.
     #[serde(default)]
     pub enable: bool,
     /// Socket the daemon binds and clients connect to.
     #[serde(default = "default_daemon_socket")]
     pub socket: String,
-    /// Explicit target names/globs declared for this host's daemon.
-    #[serde(default)]
-    pub targets: Vec<String>,
-    /// Whether every discovered host is declared as the daemon scope.
-    #[serde(default)]
-    pub all: bool,
-    /// Tag filter declared for this host's daemon.
-    #[serde(default)]
-    pub tag: Option<String>,
-    /// Role filter declared for this host's daemon.
-    #[serde(default)]
-    pub role: Option<String>,
-}
-
-impl DaemonEndpointConfig {
-    /// The declared ownership scope as the shared runtime value.
-    pub fn scope(&self) -> crate::control::ScopeSummary {
-        crate::control::ScopeSummary {
-            targets: self.targets.clone(),
-            all: self.all,
-            tag: self.tag.clone(),
-            role: self.role.clone(),
-        }
-    }
 }
 
 fn default_daemon_socket() -> String {
@@ -148,10 +123,6 @@ impl Default for DaemonEndpointConfig {
         Self {
             enable: false,
             socket: default_daemon_socket(),
-            targets: Vec::new(),
-            all: false,
-            tag: None,
-            role: None,
         }
     }
 }
@@ -292,11 +263,7 @@ mod tests {
       },
       "daemon": {
         "enable": true,
-        "socket": "/run/nod/custom.sock",
-        "targets": ["web-*", "db-01"],
-        "all": false,
-        "tag": "prod",
-        "role": "server"
+        "socket": "/run/nod/custom.sock"
       }
     }"#;
 
@@ -329,15 +296,7 @@ mod tests {
         assert_eq!(nod.health_checks.enable, Some(true));
         assert!(nod.daemon.enable);
         assert_eq!(nod.daemon.socket, "/run/nod/custom.sock");
-        assert_eq!(
-            nod.daemon.scope(),
-            crate::control::ScopeSummary {
-                targets: vec!["web-*".to_string(), "db-01".to_string()],
-                all: false,
-                tag: Some("prod".to_string()),
-                role: Some("server".to_string()),
-            }
-        );
+        assert!(nod.node.is_none());
     }
 
     #[test]

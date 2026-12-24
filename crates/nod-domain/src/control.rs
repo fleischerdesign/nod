@@ -317,6 +317,44 @@ pub struct RuntimeMetrics {
     pub uptime_secs: u64,
 }
 
+/// Which optional workers are configured on this runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeWorkersSnapshot {
+    /// Whether the GitOps reconciliation worker is enabled.
+    #[serde(default)]
+    pub gitops: bool,
+    /// Whether the provider reconciliation loop is enabled.
+    #[serde(default)]
+    pub providers: bool,
+    /// Whether the pull permit executor is enabled.
+    #[serde(default)]
+    pub pull: bool,
+}
+
+/// Summary of the latest GitOps rollout cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RolloutSummary {
+    /// Revision of the latest cycle.
+    pub revision: String,
+    /// Deterministic plan hash of the latest cycle, when computed.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Whether every selected host applied.
+    pub applied: bool,
+    /// Whether every selected host was verified healthy.
+    #[serde(default)]
+    pub verified: bool,
+    /// Total selected hosts.
+    pub hosts_total: u32,
+    /// Hosts deployed by the latest cycle.
+    pub hosts_deployed: u32,
+    /// Hosts that failed in the latest cycle.
+    pub hosts_failed: u32,
+    /// When the latest cycle finished.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
+}
+
 /// Complete runtime snapshot served by `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeSnapshot {
@@ -336,8 +374,9 @@ pub struct RuntimeSnapshot {
     pub paused: bool,
     /// Current activity.
     pub activity: Activity,
-    /// Schedule deadlines and cadence.
-    pub schedule: ScheduleSnapshot,
+    /// Schedule deadlines and cadence (absent on runtime-only nodes).
+    #[serde(default)]
+    pub schedule: Option<ScheduleSnapshot>,
     /// Declared providers.
     #[serde(default)]
     pub providers: Vec<ProviderRuntimeSnapshot>,
@@ -353,16 +392,26 @@ pub struct RuntimeSnapshot {
     /// Runtime counters updated from events and activities.
     #[serde(default)]
     pub metrics: RuntimeMetrics,
-    /// Scope this daemon owns.
-    pub scope: ScopeSummary,
-    /// Repository identity (`remote/branch`).
-    pub repo: String,
-    /// Branch being reconciled.
-    pub branch: String,
-    /// Flake root path.
-    pub flake_path: String,
+    /// Scope the GitOps worker owns (absent on runtime-only nodes).
+    #[serde(default)]
+    pub scope: Option<ScopeSummary>,
+    /// Repository identity (`remote/branch`), when a GitOps worker is enabled.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Branch being reconciled, when a GitOps worker is enabled.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Flake root path, when configured.
+    #[serde(default)]
+    pub flake_path: Option<String>,
     /// State directory path.
     pub state_dir: String,
+    /// Which optional workers are configured.
+    #[serde(default)]
+    pub workers: RuntimeWorkersSnapshot,
+    /// Summary of the latest rollout cycle, when one ran.
+    #[serde(default)]
+    pub rollout: Option<RolloutSummary>,
     /// Secret-free node descriptor with effective capabilities.
     #[serde(default)]
     pub node_descriptor: NodeDescriptor,

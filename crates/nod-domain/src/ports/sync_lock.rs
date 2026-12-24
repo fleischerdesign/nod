@@ -15,3 +15,16 @@ pub trait SyncLockPort: Send + Sync {
     /// Acquires the lock for `state_dir`.
     fn acquire(&self, state_dir: &Path) -> Result<LockGuard, NodError>;
 }
+
+/// Acquires the single-runtime-instance lock for a state directory.
+///
+/// Any `nod daemon` holds this lock regardless of which workers are enabled.
+/// It is separate from the GitOps lock so a runtime-only daemon does not block
+/// `nod sync --once`.
+pub trait RuntimeLockPort: Send + Sync {
+    /// Whether a live daemon runtime currently holds the lock.
+    fn is_held(&self, state_dir: &Path) -> bool;
+
+    /// Acquires the runtime lock for `state_dir`.
+    fn acquire(&self, state_dir: &Path) -> Result<LockGuard, NodError>;
+}
