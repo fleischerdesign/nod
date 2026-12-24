@@ -386,6 +386,7 @@ in
         "  \"exec.rollback\",\n"
         "  \"exec.health\",\n"
         "  \"store.pull\",\n"
+        "  \"store_pull\",\n"
         "  \"fleet_status\",\n"
         "  \"fleet_plan\",\n"
         "  \"deploy_apply\",\n"

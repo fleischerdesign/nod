@@ -644,6 +644,10 @@ activation: a target trusting the builder node id pulls directly via
 `store.pull` from the builder artifact ticket/manifest; otherwise an executor
 trusting the builder pulls it and serves it to a target trusting the
 executor; with no trust path the target fails typed without activation.
+Artifact import/export policy on the executor/target must grant the catalog
+capabilities `store_pull`/`store_serve` (alongside node capabilities
+`store.pull`/`store.serve`), and `[artifacts].trusted_nodes` must include the
+builder/executor node ids that sign the served manifests.
 Deployment realizes only the drifted set (one batch per builder group) before
 the first activation. Resolution/build/placement/distribution failures end
 `Failed` without rollback; `--fail-fast` aborts before the first activation

@@ -428,22 +428,22 @@ in
         (
             builder_a,
             "builder-a",
-            '["exec.build", "store.pull", "store.serve", "fleet_plan", "fleet_status"]',
+            '["exec.build", "store.pull", "store.serve", "store_pull", "store_serve", "fleet_plan", "fleet_status"]',
         ),
         (
             builder_b,
             "builder-b",
-            '["exec.build", "store.pull", "store.serve", "fleet_plan", "fleet_status"]',
+            '["exec.build", "store.pull", "store.serve", "store_pull", "store_serve", "fleet_plan", "fleet_status"]',
         ),
         (
             target_a,
             "target-a",
-            '["store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.probe", "exec.status", "fleet_status", "fleet_plan", "deploy_apply", "rollback_apply"]',
+            '["store.pull", "store_pull", "exec.activate", "exec.rollback", "exec.health", "exec.probe", "exec.status", "fleet_status", "fleet_plan", "deploy_apply", "rollback_apply"]',
         ),
         (
             target_b,
             "target-b",
-            '["store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.probe", "exec.status", "fleet_status", "fleet_plan", "deploy_apply", "rollback_apply"]',
+            '["store.pull", "store_pull", "exec.activate", "exec.rollback", "exec.health", "exec.probe", "exec.status", "fleet_status", "fleet_plan", "deploy_apply", "rollback_apply"]',
         ),
     ]:
         write_file(
