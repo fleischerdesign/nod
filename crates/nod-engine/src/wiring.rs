@@ -49,14 +49,14 @@ use nod_infrastructure::state::{
     DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, LocalAuditStore,
     PrivateApprovalStore,
 };
-use nod_infrastructure::state::{FileSyncLock, JsonSyncStateStore, SyncLock};
+use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::provider_state::FileProviderState;
 use nod_infrastructure::system::OsSystemPort;
 use nod_infrastructure::topology_render::TopologyRendererRegistry;
 
 /// Loads the node configuration for embedded/CLI execution: explicit
 /// `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when present, else defaults.
-fn load_embedded_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError> {
+pub fn load_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError> {
     if let Some(path) = explicit {
         return nod_infrastructure::config::node_config::load(path);
     }
@@ -102,6 +102,7 @@ fn production_with_governance(
     let topology_renderer = Arc::new(TopologyRendererRegistry::new());
     let closure_diff = Arc::new(CliClosureDiff::new());
     let sync_lock = Arc::new(FileSyncLock::new());
+    let runtime_lock = Arc::new(FileRuntimeLock::new());
     let provider_declarations = Arc::new(FleetProviderDeclarations::new());
     let provider_state = Arc::new(FileProviderState::new());
     let provider_factory = Arc::new(ProcessProviderFactory::new());
@@ -124,6 +125,7 @@ fn production_with_governance(
     .with_stores(local_store.clone(), local_store.clone())
     .with_closure_diff(closure_diff.clone())
     .with_sync_lock(sync_lock.clone())
+    .with_runtime_lock(runtime_lock.clone())
     .with_provider_declarations(provider_declarations.clone())
     .with_provider_state(provider_state.clone())
     .with_provider_factory(provider_factory.clone())
@@ -136,7 +138,7 @@ fn production_with_governance(
         inner = governance.apply(inner);
     }
 
-    let node_config = load_embedded_node_config(node_config_path)?;
+    let node_config = load_node_config(node_config_path)?;
     let capability_registry =
         nod_infrastructure::capabilities::load_capability_registry(&node_config)?;
     let keypair = Arc::new(
@@ -182,6 +184,7 @@ fn production_with_governance(
         .with_stores(local_store, remote_store)
         .with_closure_diff(closure_diff)
         .with_sync_lock(sync_lock)
+        .with_runtime_lock(runtime_lock)
         .with_provider_declarations(provider_declarations)
         .with_provider_state(provider_state)
         .with_provider_factory(provider_factory)

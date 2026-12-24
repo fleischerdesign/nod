@@ -37,7 +37,7 @@ use nod_domain::ports::provider_runtime::{
 };
 use nod_domain::ports::secret::SecretPort;
 use nod_domain::ports::store::StorePort;
-use nod_domain::ports::sync_lock::SyncLockPort;
+use nod_domain::ports::sync_lock::{RuntimeLockPort, SyncLockPort};
 use nod_domain::ports::sync_state::SyncStatePort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
 use nod_domain::ports::topology_renderer::TopologyRendererPort;
@@ -62,6 +62,7 @@ pub struct AppContext {
     event_sink: Option<Arc<dyn EventSink>>,
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
     sync_lock: Option<Arc<dyn SyncLockPort>>,
+    runtime_lock: Option<Arc<dyn RuntimeLockPort>>,
     provider_declarations: Option<Arc<dyn ProviderDeclarationPort>>,
     provider_state: Option<Arc<dyn ProviderStatePort>>,
     provider_factory: Option<Arc<dyn ProviderFactoryPort>>,
@@ -108,6 +109,7 @@ impl AppContext {
             event_sink: None,
             closure_diff: None,
             sync_lock: None,
+            runtime_lock: None,
             provider_declarations: None,
             provider_state: None,
             provider_factory: None,
@@ -437,6 +439,19 @@ impl AppContext {
         self.sync_lock
             .clone()
             .ok_or_else(|| NodError::missing_binding("SyncLockPort"))
+    }
+
+    /// Registers the daemon runtime-instance lock adapter.
+    pub fn with_runtime_lock(mut self, value: Arc<dyn RuntimeLockPort>) -> Self {
+        self.runtime_lock = Some(value);
+        self
+    }
+
+    /// Resolves the runtime-instance lock adapter, or raises a config error when missing.
+    pub fn runtime_lock(&self) -> Result<Arc<dyn RuntimeLockPort>, NodError> {
+        self.runtime_lock
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("RuntimeLockPort"))
     }
 
     /// Registers the provider declaration adapter.

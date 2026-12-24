@@ -19,8 +19,11 @@ use nod_domain::sync::{SyncState, STATE_VERSION};
 /// Name of the state document inside the state directory.
 const STATE_FILE: &str = "state.json";
 
-/// Name of the lock file inside the state directory.
+/// Name of the GitOps lock file inside the state directory.
 const LOCK_FILE: &str = "sync.lock";
+
+/// Name of the runtime instance lock file inside the shared directory.
+const RUNTIME_LOCK_FILE: &str = "runtime.lock";
 
 /// A lock older than this is considered abandoned when the owning process
 /// cannot be probed (non-Linux hosts, missing `/proc`).
@@ -144,45 +147,9 @@ impl SyncLock {
 
     /// Acquires the lock, reclaiming it when the recorded owner is dead.
     pub fn acquire(dir: &Path) -> Result<Self, NodError> {
-        ensure_state_layout(dir).map_err(|e| {
-            NodError::internal(format!(
-                "cannot prepare state directory {}: {e}",
-                dir.display()
-            ))
-        })?;
-
-        let path = shared_dir(dir).join(LOCK_FILE);
-        for attempt in 0..2 {
-            match create_shared_file_new(&path, format!("{}\n", std::process::id()).as_bytes()) {
-                Ok(()) => {
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt == 0 && lock_is_stale(&path) {
-                        fs::remove_file(&path).map_err(|e| {
-                            NodError::internal(format!(
-                                "cannot reclaim stale lock {}: {e}",
-                                path.display()
-                            ))
-                        })?;
-                        continue;
-                    }
-                    return Err(NodError::config(format!(
-                        "another reconciliation holds the lock {}; \
-                         remove it only when no nod process is running",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    return Err(NodError::internal(format!(
-                        "cannot create lock {}: {e}",
-                        path.display()
-                    )))
-                }
-            }
-        }
-
-        Err(NodError::internal("lock acquisition loop exhausted"))
+        Ok(Self {
+            path: acquire_named_lock(dir, LOCK_FILE, "reconciliation")?,
+        })
     }
 }
 
@@ -190,6 +157,77 @@ impl Drop for SyncLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Exclusive ownership of the daemon runtime for one state directory.
+///
+/// Every `nod daemon` holds this lock regardless of which optional workers are
+/// enabled. It is separate from [`SyncLock`] so a runtime-only daemon does not
+/// block `nod sync --once`.
+#[derive(Debug)]
+pub struct RuntimeLock {
+    path: PathBuf,
+}
+
+impl RuntimeLock {
+    /// `true` when a live daemon runtime holds the lock for `dir`.
+    pub fn held(dir: &Path) -> bool {
+        let path = shared_dir(dir).join(RUNTIME_LOCK_FILE);
+        path.exists() && !lock_is_stale(&path)
+    }
+
+    /// Acquires the runtime lock, reclaiming it when the recorded owner is dead.
+    pub fn acquire(dir: &Path) -> Result<Self, NodError> {
+        Ok(Self {
+            path: acquire_named_lock(dir, RUNTIME_LOCK_FILE, "another nod daemon runtime")?,
+        })
+    }
+}
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_named_lock(dir: &Path, name: &str, owner: &str) -> Result<PathBuf, NodError> {
+    ensure_state_layout(dir).map_err(|e| {
+        NodError::internal(format!(
+            "cannot prepare state directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+
+    let path = shared_dir(dir).join(name);
+    for attempt in 0..2 {
+        match create_shared_file_new(&path, format!("{}\n", std::process::id()).as_bytes()) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt == 0 && lock_is_stale(&path) {
+                    fs::remove_file(&path).map_err(|reclaim_error| {
+                        NodError::internal(format!(
+                            "cannot reclaim stale lock {}: {reclaim_error}",
+                            path.display()
+                        ))
+                    })?;
+                    continue;
+                }
+                return Err(NodError::config(format!(
+                    "{owner} holds the lock {}; \
+                     remove it only when no nod process is running",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(NodError::internal(format!(
+                    "cannot create lock {}: {e}",
+                    path.display()
+                )))
+            }
+        }
+    }
+
+    Err(NodError::internal("lock acquisition loop exhausted"))
 }
 
 /// `true` when the recorded owner is provably gone.
@@ -254,6 +292,21 @@ mod tests {
         assert!(store.load().await.is_err());
     }
 
+    #[test]
+    fn runtime_and_gitops_locks_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeLock::acquire(dir.path()).unwrap();
+        assert!(RuntimeLock::acquire(dir.path()).is_err());
+        // A runtime-only daemon must not block one-shot sync/apply.
+        let sync = SyncLock::acquire(dir.path()).unwrap();
+        assert!(SyncLock::held(dir.path()));
+        assert!(RuntimeLock::held(dir.path()));
+        drop(sync);
+        assert!(!SyncLock::held(dir.path()));
+        assert!(RuntimeLock::held(dir.path()));
+        drop(runtime);
+        assert!(!RuntimeLock::held(dir.path()));
+    }
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();

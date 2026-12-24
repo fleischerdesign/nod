@@ -11,6 +11,7 @@ pub mod event_journal;
 pub mod json_sync_state;
 pub mod platform_policy_store;
 pub mod provider_lock;
+pub mod runtime_lock;
 pub mod shared;
 pub mod sync_lock;
 
@@ -25,6 +26,7 @@ pub use event_journal::{
     InMemoryEventLog, JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
     EVENT_ARCHIVE_COUNT, MAX_EVENT_FILE_BYTES,
 };
-pub use json_sync_state::{JsonSyncStateStore, SyncLock};
+pub use json_sync_state::{JsonSyncStateStore, RuntimeLock, SyncLock};
 pub use platform_policy_store::PrivatePlatformPolicyStore;
+pub use runtime_lock::FileRuntimeLock;
 pub use sync_lock::FileSyncLock;
