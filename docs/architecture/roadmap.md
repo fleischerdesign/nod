@@ -128,10 +128,13 @@
   multi-source fallback plus I10b2 optional hard-quota evictable Tier 1b
   `cache.peer` cache (no pins), coordinator/configured TTL availability hints,
   earlier-wave/previous-generation preference with per-peer load caps,
-  `cache_prefetch`/`nod cache prefetch`, and `vm-cache-rollout` verification
-  are implemented. Still deferred: S3 backend, build-through via `exec.build`,
-  key rotation/revocation overlap, cache TLS termination, xz/bzip2 codecs,
-  failure-injection/fuzz and performance campaigns. Do not treat deferred
+  `cache_prefetch`/`nod cache prefetch` and `vm-cache-rollout` verification
+  are implemented. I10c-1 adds policy-gated build-through via trusted
+  `exec.build` builders (`vm-cache-build`), cache signing-key rotation
+  overlap/retirement/revocation (`cache_keys*`, `nod cache keys`, VM HTTP
+  verification) and schemas/docs updates. Still deferred (I10c-2): S3 backend,
+  cache TLS termination, xz/bzip2 codecs, failure-injection/fuzz/model/soak
+  campaigns, extra benchmarks and the Writer docs pass. Do not treat deferred
   items as shipped.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,

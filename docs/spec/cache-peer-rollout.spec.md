@@ -63,6 +63,38 @@ briefs `/tmp/opencode/nod-cache-peer-design.md` and
   `[cache.prefetch]` parsed/validated by `StructConfig`/`NodeConfig`; mirrored
   in `modules/nixos/default.nix` with non-empty namespace/target assertions.
 
+## I10c-1 extensions
+
+- **Policy-gated build-through** (`[cache.build_through]`, default off):
+  explicit trusted `builders` (`node_id`, Iroh `endpoint`, capabilities
+  requiring `exec.build` and `store.serve`, optional namespaces/caps/timeout),
+  allowed namespaces/derivers/store paths, global/per-builder concurrency and
+  rate bounds, timeout, disk preflight, bounded negative cache and recursion
+  guard. On an authorized Tier 2 `cache.serve`/fetch miss carrying a deriver
+  hint, the cache node dispatches the existing `exec.build` capability over
+  Iroh, fetches the builder's authorized Tier 0 manifest/chunks, verifies
+  manifest signature/provenance/trust/revocation, closure completeness, chunk
+  hashes and NAR hash/size, enforces allowlists/conflict guard, signs outputs
+  according to policy and ingests through the namespace Tier 2 engine.
+  Failures/freshness are audited, metered and exposed in `CacheStatus`
+  build-through metrics/events; no SSH, new transport, implicit local build or
+  fleet-wide replication is introduced.
+- **Signing key lifecycle** (`[cache.signing]`): primary/overlap active keys
+  via the generic signer port; public-only lifecycle/revocation state stored
+  atomically per namespace under `<cache>/keys/<namespace>.json` (0660).
+  Policy/approval/audit/event-gated `cache_keys` / `cache_key_rotate` /
+  `cache_key_retire` / `cache_key_revoke` catalog operations and `nod cache
+  keys` CLI. Narinfo re-signs on read with active keys preserving non-revoked
+  incoming signatures; retirement removes old server signatures; revocation
+  rejects revoked key ids/trusted Nix keys before serve/import/build-through.
+  Private keys remain 0600 signer material and never appear in config output,
+  reports, logs, events or audit.
+- **Verification**: real Iroh builder-capability/cache integration test,
+  in-process Nix fixture build-through/quota/rate/recursion/trust tests,
+  rotation/revocation integration tests, `vm-cache-build` (real Nix
+  `exec.build` + build-through + stock HTTP + untrusted builder) and
+  `vm-cache` extension (real Nix HTTP rotation/revocation).
+
 ## Invariants and verification
 
 - **T1b-1 / AUTH-1 / VER-1 / SCHED-1 / OBS-1**: bounded quota/eviction/no pins;

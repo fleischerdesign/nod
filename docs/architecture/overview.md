@@ -156,8 +156,9 @@ read-only catalog operations and the CLI.
   conflicts, pins/GC, quotas, export/delete/rebuild) and I10b1 peer serving
   (Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
   staging, explicit peer grants, multi-source fetch and explicit upstream HTTP
-  read-through) are implemented; Tier 1b/wave seeding/S3 (I10b2) and I10c
-  build-through/key rotation remain planned.
+  read-through), I10b2 Tier 1b/wave seeding/rollout hints and I10c-1
+  policy-gated build-through/key rotation/revocation are implemented; S3
+  storage and hardening campaigns remain I10c-2.
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
   implemented in this repository.

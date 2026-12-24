@@ -209,10 +209,10 @@ Feature: Authorized peers serve and fetch cache closures by tier
 
 ```gherkin
 @artifacts @cache @roadmap
-Feature: Deferred I10b2/I10c cache tiers remain planned
+Feature: Deferred I10c-2 cache work remains planned
 
   Scenario: deferred scope is not claimed
-    Then Tier 1b bounded peer cache, rollout-aware wave seeding, Tier 2
-      object storage/S3, build-through via `exec.build`, key rotation and
-      cache TLS termination remain future work
+    Then Tier 2 object storage/S3, failure-injection/fuzz/model/soak
+      campaigns, multi-node VM hardening, cache TLS termination, xz/bzip2
+      codecs, extra benchmarks and the Writer docs pass remain future work
 ```

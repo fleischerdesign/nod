@@ -131,10 +131,12 @@ retained cache nodes/object storage, rollout-aware peer seeding, availability
 records and source selection. I10b1 implements Tier 0 on-demand serving with
 temporary GC-root leases, bounded Tier 1 staging, explicit peer namespace
 grants, multi-source fetch with explicit upstream HTTP read-through and the
-`nod cache peers`/`nod cache fetch` surfaces. Tier 1b peer cache, wave seeding,
-S3/object storage, build-through, key rotation and cache TLS termination remain
-deferred to I10b2/I10c; documentation must not present deferred tiers as
-implemented.
+`nod cache peers`/`nod cache fetch` surfaces; I10b2 adds Tier 1b/wave seeding
+and I10c-1 adds policy-gated `exec.build` build-through plus signing-key
+rotation/revocation. S3/object storage, failure-injection/fuzz/model/soak
+campaigns, cache TLS termination, xz/bzip2 codecs, extra benchmarks and the
+Writer docs pass remain deferred to I10c-2; documentation must not present
+deferred items as implemented.
 
 ## Consequences
 

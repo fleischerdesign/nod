@@ -33,7 +33,7 @@ A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
 `cache.push`, `cache.verify`, `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`,
 `cache.delete`, `cache.rebuild`, `cache.fetch`, `cache.peers`, `cache.peer`,
-`cache.prefetch`, plus
+`cache.prefetch`, `cache.keys`, plus
 plugin/provider ids such as `provider.run.<kind>`). A capability descriptor
 declares version, protocol features, requirements (nix, systemd, root,
 network, architecture, provider binary/plugin version, open transport and
@@ -111,6 +111,8 @@ rejected:
   namespaces, rate/concurrency caps, LRU/FIFO, no pins), `[cache.seeding]`
   wave-aware source preference/rollback/availability hints,
   `[cache.prefetch]` explicit policy-gated prefetch targets,
+  `[cache.signing]` primary/overlap signing-key selection,
+  `[cache.build_through]` explicit trusted builder `exec.build` policy,
   `[cache.http]` opt-in HTTP listener/auth/limits, optional server signing key
   paths and explicit upstream HTTP cache URLs for read-through fallback);
   `[store.serve]` Tier 0 on-demand local-store serving (`enabled`, namespace
@@ -220,7 +222,7 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `tmp/` and `tier0-gc-root-leases/` temporary export roots |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded chunks, manifest objects, lazy variants, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/` public key lifecycle/revocation state (0660), `tmp/` and `tier0-gc-root-leases/` temporary export roots |
 
 ## Discovery
 
@@ -237,7 +239,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **45 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **49 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -247,8 +249,9 @@ The v1 catalog contains **45 operations**: `capabilities_list`, `fleet_status`,
 `provider_rollback`, `audit_list`, `approval_request`, `store_pull`,
 `store_serve`, `cache_serve`, `cache_status`, `cache_push`, `cache_verify`,
 `cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete`,
-`cache_rebuild_index`, `cache_peers`, `cache_fetch` and `cache_prefetch`. They
-are also the MCP tool names.
+`cache_rebuild_index`, `cache_peers`, `cache_fetch`, `cache_prefetch`,
+`cache_keys`, `cache_key_rotate`, `cache_key_retire` and `cache_key_revoke`.
+They are also the MCP tool names.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -591,7 +594,7 @@ Remote execution is capability-routed, not SSH: local node capabilities
 `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`,
 `git.sync`, `source.import`, `provider.run`, `store.pull`, `store.serve`,
 `cache.serve`, `cache.status`, `cache.push`, `cache.verify`, `cache.gc`,
-`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, optional
+`cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, `cache.keys`, optional
 `exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
 capability/transport errors and never fall back to a weaker executor.
@@ -801,7 +804,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (44 tools; 21
+- **Tools**: all catalog operations except `capabilities_list` (48 tools; 22
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
@@ -920,14 +923,27 @@ nod cache unpin --id <uuid> --node-config /etc/nod/node.toml --json
 nod cache export --destination /var/backups/nod-cache --node-config /etc/nod/node.toml --json
 nod cache rebuild-index --reset --node-config /etc/nod/node.toml --json
 nod cache peers --node-config /etc/nod/node.toml --json
-nod cache fetch --path /nix/store/...-toplevel --node-config /etc/nod/node.toml --json
+nod cache fetch --path /nix/store/...-toplevel [--deriver /nix/store/...-toplevel.drv] --node-config /etc/nod/node.toml --json
 nod cache prefetch --path /nix/store/...-toplevel --target tier1b --node-config /etc/nod/node.toml --json
+nod cache keys status --node-config /etc/nod/node.toml --json
+nod cache keys rotate --new-key cache-key-2 --node-config /etc/nod/node.toml --json
+nod cache keys retire --key cache-key-1 --node-config /etc/nod/node.toml --json
+nod cache keys revoke --key old-key [--public-key old-key:...] --reason compromised --node-config /etc/nod/node.toml --json
 ```
 
 `cache status` and `cache peers` include Tier 1b quota/used/chunks/manifests/
-evictions/quota rejections/hits and rollout seeding state (rollout wave,
+evictions/quota rejections/hits, rollout seeding state (rollout wave,
 rollback, wave-seeding hits/misses/hit-ratio basis points, availability hints,
-prefetch policy, per-peer bounded load and safe fallback-reason counters).
+prefetch policy, per-peer bounded load and safe fallback-reason counters) and
+build-through enabled/builders/negative-cache/metrics (builds, successes,
+failures, rejected untrusted/malformed, timeouts, latency, admitted
+manifests/chunks/bytes). `cache fetch --deriver` supplies the missing
+derivation hint so an authorized Tier 2 miss can trigger policy-gated
+build-through on a configured cache node; no local implicit build occurs.
+`cache keys` state is public-only under `<cache>/keys/<namespace>.json` (0660),
+while private signing keys stay 0600; rotation overlap signs with old+new,
+retirement removes old server signatures on rewritten narinfos, and
+revocation rejects revoked signatures before serve/import/build-through.
 
 ## Intentionally not exposed
 
