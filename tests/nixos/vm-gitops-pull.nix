@@ -233,7 +233,7 @@ in
     [artifacts]
     enabled = true
     require_nix_signatures = false
-    trusted_nodes = []
+    trusted_nodes = ["{target_id}"]
 
     [store.serve]
     enabled = true
