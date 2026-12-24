@@ -3,6 +3,154 @@
 All notable changes to `nod` are documented here. Releases are tagged `v4.x`;
 `v4.0.0` is the first public tagged release.
 
+## Unreleased — GitOps 2.0
+
+GitOps becomes an explicit, deterministic, capability-routed pipeline on the
+unified node runtime: **revision/source -> plan -> build fan-out -> artifact
+distribution -> rollout/authority -> local activation -> verification/report**.
+No new binaries or transports are added; everything is controlled through the
+single `nod` CLI/catalog/MCP.
+
+### Highlights
+
+- **Node runtime default with optional workers**: `nod daemon` always starts
+  the unified node runtime (control socket, events/audit, approvals, agent
+  credentials, identity/transports, artifacts, cache, node protocol, provider
+  runners). GitOps coordinator (`[gitops]` scope), provider reconciliation
+  (`[providers].reconcile`/`--reconcile-providers`) and target pull execution
+  (`[gitops.pull]`) are independently enabled. Runtime-only nodes need no
+  flake path, checkout, scope, ownership preflight or GitOps writer lock;
+  `shared/runtime.lock` and `shared/sync.lock` are separate. Provider loop
+  fresh-create ownership records now carry the provider name (fixes
+  `invalid provider name`).
+- **Strict `[gitops]` config and module split**: complete `[gitops]` validation
+  and normalization (scope `targets`/`all`/`tag`/`role`, `targets=["all"]`,
+  all/targets rejection, build pool selectors, pull actions, `desired.gitops`,
+  pull authority/artifact/capability requirements, empty-section rejection);
+  `options.nod.daemon` is runtime-only, `options.nod.node.gitops` maps 1:1 to
+  `NodeConfig.gitops`, provider loop is `options.nod.node.providers.reconcile`;
+  the unit uses `--node-config /etc/nod/node.toml` with no GitOps sync flags
+  and the module appends `desired.gitops` when `node.gitops` is set. Ownership
+  derives from `node.gitops`; runtime-only hosts do not participate.
+- **Deterministic GitOps plan and plan hash**: immutable source snapshot
+  resolution (`nix flake metadata --json`; revision, pinned store path/digest,
+  checkout fallback and deterministic `unpinned:<narHash|path>` for path
+  flakes); serialized `GitOpsPlan` (source, normalized scope, target
+  closures/drift/execution/wave/candidates, build groups, distribution/waves/
+  authority); normalized canonical `sha256:` `plan_hash` over deterministic
+  fields, bound to approvals and verified before build/activation; previews
+  (`nod plan`, `nod sync --plan`/`--dry-run`) never build, activate or mutate
+  rollout state; human output shows build groups/candidates, distribution and
+  waves.
+- **Builder pool, fan-out, source pinning and distribution**:
+  `[gitops.build]` (`pool`, `allow_self_build`, `allow_local_fallback`,
+  `max_parallel`); deterministic balanced round-robin across eligible builders
+  (`exec.build` + artifacts + `store.serve`) with ordered fallbacks; batched
+  `exec.build` fan-out bounded by `max_parallel`; pinned source provisioning to
+  remote builders through the artifact plane with trust verification; builder
+  artifact metadata/provenance export and output-path/identity/manifest
+  verification; failed candidates retry only failed targets; trust-aware
+  distribution before activation (direct trusted builder `store.pull` or
+  executor pull+serve fallback; typed pre-activation refusal when no trust path
+  exists); build/distribution failures never roll back.
+- **Rollout state, authority, resume and federation**: durable
+  `<state>/shared/gitops-rollout.json` (schema v1, phases/hosts/builds/pending
+  permits/plan snapshot); matching interrupted rollouts resume after restart
+  (completed hosts skipped, build results reused, epoch/permit-sequence
+  watermarks carried forward, `RolloutResumed`); changed plans emit
+  `RolloutReset`/`gitops.plan_changed`, mark state `aborted` and refuse to mix
+  revisions; corrupt state emits `gitops.rollout_state_invalid` and resets
+  (preview errors without mutating); per-target permit sequences monotonic
+  across epochs; disjoint federated scopes enforced by ownership preflight;
+  cross-scope/self `dependsOn` rejected with
+  `gitops.cross_scope_dependency`; self-scope `[self]` worker preserved.
+- **Signed pull permits (`gitops-permit-v1`)**: optional protocol feature and
+  signed `GitOpsPermit`/`GitOpsPermitAck` messages; target `[gitops.pull]`
+  worker verifies signature/authority/tenant/target/action/duplicate/epoch/
+  sequence/expiry/nonce, persists private `pull-permits.json` (0600, schema v1,
+  bounded history), pulls ordered trusted artifact sources, verifies the
+  expected closure, activates under `/run/nod/deploy.lock`, verifies health and
+  records result stages/events/audit under actor `node:<signer>`; coordinator
+  prepares artifact sources, signs/sends permits, polls `exec.status
+  gitops_pull`/`current_closure` and `exec.health`, sends rollback permits on
+  activation/health failure with auto-rollback, and fails/retries offline
+  targets with newer epoch/sequence; push targets keep the capability path.
+- **Surface and observability**: new read-only `pull_status` catalog/CLI/MCP
+  operation (`nod sync pull-status`); `sync_status` includes rollout/pull
+  state; daemon status exposes optional worker/rollout/pull snapshots plus
+  `workers`; JSON metrics add permit/rollout counters; events
+  `gitops_permit_sent|accepted|rejected|executed` and
+  `rollout_resumed|reset`; `nod sync`/`daemon`/`sync status`/`pull-status`
+  accept `--node-config` and `sync`/`daemon` accept `--builder`; catalog is 52
+  operations (51 MCP tools, 24 read-only) with schema snapshots regenerated
+  (including protocol `gitops_permit`/`gitops_permit_ack`).
+- **Verification additions**: `vm-gitops-build` (five-VM pool fan-out,
+  fallback, pinned source provisioning, direct artifact distribution and trust
+  refusal) and `vm-gitops-pull` (two-VM signed permit delivery, target policy
+  denial, offline retry with newer epoch/sequence, artifact verification,
+  activation/health polling and persisted state); module-eval fixtures for
+  runtime-only, GitOps, pull and provider-loop hosts; unit/integration/property
+  tests for plan/hash determinism, placement/fallback, distribution, rollout
+  resume/reset, federation/cross-scope, protocol messages, permit verification,
+  pull worker and coordinator flows. See
+  [docs/verification-matrix.md](docs/verification-matrix.md).
+
+### Breaking changes and migration
+
+- **`nod daemon` is the node runtime**: starting `nod daemon` without a GitOps
+  scope/config runs runtime-only; it no longer requires or automatically
+  declares a GitOps scope. A GitOps worker requires a matching declared
+  `node.gitops` scope and a flake path; a manual CLI scope without a declared
+  scope fails `ownership.scope_mismatch`.
+- **GitOps configuration moved to node config**: `options.nod.daemon` no
+  longer carries GitOps/sync/selection fields, provider reconcile
+  (`reconcileProviders`) or canary flags on the unit; use
+  `options.nod.node.gitops` (including `build`/`pull`/canary), and
+  `options.nod.node.providers.reconcile`. No legacy aliases are accepted.
+- **Locks split**: runtime daemons hold `shared/runtime.lock`; GitOps
+  writers/one-shot apply/sync hold `shared/sync.lock`. `DaemonEndpointConfig`
+  carries only `enable`/`socket`; GitOps scope derives from `node.gitops`.
+- **Strict GitOps validation**: empty `[gitops]`, `all`+`targets`, mixed
+  `"all"` targets, invalid pool selectors/actions, missing `desired.gitops` or
+  missing pull authority/artifacts/capabilities fail configuration instead of
+  being ignored.
+- **New state documents**: coordinator `shared/gitops-rollout.json` and target
+  private `private/pull-permits.json` (schema v1) are written by new rollouts;
+  no migration from pre-4.x/placeholder state is provided.
+
+### Verification
+
+Coverage is tracked in [docs/verification-matrix.md](docs/verification-matrix.md).
+GitOps 2.0 adds the GitOps rows, module-eval runtime/worker fixtures,
+`vm-gitops-build`, `vm-gitops-pull`, catalog/CLI/MCP/daemon tests and
+regenerated main/protocol schema snapshots; the documented gate remains
+`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --no-fail-fast`, `nix build .#default --no-link` and
+`nix flake check`.
+
+### Known limits and deferrals
+
+- **No consensus or multi-writer coordination**: single writer per
+  `(repo, branch, scope)` is declared `node.gitops` scope + ownership preflight
+  + GitOps lock/epochs; multiple controllers are supported only with disjoint
+  normalized scopes (no leader election, CRDT or raft).
+- **One Nix closure is not split across multiple builders**: fan-out is across
+  closures, build groups and builders (Nix parallelizes within a closure);
+  there is no Nix remote-store protocol over Iroh.
+- **Artifact plane only for GitOps**: closure/source distribution uses
+  `store.serve`/`store.pull` and artifact trust/signatures; cache Tier-2
+  integration is not part of GitOps artifact transfer.
+- **Pull targets need config/capabilities**: `[authority]`, artifacts enabled,
+  `desired.gitops`, action capabilities, and target-side policy grants for the
+  permit signer; trust/source checks fail closed.
+- **Observability limits**: permit/rollout counters are exposed in daemon JSON
+  snapshot/metrics and events; the current Prometheus text formatter renders
+  the base counters/gauges. VM checks do not cover a full Git remote sync cycle
+  or canary promotion gates (in-process tests) and remain offline/direct-Iroh
+  without public relays or real cloud S3.
+- **Nixfiles adaptation**: consuming Nixfiles must migrate to `nod.node.gitops`
+  and runtime-only/worker module options in a separate follow-up.
+
 ## 4.0.0 — 2026-12-24
 
 `nod` 4.0.0 is the first public release of the universal Nix orchestration and
