@@ -91,6 +91,9 @@ pub struct SyncRunInput {
     /// Maximum in-flight hosts.
     #[serde(default)]
     pub concurrency: Option<usize>,
+    /// Explicit builder override (`local` or a host name).
+    #[serde(default)]
+    pub builder: Option<String>,
     /// Abort on the first failed host.
     #[serde(default)]
     pub fail_fast: Option<bool>,
@@ -166,6 +169,9 @@ impl SyncRunInput {
         }
         if let Some(concurrency) = self.concurrency {
             options.concurrency = concurrency;
+        }
+        if let Some(builder) = &self.builder {
+            options.builder = Some(builder.clone());
         }
         if let Some(fail_fast) = self.fail_fast {
             options.fail_fast = fail_fast;

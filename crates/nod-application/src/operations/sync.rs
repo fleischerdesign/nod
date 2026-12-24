@@ -553,6 +553,7 @@ mod operation_tests {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            gitops_plan: None,
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,

@@ -23,10 +23,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build_placement::{assign_builders, BuilderOverride};
+use crate::build_placement::{
+    group_build_candidates, resolve_target_build_candidates, BuilderOverride, TargetBuildCandidates,
+};
 use crate::catalog::CapabilityId;
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
+use crate::gitops_plan::{authority_for, distribution_for, scope_for, source_for, waves_for};
 use crate::governance::{
     enforce_destructive, evaluate_policy, policy_hosts, DestructiveCheck, PolicyPermit,
 };
@@ -36,11 +39,15 @@ use crate::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
 use crate::use_cases::sync_cycle::SyncAuthorization;
 use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::use_cases::verify_fleet::VerifyFleetUseCase;
-use nod_domain::closure::{ClosureRequest, Declared, DeclaredClosure};
+use nod_domain::closure::{BuildPlacement, Declared, DeclaredClosure};
 use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::event::{CycleId, Event, RunId};
-use nod_domain::governance::{plan_hash, PlanHostDigest, PolicyConstraints, SyncPlanDigest};
+use nod_domain::gitops::{
+    GitOpsDeclaredClosure, GitOpsExecutionKind, GitOpsPlan, GitOpsTargetPlan, GitOpsTargetStatus,
+    GITOPS_PLAN_SCHEMA_VERSION,
+};
+use nod_domain::governance::PolicyConstraints;
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
@@ -304,6 +311,7 @@ impl SyncReconcilerUseCase {
                         backoff_secs: 0,
                         plan: Vec::new(),
                         plan_hash: None,
+                        gitops_plan: None,
                         fetch_ms,
                         evaluate_ms: None,
                         deploy_ms: None,
@@ -326,6 +334,7 @@ impl SyncReconcilerUseCase {
                     backoff_secs: 0,
                     plan: Vec::new(),
                     plan_hash: None,
+                    gitops_plan: None,
                     fetch_ms,
                     evaluate_ms: None,
                     deploy_ms: None,
@@ -419,6 +428,7 @@ impl SyncReconcilerUseCase {
                     backoff_secs: 0,
                     plan: Vec::new(),
                     plan_hash: None,
+                    gitops_plan: None,
                     fetch_ms,
                     evaluate_ms: None,
                     deploy_ms: None,
@@ -560,18 +570,20 @@ impl SyncReconcilerUseCase {
             }
         };
 
-        let self_host = hosts
-            .iter()
-            .find(|host| host.is_self)
-            .map(|host| host.name.clone());
         let retry = RetryPolicy::from_options(options);
         // Hosts known to be away are deferred until their retry is due, so an
         // offline laptop costs no probe instead of one per cycle.
         let policy = state.probe_policy(now, &retry);
+        let source_snapshot = self
+            .ctx
+            .evaluator()
+            .resolve_source_snapshot(flake_path, &head)
+            .await?;
+        let build_source = source_snapshot.source_path.clone();
         let evaluate_started = Instant::now();
         let inspections = inspect_hosts(
             &self.ctx,
-            flake_path,
+            &build_source,
             hosts.clone(),
             options.concurrency,
             options.verbose,
@@ -583,43 +595,76 @@ impl SyncReconcilerUseCase {
         let mut changed = Vec::<(HostEntity, DeclaredClosure)>::new();
         let mut reports = Vec::new();
         let mut plan = Vec::new();
-        let mut plan_hosts = Vec::new();
+        let mut target_plans = Vec::<GitOpsTargetPlan>::new();
         for inspection in inspections {
+            let host = inspection.host.clone();
+            let execution = if host
+                .nod_config
+                .node
+                .as_ref()
+                .and_then(|node| node.gitops.as_ref())
+                .is_some_and(|gitops| gitops.pull.enabled)
+            {
+                GitOpsExecutionKind::Pull
+            } else {
+                GitOpsExecutionKind::Capability
+            };
+            let depends_on = if !host.nod_config.rollout.depends_on.is_empty() {
+                host.nod_config.rollout.depends_on.clone()
+            } else {
+                host.nod_config.depends_on.clone()
+            };
+            let mut target_plan = GitOpsTargetPlan {
+                host: host.name.clone(),
+                closure_attr: host.closure_attr.clone(),
+                declared: None,
+                current_closure: inspection
+                    .current
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                target_closure: None,
+                drifted: false,
+                status: GitOpsTargetStatus::Unchanged,
+                detail: None,
+                execution,
+                wave: None,
+                depends_on,
+                candidates: Vec::new(),
+            };
             match &inspection.reachability {
                 Reachability::Deferred { reason } => {
                     // Not probed: what the last cycle learned says the retry is
                     // not due yet. The detail carries the observation that
                     // would otherwise be re-measured every interval.
+                    let detail = format!("deferred: {reason}");
+                    target_plan.status = GitOpsTargetStatus::Unreachable;
+                    target_plan.detail = Some(detail.clone());
                     reports.push(
-                        SyncHostReport::new(
-                            inspection.host.name.clone(),
-                            SyncHostResult::Unreachable,
-                        )
-                        .with_detail(format!("deferred: {reason}"))
-                        .with_duration_ms(inspection.duration_ms),
+                        SyncHostReport::new(host.name.clone(), SyncHostResult::Unreachable)
+                            .with_detail(detail)
+                            .with_duration_ms(inspection.duration_ms),
                     );
                 }
                 Reachability::Misconfigured { detail } => {
                     if !options.dry_run {
-                        state.observe_misconfigured(&inspection.host.name, now, detail.clone());
+                        state.observe_misconfigured(&host.name, now, detail.clone());
                     }
+                    target_plan.status = GitOpsTargetStatus::Unreachable;
+                    target_plan.detail = Some(detail.clone());
                     reports.push(
-                        SyncHostReport::new(
-                            inspection.host.name.clone(),
-                            SyncHostResult::Unreachable,
-                        )
-                        .with_detail(detail.clone())
-                        .with_duration_ms(inspection.duration_ms),
+                        SyncHostReport::new(host.name.clone(), SyncHostResult::Unreachable)
+                            .with_detail(detail.clone())
+                            .with_duration_ms(inspection.duration_ms),
                     );
                 }
                 Reachability::Unreachable { detail } => {
                     if !options.dry_run {
-                        state.observe_offline(&inspection.host.name, now, &retry);
+                        state.observe_offline(&host.name, now, &retry);
                     }
-                    let mut report = SyncHostReport::new(
-                        inspection.host.name.clone(),
-                        SyncHostResult::Unreachable,
-                    );
+                    target_plan.status = GitOpsTargetStatus::Unreachable;
+                    target_plan.detail = detail.clone();
+                    let mut report =
+                        SyncHostReport::new(host.name.clone(), SyncHostResult::Unreachable);
                     if let Some(detail) = detail {
                         report = report.with_detail(detail.clone());
                     }
@@ -628,29 +673,30 @@ impl SyncReconcilerUseCase {
                 }
                 Reachability::Reachable => {
                     if !options.dry_run {
-                        state.observe_reachable(&inspection.host.name, now);
+                        state.observe_reachable(&host.name, now);
                     }
                     match &inspection.declared {
                         Declared::Closure(declared) => {
+                            target_plan.declared = Some(GitOpsDeclaredClosure {
+                                drv_path: declared.drv_path.display().to_string(),
+                                out_path: declared.out_path.display().to_string(),
+                            });
+                            target_plan.target_closure =
+                                Some(declared.out_path.display().to_string());
                             if inspection.drifted() {
-                                plan_hosts.push(PlanHostDigest {
-                                    host: inspection.host.name.clone(),
-                                    current_closure: inspection
-                                        .current
-                                        .as_ref()
-                                        .map(|path| path.display().to_string()),
-                                    target_closure: Some(declared.out_path.display().to_string()),
-                                });
+                                target_plan.drifted = true;
+                                target_plan.status = GitOpsTargetStatus::Planned;
                                 if options.plan || options.dry_run {
                                     plan.push(SyncPlanEntry {
-                                        host: inspection.host.name.clone(),
+                                        host: host.name.clone(),
                                         current: inspection.current.clone(),
                                         target: declared.out_path.clone(),
                                         units: None,
                                     });
                                 }
-                                changed.push((inspection.host, declared.clone()));
+                                changed.push((host, declared.clone()));
                             } else {
+                                target_plan.status = GitOpsTargetStatus::Unchanged;
                                 reports.push(
                                     SyncHostReport::new(
                                         inspection.host.name.clone(),
@@ -661,6 +707,8 @@ impl SyncReconcilerUseCase {
                             }
                         }
                         Declared::Failed(error) => {
+                            target_plan.status = GitOpsTargetStatus::Failed;
+                            target_plan.detail = Some(error.to_string());
                             reports.push(
                                 SyncHostReport::new(
                                     inspection.host.name.clone(),
@@ -673,6 +721,7 @@ impl SyncReconcilerUseCase {
                         Declared::Unknown => {
                             // Reachable, but declares nothing to build: it is
                             // not a drift subject, not a failed host.
+                            target_plan.status = GitOpsTargetStatus::Unchanged;
                             reports.push(
                                 SyncHostReport::new(
                                     inspection.host.name.clone(),
@@ -684,6 +733,7 @@ impl SyncReconcilerUseCase {
                     }
                 }
             }
+            target_plans.push(target_plan);
         }
         let pre_deploy_failed = reports.iter().any(|host| host.result.is_failure());
         let closures = changed
@@ -713,6 +763,76 @@ impl SyncReconcilerUseCase {
             }
         }
 
+        let builder_override = match options.builder.as_deref() {
+            None => BuilderOverride::None,
+            Some("local") => BuilderOverride::Local,
+            Some(name) => BuilderOverride::Named(name.to_string()),
+        };
+        let resolved = resolve_target_build_candidates(
+            &self.ctx,
+            &changed_hosts,
+            &inventory,
+            &builder_override,
+            &options.build_config(),
+        )
+        .await;
+        let mut resolved_by_target: HashMap<String, TargetBuildCandidates> = resolved
+            .into_iter()
+            .map(|item| (item.target.clone(), item))
+            .collect();
+        let build_groups =
+            group_build_candidates(&resolved_by_target.values().cloned().collect::<Vec<_>>());
+        for target_plan in &mut target_plans {
+            if let Some(resolved) = resolved_by_target.get(&target_plan.host) {
+                target_plan.candidates = resolved.candidates.clone();
+                if let Some(error) = &resolved.error {
+                    target_plan.status = GitOpsTargetStatus::Failed;
+                    target_plan.detail = Some(error.to_string());
+                }
+            }
+        }
+        let deployment_options = Self::deployment_options(options, cycle_id, &permit.constraints)?;
+        let mut waves = waves_for(&deployment_options, &changed_hosts)?;
+        waves.last_hosts = options.last_hosts.clone();
+        let wave_for_host: HashMap<String, usize> = waves
+            .waves
+            .iter()
+            .enumerate()
+            .flat_map(|(index, wave)| wave.iter().cloned().map(move |host| (host, index)))
+            .collect();
+        for target_plan in &mut target_plans {
+            target_plan.wave = wave_for_host.get(&target_plan.host).copied();
+        }
+        let mut distribution = Vec::new();
+        for host in &changed_hosts {
+            if let Some(declared) = closures.get(&host.name) {
+                let candidate = resolved_by_target
+                    .get(&host.name)
+                    .and_then(|resolved| resolved.candidates.first());
+                distribution.push(distribution_for(
+                    host,
+                    &declared.out_path.display().to_string(),
+                    candidate,
+                    self.ctx.node_config(),
+                ));
+            }
+        }
+        let gitops_plan = GitOpsPlan {
+            schema_version: GITOPS_PLAN_SCHEMA_VERSION,
+            action: "switch".to_string(),
+            revision: head.clone(),
+            source: source_for(&options.remote, &options.branch, &source_snapshot),
+            scope: scope_for(options),
+            targets: target_plans,
+            build_groups,
+            distribution,
+            waves,
+            authority: authority_for(self.ctx.node_config()),
+            plan_hash: String::new(),
+        }
+        .with_hash();
+        let computed_plan_hash = gitops_plan.plan_hash.clone();
+
         if options.dry_run {
             for host in &changed_hosts {
                 reports.push(SyncHostReport::new(
@@ -720,72 +840,6 @@ impl SyncReconcilerUseCase {
                     SyncHostResult::Skipped,
                 ));
             }
-            if options.plan {
-                // Unit detail needs a closure that exists on this host:
-                // `dry-activate` is a local operation. Only the executing host
-                // is realized, so a preview stays a preview for the fleet
-                // while still showing what the local switch would do.
-                if let Some(self_host) = self_host.as_deref() {
-                    if let Some(host) = changed_hosts.iter().find(|host| host.name == self_host) {
-                        if let Some(declared) = closures.get(self_host).cloned() {
-                            let placements = assign_builders(
-                                &self.ctx,
-                                std::slice::from_ref(host),
-                                &inventory,
-                                BuilderOverride::None,
-                            )
-                            .await?;
-                            if let Some(placement) = placements
-                                .into_iter()
-                                .next()
-                                .filter(|placement| placement.failure().is_none())
-                            {
-                                let request = ClosureRequest::with_declared(
-                                    host.name.clone(),
-                                    host.closure_attr.clone(),
-                                    declared,
-                                );
-                                if let Ok(results) = self
-                                    .ctx
-                                    .realize_closures(
-                                        flake_path,
-                                        &[request],
-                                        placement.builder(),
-                                        options.verbose,
-                                    )
-                                    .await
-                                {
-                                    if let Some(realized) = results
-                                        .into_iter()
-                                        .next()
-                                        .and_then(|result| result.result.ok())
-                                    {
-                                        let deployer = self.ctx.deployer_for(host);
-                                        for entry in
-                                            plan.iter_mut().filter(|entry| entry.host == self_host)
-                                        {
-                                            entry.units = deployer
-                                                .activation_preview(host, &realized.path)
-                                                .await
-                                                .ok()
-                                                .flatten();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let digest = SyncPlanDigest::new(
-                head.clone(),
-                plan_hosts.clone(),
-                options.strategy.as_str().to_string(),
-                options.batch_size,
-                options.concurrency,
-                options.fail_fast,
-                options.auto_rollback,
-            );
             let report = SyncReport {
                 revision: head.clone(),
                 previous_revision: Some(local_before.clone()),
@@ -796,7 +850,8 @@ impl SyncReconcilerUseCase {
                 error: None,
                 backoff_secs: 0,
                 plan,
-                plan_hash: Some(plan_hash(&digest)),
+                plan_hash: Some(computed_plan_hash),
+                gitops_plan: Some(Box::new(gitops_plan)),
                 fetch_ms,
                 evaluate_ms,
                 deploy_ms: None,
@@ -807,16 +862,6 @@ impl SyncReconcilerUseCase {
             return Ok(report);
         }
 
-        let digest = SyncPlanDigest::new(
-            head.clone(),
-            plan_hosts,
-            options.strategy.as_str().to_string(),
-            options.batch_size,
-            options.concurrency,
-            options.fail_fast,
-            options.auto_rollback,
-        );
-        let computed_plan_hash = plan_hash(&digest);
         let policy_constraints = permit.constraints.clone();
         self.ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
@@ -850,6 +895,7 @@ impl SyncReconcilerUseCase {
                     head,
                     Some(local_before),
                     Some(computed_plan_hash),
+                    Some(gitops_plan.clone()),
                     fetch_ms,
                     evaluate_ms,
                 );
@@ -892,6 +938,7 @@ impl SyncReconcilerUseCase {
                 backoff_secs: 0,
                 plan: Vec::new(),
                 plan_hash: Some(computed_plan_hash),
+                gitops_plan: Some(Box::new(gitops_plan.clone())),
                 fetch_ms,
                 evaluate_ms,
                 deploy_ms: None,
@@ -919,6 +966,7 @@ impl SyncReconcilerUseCase {
                 head,
                 Some(local_before),
                 Some(computed_plan_hash),
+                Some(gitops_plan.clone()),
                 fetch_ms,
                 evaluate_ms,
             );
@@ -937,22 +985,27 @@ impl SyncReconcilerUseCase {
         let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
         let changed_names: Vec<String> =
             changed_hosts.iter().map(|host| host.name.clone()).collect();
-        let placements =
-            assign_builders(&self.ctx, &changed_hosts, &inventory, BuilderOverride::None).await?;
         let targets = changed_hosts
             .into_iter()
-            .zip(placements)
-            .map(|(host, placement)| {
+            .map(|host| {
                 let declared = closures
                     .get(&host.name)
                     .cloned()
                     .expect("a changed host has a declared closure");
-                DeploymentTarget::new(host, Some(declared), placement)
+                let resolved = resolved_by_target.remove(&host.name);
+                let placement = resolved
+                    .as_ref()
+                    .map(TargetBuildCandidates::primary_placement)
+                    .unwrap_or(BuildPlacement::Local);
+                let candidates = resolved
+                    .map(|resolved| resolved.candidates)
+                    .unwrap_or_default();
+                DeploymentTarget::new(host, Some(declared), placement).with_candidates(candidates)
             })
             .collect();
         let deploy_started = Instant::now();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
-            .execute_targets(targets, deployment, flake_path)
+            .execute_targets(targets, deployment, &build_source)
             .await?;
         let deploy_ms = Some(elapsed_ms(deploy_started));
 
@@ -1014,6 +1067,7 @@ impl SyncReconcilerUseCase {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: Some(computed_plan_hash),
+            gitops_plan: Some(Box::new(gitops_plan)),
             fetch_ms,
             evaluate_ms,
             deploy_ms,
@@ -1078,6 +1132,7 @@ impl SyncReconcilerUseCase {
             run_id: Some(RunId(cycle_id.as_str().to_string())),
             canary_hold_secs,
             require_canary_healthy,
+            build_max_parallel: options.build_max_parallel,
         })
     }
 
@@ -1086,12 +1141,14 @@ impl SyncReconcilerUseCase {
     /// The revision is attempted, not applied: the state takes a failure and
     /// its backoff, and the report says how many hosts failed while keeping
     /// the observations of the others.
+    #[allow(clippy::too_many_arguments)]
     fn pre_deployment_failure(
         state: &mut SyncState,
         reports: Vec<SyncHostReport>,
         head: String,
         previous_revision: Option<String>,
         plan_hash: Option<String>,
+        gitops_plan: Option<GitOpsPlan>,
         fetch_ms: Option<u64>,
         evaluate_ms: Option<u64>,
     ) -> SyncReport {
@@ -1112,6 +1169,7 @@ impl SyncReconcilerUseCase {
             backoff_secs: backoff,
             plan: Vec::new(),
             plan_hash,
+            gitops_plan: gitops_plan.map(Box::new),
             fetch_ms,
             evaluate_ms,
             deploy_ms: None,
@@ -1342,9 +1400,111 @@ mod tests {
                 result: Ok(RealizedClosure {
                     target: request.target.clone(),
                     path: PathBuf::from(path),
+                    provenance: None,
                 }),
             })
             .collect()
+    }
+
+    struct PinnedSourceEvaluator {
+        paths: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for PinnedSourceEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(Vec::new())
+        }
+
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Err(NodError::internal("not used"))
+        }
+
+        async fn resolve_source_snapshot(
+            &self,
+            _: &Path,
+            fallback_revision: &str,
+        ) -> Result<nod_domain::gitops::SourceSnapshot, NodError> {
+            Ok(nod_domain::gitops::SourceSnapshot {
+                revision: if fallback_revision.is_empty() {
+                    "bbb".into()
+                } else {
+                    fallback_revision.to_string()
+                },
+                source_path: PathBuf::from("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source"),
+                digest: Some("sha256-source".into()),
+                pinned: true,
+            })
+        }
+
+        async fn resolve_closures(
+            &self,
+            flake_path: &Path,
+            requests: &[ClosureRequest],
+            _: bool,
+        ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+            self.paths.lock().unwrap().push(flake_path.to_path_buf());
+            Ok(resolved(requests, "/nix/store/new"))
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_pins_immutable_source_snapshot_in_plan_and_inspection() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let evaluator = Arc::new(PinnedSourceEvaluator {
+            paths: paths.clone(),
+        });
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        let ctx = Arc::new(
+            AppContext::new(evaluator, Arc::new(deployer), Arc::new(MockDeployer::new()))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let mut options = options();
+        options.dry_run = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(vec![host()]) })
+            .await
+            .unwrap();
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            &[PathBuf::from(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source"
+            )]
+        );
+        let plan = *report.gitops_plan.expect("plan");
+        assert!(plan.source.pinned);
+        assert_eq!(plan.source.revision, "bbb");
+        assert_eq!(plan.source.digest.as_deref(), Some("sha256-source"));
+        assert_eq!(
+            plan.source.source_path,
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source"
+        );
     }
 
     #[test]
@@ -1977,6 +2137,21 @@ mod tests {
             .expect("dry-run returns plan_hash");
         assert!(hash.starts_with("sha256:"));
         assert_eq!(hash.len(), 7 + 64);
+        let gitops = report.gitops_plan.as_ref().expect("full GitOps plan");
+        assert_eq!(gitops.plan_hash, hash);
+        assert_eq!(gitops.revision, "bbb");
+        assert_eq!(gitops.source.source_path, "/repo");
+        assert_eq!(gitops.targets.len(), 1);
+        assert_eq!(gitops.targets[0].host, "atlas");
+        assert!(gitops.targets[0].drifted);
+        assert!(!gitops.build_groups.is_empty());
+        assert_eq!(gitops.distribution.len(), 1);
+        assert!(!gitops.waves.waves.is_empty());
+        assert_eq!(
+            gitops.plan_hash,
+            gitops.compute_hash(),
+            "plan hash must be canonical over serialized plan fields"
+        );
     }
 
     #[tokio::test]
@@ -2523,6 +2698,7 @@ effect = "deny"
             .times(1)
             .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/new")));
         evaluator.expect_build_toplevel().times(0);
+        evaluator.expect_realize_closures().times(0);
         let mut deployer = MockDeployer::new();
         deployer.expect_check_reachability().returning(|_| Ok(true));
         deployer
@@ -2605,6 +2781,7 @@ effect = "deny"
             strategy: RolloutStrategy::Canary,
             canary_hold_secs: 45,
             require_canary_healthy: false,
+            build_max_parallel: 4,
             ..Default::default()
         };
         let constraints = PolicyConstraints {
@@ -2622,6 +2799,7 @@ effect = "deny"
             strategy: RolloutStrategy::Canary,
             canary_hold_secs: 5,
             require_canary_healthy: true,
+            build_max_parallel: 4,
             ..Default::default()
         };
         let constraints = PolicyConstraints {
@@ -2683,6 +2861,7 @@ effect = "deny"
             targets: vec!["atlas".to_string(), "boreas".to_string()],
             strategy: RolloutStrategy::Canary,
             require_canary_healthy: true,
+            build_max_parallel: 4,
             ..Default::default()
         };
         let report = SyncReconcilerUseCase::new(ctx)

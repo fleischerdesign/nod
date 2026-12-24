@@ -69,17 +69,61 @@ pub struct DeclaredClosure {
     pub out_path: PathBuf,
 }
 
+/// Artifact metadata returned by a remote builder for a realized closure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactTransfer {
+    /// Signed manifest hash (`hex`/`sha256:...`).
+    pub manifest_hash: String,
+    /// Iroh source ticket exposing the artifact, when available.
+    #[serde(default)]
+    pub source_ticket: Option<String>,
+    /// Builder node id that signed/served the artifact, when known.
+    #[serde(default)]
+    pub serving_node_id: Option<String>,
+    /// Artifact id, when reported.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+}
+
+/// Provenance of a realized closure (which builder produced it and how the
+/// artifact can be fetched).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureProvenance {
+    /// Builder host name.
+    pub builder: String,
+    /// Builder node id, when known.
+    #[serde(default)]
+    pub builder_node_id: Option<String>,
+    /// Builder artifact metadata when the closure was exported for transfer.
+    #[serde(default)]
+    pub artifact: Option<ArtifactTransfer>,
+}
+
 /// A closure present in the local store.
 ///
 /// This is the only closure value a deployer may receive: a declared path may
 /// not exist yet, and a deployment that copies or activates it would fail late
 /// or, worse, compare against something that was never built.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealizedClosure {
     /// Target the closure belongs to.
     pub target: String,
     /// The realized store path.
     pub path: PathBuf,
+    /// Builder provenance when realized remotely, when known.
+    #[serde(default)]
+    pub provenance: Option<ClosureProvenance>,
+}
+
+impl RealizedClosure {
+    /// Builds a realized closure with no builder provenance (local/old paths).
+    pub fn local(target: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            path: path.into(),
+            provenance: None,
+        }
+    }
 }
 
 /// The outcome of one target within a batch operation.

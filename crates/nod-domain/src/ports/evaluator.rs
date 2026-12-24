@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
 use crate::errors::NodError;
+use crate::gitops::SourceSnapshot;
 use crate::host::{BuilderHost, HostEntity};
 
 /// Discovers `nixosConfigurations` hosts and builds toplevel closures.
@@ -120,16 +121,24 @@ pub trait EvaluatorPort: Send + Sync {
                     verbose,
                 )
                 .await
-                .map(|path| RealizedClosure {
-                    target: request.target.clone(),
-                    path,
-                });
+                .map(|path| RealizedClosure::local(request.target.clone(), path));
             results.push(TargetResult {
                 target: request.target.clone(),
                 result,
             });
         }
         Ok(results)
+    }
+
+    /// Resolves the immutable source snapshot for one rollout: revision plus
+    /// pinned store path/digest from flake metadata, falling back to the
+    /// checkout path. Test evaluators inherit the checkout fallback.
+    async fn resolve_source_snapshot(
+        &self,
+        flake_path: &Path,
+        fallback_revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        Ok(SourceSnapshot::checkout(fallback_revision, flake_path))
     }
 
     /// Evaluates a Nix attribute expression in the context of a host configuration (ADR-016).

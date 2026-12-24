@@ -76,6 +76,7 @@ mod tests {
         impl EvaluatorPort for FakeEvaluator {
             async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
             async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, _closure_attr: Option<String>, builder: Option<&'a nod_domain::host::BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
+            async fn resolve_closures(&self, flake_path: &Path, requests: &[nod_domain::closure::ClosureRequest], verbose: bool) -> Result<Vec<nod_domain::closure::TargetResult<nod_domain::closure::DeclaredClosure>>, NodError>;
         }
     }
 
@@ -100,8 +101,20 @@ mod tests {
 
         let mut eval_mock = MockFakeEvaluator::new();
         eval_mock
-            .expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-closure")));
+            .expect_resolve_closures()
+            .returning(|_, requests, _| {
+                Ok(requests
+                    .iter()
+                    .map(|request| nod_domain::closure::TargetResult {
+                        target: request.target.clone(),
+                        result: Ok(nod_domain::closure::DeclaredClosure {
+                            target: request.target.clone(),
+                            drv_path: PathBuf::from("/nix/store/test.drv"),
+                            out_path: PathBuf::from("/nix/store/test-closure"),
+                        }),
+                    })
+                    .collect())
+            });
 
         let mut deploy_mock = MockFakeDeployer::new();
         deploy_mock

@@ -15,6 +15,7 @@ pub mod context;
 pub mod contract;
 pub mod coordinator;
 pub mod execution;
+pub mod gitops_plan;
 pub mod governance;
 pub mod identity;
 pub mod observability;

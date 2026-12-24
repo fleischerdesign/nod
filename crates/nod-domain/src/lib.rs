@@ -25,6 +25,7 @@ pub mod eval;
 pub mod event;
 pub mod flake;
 pub mod generation;
+pub mod gitops;
 pub mod governance;
 pub mod health;
 pub mod host;

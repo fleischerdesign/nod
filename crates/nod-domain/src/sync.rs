@@ -658,6 +658,10 @@ pub struct SyncReport {
     /// Deterministic digest of the dry-run/apply plan, when computed.
     #[serde(default)]
     pub plan_hash: Option<String>,
+    /// Full deterministic GitOps plan (source, targets, groups, distribution,
+    /// waves, authority), when computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitops_plan: Option<Box<crate::gitops::GitOpsPlan>>,
     /// Time spent checking/fetching/integrating the revision, when measured.
     #[serde(default)]
     pub fetch_ms: Option<u64>,
@@ -778,6 +782,7 @@ impl SyncReport {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            gitops_plan: None,
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,
@@ -798,6 +803,7 @@ impl SyncReport {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            gitops_plan: None,
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,
@@ -997,6 +1003,7 @@ mod tests {
             backoff_secs: 0,
             plan: Vec::new(),
             plan_hash: None,
+            gitops_plan: None,
             fetch_ms: Some(1),
             evaluate_ms: Some(2),
             deploy_ms: Some(3),

@@ -106,6 +106,57 @@ pub(crate) fn emit(report: &SyncReport, options: &SyncOptions) {
     if report.backoff_secs > 0 {
         println!("  next attempt in {}s", report.backoff_secs);
     }
+    if let Some(plan) = &report.gitops_plan {
+        if !plan.build_groups.is_empty() && (options.plan || options.dry_run) {
+            println!("  build groups:");
+            for group in &plan.build_groups {
+                let builder = group
+                    .primary
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| "local".to_string());
+                println!(
+                    "    {} -> {} [{}]",
+                    group.targets.join(", "),
+                    builder,
+                    group.primary.kind.as_str()
+                );
+                if group.candidates.len() > 1 {
+                    let fallbacks = group
+                        .candidates
+                        .iter()
+                        .skip(1)
+                        .map(|candidate| {
+                            candidate
+                                .host
+                                .clone()
+                                .unwrap_or_else(|| "local".to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("      fallbacks: {fallbacks}");
+                }
+            }
+        }
+        if !plan.distribution.is_empty() && (options.plan || options.dry_run) {
+            println!("  distribution:");
+            for target in &plan.distribution {
+                let sources = target
+                    .sources
+                    .iter()
+                    .map(|source| format!("{:?}", source.kind).to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                println!("    {}: {}", target.host, sources);
+            }
+        }
+        if !plan.waves.waves.is_empty() && (options.plan || options.dry_run) {
+            println!("  waves:");
+            for (index, wave) in plan.waves.waves.iter().enumerate() {
+                println!("    {index}: {}", wave.join(", "));
+            }
+        }
+    }
     if let Some(hash) = &report.plan_hash {
         println!("  plan hash: {hash}");
     }

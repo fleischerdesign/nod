@@ -171,6 +171,16 @@ impl SyncOptions {
         self.build_max_parallel = gitops.build.max_parallel;
     }
 
+    /// Build pool configuration derived from these options.
+    pub fn build_config(&self) -> crate::node_config::GitOpsBuildConfig {
+        crate::node_config::GitOpsBuildConfig {
+            pool: self.build_pool.clone(),
+            allow_self_build: self.allow_self_build,
+            allow_local_fallback: self.allow_local_fallback,
+            max_parallel: self.build_max_parallel,
+        }
+    }
+
     /// Clears any target scope so explicit CLI scope flags replace node-config scope.
     pub fn clear_scope(&mut self) {
         self.targets.clear();

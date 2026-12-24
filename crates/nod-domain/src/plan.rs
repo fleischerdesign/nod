@@ -123,6 +123,13 @@ pub struct DeploymentOptions {
     /// Require the canary host to be healthy before promoting remaining waves.
     #[serde(default)]
     pub require_canary_healthy: bool,
+    /// Maximum concurrent builder groups.
+    #[serde(default = "default_build_max_parallel")]
+    pub build_max_parallel: usize,
+}
+
+fn default_build_max_parallel() -> usize {
+    4
 }
 
 impl DeploymentOptions {
@@ -141,6 +148,7 @@ impl DeploymentOptions {
             run_id: None,
             canary_hold_secs: 0,
             require_canary_healthy: false,
+            build_max_parallel: default_build_max_parallel(),
         }
     }
 
@@ -201,6 +209,8 @@ pub struct DeploymentTarget {
     pub declared: Option<DeclaredClosure>,
     /// Where the closure is built.
     pub placement: BuildPlacement,
+    /// Ordered build candidates (empty means use `placement` alone).
+    pub candidates: Vec<crate::gitops::GitOpsBuildCandidate>,
 }
 
 impl DeploymentTarget {
@@ -214,7 +224,14 @@ impl DeploymentTarget {
             host,
             declared,
             placement,
+            candidates: Vec::new(),
         }
+    }
+
+    /// Attaches the ordered build candidate list resolved by placement policy.
+    pub fn with_candidates(mut self, candidates: Vec<crate::gitops::GitOpsBuildCandidate>) -> Self {
+        self.candidates = candidates;
+        self
     }
 
     /// Builds a local target without a prior evaluation.
@@ -230,6 +247,10 @@ pub struct DeploymentPlan {
     pub targets: Vec<TargetPlan>,
     /// The policy shape the plan was constructed with.
     pub options: DeploymentOptions,
+    /// Full deterministic GitOps plan attached by planning paths that have
+    /// source/build/distribution context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitops_plan: Option<crate::gitops::GitOpsPlan>,
 }
 
 impl DeploymentPlan {
@@ -263,6 +284,7 @@ impl DeploymentPlan {
         DeploymentPlan {
             targets,
             options: DeploymentOptions::default_for(action),
+            gitops_plan: None,
         }
     }
 
@@ -431,7 +453,11 @@ mod tests {
         let mut options = DeploymentOptions::default_policy();
         options.strategy = strategy;
         options.batch_size = batch_size;
-        DeploymentPlan { targets, options }
+        DeploymentPlan {
+            targets,
+            options,
+            gitops_plan: None,
+        }
     }
 
     #[test]
@@ -454,6 +480,7 @@ mod tests {
             let plan = DeploymentPlan {
                 targets: Vec::new(),
                 options,
+                gitops_plan: None,
             };
             assert!(plan.wave_indices().unwrap().is_empty());
         }

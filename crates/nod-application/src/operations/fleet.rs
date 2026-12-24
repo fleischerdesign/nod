@@ -25,9 +25,11 @@ use crate::use_cases::detect_drift::DetectDriftUseCase;
 use crate::use_cases::generate_plan::GeneratePlanUseCase;
 use crate::use_cases::rollback::RollbackUseCase;
 use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::control::ScopeSummary;
 use nod_domain::deployment::{DeploymentState, HostOutcomeDto};
 use nod_domain::errors::NodError;
 use nod_domain::event::RunId;
+use nod_domain::gitops::{GitOpsPlan, SourceSnapshot};
 use nod_domain::governance::{plan_hash, DeployPlanDigest, PlanHostDigest};
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentPlan, RolloutStrategy};
@@ -150,10 +152,16 @@ pub struct FleetPlanOutput {
     pub hosts: Vec<HostPlanDto>,
     /// Deterministic digest of the plan, accepted by `deploy_apply`.
     pub plan_hash: String,
+    /// Full deterministic GitOps plan (source, groups, distribution, waves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitops_plan: Option<GitOpsPlan>,
 }
 
 /// Builds the deterministic digest hash for a staged deployment plan.
 fn deploy_plan_hash(plan: &DeploymentPlan) -> String {
+    if let Some(gitops) = &plan.gitops_plan {
+        return gitops.plan_hash.clone();
+    }
     let hosts = plan
         .targets
         .iter()
@@ -173,12 +181,34 @@ fn deploy_plan_hash(plan: &DeploymentPlan) -> String {
     plan_hash(&digest)
 }
 
-/// Recomputes the deployment plan (building closures, cached by Nix) and its
-/// digest. `fleet_plan` and `deploy_apply` share this exact builder.
+fn scope_summary(scope: &TargetScope) -> ScopeSummary {
+    let mut targets: Vec<String> = scope.target.iter().cloned().collect();
+    let all =
+        scope.all || (targets.len() == 1 && targets.first().map(String::as_str) == Some("all"));
+    if all {
+        targets.clear();
+    } else {
+        targets.sort();
+        targets.dedup();
+    }
+    ScopeSummary {
+        targets,
+        all,
+        tag: scope.tag.clone(),
+        role: scope.role.clone(),
+    }
+}
+
+/// Resolves declared closures (no build) and builds the deterministic GitOps
+/// plan shared by `fleet_plan` and `deploy_apply`.
+#[allow(clippy::too_many_arguments)]
 async fn build_deploy_plan(
     ctx: &OperationsContext,
     app: &Arc<AppContext>,
     hosts: Vec<HostEntity>,
+    inventory: &[HostEntity],
+    scope: ScopeSummary,
+    snapshot: Option<&SourceSnapshot>,
     action: DeploymentAction,
 ) -> Result<(DeploymentPlan, String), ApiError> {
     let options = DeploymentOptions {
@@ -194,15 +224,24 @@ async fn build_deploy_plan(
         run_id: None,
         canary_hold_secs: 0,
         require_canary_healthy: false,
+        build_max_parallel: app.build_config().max_parallel,
     };
     let plan = GeneratePlanUseCase::new(app.clone())
-        .plan(hosts, options, ctx.flake_path())
+        .plan_with_progress_inventory(
+            hosts,
+            inventory,
+            Some(scope),
+            snapshot.cloned(),
+            options,
+            ctx.flake_path(),
+            &|_, _| {},
+        )
         .await?;
     let hash = deploy_plan_hash(&plan);
     Ok((plan, hash))
 }
 
-/// Builds closures and previews a deployment without activating.
+/// Resolves closures and previews a deployment without building or activating.
 pub async fn fleet_plan(
     ctx: &OperationsContext,
     input: FleetPlanInput,
@@ -210,6 +249,7 @@ pub async fn fleet_plan(
     validate_scope(ScopeRequirement::Required, &input.scope)?;
     let app = ctx.app()?;
     let hosts = discover_hosts(ctx).await?;
+    let inventory = hosts.clone();
     let selected = require_selected(
         select_hosts(
             ctx,
@@ -228,6 +268,7 @@ pub async fn fleet_plan(
     )?;
 
     let action = input.action.unwrap_or_default();
+    let plan_scope = scope_summary(&input.scope);
     let options = DeploymentOptions {
         dry_run: true,
         concurrency: DEFAULT_QUERY_CONCURRENCY,
@@ -241,6 +282,7 @@ pub async fn fleet_plan(
         run_id: None,
         canary_hold_secs: 0,
         require_canary_healthy: false,
+        build_max_parallel: app.build_config().max_parallel,
     };
     let events = OperationEvents::start(
         &app,
@@ -251,7 +293,15 @@ pub async fn fleet_plan(
         let use_case = GeneratePlanUseCase::new(app);
         let progress = |host: &str, step: &str| events.progress(Some(host), step, None);
         let plan = use_case
-            .plan_with_progress(staged, options, ctx.flake_path(), &progress)
+            .plan_with_progress_inventory(
+                staged,
+                &inventory,
+                Some(plan_scope),
+                None,
+                options,
+                ctx.flake_path(),
+                &progress,
+            )
             .await?;
         let diffs: HashMap<String, bool> = use_case
             .diffs(plan.clone())
@@ -259,6 +309,7 @@ pub async fn fleet_plan(
             .map(|diff| (diff.host_name, diff.changed))
             .collect();
         let plan_hash = deploy_plan_hash(&plan);
+        let gitops_plan = plan.gitops_plan.clone();
         let hosts = plan
             .targets
             .into_iter()
@@ -273,7 +324,11 @@ pub async fn fleet_plan(
                 depends_on: target.depends_on,
             })
             .collect();
-        Ok(FleetPlanOutput { hosts, plan_hash })
+        Ok(FleetPlanOutput {
+            hosts,
+            plan_hash,
+            gitops_plan,
+        })
     }
     .await;
     match &result {
@@ -650,12 +705,31 @@ pub async fn deploy_apply_inner(
         now,
     )?;
     let action = input.action.unwrap_or_default();
+    let plan_scope = scope_summary(&input.scope);
+    let source_snapshot = if !dry_run {
+        Some(
+            app.evaluator()
+                .resolve_source_snapshot(ctx.flake_path(), "")
+                .await?,
+        )
+    } else {
+        None
+    };
     if !dry_run {
         let needs_plan = permit.constraints.plan_required
             || input.plan_hash.is_some()
             || input.approval_id.is_some();
         let computed_plan_hash = if needs_plan {
-            let (_, hash) = build_deploy_plan(ctx, &app, staged.clone(), action.clone()).await?;
+            let (_, hash) = build_deploy_plan(
+                ctx,
+                &app,
+                staged.clone(),
+                &inventory,
+                plan_scope,
+                source_snapshot.as_ref(),
+                action.clone(),
+            )
+            .await?;
             Some(hash)
         } else {
             None
@@ -701,15 +775,20 @@ pub async fn deploy_apply_inner(
         run_id: Some(run_id.clone()),
         canary_hold_secs,
         require_canary_healthy,
+        build_max_parallel: app.build_config().max_parallel,
     };
     let started = Instant::now();
+    let build_source = source_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.source_path.clone())
+        .unwrap_or_else(|| ctx.flake_path().to_path_buf());
     let summary = DeployFleetUseCase::new(app)
         .execute_placed(
             staged,
             &inventory,
             BuilderOverride::None,
             options,
-            ctx.flake_path(),
+            &build_source,
         )
         .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -882,6 +961,7 @@ mod tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::actor::Actor;
+    use nod_domain::closure::{ClosureRequest, DeclaredClosure, TargetResult};
     use nod_domain::config::{FleetDefaults, HostOverrides};
     use nod_domain::errors::NodError;
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, PolicySet};
@@ -916,6 +996,7 @@ mod tests {
         impl EvaluatorPort for FakeEvaluator {
             async fn discover_hosts(&self, flake_path: &Path, verbose: bool) -> Result<Vec<HostEntity>, NodError>;
             async fn build_toplevel<'a>(&self, flake_path: &Path, host_name: &str, _closure_attr: Option<String>, builder: Option<&'a BuilderHost>, verbose: bool) -> Result<PathBuf, NodError>;
+            async fn resolve_closures(&self, flake_path: &Path, requests: &[ClosureRequest], verbose: bool) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError>;
         }
     }
 
@@ -1085,8 +1166,19 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
-        eval.expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/plan"),
+                    }),
+                })
+                .collect())
+        });
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
         store
@@ -1119,6 +1211,14 @@ mod tests {
             Some("/nix/store/plan")
         );
         assert!(output.hosts[0].changed);
+        let gitops = output.gitops_plan.as_ref().expect("gitops plan included");
+        assert_eq!(gitops.plan_hash, output.plan_hash);
+        assert_eq!(gitops.action, "test");
+        assert_eq!(gitops.targets.len(), 1);
+        assert_eq!(gitops.targets[0].host, "jello");
+        assert!(!gitops.build_groups.is_empty());
+        assert_eq!(gitops.distribution.len(), 1);
+        assert!(!gitops.waves.waves.is_empty());
     }
 
     #[tokio::test]
@@ -1168,6 +1268,19 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/test-system"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut local = MockFakeDeployer::new();
@@ -1242,6 +1355,19 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/test-system"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut local = MockFakeDeployer::new();
@@ -1355,6 +1481,19 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/test-system"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut local = MockFakeDeployer::new();
@@ -1402,6 +1541,19 @@ mod tests {
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/test-system"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut local = MockFakeDeployer::new();
@@ -1676,8 +1828,19 @@ require_plan = true
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
-        eval.expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/plan"),
+                    }),
+                })
+                .collect())
+        });
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
         store
@@ -1759,8 +1922,21 @@ require_plan = true
         let mut eval = MockFakeEvaluator::new();
         eval.expect_discover_hosts()
             .returning(|_, _| Ok(vec![HostEntity::new("jello", "jello-machine", true)]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/plan"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
-            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/plan")));
+            .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
         store.expect_apply_to().returning(Ok);
         store
@@ -1967,6 +2143,19 @@ require_canary_healthy = true
                 HostEntity::new("rest", "rest-host", true),
             ])
         });
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/test-system"),
+                    }),
+                })
+                .collect())
+        });
         eval.expect_build_toplevel()
             .returning(|_, _, _, _, _| Ok(PathBuf::from("/nix/store/test-system")));
         let mut store = MockFakeConfigStore::new();
@@ -2092,6 +2281,8 @@ require_canary_healthy = true
         hosts: Vec<HostEntity>,
         active: Arc<std::sync::atomic::AtomicUsize>,
         maximum: Arc<std::sync::atomic::AtomicUsize>,
+        resolve_calls: Arc<std::sync::atomic::AtomicUsize>,
+        build_calls: Arc<std::sync::atomic::AtomicUsize>,
         barrier: Option<Arc<tokio::sync::Barrier>>,
         delay: Option<std::time::Duration>,
         fail_host: Option<String>,
@@ -2103,6 +2294,8 @@ require_canary_healthy = true
                 hosts,
                 active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 maximum: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                resolve_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                build_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 barrier: None,
                 delay: None,
                 fail_host: None,
@@ -2111,11 +2304,6 @@ require_canary_healthy = true
 
         fn with_barrier(mut self, parties: usize) -> Self {
             self.barrier = Some(Arc::new(tokio::sync::Barrier::new(parties)));
-            self
-        }
-
-        fn with_delay(mut self, delay: std::time::Duration) -> Self {
-            self.delay = Some(delay);
             self
         }
 
@@ -2144,6 +2332,7 @@ require_canary_healthy = true
             _verbose: bool,
         ) -> Result<PathBuf, NodError> {
             use std::sync::atomic::Ordering;
+            self.build_calls.fetch_add(1, Ordering::SeqCst);
             let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.maximum.fetch_max(current, Ordering::SeqCst);
             if let Some(barrier) = &self.barrier {
@@ -2160,6 +2349,34 @@ require_canary_healthy = true
             } else {
                 Ok(PathBuf::from(format!("/nix/store/{host_name}")))
             }
+        }
+
+        async fn resolve_closures(
+            &self,
+            _flake_path: &Path,
+            requests: &[ClosureRequest],
+            _verbose: bool,
+        ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+            self.resolve_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: if self.fail_host.as_deref() == Some(request.target.as_str()) {
+                        Err(NodError::evaluation(format!(
+                            "mock eval failed for {}",
+                            request.target
+                        )))
+                    } else {
+                        Ok(DeclaredClosure {
+                            target: request.target.clone(),
+                            drv_path: PathBuf::from(format!("/nix/store/{}.drv", request.target)),
+                            out_path: PathBuf::from(format!("/nix/store/{}", request.target)),
+                        })
+                    },
+                })
+                .collect())
         }
     }
 
@@ -2315,11 +2532,11 @@ require_canary_healthy = true
     }
 
     #[tokio::test]
-    async fn generate_plan_builds_concurrently_with_configured_concurrency() {
+    async fn generate_plan_resolves_in_one_batch_without_building() {
         let hosts = many_hosts(6);
-        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
-        let maximum = evaluator.maximum.clone();
-        let active = evaluator.active.clone();
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone());
+        let resolve_calls = evaluator.resolve_calls.clone();
+        let build_calls = evaluator.build_calls.clone();
         let ctx = Arc::new(AppContext::new(
             Arc::new(evaluator),
             Arc::new(ConcurrencyDeployer::new()),
@@ -2327,57 +2544,55 @@ require_canary_healthy = true
         ));
         let mut options = DeploymentOptions::default_policy();
         options.concurrency = 2;
-        let plan = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            GeneratePlanUseCase::new(ctx).plan(hosts, options, Path::new("/flake")),
-        )
-        .await
-        .expect("plan builds must run concurrently")
-        .unwrap();
+        let plan = GeneratePlanUseCase::new(ctx)
+            .plan(hosts, options, Path::new("/flake"))
+            .await
+            .unwrap();
         let names: Vec<&str> = plan
             .targets
             .iter()
             .map(|target| target.host_name.as_str())
             .collect();
         assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
-        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(max > 1, "builds must overlap: {max}");
-        assert!(max <= 2, "configured concurrency must be respected: {max}");
-        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(resolve_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(build_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn fleet_plan_builds_concurrently_and_preserves_order() {
+    async fn fleet_plan_resolves_in_one_batch_and_preserves_order() {
         let hosts = many_hosts(6);
-        let evaluator = ConcurrencyEvaluator::new(hosts.clone()).with_barrier(2);
-        let maximum = evaluator.maximum.clone();
+        let evaluator = ConcurrencyEvaluator::new(hosts.clone());
+        let resolve_calls = evaluator.resolve_calls.clone();
+        let build_calls = evaluator.build_calls.clone();
         let app = AppContext::new(
             Arc::new(evaluator),
             Arc::new(ConcurrencyDeployer::new()),
             Arc::new(ConcurrencyDeployer::new()),
         )
         .with_config_store(Arc::new(NoopConfigStore));
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            fleet_plan(
-                &ctx(app),
-                FleetPlanInput {
-                    scope: TargetScope {
-                        all: true,
-                        ..Default::default()
-                    },
-                    action: None,
+        let output = fleet_plan(
+            &ctx(app),
+            FleetPlanInput {
+                scope: TargetScope {
+                    all: true,
+                    ..Default::default()
                 },
-            ),
+                action: None,
+            },
         )
         .await
-        .expect("fleet plan builds must run concurrently")
         .unwrap();
         let names: Vec<&str> = output.hosts.iter().map(|host| host.host.as_str()).collect();
         assert_eq!(names, vec!["h0", "h1", "h2", "h3", "h4", "h5"]);
-        let max = maximum.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(max > 1, "builds must overlap: {max}");
-        assert!(max <= 4, "default query concurrency is four: {max}");
+        assert_eq!(resolve_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(build_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let gitops = output.gitops_plan.expect("gitops plan");
+        assert_eq!(gitops.targets.len(), 6);
+        assert_eq!(
+            gitops.build_groups.len(),
+            1,
+            "local group batches all targets"
+        );
     }
 
     #[tokio::test]
@@ -2473,44 +2688,116 @@ require_canary_healthy = true
     }
 
     #[tokio::test]
-    async fn fleet_plan_parallel_measurement() {
-        let hosts = many_hosts(8);
-        let delay = std::time::Duration::from_millis(20);
-
-        let sequential_eval = ConcurrencyEvaluator::new(hosts.clone()).with_delay(delay);
-        let sequential_ctx = Arc::new(AppContext::new(
-            Arc::new(sequential_eval),
-            Arc::new(ConcurrencyDeployer::new()),
-            Arc::new(ConcurrencyDeployer::new()),
-        ));
-        let mut sequential_options = DeploymentOptions::default_policy();
-        sequential_options.concurrency = 1;
-        let sequential_started = tokio::time::Instant::now();
-        GeneratePlanUseCase::new(sequential_ctx)
-            .plan(hosts.clone(), sequential_options, Path::new("/flake"))
-            .await
-            .unwrap();
-        let sequential = sequential_started.elapsed();
-
-        let parallel_eval = ConcurrencyEvaluator::new(hosts.clone()).with_delay(delay);
-        let parallel_max = parallel_eval.maximum.clone();
-        let parallel_ctx = Arc::new(AppContext::new(
-            Arc::new(parallel_eval),
-            Arc::new(ConcurrencyDeployer::new()),
-            Arc::new(ConcurrencyDeployer::new()),
-        ));
-        let mut parallel_options = DeploymentOptions::default_policy();
-        parallel_options.concurrency = 4;
-        let parallel_started = tokio::time::Instant::now();
-        GeneratePlanUseCase::new(parallel_ctx)
-            .plan(hosts, parallel_options, Path::new("/flake"))
-            .await
-            .unwrap();
-        let parallel = parallel_started.elapsed();
-        let max = parallel_max.load(std::sync::atomic::Ordering::SeqCst);
-        eprintln!(
-            "fleet_plan measurement (8 hosts x 20ms mock eval): sequential={sequential:?}, parallel(4)={parallel:?}, max_in_flight={max}"
+    async fn fleet_plan_hash_is_deterministic_across_preview_runs() {
+        let hosts = many_hosts(4);
+        let run = || {
+            let hosts = hosts.clone();
+            async move {
+                let evaluator = ConcurrencyEvaluator::new(hosts);
+                let app = AppContext::new(
+                    Arc::new(evaluator),
+                    Arc::new(ConcurrencyDeployer::new()),
+                    Arc::new(ConcurrencyDeployer::new()),
+                )
+                .with_config_store(Arc::new(NoopConfigStore));
+                fleet_plan(
+                    &ctx(app),
+                    FleetPlanInput {
+                        scope: TargetScope {
+                            all: true,
+                            ..Default::default()
+                        },
+                        action: None,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let first = run().await;
+        let second = run().await;
+        assert_eq!(first.plan_hash, second.plan_hash);
+        assert!(first.plan_hash.starts_with("sha256:"));
+        assert_eq!(
+            first.gitops_plan.as_ref().unwrap().plan_hash,
+            first.plan_hash
         );
-        assert!(max > 1 && max <= 4, "parallel measurement max: {max}");
+    }
+
+    #[tokio::test]
+    async fn fleet_plan_uses_discovered_inventory_for_pool_builders() {
+        let mut selected = HostEntity::new("jello", "jello-machine", false);
+        selected.closure_attr = Some("#nixosConfigurations.jello".into());
+        let builder_node = nod_domain::node_config::NodeConfig::parse(
+            r#"
+[capabilities]
+enabled = ["exec.build", "store.serve"]
+[artifacts]
+enabled = true
+[store.serve]
+enabled = true
+namespaces = ["default"]
+"#,
+        )
+        .unwrap();
+        let mut builder = HostEntity::new("builder-a", "builder-peer", false);
+        builder.tags = vec!["builder".into()];
+        builder.expected_capabilities =
+            vec![nod_domain::capability::NodeCapabilityId::parse("exec.build").unwrap()];
+        builder.nod_config.node = Some(builder_node);
+
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(move |_, _| Ok(vec![selected.clone(), builder.clone()]));
+        eval.expect_resolve_closures().returning(|_, requests, _| {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/plan.drv"),
+                        out_path: PathBuf::from("/nix/store/plan"),
+                    }),
+                })
+                .collect())
+        });
+        let mut store = MockFakeConfigStore::new();
+        store.expect_apply_to().returning(Ok);
+        store
+            .expect_host_overrides()
+            .returning(|_| Ok(HostOverrides::default()));
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_config_store(Arc::new(store))
+        .with_build_config(nod_domain::node_config::GitOpsBuildConfig {
+            pool: vec!["tag:builder".into()],
+            allow_self_build: true,
+            allow_local_fallback: true,
+            max_parallel: 2,
+        });
+        let output = fleet_plan(
+            &ctx(app),
+            FleetPlanInput {
+                scope: TargetScope::from_host("jello"),
+                action: Some(DeploymentAction::Switch),
+            },
+        )
+        .await
+        .unwrap();
+        let plan = output.gitops_plan.expect("gitops plan");
+        assert_eq!(plan.build_groups.len(), 1);
+        assert_eq!(
+            plan.build_groups[0].primary.host.as_deref(),
+            Some("builder-a")
+        );
+        assert_eq!(plan.build_groups[0].targets, vec!["jello".to_string()]);
+        assert_eq!(
+            plan.targets[0].declared.as_ref().unwrap().drv_path,
+            "/nix/store/plan.drv"
+        );
     }
 }

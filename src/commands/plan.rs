@@ -72,6 +72,53 @@ pub async fn execute(
             println!("  - {}: {}", host.host, flag);
         }
     }
+    if let Some(gitops) = &result.gitops_plan {
+        if !gitops.build_groups.is_empty() {
+            println!("\n{}", "Build groups (preview):".bold());
+            for group in &gitops.build_groups {
+                let targets = group.targets.join(", ");
+                let builder = group
+                    .primary
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| "local".to_string());
+                println!(
+                    "  - {} -> {} [{}]",
+                    targets,
+                    builder,
+                    group.primary.kind.as_str()
+                );
+                if group.candidates.len() > 1 {
+                    let fallbacks = group
+                        .candidates
+                        .iter()
+                        .skip(1)
+                        .map(|candidate| candidate.host.clone().unwrap_or_else(|| "local".into()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("    fallbacks: {fallbacks}");
+                }
+            }
+        }
+        if !gitops.distribution.is_empty() {
+            println!("\n{}", "Distribution (preview):".bold());
+            for target in &gitops.distribution {
+                let sources = target
+                    .sources
+                    .iter()
+                    .map(|source| format!("{:?}", source.kind).to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                println!("  - {}: {}", target.host, sources);
+            }
+        }
+        if !gitops.waves.waves.is_empty() {
+            println!("\n{}", "Waves (preview):".bold());
+            for (index, wave) in gitops.waves.waves.iter().enumerate() {
+                println!("  wave {}: {}", index, wave.join(", "));
+            }
+        }
+    }
     println!("\n{} {}", "plan hash:".bold(), result.plan_hash);
     Ok(())
 }
