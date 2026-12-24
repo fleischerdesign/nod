@@ -1132,6 +1132,11 @@
           "type": "string"
         },
         {
+          "const": "tier1b",
+          "description": "Tier 1b: optional bounded, evictable peer-cache role (no pins).",
+          "type": "string"
+        },
+        {
           "const": "tier2",
           "description": "Tier 2: retained namespace cache node (pins/GC/quota).",
           "type": "string"

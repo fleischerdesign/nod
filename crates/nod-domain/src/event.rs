@@ -352,6 +352,46 @@ pub enum Event {
         /// Local-store paths skipped.
         local_store_skips: u64,
     },
+    /// Tier 1b peer cache admitted/evicted entries.
+    CachePeerCacheEvicted {
+        /// Namespace.
+        namespace: String,
+        /// Manifests evicted.
+        manifests: u64,
+        /// Chunks evicted.
+        chunks: u64,
+        /// Bytes reclaimed.
+        bytes: u64,
+        /// Safe eviction reason (`ttl`, `quota`, `corrupt`, `tier0_duplicate`,
+        /// `discard`, `namespace`).
+        reason: String,
+    },
+    /// A fetch source failed and selection fell back to the next source.
+    CachePeerFallback {
+        /// Namespace.
+        namespace: String,
+        /// Safe fallback reason label.
+        reason: String,
+    },
+    /// Explicit cache prefetch completed.
+    CachePrefetchCompleted {
+        /// Namespace.
+        namespace: String,
+        /// Prefetch target (`store` or `tier1b`).
+        target: String,
+        /// Requested root store paths.
+        paths: u64,
+        /// Manifests resolved/admitted.
+        manifests: u64,
+        /// Chunks fetched.
+        chunks_fetched: u64,
+        /// Bytes fetched.
+        bytes_fetched: u64,
+        /// Paths imported (store target).
+        imported_paths: u64,
+        /// Tier 1b evictions triggered.
+        evictions: u64,
+    },
 }
 
 impl Event {
@@ -388,6 +428,9 @@ impl Event {
             Event::CacheStageEvicted { .. } => "cache_stage_evicted",
             Event::CachePeerDenied { .. } => "cache_peer_denied",
             Event::CacheFetchCompleted { .. } => "cache_fetch_completed",
+            Event::CachePeerCacheEvicted { .. } => "cache_peer_cache_evicted",
+            Event::CachePeerFallback { .. } => "cache_peer_fallback",
+            Event::CachePrefetchCompleted { .. } => "cache_prefetch_completed",
         }
     }
 }

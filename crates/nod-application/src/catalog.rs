@@ -14,8 +14,8 @@ use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
 use crate::operations::cache::{
     CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CachePeersInput,
-    CachePinInput, CachePushInput, CachePushOutput, CacheRebuildInput, CacheStatusInput,
-    CacheUnpinInput, CacheVerifyInput,
+    CachePinInput, CachePrefetchInput, CachePushInput, CachePushOutput, CacheRebuildInput,
+    CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::coordinator::{
@@ -832,6 +832,23 @@ define_catalog! {
         input_schema: || schema_of::<CacheFetchInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::peer::CacheFetchReport>(),
     }, handler: crate::operations::cache::cache_fetch, input: CacheFetchInput, output: nod_domain::cache::peer::CacheFetchReport;
+    CachePrefetch => "cache_prefetch", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Cache prefetch",
+        description:
+        "Explicitly prefetch store paths or closures into the configured local Nix store or bounded Tier 1b peer cache under policy, audit and metering events.",
+        group: CapabilityGroup::Cache,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["cache.prefetch"],
+        input_schema: || schema_of::<CachePrefetchInput>(),
+        output_schema: || envelope_schema::<nod_domain::cache::peer::CachePrefetchReport>(),
+    }, handler: crate::operations::cache::cache_prefetch, input: CachePrefetchInput, output: nod_domain::cache::peer::CachePrefetchReport;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1534,14 +1551,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 44);
+        assert_eq!(entries.len(), 45);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 44);
+        assert_eq!(unique.len(), 45);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1577,7 +1594,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            43
+            44
         );
     }
 
@@ -1672,6 +1689,7 @@ mod tests {
                 CapabilityId::CacheVerify,
                 CapabilityId::CacheGc,
                 CapabilityId::CacheFetch,
+                CapabilityId::CachePrefetch,
             ]
             .into_iter()
             .collect()

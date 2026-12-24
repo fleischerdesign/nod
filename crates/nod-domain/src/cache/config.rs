@@ -16,6 +16,7 @@ use crate::cache::model::{
     DEFAULT_MAX_CACHE_CHUNKS, DEFAULT_MAX_CACHE_CHUNK_BYTES, DEFAULT_MAX_CACHE_CLOSURE_PATHS,
     DEFAULT_MAX_CACHE_MANIFEST_BYTES, DEFAULT_MAX_NARINFO_BYTES, DEFAULT_MAX_NAR_BYTES,
 };
+use crate::cache::peer::CachePeerCacheEvictionPolicy;
 use crate::errors::NodError;
 use crate::identity::NodeId;
 use crate::node_config::{HttpCacheConfig, StateConfig};
@@ -45,6 +46,20 @@ pub const DEFAULT_CACHE_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_CACHE_QUARANTINE_SECS: u64 = 60;
 /// Default per-peer concurrent request cap when not overridden.
 pub const DEFAULT_CACHE_PEER_CONCURRENCY: u32 = 8;
+/// Default Tier 1b peer-cache hard byte quota (1 GiB).
+pub const DEFAULT_CACHE_PEER_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default Tier 1b entry TTL (24 hours).
+pub const DEFAULT_CACHE_PEER_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+/// Default Tier 1b manifest bound.
+pub const DEFAULT_CACHE_PEER_CACHE_MAX_MANIFESTS: u32 = 4096;
+/// Default Tier 1b per-peer concurrent request cap.
+pub const DEFAULT_CACHE_PEER_CACHE_CONCURRENCY: u32 = 8;
+/// Default seeding chunks assigned to one peer per round.
+pub const DEFAULT_CACHE_SEEDING_MAX_CHUNKS_PER_PEER: u32 = 64;
+/// Default seeding concurrent chunk streams per peer.
+pub const DEFAULT_CACHE_SEEDING_PARALLEL_CHUNKS_PER_PEER: u32 = 4;
+/// Default prefetch root path bound per run.
+pub const DEFAULT_CACHE_PREFETCH_MAX_PATHS: u32 = 256;
 
 /// Strict `[cache]` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -83,6 +98,15 @@ pub struct CacheConfig {
     /// Client-side peer/upstream fetch configuration.
     #[serde(default)]
     pub fetch: CacheFetchConfig,
+    /// Optional Tier 1b bounded peer-cache role (`[cache.peer]`).
+    #[serde(default)]
+    pub peer: CachePeerCacheConfig,
+    /// Rollout-aware peer seeding preference hints (`[cache.seeding]`).
+    #[serde(default)]
+    pub seeding: CacheSeedingConfig,
+    /// Explicit policy-gated prefetch destination rules (`[cache.prefetch]`).
+    #[serde(default)]
+    pub prefetch: CachePrefetchConfig,
     /// Active Nix signing key file paths (mode 0600; required for server-side
     /// signing).
     #[serde(default)]
@@ -137,6 +161,9 @@ impl Default for CacheConfig {
             gc_grace_secs: DEFAULT_CACHE_GC_GRACE_SECS,
             stage: CacheStageConfig::default(),
             fetch: CacheFetchConfig::default(),
+            peer: CachePeerCacheConfig::default(),
+            seeding: CacheSeedingConfig::default(),
+            prefetch: CachePrefetchConfig::default(),
             signing_key_paths: Vec::new(),
             upstream_http_caches: Vec::new(),
             chunking: CacheChunkingConfig::default(),
@@ -199,6 +226,9 @@ impl CacheConfig {
         self.trust_policy()?;
         self.stage.validate()?;
         self.fetch.validate()?;
+        self.peer.validate()?;
+        self.seeding.validate()?;
+        self.prefetch.validate()?;
         self.http.validate()?;
         Ok(())
     }
@@ -809,6 +839,280 @@ impl CacheFetchConfig {
     }
 }
 
+/// `[cache.peer]` optional Tier 1b bounded, evictable peer-cache role.
+///
+/// Disabled by default, default-deny namespaces, hard quota with no pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePeerCacheConfig {
+    /// Enable the optional Tier 1b bounded peer-cache role.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hard byte quota for the peer cache (fail-closed).
+    #[serde(default = "default_peer_cache_max_bytes")]
+    pub max_bytes: u64,
+    /// Optional filesystem percentage cap (1..=90) applied on top of bytes.
+    #[serde(default)]
+    pub max_disk_percent: Option<u8>,
+    /// Namespaces allowed to be cached/served (required when enabled).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Entry TTL in seconds (expired manifests/chunks are evicted).
+    #[serde(default = "default_peer_cache_ttl")]
+    pub ttl_secs: u64,
+    /// Per-peer concurrent request cap.
+    #[serde(default = "default_peer_cache_concurrency")]
+    pub max_concurrent_requests: u32,
+    /// Per-peer request rate cap (0 = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: u32,
+    /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
+    #[serde(default)]
+    pub max_bytes_per_sec: u64,
+    /// Maximum cached manifests.
+    #[serde(default = "default_peer_cache_max_manifests")]
+    pub max_manifests: u32,
+    /// Deterministic admission/eviction policy (no pins ever).
+    #[serde(default)]
+    pub eviction_policy: CachePeerCacheEvictionPolicy,
+}
+
+fn default_peer_cache_max_bytes() -> u64 {
+    DEFAULT_CACHE_PEER_CACHE_MAX_BYTES
+}
+
+fn default_peer_cache_ttl() -> u64 {
+    DEFAULT_CACHE_PEER_CACHE_TTL_SECS
+}
+
+fn default_peer_cache_concurrency() -> u32 {
+    DEFAULT_CACHE_PEER_CACHE_CONCURRENCY
+}
+
+fn default_peer_cache_max_manifests() -> u32 {
+    DEFAULT_CACHE_PEER_CACHE_MAX_MANIFESTS
+}
+
+impl Default for CachePeerCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_bytes: default_peer_cache_max_bytes(),
+            max_disk_percent: None,
+            namespaces: Vec::new(),
+            ttl_secs: default_peer_cache_ttl(),
+            max_concurrent_requests: default_peer_cache_concurrency(),
+            max_requests_per_sec: 0,
+            max_bytes_per_sec: 0,
+            max_manifests: default_peer_cache_max_manifests(),
+            eviction_policy: CachePeerCacheEvictionPolicy::Lru,
+        }
+    }
+}
+
+impl CachePeerCacheConfig {
+    /// Validates Tier 1b quota/namespaces/caps.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let mut namespaces = BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = CacheNamespace::parse(namespace)
+                .map_err(|error| NodError::config(format!("cache.peer.namespaces: {error}")))?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(
+                    "cache.peer.namespaces contains duplicates",
+                ));
+            }
+        }
+        if self.enabled && self.namespaces.is_empty() {
+            return Err(NodError::config(
+                "cache.peer.namespaces must not be empty when cache.peer.enabled = true",
+            ));
+        }
+        if self.max_bytes == 0 {
+            return Err(NodError::config(
+                "cache.peer.max_bytes must be greater than zero",
+            ));
+        }
+        if let Some(percent) = self.max_disk_percent {
+            if percent == 0 || percent > 90 {
+                return Err(NodError::config(
+                    "cache.peer.max_disk_percent must be 1..=90",
+                ));
+            }
+        }
+        if self.ttl_secs == 0 {
+            return Err(NodError::config(
+                "cache.peer.ttl_secs must be greater than zero",
+            ));
+        }
+        if self.max_concurrent_requests == 0 || self.max_concurrent_requests > 64 {
+            return Err(NodError::config(
+                "cache.peer.max_concurrent_requests must be 1..=64",
+            ));
+        }
+        if self.max_manifests == 0 || self.max_manifests > 100_000 {
+            return Err(NodError::config(
+                "cache.peer.max_manifests must be 1..=100000",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parsed enabled namespaces.
+    pub fn parsed_namespaces(&self) -> Result<BTreeSet<CacheNamespace>, NodError> {
+        self.namespaces
+            .iter()
+            .map(|value| {
+                CacheNamespace::parse(value)
+                    .map_err(|error| NodError::config(format!("cache.peer.namespaces: {error}")))
+            })
+            .collect()
+    }
+}
+
+/// `[cache.seeding]` rollout-aware source preference hints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSeedingConfig {
+    /// Prefer authorized Tier 0 peers from earlier activated rollout waves.
+    #[serde(default = "default_true")]
+    pub wave_preference: bool,
+    /// Configured rollout wave of this node (advisory hint coordinate).
+    #[serde(default)]
+    pub rollout_wave: Option<u32>,
+    /// Rollback window: prefer previous-generation Tier 0 hints, then Tier 2.
+    #[serde(default)]
+    pub rollback: bool,
+    /// Maximum chunks assigned to one peer per fetch round.
+    #[serde(default = "default_seeding_max_chunks_per_peer")]
+    pub max_chunks_per_peer: u32,
+    /// Maximum concurrent chunk streams per peer.
+    #[serde(default = "default_seeding_parallel_chunks_per_peer")]
+    pub max_parallel_chunks_per_peer: u32,
+    /// Publish local Tier 0 availability hints after import/activation.
+    #[serde(default = "default_true")]
+    pub publish_availability: bool,
+}
+
+fn default_seeding_max_chunks_per_peer() -> u32 {
+    DEFAULT_CACHE_SEEDING_MAX_CHUNKS_PER_PEER
+}
+
+fn default_seeding_parallel_chunks_per_peer() -> u32 {
+    DEFAULT_CACHE_SEEDING_PARALLEL_CHUNKS_PER_PEER
+}
+
+impl Default for CacheSeedingConfig {
+    fn default() -> Self {
+        Self {
+            wave_preference: true,
+            rollout_wave: None,
+            rollback: false,
+            max_chunks_per_peer: default_seeding_max_chunks_per_peer(),
+            max_parallel_chunks_per_peer: default_seeding_parallel_chunks_per_peer(),
+            publish_availability: true,
+        }
+    }
+}
+
+impl CacheSeedingConfig {
+    /// Validates seeding bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.max_chunks_per_peer == 0 || self.max_chunks_per_peer > 100_000 {
+            return Err(NodError::config(
+                "cache.seeding.max_chunks_per_peer must be 1..=100000",
+            ));
+        }
+        if self.max_parallel_chunks_per_peer == 0 || self.max_parallel_chunks_per_peer > 64 {
+            return Err(NodError::config(
+                "cache.seeding.max_parallel_chunks_per_peer must be 1..=64",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[cache.prefetch]` explicit policy-gated prefetch destination rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePrefetchConfig {
+    /// Enable explicit `cache.prefetch` operations (off by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Namespaces where prefetch is allowed (required when enabled).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Allow prefetch to fetch/import into the local Nix store (seed nodes).
+    #[serde(default)]
+    pub allow_store: bool,
+    /// Allow prefetch to fill the Tier 1b peer cache without importing.
+    #[serde(default)]
+    pub allow_tier1b: bool,
+    /// Maximum root paths per prefetch request.
+    #[serde(default = "default_prefetch_max_paths")]
+    pub max_paths: u32,
+}
+
+fn default_prefetch_max_paths() -> u32 {
+    DEFAULT_CACHE_PREFETCH_MAX_PATHS
+}
+
+impl Default for CachePrefetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            namespaces: Vec::new(),
+            allow_store: false,
+            allow_tier1b: false,
+            max_paths: default_prefetch_max_paths(),
+        }
+    }
+}
+
+impl CachePrefetchConfig {
+    /// Validates prefetch policy bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let mut namespaces = BTreeSet::new();
+        for namespace in &self.namespaces {
+            let parsed = CacheNamespace::parse(namespace)
+                .map_err(|error| NodError::config(format!("cache.prefetch.namespaces: {error}")))?;
+            if !namespaces.insert(parsed) {
+                return Err(NodError::config(
+                    "cache.prefetch.namespaces contains duplicates",
+                ));
+            }
+        }
+        if self.enabled && self.namespaces.is_empty() {
+            return Err(NodError::config(
+                "cache.prefetch.namespaces must not be empty when cache.prefetch.enabled = true",
+            ));
+        }
+        if self.enabled && !self.allow_store && !self.allow_tier1b {
+            return Err(NodError::config(
+                "cache.prefetch must allow at least one of store or tier1b when enabled",
+            ));
+        }
+        if self.max_paths == 0 || self.max_paths > 4096 {
+            return Err(NodError::config(
+                "cache.prefetch.max_paths must be 1..=4096",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parsed allowed namespaces.
+    pub fn parsed_namespaces(&self) -> Result<BTreeSet<CacheNamespace>, NodError> {
+        self.namespaces
+            .iter()
+            .map(|value| {
+                CacheNamespace::parse(value).map_err(|error| {
+                    NodError::config(format!("cache.prefetch.namespaces: {error}"))
+                })
+            })
+            .collect()
+    }
+}
+
 /// `[cache.http]` opt-in HTTP binary-cache listener configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1073,6 +1377,66 @@ mod tests {
             ..Default::default()
         };
         assert!(fetch.validate().is_err());
+
+        let peer = CachePeerCacheConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(peer.validate().is_err());
+        let peer = CachePeerCacheConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            ..Default::default()
+        };
+        peer.validate().unwrap();
+        let peer = CachePeerCacheConfig {
+            max_disk_percent: Some(0),
+            ..Default::default()
+        };
+        assert!(peer.validate().is_err());
+        let peer = CachePeerCacheConfig {
+            eviction_policy: CachePeerCacheEvictionPolicy::Fifo,
+            ..Default::default()
+        };
+        peer.validate().unwrap();
+        let seeding = CacheSeedingConfig {
+            max_parallel_chunks_per_peer: 0,
+            ..Default::default()
+        };
+        assert!(seeding.validate().is_err());
+        let prefetch = CachePrefetchConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(prefetch.validate().is_err());
+        let prefetch = CachePrefetchConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            allow_tier1b: true,
+            ..Default::default()
+        };
+        prefetch.validate().unwrap();
+    }
+
+    #[test]
+    fn peer_cache_seeding_and_prefetch_config_parse_from_toml() {
+        let parsed = NodeConfig::parse(
+            "[cache]\nenabled = true\n[cache.peer]\nenabled = true\nmax_bytes = 4096\nnamespaces = [\"default\"]\neviction_policy = \"fifo\"\n[cache.seeding]\nrollout_wave = 2\nrollback = true\nmax_chunks_per_peer = 8\nmax_parallel_chunks_per_peer = 2\n[cache.prefetch]\nenabled = true\nnamespaces = [\"default\"]\nallow_tier1b = true\n",
+        )
+        .unwrap();
+        assert!(parsed.cache.peer.enabled);
+        assert_eq!(parsed.cache.peer.max_bytes, 4096);
+        assert_eq!(
+            parsed.cache.peer.eviction_policy,
+            CachePeerCacheEvictionPolicy::Fifo
+        );
+        assert_eq!(parsed.cache.seeding.rollout_wave, Some(2));
+        assert!(parsed.cache.seeding.rollback);
+        assert_eq!(parsed.cache.seeding.max_chunks_per_peer, 8);
+        assert!(parsed.cache.prefetch.enabled);
+        assert!(parsed.cache.prefetch.allow_tier1b);
+        assert!(NodeConfig::parse("[cache.peer]\nenabled = true\n").is_err());
+        assert!(NodeConfig::parse("[cache.peer]\nunknown = 1\n").is_err());
     }
 
     #[test]

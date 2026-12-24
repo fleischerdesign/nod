@@ -12,7 +12,7 @@ use crate::cache::{
     CacheOperationContext, CachePinKind, CachePinRequest, CachePushOutcome, CacheRebuildRequest,
     CacheUnpinRequest, CacheVerifyRequest,
 };
-use crate::cache_peer::{CacheFetchRequest, CachePeersRequest};
+use crate::cache_peer::{CacheFetchRequest, CachePeersRequest, CachePrefetchRequest};
 use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::governance::{enforce_destructive, DestructiveCheck};
@@ -22,7 +22,9 @@ use nod_domain::cache::model::{
     CacheDeleteReport, CacheExportReport, CacheGcReport, CachePinReport, CacheRebuildReport,
     CacheStatus, CacheVerifyReport,
 };
-use nod_domain::cache::peer::{CacheFetchReport, CachePeersReport};
+use nod_domain::cache::peer::{
+    CacheFetchReport, CachePeersReport, CachePrefetchReport, CachePrefetchTarget,
+};
 use nod_domain::cache::CacheNamespace;
 use nod_domain::time::now;
 
@@ -59,6 +61,30 @@ pub struct CacheFetchInput {
     /// Approval id when policy requires one.
     #[serde(default)]
     pub approval_id: Option<String>,
+}
+
+/// Input for `cache_prefetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePrefetchInput {
+    /// Namespace (defaults to the runtime namespace).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Root Nix store paths to prefetch.
+    pub paths: Vec<String>,
+    /// Prefetch each path's full reference closure (default true).
+    #[serde(default = "default_true")]
+    pub closure: bool,
+    /// Prefetch target (`store` or `tier1b`; default `store`).
+    #[serde(default = "default_prefetch_target")]
+    pub target: String,
+    /// Approval id when policy requires one.
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+fn default_prefetch_target() -> String {
+    "store".to_string()
 }
 
 /// Input for `cache_push`.
@@ -350,6 +376,53 @@ pub async fn cache_fetch(
     result.map_err(ApiError::from)
 }
 
+/// Explicitly prefetches store paths/closures into the local store or the
+/// configured bounded Tier 1b peer cache under policy, audit and events.
+pub async fn cache_prefetch(
+    ctx: &OperationsContext,
+    input: CachePrefetchInput,
+) -> Result<CachePrefetchReport, ApiError> {
+    if input.paths.is_empty() {
+        return Err(ApiError::invalid_input(
+            "cache_prefetch requires at least one store path",
+        ));
+    }
+    let target = CachePrefetchTarget::parse(&input.target)
+        .map_err(|error| ApiError::invalid_input(error.to_string()))?;
+    authorize_cache(
+        ctx,
+        CapabilityId::CachePrefetch,
+        input.approval_id.clone(),
+        true,
+    )
+    .await?;
+    let app = ctx.app()?;
+    let service = app.cache_peer_service().map_err(ApiError::from)?;
+    let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
+    let events = OperationEvents::start(&app, CapabilityId::CachePrefetch.as_str(), Vec::new());
+    let context = cache_context(ctx, &events.run_id().to_string());
+    let result = service
+        .prefetch(CachePrefetchRequest {
+            namespace,
+            store_paths: input.paths,
+            closure: input.closure,
+            target,
+            context,
+        })
+        .await;
+    match &result {
+        Ok(report) => events.finish(
+            true,
+            Some(format!(
+                "prefetched {} manifest(s), {} chunk(s)",
+                report.manifests, report.chunks_admitted
+            )),
+        ),
+        Err(error) => events.finish(false, Some(error.to_string())),
+    }
+    result.map_err(ApiError::from)
+}
+
 /// Pushes Nix store paths into the cache.
 pub async fn cache_push(
     ctx: &OperationsContext,
@@ -554,18 +627,30 @@ pub async fn cache_export(
     let namespace = resolve_namespace(ctx, input.namespace.as_deref())?;
     let events = OperationEvents::start(&app, CapabilityId::CacheExport.as_str(), Vec::new());
     let context = cache_context(ctx, &events.run_id().to_string());
+    let destination = input.destination;
     let result = service
         .export(CacheExportRequest {
-            namespace,
-            destination: input.destination,
+            namespace: namespace.clone(),
+            destination: destination.clone(),
             context,
         })
         .await;
+    let result = match result {
+        Ok(report) => match app.cache_peer_service_opt() {
+            Some(peer) => peer
+                .export_peer_cache(&namespace, &destination)
+                .await
+                .map(|_| report)
+                .map_err(ApiError::from),
+            None => Ok(report),
+        },
+        Err(error) => Err(ApiError::from(error)),
+    };
     match &result {
         Ok(_) => events.finish(true, None),
         Err(error) => events.finish(false, Some(error.to_string())),
     }
-    result.map_err(ApiError::from)
+    result
 }
 
 /// Deletes cache paths or a whole namespace.
@@ -592,18 +677,29 @@ pub async fn cache_delete(
     let context = cache_context(ctx, &events.run_id().to_string());
     let result = service
         .delete(CacheDeleteRequest {
-            namespace,
+            namespace: namespace.clone(),
             store_paths: input.store_paths,
             delete_namespace: input.delete_namespace,
             reason: input.reason,
             context,
         })
         .await;
+    let result = match result {
+        Ok(report) => {
+            if input.delete_namespace {
+                if let Some(peer) = app.cache_peer_service_opt() {
+                    let _ = peer.clear_peer_cache_namespace(&namespace).await;
+                }
+            }
+            Ok(report)
+        }
+        Err(error) => Err(ApiError::from(error)),
+    };
     match &result {
         Ok(_) => events.finish(true, None),
         Err(error) => events.finish(false, Some(error.to_string())),
     }
-    result.map_err(ApiError::from)
+    result
 }
 
 /// Rebuilds the embedded metadata index from storage.
@@ -625,16 +721,29 @@ pub async fn cache_rebuild_index(
     let context = cache_context(ctx, &events.run_id().to_string());
     let result = service
         .rebuild_index(CacheRebuildRequest {
-            namespace,
+            namespace: namespace.clone(),
             reset: input.reset,
             context,
         })
         .await;
+    let result = match result {
+        Ok(mut report) => {
+            if let Some(peer) = app.cache_peer_service_opt() {
+                if let Ok(peer_report) = peer.rebuild_peer_cache_namespace(&namespace).await {
+                    report.invalid_objects = report
+                        .invalid_objects
+                        .saturating_add(peer_report.corruptions);
+                }
+            }
+            Ok(report)
+        }
+        Err(error) => Err(ApiError::from(error)),
+    };
     match &result {
         Ok(_) => events.finish(true, None),
         Err(error) => events.finish(false, Some(error.to_string())),
     }
-    result.map_err(ApiError::from)
+    result
 }
 
 #[cfg(test)]
@@ -723,7 +832,7 @@ mod tests {
         .with_actor(actor())
         .with_policy(Some(Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str(
-                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n",
+                "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"push\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_push\"]\neffect = \"require_approval\"\n[[rules]]\nid = \"prefetch\"\nactors = [\"user:alice\"]\ncapabilities = [\"cache_prefetch\"]\neffect = \"require_approval\"\n",
             )
             .unwrap(),
         ))));
@@ -739,5 +848,31 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.body.code, "policy.approval_required");
+        let error = cache_prefetch(
+            &require,
+            CachePrefetchInput {
+                namespace: None,
+                paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into()],
+                closure: true,
+                target: "tier1b".into(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.approval_required");
+        let error = cache_prefetch(
+            &deny,
+            CachePrefetchInput {
+                namespace: None,
+                paths: vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into()],
+                closure: true,
+                target: "store".into(),
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "policy.denied");
     }
 }

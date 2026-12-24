@@ -78,22 +78,32 @@
           "$ref": "#/$defs/CachePeerMetrics",
           "default": {
             "corrupt_chunks": 0,
+            "fallback_reasons": {},
             "fetch_failures": 0,
             "fetches": 0,
             "imported_paths": 0,
             "imports": 0,
             "local_store_bytes_skipped": 0,
             "local_store_skips": 0,
+            "peer_busy": 0,
             "peer_chunk_requests": 0,
             "peer_denied": 0,
             "peer_failures": 0,
             "peer_fallbacks": 0,
             "peer_manifest_requests": 0,
+            "peer_rate_limited": 0,
+            "prefetch_bytes": 0,
+            "prefetch_chunks": 0,
+            "prefetch_failures": 0,
+            "prefetch_paths": 0,
+            "prefetch_runs": 0,
             "quarantined_chunks": 0,
             "source_tier0_bytes": 0,
             "source_tier0_chunks": 0,
             "source_tier1_bytes": 0,
             "source_tier1_chunks": 0,
+            "source_tier1b_bytes": 0,
+            "source_tier1b_chunks": 0,
             "source_tier2_bytes": 0,
             "source_tier2_chunks": 0,
             "source_upstream_bytes": 0,
@@ -103,10 +113,20 @@
             "tier0_failures": 0,
             "tier0_served_bytes": 0,
             "tier0_served_chunks": 0,
+            "tier1b_admissions": 0,
+            "tier1b_evicted_bytes": 0,
+            "tier1b_evictions": 0,
+            "tier1b_hits": 0,
+            "tier1b_misses": 0,
+            "tier1b_quota_rejects": 0,
+            "tier1b_served_bytes": 0,
+            "tier1b_served_chunks": 0,
             "tier2_served_bytes": 0,
             "tier2_served_chunks": 0,
             "upstream_http_failures": 0,
-            "upstream_http_requests": 0
+            "upstream_http_requests": 0,
+            "wave_seeding_hits": 0,
+            "wave_seeding_misses": 0
           },
           "description": "Peer/Tier 0/Tier 1/source metrics (additive counters)."
         },
@@ -152,6 +172,197 @@
       "description": "Validated cache namespace identifier.",
       "type": "string"
     },
+    "CachePeerCacheEvictionPolicy": {
+      "description": "Deterministic Tier 1b eviction policy.",
+      "oneOf": [
+        {
+          "const": "lru",
+          "description": "Evict least-recently-accessed manifests first.",
+          "type": "string"
+        },
+        {
+          "const": "fifo",
+          "description": "Evict oldest-admitted manifests first.",
+          "type": "string"
+        }
+      ]
+    },
+    "CachePeerCacheStats": {
+      "additionalProperties": false,
+      "description": "Runtime snapshot of the optional Tier 1b bounded peer cache (no pins).",
+      "properties": {
+        "active_reads": {
+          "default": 0,
+          "description": "Chunks currently being read (eviction skips these).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "admissions": {
+          "default": 0,
+          "description": "Manifests admitted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "default": 0,
+          "description": "Distinct cached chunks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cleanup_runs": {
+          "default": 0,
+          "description": "Cleanup passes performed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "corruptions": {
+          "default": 0,
+          "description": "Corrupt files detected/quarantined.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effective_max_bytes": {
+          "default": 0,
+          "description": "Effective hard quota after applying the percentage cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether the Tier 1b peer cache role is enabled.",
+          "type": "boolean"
+        },
+        "evicted_bytes": {
+          "default": 0,
+          "description": "Bytes reclaimed by evictions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evictions": {
+          "default": 0,
+          "description": "Manifests evicted (TTL, quota or corruption).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hits": {
+          "default": 0,
+          "description": "Manifest hit count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifests": {
+          "default": 0,
+          "description": "Cached manifests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes": {
+          "default": 0,
+          "description": "Configured hard byte quota.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes_per_sec": {
+          "default": 0,
+          "description": "Per-peer bandwidth cap (0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_requests": {
+          "default": 0,
+          "description": "Per-peer concurrent request cap.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_disk_percent": {
+          "default": null,
+          "description": "Optional filesystem percentage cap.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_manifests": {
+          "default": 0,
+          "description": "Maximum cached manifests.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_sec": {
+          "default": 0,
+          "description": "Per-peer request rate cap (0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "misses": {
+          "default": 0,
+          "description": "Manifest/chunk miss count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces allowed to be cached/served (default-deny when empty).",
+          "items": {
+            "$ref": "#/$defs/CacheNamespace"
+          },
+          "type": "array"
+        },
+        "peak_bytes": {
+          "default": 0,
+          "description": "Peak used bytes observed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "policy": {
+          "$ref": "#/$defs/CachePeerCacheEvictionPolicy",
+          "default": "lru",
+          "description": "Eviction policy."
+        },
+        "quota_rejects": {
+          "default": 0,
+          "description": "Quota rejections (fail-closed).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl_secs": {
+          "default": 0,
+          "description": "Entry TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_bytes": {
+          "default": 0,
+          "description": "Bytes currently used (chunks + manifest metadata).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "CachePeerMetrics": {
       "additionalProperties": false,
       "description": "Peer cache metrics nested in [`CacheMetrics`] (additive counters).",
@@ -162,6 +373,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "fallback_reasons": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Counter of fallback reasons keyed by safe fixed reason labels.",
+          "type": "object"
         },
         "fetch_failures": {
           "default": 0,
@@ -205,6 +426,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "peer_busy": {
+          "default": 0,
+          "description": "Per-peer concurrent cache request rejections.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "peer_chunk_requests": {
           "default": 0,
           "description": "Authorized peer chunk requests served.",
@@ -240,6 +468,48 @@
           "minimum": 0,
           "type": "integer"
         },
+        "peer_rate_limited": {
+          "default": 0,
+          "description": "Per-peer rate-limited cache requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_bytes": {
+          "default": 0,
+          "description": "Bytes fetched/admitted by prefetch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_chunks": {
+          "default": 0,
+          "description": "Chunks fetched/admitted by prefetch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_failures": {
+          "default": 0,
+          "description": "Prefetch failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_paths": {
+          "default": 0,
+          "description": "Store paths prefetched.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_runs": {
+          "default": 0,
+          "description": "Prefetch runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "quarantined_chunks": {
           "default": 0,
           "description": "Sources placed in quarantine/backoff.",
@@ -271,6 +541,20 @@
         "source_tier1_chunks": {
           "default": 0,
           "description": "Chunks resumed from local Tier 1 staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier1b_bytes": {
+          "default": 0,
+          "description": "Bytes fetched from Tier 1b peer-cache nodes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_tier1b_chunks": {
+          "default": 0,
+          "description": "Chunks fetched from Tier 1b peer-cache nodes.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -338,6 +622,62 @@
           "minimum": 0,
           "type": "integer"
         },
+        "tier1b_admissions": {
+          "default": 0,
+          "description": "Tier 1b manifests admitted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_evicted_bytes": {
+          "default": 0,
+          "description": "Tier 1b bytes evicted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_evictions": {
+          "default": 0,
+          "description": "Tier 1b manifest evictions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_hits": {
+          "default": 0,
+          "description": "Tier 1b manifest hits.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_misses": {
+          "default": 0,
+          "description": "Tier 1b manifest/chunk misses.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_quota_rejects": {
+          "default": 0,
+          "description": "Tier 1b quota rejections.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_served_bytes": {
+          "default": 0,
+          "description": "Bytes served to peers from Tier 1b peer cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tier1b_served_chunks": {
+          "default": 0,
+          "description": "Chunks served to peers from Tier 1b peer cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tier2_served_bytes": {
           "default": 0,
           "description": "Bytes served to peers from Tier 2 storage.",
@@ -362,6 +702,20 @@
         "upstream_http_requests": {
           "default": 0,
           "description": "Upstream HTTP narinfo/NAR requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wave_seeding_hits": {
+          "default": 0,
+          "description": "Chunks fetched from preferred earlier-wave sources.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wave_seeding_misses": {
+          "default": 0,
+          "description": "Chunks fetched from fallback sources while wave seeding was active.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -404,6 +758,113 @@
         "max_chunks",
         "max_pins"
       ],
+      "type": "object"
+    },
+    "CacheSeedingStatus": {
+      "additionalProperties": false,
+      "description": "Rollout/seeding state surfaced by status/peers.",
+      "properties": {
+        "availability_hints": {
+          "default": 0,
+          "description": "Active availability hints loaded at snapshot time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "availability_ttl_secs": {
+          "default": 0,
+          "description": "Availability hint TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Whether earlier-wave source preference is enabled.",
+          "type": "boolean"
+        },
+        "max_chunks_per_peer": {
+          "default": 0,
+          "description": "Max chunks assigned to one peer per fetch round.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_chunks_per_peer": {
+          "default": 0,
+          "description": "Max concurrent chunk streams per peer.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefetch_allow_store": {
+          "default": false,
+          "description": "Whether prefetch may import into the local Nix store.",
+          "type": "boolean"
+        },
+        "prefetch_allow_tier1b": {
+          "default": false,
+          "description": "Whether prefetch may fill the Tier 1b peer cache.",
+          "type": "boolean"
+        },
+        "prefetch_enabled": {
+          "default": false,
+          "description": "Whether explicit prefetch policy is enabled.",
+          "type": "boolean"
+        },
+        "prefetch_namespaces": {
+          "default": [],
+          "description": "Prefetch-enabled namespaces.",
+          "items": {
+            "$ref": "#/$defs/CacheNamespace"
+          },
+          "type": "array"
+        },
+        "rollback": {
+          "default": false,
+          "description": "Whether rollback previous-generation preference is active.",
+          "type": "boolean"
+        },
+        "rollout_wave": {
+          "default": null,
+          "description": "Configured rollout wave of this node, when any.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wave_preference": {
+          "default": false,
+          "description": "Whether earlier-wave preference is enabled.",
+          "type": "boolean"
+        },
+        "wave_seeding_hit_ratio_bps": {
+          "default": null,
+          "description": "Hit ratio in basis points when there were any wave-seeding decisions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wave_seeding_hits": {
+          "default": 0,
+          "description": "Chunks fetched from preferred earlier-wave sources.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wave_seeding_misses": {
+          "default": 0,
+          "description": "Chunks fetched from fallback sources while wave seeding applied.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "CacheStageStats": {
@@ -585,6 +1046,27 @@
           "$ref": "#/$defs/CacheQuota",
           "description": "Configured quota."
         },
+        "seeding": {
+          "$ref": "#/$defs/CacheSeedingStatus",
+          "default": {
+            "availability_hints": 0,
+            "availability_ttl_secs": 0,
+            "enabled": false,
+            "max_chunks_per_peer": 0,
+            "max_parallel_chunks_per_peer": 0,
+            "prefetch_allow_store": false,
+            "prefetch_allow_tier1b": false,
+            "prefetch_enabled": false,
+            "prefetch_namespaces": [],
+            "rollback": false,
+            "rollout_wave": null,
+            "wave_preference": false,
+            "wave_seeding_hit_ratio_bps": null,
+            "wave_seeding_hits": 0,
+            "wave_seeding_misses": 0
+          },
+          "description": "Rollout-aware seeding state."
+        },
         "staging": {
           "$ref": "#/$defs/CacheStageStats",
           "default": {
@@ -621,6 +1103,36 @@
             "namespaces": []
           },
           "description": "Tier 0 local-store on-demand serving status."
+        },
+        "tier1b": {
+          "$ref": "#/$defs/CachePeerCacheStats",
+          "default": {
+            "active_reads": 0,
+            "admissions": 0,
+            "chunks": 0,
+            "cleanup_runs": 0,
+            "corruptions": 0,
+            "effective_max_bytes": 0,
+            "enabled": false,
+            "evicted_bytes": 0,
+            "evictions": 0,
+            "hits": 0,
+            "manifests": 0,
+            "max_bytes": 0,
+            "max_bytes_per_sec": 0,
+            "max_concurrent_requests": 0,
+            "max_disk_percent": null,
+            "max_manifests": 0,
+            "max_requests_per_sec": 0,
+            "misses": 0,
+            "namespaces": [],
+            "peak_bytes": 0,
+            "policy": "lru",
+            "quota_rejects": 0,
+            "ttl_secs": 0,
+            "used_bytes": 0
+          },
+          "description": "Optional Tier 1b bounded peer-cache status."
         },
         "used_bytes": {
           "description": "Used bytes.",

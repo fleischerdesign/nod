@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `cache_prefetch`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "closure": {
+      "default": true,
+      "description": "Prefetch each path's full reference closure (default true).",
+      "type": "boolean"
+    },
+    "namespace": {
+      "default": null,
+      "description": "Namespace (defaults to the runtime namespace).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paths": {
+      "description": "Root Nix store paths to prefetch.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "target": {
+      "default": "store",
+      "description": "Prefetch target (`store` or `tier1b`; default `store`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "paths"
+  ],
+  "title": "CachePrefetchInput",
+  "type": "object"
+}

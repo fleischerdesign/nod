@@ -55,6 +55,13 @@ impl ConfiguredPeer {
         if peer
             .expected_capabilities
             .iter()
+            .any(|id| id.as_str() == builtin::CACHE_PEER)
+        {
+            tiers.push(CacheTier::Tier1b);
+        }
+        if peer
+            .expected_capabilities
+            .iter()
             .any(|id| id.as_str() == builtin::CACHE_SERVE)
         {
             tiers.push(CacheTier::Tier2);
@@ -131,6 +138,8 @@ impl CachePeerDiscoveryPort for ConfiguredCachePeerDiscovery {
                     expires_at: None,
                     max_concurrent_requests: peer.max_concurrent_requests,
                     max_bytes_per_sec: peer.max_bytes_per_sec,
+                    rollout_wave: None,
+                    previous_generation: false,
                 });
             }
         }
@@ -236,13 +245,18 @@ mod tests {
             "untrusted".into(),
             peer(2, Vec::new(), vec![builtin::STORE_SERVE]),
         );
+        peers.insert(
+            "edge-cache".into(),
+            peer(3, vec!["default"], vec![builtin::CACHE_PEER]),
+        );
         let dir = ConfiguredCachePeerDiscovery::from_peers(&peers).unwrap();
         let namespace = CacheNamespace::default();
         let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
         let candidates = dir.candidates(&namespace, root).await.unwrap();
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].tier, CacheTier::Tier0);
-        assert_eq!(candidates[1].tier, CacheTier::Tier2);
+        assert_eq!(candidates[1].tier, CacheTier::Tier1b);
+        assert_eq!(candidates[2].tier, CacheTier::Tier2);
         assert_eq!(candidates[0].max_concurrent_requests, 2);
         let peer_id = NodeId::parse_hex(
             &nod_domain::identity::NodeKeypair::from_secret_bytes([2; 32])
@@ -259,10 +273,12 @@ mod tests {
             .list_peers(Some(&namespace), from_unix_secs(1))
             .await
             .unwrap();
-        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].name, "cache");
         assert_eq!(listed[0].tiers, vec![CacheTier::Tier0, CacheTier::Tier2]);
+        assert_eq!(listed[1].name, "edge-cache");
+        assert_eq!(listed[1].tiers, vec![CacheTier::Tier1b]);
         let all = dir.list_peers(None, from_unix_secs(1)).await.unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
     }
 }

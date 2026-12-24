@@ -11,17 +11,22 @@ use chrono::Duration as ChronoDuration;
 use nod_application::coordinator::CoordinatorControlPort;
 use nod_application::execution::ExecutionRouter;
 use nod_application::remote_security::AuditForwardService;
+use nod_domain::artifact::ArtifactHash;
+use nod_domain::cache::model::CacheNamespace;
+use nod_domain::cache::peer::CacheAvailabilityRecord;
 use nod_domain::canonical::canonicalize_value;
 use nod_domain::capability::{EffectiveCapability, NodeCapabilityId};
 use nod_domain::coordinator::{
     CoordinatorAuditSummary, CoordinatorLeaseRecord, CoordinatorLeaseState, CoordinatorNodeRecord,
     CoordinatorQueueEntry, CoordinatorQueueState, CoordinatorSnapshot,
+    COORDINATOR_AVAILABILITY_MAX_ENTRIES, COORDINATOR_AVAILABILITY_MAX_TTL_SECS,
     COORDINATOR_SNAPSHOT_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::host::{HostEntity, NodePeer};
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::ports::artifact::ArtifactCachePort;
+use nod_domain::ports::cache_peer::CacheAvailabilityHintPort;
 use nod_domain::ports::capability_executor::{
     CapabilityProgressCallback, CapabilityRequest, RemoteNodePort,
 };
@@ -173,6 +178,48 @@ struct CoordinatorState {
     queue: BTreeMap<(NodeId, u64), CoordinatorQueueEntry>,
     leases: BTreeMap<(NodeId, String), CoordinatorLeaseRecord>,
     audit: CoordinatorAuditSummary,
+    cache_availability: Vec<CacheAvailabilityRecord>,
+}
+
+fn availability_key(
+    record: &CacheAvailabilityRecord,
+) -> (
+    NodeId,
+    String,
+    Option<String>,
+    nod_domain::cache::peer::CacheTier,
+    ArtifactHash,
+) {
+    (
+        record.node_id,
+        record.namespace.as_str().to_string(),
+        record.store_path.clone(),
+        record.tier,
+        record.manifest_hash,
+    )
+}
+
+fn sorted_availability(
+    records: &[CacheAvailabilityRecord],
+    namespace: Option<&CacheNamespace>,
+    now: Timestamp,
+) -> Vec<CacheAvailabilityRecord> {
+    let mut out: Vec<CacheAvailabilityRecord> = records
+        .iter()
+        .filter(|record| now < record.expires_at)
+        .filter(|record| namespace.is_none_or(|namespace| &record.namespace == namespace))
+        .cloned()
+        .collect();
+    out.sort_by(|left, right| {
+        left.namespace
+            .cmp(&right.namespace)
+            .then_with(|| left.store_path.cmp(&right.store_path))
+            .then_with(|| left.tier.cmp(&right.tier))
+            .then_with(|| left.node_id.cmp(&right.node_id))
+            .then_with(|| left.manifest_hash.cmp(&right.manifest_hash))
+            .then_with(|| left.expires_at.cmp(&right.expires_at))
+    });
+    out
 }
 
 /// Coordinator worker/library used by tests, the CLI and future platform workers.
@@ -291,6 +338,7 @@ impl CoordinatorWorker {
             queue: state.queue.values().cloned().collect(),
             leases: state.leases.values().cloned().collect(),
             audit,
+            cache_availability: sorted_availability(&state.cache_availability, None, generated_at),
         }
     }
 
@@ -444,7 +492,13 @@ impl CoordinatorWorker {
                 node.last_seen = Some(now);
                 node.last_error = None;
             }
-            node.clone()
+            let record = node.clone();
+            if !presence.online {
+                state
+                    .cache_availability
+                    .retain(|record| record.node_id != presence.node_id);
+            }
+            record
         };
         self.persist_snapshot()?;
         Ok(record)
@@ -518,6 +572,9 @@ impl CoordinatorWorker {
                 .ok_or_else(|| NodError::not_found(node_id.to_hex()))?;
             node.online = false;
             node.last_error = error;
+            state
+                .cache_availability
+                .retain(|record| record.node_id != node_id);
         }
         self.persist_snapshot()?;
         Ok(())
@@ -529,6 +586,7 @@ impl CoordinatorWorker {
         let mut changed = 0;
         {
             let mut state = self.lock_state();
+            let mut stale_nodes = Vec::new();
             for node in state.nodes.values_mut() {
                 if !node.online {
                     continue;
@@ -539,14 +597,115 @@ impl CoordinatorWorker {
                 if stale {
                     node.online = false;
                     node.last_error = Some("presence timeout".into());
+                    stale_nodes.push(node.node_id);
                     changed += 1;
                 }
+            }
+            if !stale_nodes.is_empty() {
+                state
+                    .cache_availability
+                    .retain(|record| !stale_nodes.contains(&record.node_id));
+            }
+            let before = state.cache_availability.len();
+            state
+                .cache_availability
+                .retain(|record| now < record.expires_at);
+            if before != state.cache_availability.len() {
+                changed += 1;
             }
         }
         if changed > 0 {
             self.persist_snapshot()?;
         }
         Ok(changed)
+    }
+
+    /// Records a TTL-bound cache availability hint for an online registered
+    /// node. Expired hints are rejected; future-clock hints are clamped to the
+    /// coordinator maximum TTL (fail-closed), and the table is bounded.
+    pub fn record_cache_availability(
+        &self,
+        mut record: CacheAvailabilityRecord,
+        now: Timestamp,
+    ) -> Result<CacheAvailabilityRecord, NodError> {
+        record
+            .validate()
+            .map_err(|error| NodError::artifact("cache.availability.invalid", error.to_string()))?;
+        if record.is_expired(now) {
+            return Err(NodError::config(
+                "cache availability hint must not already be expired",
+            ));
+        }
+        let max_expiry =
+            now + ChronoDuration::seconds(COORDINATOR_AVAILABILITY_MAX_TTL_SECS as i64);
+        if record.expires_at > max_expiry {
+            record.expires_at = max_expiry;
+        }
+        {
+            let mut state = self.lock_state();
+            let node = state
+                .nodes
+                .get(&record.node_id)
+                .ok_or_else(|| NodError::not_found(record.node_id.to_hex()))?;
+            self.validate_binding(node.tenant.as_deref(), node.trust_domain.as_deref())?;
+            if !node.online {
+                return Err(NodError::unavailable(
+                    "cannot record availability for an offline node",
+                ));
+            }
+            let key = availability_key(&record);
+            state
+                .cache_availability
+                .retain(|existing| now < existing.expires_at && availability_key(existing) != key);
+            while state.cache_availability.len() >= COORDINATOR_AVAILABILITY_MAX_ENTRIES {
+                let Some((index, _)) =
+                    state
+                        .cache_availability
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, left), (_, right)| {
+                            left.expires_at
+                                .cmp(&right.expires_at)
+                                .then_with(|| left.node_id.cmp(&right.node_id))
+                                .then_with(|| left.manifest_hash.cmp(&right.manifest_hash))
+                        })
+                else {
+                    break;
+                };
+                state.cache_availability.swap_remove(index);
+            }
+            state.cache_availability.push(record.clone());
+            state.cache_availability = sorted_availability(&state.cache_availability, None, now);
+        }
+        self.persist_snapshot()?;
+        Ok(record)
+    }
+
+    /// Lists active (unexpired) cache availability hints, optionally scoped
+    /// by namespace. Expired hints are never returned.
+    pub fn cache_availability(
+        &self,
+        namespace: Option<&CacheNamespace>,
+        now: Timestamp,
+    ) -> Vec<CacheAvailabilityRecord> {
+        let state = self.lock_state();
+        sorted_availability(&state.cache_availability, namespace, now)
+    }
+
+    /// Removes expired hints. Returns how many entries were removed.
+    pub fn expire_cache_availability(&self, now: Timestamp) -> Result<usize, NodError> {
+        let removed = {
+            let mut state = self.lock_state();
+            let before = state.cache_availability.len();
+            state
+                .cache_availability
+                .retain(|record| now < record.expires_at);
+            before.saturating_sub(state.cache_availability.len())
+        };
+        if removed > 0 {
+            self.persist_snapshot()?;
+        }
+        Ok(removed)
     }
 
     fn queue_update_from_entry(entry: &CoordinatorQueueEntry) -> DesiredStateUpdate {
@@ -1281,5 +1440,22 @@ fn is_permanent_delivery_error(error: &NodError) -> bool {
         }
         NodError::Auth { .. } | NodError::Refused { .. } | NodError::Unauthorized { .. } => true,
         _ => false,
+    }
+}
+
+#[async_trait::async_trait]
+impl CacheAvailabilityHintPort for CoordinatorWorker {
+    async fn hints(
+        &self,
+        namespace: &CacheNamespace,
+        now: Timestamp,
+    ) -> Result<Vec<CacheAvailabilityRecord>, NodError> {
+        namespace.validate()?;
+        Ok(self.cache_availability(Some(namespace), now))
+    }
+
+    async fn publish(&self, record: &CacheAvailabilityRecord) -> Result<(), NodError> {
+        self.record_cache_availability(record.clone(), nod_domain::time::now())?;
+        Ok(())
     }
 }

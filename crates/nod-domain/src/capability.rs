@@ -101,6 +101,10 @@ pub mod builtin {
     pub const CACHE_FETCH: &str = "cache.fetch";
     /// List configured cache peers, grants and TTL-bound availability hints.
     pub const CACHE_PEERS: &str = "cache.peers";
+    /// Optional bounded Tier 1b peer-cache serving role (no pins).
+    pub const CACHE_PEER: &str = "cache.peer";
+    /// Explicit policy-gated prefetch (Nix store or Tier 1b peer cache).
+    pub const CACHE_PREFETCH: &str = "cache.prefetch";
 }
 
 /// A validated, namespaced node capability identifier (`exec.build`,
@@ -1407,6 +1411,38 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &[],
             "cache-peers.schema.json",
             "cache-peers-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_PEER,
+            "1",
+            "Serve authorized peers from an optional bounded, evictable Tier 1b content cache with a hard quota and no pins.",
+            CapabilityRequirements {
+                network: true,
+                transports: vec!["iroh".to_string()],
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(8), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
+            &[],
+            &[],
+            "cache-peer.schema.json",
+            "cache-peer-result.schema.json",
+        ),
+        descriptor(
+            builtin::CACHE_PREFETCH,
+            "1",
+            "Explicitly prefetch closures into a configured store or Tier 1b peer cache under policy, audit and events.",
+            CapabilityRequirements {
+                nix: true,
+                network: true,
+                features: vec!["cache".to_string()],
+                ..Default::default()
+            },
+            limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
+            &["progress"],
+            &["operation_progress"],
+            "cache-prefetch.schema.json",
+            "cache-prefetch-result.schema.json",
         ),
     ];
     descriptors.sort_by(|left, right| left.id.cmp(&right.id));

@@ -5,17 +5,18 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::artifact::ArtifactHash;
-use crate::cache::model::{CacheLimits, CacheManifest, CacheNamespace};
+use crate::cache::model::{CacheLimits, CacheManifest, CacheNamespace, StoredManifestEntry};
 use crate::cache::nix::NarInfo;
 use crate::cache::peer::{
-    CachePeerChunkData, CachePeerChunkQuery, CachePeerManifestData, CachePeerManifestQuery,
-    CacheStageChunkNeed, CacheStageCleanupReport, CacheStageLease, CacheStageRelease,
-    CacheStageStats,
+    CacheAvailabilityRecord, CachePeerCacheCleanupReport, CachePeerCacheStats, CachePeerChunkData,
+    CachePeerChunkQuery, CachePeerManifestData, CachePeerManifestQuery, CacheStageChunkNeed,
+    CacheStageCleanupReport, CacheStageLease, CacheStageRelease, CacheStageStats,
 };
 use crate::errors::NodError;
 use crate::identity::NodeId;
 use crate::node_config::HttpCacheConfig;
 use crate::ports::cache::CachePeerCandidate;
+use crate::time::Timestamp;
 
 /// Bounded Tier 1 ephemeral staging port.
 ///
@@ -156,4 +157,125 @@ pub trait CacheUpstreamHttpPort: Send + Sync {
         destination: &Path,
         limits: &CacheLimits,
     ) -> Result<(), NodError>;
+}
+
+/// Optional Tier 1b bounded, evictable peer-content cache (no pins).
+///
+/// Every admission is namespace-scoped and manifest-authorized; chunks are
+/// content-addressed, verified against the manifest descriptor, evictable at
+/// any time and never pinned. Eviction while a chunk is being read must be
+/// safe (active reads are skipped or kept alive).
+#[async_trait]
+pub trait CachePeerCachePort: Send + Sync {
+    /// Admits (or replaces) a manifest under a namespace. Manifest is metadata
+    /// only; chunks are admitted individually and only when referenced by an
+    /// admitted manifest.
+    async fn put_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        manifest: CacheManifest,
+        manifest_hash: &ArtifactHash,
+    ) -> Result<(), NodError>;
+
+    /// Stores one raw chunk referenced by an admitted manifest, verifying its
+    /// BLAKE3 hash and length, enforcing quota fail-closed and evicting old
+    /// manifests deterministically when needed.
+    async fn put_chunk(
+        &self,
+        namespace: &CacheNamespace,
+        manifest_hash: &ArtifactHash,
+        chunk_index: u32,
+        data: &[u8],
+        max_chunk_bytes: u64,
+    ) -> Result<(), NodError>;
+
+    /// Looks up the most recent manifest for a store path in a namespace.
+    async fn get_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<Option<StoredManifestEntry>, NodError>;
+
+    /// Looks up a manifest by canonical manifest hash in a namespace.
+    async fn get_manifest_by_hash(
+        &self,
+        namespace: &CacheNamespace,
+        manifest_hash: &ArtifactHash,
+    ) -> Result<Option<(CacheManifest, ArtifactHash)>, NodError>;
+
+    /// Lists cached manifests in a namespace (tenant export/metering hook).
+    async fn list_manifests(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<Vec<StoredManifestEntry>, NodError>;
+
+    /// Exports cached manifests/chunks for a namespace to `destination`
+    /// (tenant export/delete/rebuild hook). Returns bytes exported.
+    async fn export_namespace(
+        &self,
+        namespace: &CacheNamespace,
+        destination: &Path,
+    ) -> Result<u64, NodError>;
+
+    /// Reads and verifies one chunk for an authorized admitted manifest.
+    async fn get_chunk(
+        &self,
+        namespace: &CacheNamespace,
+        manifest_hash: &ArtifactHash,
+        chunk_index: u32,
+        max_chunk_bytes: u64,
+    ) -> Result<Vec<u8>, NodError>;
+
+    /// Removes a store path's cached manifests (rollback to Tier 0 / cleanup);
+    /// chunks referenced by no remaining manifest are deleted. Returns bytes
+    /// reclaimed.
+    async fn remove_store_path(
+        &self,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<u64, NodError>;
+
+    /// Discards one manifest and its unreferenced chunks (failed admission or
+    /// corruption). Returns bytes reclaimed.
+    async fn discard_manifest(
+        &self,
+        namespace: &CacheNamespace,
+        manifest_hash: &ArtifactHash,
+    ) -> Result<u64, NodError>;
+
+    /// Tenant deletion hook: removes all Tier 1b data for a namespace.
+    async fn clear_namespace(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CachePeerCacheCleanupReport, NodError>;
+
+    /// Index rebuild/verify hook: verifies manifests/chunks in a namespace,
+    /// dropping corrupt or orphan entries.
+    async fn rebuild_namespace(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CachePeerCacheCleanupReport, NodError>;
+
+    /// Cleans expired manifests/chunks.
+    async fn cleanup_expired(&self) -> Result<CachePeerCacheCleanupReport, NodError>;
+
+    /// Current quota/used/eviction/hit-ratio accounting snapshot.
+    async fn stats(&self) -> Result<CachePeerCacheStats, NodError>;
+}
+
+/// Optional advisory availability hint source/publisher (for example an
+/// I7 coordinator registry/presence snapshot). Hints never grant access: the
+/// application checks explicit grants at request time and ignores unknown
+/// peers, expired hints and hints for revoked/unconfigured peers.
+#[async_trait]
+pub trait CacheAvailabilityHintPort: Send + Sync {
+    /// Returns TTL-bound availability hints for a namespace.
+    async fn hints(
+        &self,
+        namespace: &CacheNamespace,
+        now: Timestamp,
+    ) -> Result<Vec<CacheAvailabilityRecord>, NodError>;
+
+    /// Publishes a local availability hint (best-effort).
+    async fn publish(&self, record: &CacheAvailabilityRecord) -> Result<(), NodError>;
 }

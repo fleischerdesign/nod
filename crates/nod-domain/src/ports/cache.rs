@@ -64,7 +64,7 @@ pub struct CachePeerCandidate {
     pub node_id: NodeId,
     /// Explicit configured endpoint/ticket (no public discovery).
     pub endpoint: String,
-    /// Serve tier advertised by this candidate (Tier 0 or Tier 2).
+    /// Serve tier advertised by this candidate (Tier 0, Tier 1b or Tier 2).
     pub tier: CacheTier,
     /// Optional availability expiry (`None` = authoritative explicit config).
     pub expires_at: Option<Timestamp>,
@@ -72,6 +72,10 @@ pub struct CachePeerCandidate {
     pub max_concurrent_requests: u32,
     /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
     pub max_bytes_per_sec: u64,
+    /// Advisory rollout wave from a TTL-bound availability hint.
+    pub rollout_wave: Option<u32>,
+    /// Advisory marker for a retained previous-generation path.
+    pub previous_generation: bool,
 }
 
 /// Injectable peer/provider directory port. It carries explicit configured

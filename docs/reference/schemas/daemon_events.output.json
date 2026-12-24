@@ -1359,6 +1359,162 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Tier 1b peer cache admitted/evicted entries.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes": {
+                  "description": "Bytes reclaimed.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks": {
+                  "description": "Chunks evicted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "manifests": {
+                  "description": "Manifests evicted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe eviction reason (`ttl`, `quota`, `corrupt`, `tier0_duplicate`,\n`discard`, `namespace`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "manifests",
+                "chunks",
+                "bytes",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_peer_cache_evicted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A fetch source failed and selection fell back to the next source.",
+          "properties": {
+            "data": {
+              "properties": {
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe fallback reason label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_peer_fallback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Explicit cache prefetch completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_fetched": {
+                  "description": "Bytes fetched.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_fetched": {
+                  "description": "Chunks fetched.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "evictions": {
+                  "description": "Tier 1b evictions triggered.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "imported_paths": {
+                  "description": "Paths imported (store target).",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "manifests": {
+                  "description": "Manifests resolved/admitted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "namespace": {
+                  "description": "Namespace.",
+                  "type": "string"
+                },
+                "paths": {
+                  "description": "Requested root store paths.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "target": {
+                  "description": "Prefetch target (`store` or `tier1b`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "target",
+                "paths",
+                "manifests",
+                "chunks_fetched",
+                "bytes_fetched",
+                "imported_paths",
+                "evictions"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "cache_prefetch_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

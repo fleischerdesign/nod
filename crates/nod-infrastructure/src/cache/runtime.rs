@@ -15,22 +15,27 @@ use nod_domain::ports::cache::{
     CacheClockPort, CacheNixExportPort, CacheNixSignerPort, CachePorts, CacheStoragePort,
     SystemCacheClock,
 };
-use nod_domain::ports::cache_peer::{CachePeerClientPort, CacheStagingPort, CacheUpstreamHttpPort};
+use nod_domain::ports::cache_peer::{
+    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerClientPort, CacheStagingPort,
+    CacheUpstreamHttpPort,
+};
 use nod_domain::ports::events::EventSink;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::cache::availability::SnapshotCacheAvailabilityHints;
 use crate::cache::http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 use crate::cache::index::RedbCacheIndex;
 use crate::cache::iroh_peer::IrohCachePeerClient;
 use crate::cache::nix_export::LocalCacheNixExport;
+use crate::cache::peer_cache::LocalPeerCache;
 use crate::cache::peer_directory::ConfiguredCachePeerDiscovery;
 use crate::cache::signer::FileCacheSigner;
 use crate::cache::staging::LocalCacheStaging;
 use crate::cache::storage::LocalCacheStorage;
 use crate::cache::upstream_http::HttpUpstreamCache;
 use crate::state::shared::ensure_state_layout;
-use crate::state::FileAgentCredentialStore;
+use crate::state::{FileAgentCredentialStore, FileCoordinatorSnapshotStore};
 use crate::transport::IrohTransport;
 
 /// Running cache runtime owned by the daemon or a CLI cache command.
@@ -39,6 +44,7 @@ pub struct RuntimeCache {
     index: Arc<RedbCacheIndex>,
     service: Arc<CacheService>,
     peer_service: Arc<CachePeerService>,
+    peer_cache: Option<Arc<LocalPeerCache>>,
     staging: Arc<LocalCacheStaging>,
     http: tokio::sync::Mutex<Option<HttpBinaryCacheServer>>,
     http_addr: Option<std::net::SocketAddr>,
@@ -81,6 +87,15 @@ impl RuntimeCache {
             config.cache.stage.clone(),
             clock.clone(),
         )?);
+        let peer_cache = if config.cache.peer.enabled {
+            Some(Arc::new(LocalPeerCache::open(
+                cache_dir.join("peer-cache"),
+                config.cache.peer.clone(),
+                clock.clone(),
+            )?))
+        } else {
+            None
+        };
         let signer = if config.cache.signing_key_paths.is_empty() {
             None
         } else {
@@ -150,13 +165,23 @@ impl RuntimeCache {
             } else {
                 Some(Arc::new(HttpUpstreamCache::new()?))
             };
-        let peer_service = Arc::new(CachePeerService::new(
+        let mut peer_service = CachePeerService::new(
             service.clone(),
             staging.clone() as Arc<dyn CacheStagingPort>,
             peer_client,
             upstream,
             peer_options,
-        )?);
+        )?;
+        if let Some(peer_cache) = &peer_cache {
+            peer_service =
+                peer_service.with_peer_cache(peer_cache.clone() as Arc<dyn CachePeerCachePort>);
+        }
+        let snapshot_hints: Arc<dyn CacheAvailabilityHintPort> =
+            Arc::new(SnapshotCacheAvailabilityHints::new(Arc::new(
+                FileCoordinatorSnapshotStore::new(&config.state.root),
+            )));
+        peer_service = peer_service.with_availability_hints(snapshot_hints);
+        let peer_service = Arc::new(peer_service);
         let (cleanup_shutdown, mut cleanup_rx) = watch::channel(false);
         let cleanup_peer = peer_service.clone();
         let cleanup_interval = config.cache.stage.cleanup_interval_secs.max(1);
@@ -208,6 +233,7 @@ impl RuntimeCache {
             index,
             service,
             peer_service,
+            peer_cache,
             staging,
             http: tokio::sync::Mutex::new(http_server),
             http_addr,
@@ -230,6 +256,11 @@ impl RuntimeCache {
     /// Local staging adapter.
     pub fn staging(&self) -> Arc<LocalCacheStaging> {
         self.staging.clone()
+    }
+
+    /// Optional Tier 1b peer-cache adapter.
+    pub fn peer_cache(&self) -> Option<Arc<LocalPeerCache>> {
+        self.peer_cache.clone()
     }
 
     /// Local storage adapter (typed as the storage port for generic callers).

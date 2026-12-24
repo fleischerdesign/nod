@@ -262,6 +262,7 @@ mod tests {
             }],
             leases: Vec::new(),
             audit: Default::default(),
+            cache_availability: Vec::new(),
         };
         store.save(&snapshot).unwrap();
         let ctx = context(store);

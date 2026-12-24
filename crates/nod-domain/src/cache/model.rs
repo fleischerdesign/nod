@@ -22,7 +22,9 @@ use crate::cache::nix::{
     store_path_fingerprint, validate_ca_field, validate_reference_basename, verify_nix_fingerprint,
     NarInfo, NixSha256,
 };
-use crate::cache::peer::{CachePeerMetrics, CacheStageStats, CacheTier0Status};
+use crate::cache::peer::{
+    CachePeerCacheStats, CachePeerMetrics, CacheSeedingStatus, CacheStageStats, CacheTier0Status,
+};
 use crate::canonical::{
     canonical_json, canonical_json_without_fields, decode_canonical, JsonLimits,
 };
@@ -1642,6 +1644,8 @@ pub enum CacheUsageOperation {
     Tier0Serve,
     /// Client-side multi-source cache fetch/import.
     Fetch,
+    /// Explicit policy-gated prefetch (store or Tier 1b).
+    Prefetch,
 }
 
 /// One marked/retained manifest in a GC plan.
@@ -1893,6 +1897,12 @@ pub struct CacheStatus {
     /// Tier 1 bounded staging runtime status.
     #[serde(default)]
     pub staging: CacheStageStats,
+    /// Optional Tier 1b bounded peer-cache status.
+    #[serde(default)]
+    pub tier1b: CachePeerCacheStats,
+    /// Rollout-aware seeding state.
+    #[serde(default)]
+    pub seeding: CacheSeedingStatus,
 }
 
 /// Metadata for one local Nix store path exported as a raw NAR.

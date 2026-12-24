@@ -246,7 +246,8 @@
         "cache_delete",
         "cache_rebuild_index",
         "cache_peers",
-        "cache_fetch"
+        "cache_fetch",
+        "cache_prefetch"
       ],
       "type": "string"
     },

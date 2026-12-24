@@ -727,6 +727,8 @@ impl CacheService {
             http_listen,
             tier0: nod_domain::cache::peer::CacheTier0Status::default(),
             staging: nod_domain::cache::peer::CacheStageStats::default(),
+            tier1b: nod_domain::cache::peer::CachePeerCacheStats::default(),
+            seeding: nod_domain::cache::peer::CacheSeedingStatus::default(),
         })
     }
 

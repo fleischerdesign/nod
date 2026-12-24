@@ -3,7 +3,7 @@
 //! multi-source fetch pipeline. Zero I/O: every adapter sits behind ports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use nod_domain::artifact::{ArtifactError, ArtifactHash};
-use nod_domain::cache::config::{CacheFetchConfig, CacheStageConfig, StoreServeConfig};
+use nod_domain::cache::config::{
+    CacheFetchConfig, CachePeerCacheConfig, CachePrefetchConfig, CacheSeedingConfig,
+    CacheStageConfig, StoreServeConfig,
+};
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::{store_path_hash, verify_nix_fingerprint};
 use nod_domain::cache::peer::*;
@@ -22,8 +25,8 @@ use nod_domain::identity::NodeId;
 use nod_domain::node_config::{HttpCacheConfig, NodeConfig};
 use nod_domain::ports::cache::{CacheNixExportPort, CachePeerDiscoveryPort};
 use nod_domain::ports::cache_peer::{
-    CachePeerChunkStream, CachePeerClientPort, CachePeerServePort, CacheStagingPort,
-    CacheUpstreamHttpPort,
+    CacheAvailabilityHintPort, CachePeerCachePort, CachePeerChunkStream, CachePeerClientPort,
+    CachePeerServePort, CacheStagingPort, CacheUpstreamHttpPort,
 };
 use nod_domain::time::Timestamp;
 
@@ -48,6 +51,21 @@ pub struct CachePeerServiceOptions {
     pub stage: CacheStageConfig,
     /// Fetch/source-selection bounds.
     pub fetch: CacheFetchConfig,
+    /// Optional Tier 1b bounded peer-cache configuration.
+    pub peer_cache: CachePeerCacheConfig,
+    /// Whether Tier 1b serving is enabled (config + `cache.peer` capability).
+    pub peer_cache_enabled: bool,
+    /// Parsed Tier 1b allowed namespaces.
+    pub peer_cache_namespaces: BTreeSet<CacheNamespace>,
+    /// Rollout-aware seeding preference configuration.
+    pub seeding: CacheSeedingConfig,
+    /// Explicit prefetch destination rules.
+    pub prefetch: CachePrefetchConfig,
+    /// Whether prefetch operations are enabled (config + `cache.prefetch`
+    /// capability).
+    pub prefetch_enabled: bool,
+    /// Parsed prefetch-allowed namespaces.
+    pub prefetch_namespaces: BTreeSet<CacheNamespace>,
     /// Explicit upstream HTTP binary caches (charged in configured order).
     pub upstream_http_caches: Vec<HttpCacheConfig>,
 }
@@ -76,6 +94,18 @@ impl CachePeerServiceOptions {
             .enabled
             .iter()
             .any(|id| id.as_str() == builtin::STORE_SERVE);
+        let peer_cap = config
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == builtin::CACHE_PEER);
+        let prefetch_cap = config
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == builtin::CACHE_PREFETCH);
+        let peer_cache_namespaces = config.cache.peer.parsed_namespaces()?;
+        let prefetch_namespaces = config.cache.prefetch.parsed_namespaces()?;
         Ok(Self {
             tier2_serving_enabled: config.cache.enabled && cache_cap,
             store_serve: StoreServeConfig {
@@ -86,6 +116,13 @@ impl CachePeerServiceOptions {
             allow_store_paths,
             stage: config.cache.stage.clone(),
             fetch: config.cache.fetch.clone(),
+            peer_cache: config.cache.peer.clone(),
+            peer_cache_enabled: config.cache.enabled && config.cache.peer.enabled && peer_cap,
+            peer_cache_namespaces,
+            seeding: config.cache.seeding.clone(),
+            prefetch: config.cache.prefetch.clone(),
+            prefetch_enabled: config.cache.enabled && config.cache.prefetch.enabled && prefetch_cap,
+            prefetch_namespaces,
             upstream_http_caches: config.cache.upstream_http_caches.clone(),
         })
     }
@@ -94,6 +131,9 @@ impl CachePeerServiceOptions {
         self.store_serve.validate()?;
         self.stage.validate()?;
         self.fetch.validate()?;
+        self.peer_cache.validate()?;
+        self.seeding.validate()?;
+        self.prefetch.validate()?;
         for upstream in &self.upstream_http_caches {
             upstream.validate()?;
         }
@@ -123,11 +163,37 @@ pub struct CachePeersRequest {
     pub namespace: CacheNamespace,
 }
 
+/// Request for an explicit policy-gated prefetch.
+#[derive(Debug, Clone)]
+pub struct CachePrefetchRequest {
+    /// Namespace to prefetch.
+    pub namespace: CacheNamespace,
+    /// Root store paths to prefetch.
+    pub store_paths: Vec<String>,
+    /// Include reference closures.
+    pub closure: bool,
+    /// Prefetch destination.
+    pub target: CachePrefetchTarget,
+    /// Actor/correlation context.
+    pub context: CacheOperationContext,
+}
+
 #[derive(Debug, Clone)]
 struct CachedTier0Manifest {
     manifest: CacheManifest,
     manifest_hash: ArtifactHash,
     sequence: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct PeerLoadState {
+    pub(super) active: u32,
+    pub(super) max_concurrent: u32,
+    pub(super) rate_limited: u64,
+    pub(super) busy: u64,
+    pub(super) requests_served: u64,
+    pub(super) bytes_served: u64,
+    pub(super) failures: u64,
 }
 
 pub(super) struct PeerState {
@@ -136,7 +202,8 @@ pub(super) struct PeerState {
     pub(super) availability: CacheAvailabilityTable,
     pub(super) blacklist: BTreeMap<String, Timestamp>,
     rate_windows: BTreeMap<NodeId, (i64, u32)>,
-    active_peer_requests: BTreeMap<NodeId, u32>,
+    pub(super) loads: BTreeMap<NodeId, PeerLoadState>,
+    pub(super) peer_gates: BTreeMap<NodeId, Arc<Semaphore>>,
     gc_root_leases: u64,
 }
 
@@ -148,7 +215,8 @@ impl PeerState {
             availability: CacheAvailabilityTable::new(availability_max_entries),
             blacklist: BTreeMap::new(),
             rate_windows: BTreeMap::new(),
-            active_peer_requests: BTreeMap::new(),
+            loads: BTreeMap::new(),
+            peer_gates: BTreeMap::new(),
             gc_root_leases: 0,
         }
     }
@@ -179,18 +247,35 @@ pub(super) struct PeerRequestGuard {
     peer: NodeId,
 }
 
+impl PeerRequestGuard {
+    pub(super) fn record_bytes(&mut self, bytes: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let load = state.loads.entry(self.peer).or_default();
+        load.bytes_served = load.bytes_served.saturating_add(bytes);
+    }
+
+    pub(super) fn record_failure(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let load = state.loads.entry(self.peer).or_default();
+        load.failures = load.failures.saturating_add(1);
+    }
+}
+
 impl Drop for PeerRequestGuard {
     fn drop(&mut self) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = state.active_peer_requests.get_mut(&self.peer) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.active_peer_requests.remove(&self.peer);
-            }
-        }
+        let load = state.loads.entry(self.peer).or_default();
+        load.active = load.active.saturating_sub(1);
+        load.requests_served = load.requests_served.saturating_add(1);
     }
 }
 
@@ -203,6 +288,8 @@ pub(super) struct PeerDeps {
     pub(super) options: CachePeerServiceOptions,
     pub(super) export_semaphore: Arc<Semaphore>,
     pub(super) state: Arc<StdMutex<PeerState>>,
+    pub(super) peer_cache: Option<Arc<dyn CachePeerCachePort>>,
+    pub(super) hints: Option<Arc<dyn CacheAvailabilityHintPort>>,
 }
 
 impl PeerDeps {
@@ -238,13 +325,51 @@ impl PeerDeps {
         }
     }
 
-    pub(super) fn record_availability(&self, record: CacheAvailabilityRecord) {
+    pub(super) async fn record_availability(&self, record: CacheAvailabilityRecord, publish: bool) {
         let now = self.cache.now();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = state.availability.record(record, now);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = state.availability.record(record.clone(), now);
+        }
+        if publish && self.options.seeding.publish_availability {
+            if let Some(hints) = &self.hints {
+                let _ = hints.publish(&record).await;
+            }
+        }
+    }
+
+    /// Loads advisory hints from the optional coordinator/hint port, merges
+    /// them fail-closed (invalid/expired skipped, future TTL clamped) and
+    /// returns the active records for a namespace. Hint source errors are
+    /// ignored: explicit configured peers remain the fallback.
+    pub(super) async fn load_external_hints(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Vec<CacheAvailabilityRecord> {
+        let now = self.cache.now();
+        let Some(hints) = &self.hints else {
+            return Vec::new();
+        };
+        match hints.hints(namespace, now).await {
+            Ok(list) => {
+                let max_ttl = self.options.fetch.availability_ttl_secs.max(1);
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = state.availability.merge_hints(&list, now, max_ttl);
+                state
+                    .availability
+                    .list(now, Some(namespace), None)
+                    .into_iter()
+                    .filter(|record| &record.namespace == namespace)
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     pub(super) fn quarantine_source(&self, key: &str) {
@@ -267,20 +392,55 @@ impl PeerDeps {
             .clone()
     }
 
+    pub(super) fn load_snapshot(&self) -> BTreeMap<NodeId, u32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .loads
+            .iter()
+            .map(|(node_id, load)| (*node_id, load.active))
+            .collect()
+    }
+
+    pub(super) fn peer_gate(&self, node_id: NodeId, max_concurrent: u32) -> Arc<Semaphore> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .peer_gates
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(max_concurrent.max(1) as usize)))
+            .clone()
+    }
+
     pub(super) async fn record_peer_denied(
         &self,
         namespace: &CacheNamespace,
         peer: NodeId,
         reason: &str,
     ) {
+        self.record_peer_denied_with(namespace, peer, reason, CachePeerMetrics::default())
+            .await;
+    }
+
+    pub(super) async fn record_peer_denied_with(
+        &self,
+        namespace: &CacheNamespace,
+        peer: NodeId,
+        reason: &str,
+        extra: CachePeerMetrics,
+    ) {
         let context = self.context(Some(peer), None);
         let started = Instant::now();
+        let mut peer_metrics = CachePeerMetrics {
+            peer_denied: 1,
+            tier0_denied: 1,
+            ..extra
+        };
+        let _ = &mut peer_metrics;
         let delta = CacheMetrics {
-            peer: CachePeerMetrics {
-                peer_denied: 1,
-                tier0_denied: 1,
-                ..Default::default()
-            },
+            peer: peer_metrics,
             ..Default::default()
         };
         if self.cache.namespace_record_checked(namespace).await.is_ok() {
@@ -323,18 +483,36 @@ impl PeerDeps {
                 "peer is not authorized for this cache namespace",
             ));
         };
+        let effective_max_concurrent = if self.options.peer_cache_enabled {
+            grant
+                .max_concurrent_requests
+                .min(self.options.peer_cache.max_concurrent_requests)
+        } else {
+            grant.max_concurrent_requests
+        }
+        .max(1);
+        let effective_rate = combine_rate_cap(
+            self.options.store_serve.max_requests_per_sec,
+            if self.options.peer_cache_enabled {
+                self.options.peer_cache.max_requests_per_sec
+            } else {
+                0
+            },
+        );
         let now_secs = self.cache.now().timestamp();
         let rate_limited = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.options.store_serve.max_requests_per_sec > 0 {
+            if effective_rate > 0 {
                 let entry = state.rate_windows.entry(peer).or_insert((now_secs, 0));
                 if entry.0 != now_secs {
                     *entry = (now_secs, 0);
                 }
-                if entry.1 >= self.options.store_serve.max_requests_per_sec {
+                if entry.1 >= effective_rate {
+                    let load = state.loads.entry(peer).or_default();
+                    load.rate_limited = load.rate_limited.saturating_add(1);
                     true
                 } else {
                     entry.1 = entry.1.saturating_add(1);
@@ -345,8 +523,16 @@ impl PeerDeps {
             }
         };
         if rate_limited {
-            self.record_peer_denied(namespace, peer, "rate_limited")
-                .await;
+            self.record_peer_denied_with(
+                namespace,
+                peer,
+                "rate_limited",
+                CachePeerMetrics {
+                    peer_rate_limited: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
             return Err(NodError::rate_limited(
                 "peer cache request rate limit exceeded",
                 Some(1),
@@ -357,17 +543,27 @@ impl PeerDeps {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let active = state.active_peer_requests.get(&peer).copied().unwrap_or(0);
-            if active >= grant.max_concurrent_requests.max(1) {
+            let load = state.loads.entry(peer).or_default();
+            load.max_concurrent = effective_max_concurrent;
+            if load.active >= effective_max_concurrent {
+                load.busy = load.busy.saturating_add(1);
                 true
             } else {
-                state
-                    .active_peer_requests
-                    .insert(peer, active.saturating_add(1));
+                load.active = load.active.saturating_add(1);
                 false
             }
         };
         if busy {
+            self.record_peer_denied_with(
+                namespace,
+                peer,
+                "busy",
+                CachePeerMetrics {
+                    peer_busy: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
             return Err(NodError::busy(
                 "peer concurrent cache request limit reached",
             ));
@@ -388,11 +584,115 @@ impl PeerDeps {
                 || self.options.allow_store_paths.contains(store_path))
     }
 
-    fn bandwidth_cap(&self, grant: &CachePeerGrant) -> u64 {
+    pub(super) fn peer_cache_allowed(&self, namespace: &CacheNamespace) -> bool {
+        self.options.peer_cache_enabled
+            && self.options.peer_cache_namespaces.contains(namespace)
+            && self.peer_cache.is_some()
+    }
+
+    pub(super) fn prefetch_allowed(&self, namespace: &CacheNamespace) -> bool {
+        self.options.prefetch_enabled && self.options.prefetch_namespaces.contains(namespace)
+    }
+
+    pub(super) fn bandwidth_cap(&self, grant: &CachePeerGrant) -> u64 {
         combine_bandwidth_cap(
-            self.options.store_serve.max_bandwidth_bytes_per_sec,
+            combine_bandwidth_cap(
+                self.options.store_serve.max_bandwidth_bytes_per_sec,
+                if self.options.peer_cache_enabled {
+                    self.options.peer_cache.max_bytes_per_sec
+                } else {
+                    0
+                },
+            ),
             grant.max_bytes_per_sec,
         )
+    }
+
+    pub(super) async fn peer_cache_stats(&self) -> Result<CachePeerCacheStats, NodError> {
+        let mut stats = match &self.peer_cache {
+            Some(port) => port.stats().await?,
+            None => CachePeerCacheStats::default(),
+        };
+        stats.enabled = self.options.peer_cache_enabled;
+        stats.namespaces = self.options.peer_cache_namespaces.iter().cloned().collect();
+        stats.max_bytes = self.options.peer_cache.max_bytes;
+        stats.max_disk_percent = self.options.peer_cache.max_disk_percent;
+        stats.policy = self.options.peer_cache.eviction_policy;
+        stats.max_concurrent_requests = self.options.peer_cache.max_concurrent_requests;
+        stats.max_requests_per_sec = self.options.peer_cache.max_requests_per_sec;
+        stats.max_bytes_per_sec = self.options.peer_cache.max_bytes_per_sec;
+        stats.ttl_secs = self.options.peer_cache.ttl_secs;
+        stats.max_manifests = self.options.peer_cache.max_manifests;
+        if self.peer_cache.is_none() {
+            stats.effective_max_bytes = self.options.peer_cache.max_bytes;
+        }
+        Ok(stats)
+    }
+
+    pub(super) fn seeding_status(
+        &self,
+        peer_metrics: &CachePeerMetrics,
+        availability_hints: u64,
+    ) -> CacheSeedingStatus {
+        let hits = peer_metrics.wave_seeding_hits;
+        let misses = peer_metrics.wave_seeding_misses;
+        let ratio = if hits.saturating_add(misses) > 0 {
+            u32::try_from(hits.saturating_mul(10_000) / hits.saturating_add(misses)).ok()
+        } else {
+            None
+        };
+        CacheSeedingStatus {
+            enabled: self.options.seeding.wave_preference || self.options.seeding.rollback,
+            rollout_wave: self.options.seeding.rollout_wave,
+            rollback: self.options.seeding.rollback,
+            wave_preference: self.options.seeding.wave_preference,
+            max_chunks_per_peer: self.options.seeding.max_chunks_per_peer,
+            max_parallel_chunks_per_peer: self.options.seeding.max_parallel_chunks_per_peer,
+            availability_hints,
+            availability_ttl_secs: self.options.fetch.availability_ttl_secs,
+            wave_seeding_hits: hits,
+            wave_seeding_misses: misses,
+            wave_seeding_hit_ratio_bps: ratio,
+            prefetch_enabled: self.options.prefetch_enabled,
+            prefetch_namespaces: self.options.prefetch_namespaces.iter().cloned().collect(),
+            prefetch_allow_store: self.options.prefetch.allow_store,
+            prefetch_allow_tier1b: self.options.prefetch.allow_tier1b,
+        }
+    }
+
+    pub(super) fn load_status(&self) -> Vec<CachePeerLoadStatus> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut loads: Vec<CachePeerLoadStatus> = state
+            .loads
+            .iter()
+            .map(|(node_id, load)| CachePeerLoadStatus {
+                node_id: *node_id,
+                active_requests: load.active,
+                max_concurrent_requests: load.max_concurrent,
+                rate_limited: load.rate_limited,
+                busy: load.busy,
+                requests_served: load.requests_served,
+                bytes_served: load.bytes_served,
+                failures: load.failures,
+            })
+            .collect();
+        loads.sort_by_key(|left| left.node_id);
+        loads
+    }
+
+    pub(super) fn availability_snapshot(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Vec<CacheAvailabilityRecord> {
+        let now = self.cache.now();
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .availability
+            .list(now, Some(namespace), None)
     }
 
     async fn record_tier0_success(
@@ -666,6 +966,100 @@ impl PeerDeps {
             .await
     }
 
+    /// Resolves an authorized serving entry: retained Tier 2 first, then
+    /// local Tier 0 (zero extra storage, dropping any duplicate Tier 1b copy),
+    /// then the optional bounded Tier 1b peer cache.
+    async fn resolve_serving_entry(
+        &self,
+        namespace: &CacheNamespace,
+        store_path: &str,
+    ) -> Result<Option<ServingEntry>, NodError> {
+        if self.options.tier2_serving_enabled {
+            if let Some(entry) = self.cache.lookup_manifest(namespace, store_path).await? {
+                return Ok(Some(ServingEntry::Tier2(entry)));
+            }
+        }
+        if self.store_serve_allowed(namespace, store_path) {
+            let has_local = match &self.cache.ports().nix_export {
+                Some(nix_export) => nix_export.has_store_path(store_path).await.unwrap_or(false),
+                None => false,
+            };
+            if has_local {
+                let (manifest, manifest_hash) =
+                    self.ensure_tier0_manifest(namespace, store_path).await?;
+                if let Some(peer_cache) = &self.peer_cache {
+                    let _ = peer_cache.remove_store_path(namespace, store_path).await;
+                }
+                return Ok(Some(ServingEntry::Tier0 {
+                    manifest,
+                    manifest_hash,
+                }));
+            }
+        }
+        if self.peer_cache_allowed(namespace) {
+            let Some(peer_cache) = &self.peer_cache else {
+                return Ok(None);
+            };
+            match peer_cache.get_manifest(namespace, store_path).await {
+                Ok(Some(entry)) => {
+                    if let Err(error) = self
+                        .cache
+                        .verify_incoming_manifest(namespace, &entry.manifest)
+                        .await
+                    {
+                        let _ = peer_cache
+                            .discard_manifest(namespace, &entry.manifest_hash)
+                            .await;
+                        return Err(error);
+                    }
+                    let computed = entry.manifest.manifest_hash().map_err(NodError::from)?;
+                    if computed != entry.manifest_hash {
+                        let _ = peer_cache
+                            .discard_manifest(namespace, &entry.manifest_hash)
+                            .await;
+                        return Err(NodError::artifact(
+                            "cache.peer_cache.invalid",
+                            "cached manifest hash does not match its contents",
+                        ));
+                    }
+                    let _ = self
+                        .cache
+                        .add_metrics_checked(
+                            namespace,
+                            &CacheMetrics {
+                                peer: CachePeerMetrics {
+                                    tier1b_hits: 1,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    return Ok(Some(ServingEntry::Tier1b {
+                        manifest: entry.manifest,
+                        manifest_hash: entry.manifest_hash,
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+            let _ = self
+                .cache
+                .add_metrics_checked(
+                    namespace,
+                    &CacheMetrics {
+                        peer: CachePeerMetrics {
+                            tier1b_misses: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        Ok(None)
+    }
+
     async fn peer_manifest_inner(
         &self,
         peer: NodeId,
@@ -673,25 +1067,27 @@ impl PeerDeps {
     ) -> Result<CachePeerManifestData, NodError> {
         validate_peer_manifest_query(&query)?;
         let (_grant, guard) = self.authorize_peer_request(peer, &query.namespace).await?;
-        let entry = if self.options.tier2_serving_enabled {
-            self.cache
-                .lookup_manifest(&query.namespace, &query.store_path)
-                .await?
-        } else {
-            None
-        };
-        let (manifest, manifest_hash, tier) = if let Some(entry) = entry {
-            (entry.manifest, entry.manifest_hash, CacheTier::Tier2)
-        } else if self.store_serve_allowed(&query.namespace, &query.store_path) {
-            let (manifest, hash) = self
-                .ensure_tier0_manifest(&query.namespace, &query.store_path)
-                .await?;
-            (manifest, hash, CacheTier::Tier0)
-        } else {
-            return Err(NodError::artifact(
-                "cache.not_found",
-                "store path is not available in the requested namespace",
-            ));
+        let entry = self
+            .resolve_serving_entry(&query.namespace, &query.store_path)
+            .await?;
+        let (manifest, manifest_hash, tier) = match entry {
+            Some(ServingEntry::Tier2(entry)) => {
+                (entry.manifest, entry.manifest_hash, CacheTier::Tier2)
+            }
+            Some(ServingEntry::Tier0 {
+                manifest,
+                manifest_hash,
+            }) => (manifest, manifest_hash, CacheTier::Tier0),
+            Some(ServingEntry::Tier1b {
+                manifest,
+                manifest_hash,
+            }) => (manifest, manifest_hash, CacheTier::Tier1b),
+            None => {
+                return Err(NodError::artifact(
+                    "cache.not_found",
+                    "store path is not available in the requested namespace",
+                ));
+            }
         };
         drop(guard);
         let _ = self
@@ -809,7 +1205,7 @@ impl PeerDeps {
                         temp_path: temp,
                         lease,
                         permit,
-                        _guard: guard,
+                        guard,
                         namespace: namespace.clone(),
                         bandwidth_limit: self.bandwidth_cap(&grant),
                     };
@@ -878,6 +1274,47 @@ impl PeerDeps {
         Ok(Box::new(stream))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn open_tier1b_stream(
+        &self,
+        namespace: CacheNamespace,
+        store_path: String,
+        query: CachePeerChunkQuery,
+        manifest: CacheManifest,
+        manifest_hash: ArtifactHash,
+        grant: CachePeerGrant,
+        guard: PeerRequestGuard,
+        context: CacheOperationContext,
+    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
+        let Some(peer_cache) = self.peer_cache.clone() else {
+            return Err(NodError::artifact(
+                "cache.peer_cache.unavailable",
+                "no Tier 1b peer cache adapter is bound",
+            ));
+        };
+        let indices = requested_indices(&manifest, &query.chunks)?;
+        let max_chunk_bytes = self.cache.options().limits.max_chunk_bytes;
+        Ok(Box::new(Tier1bPeerChunkStream {
+            cache: self.cache.clone(),
+            peer_cache,
+            manifest,
+            manifest_hash,
+            store_path,
+            namespace,
+            request_id: query.request_id,
+            indices,
+            position: 0,
+            chunks_sent: 0,
+            bytes_sent: 0,
+            guard: Some(guard),
+            context,
+            closed: false,
+            started: Instant::now(),
+            bandwidth_limit: self.bandwidth_cap(&grant),
+            max_chunk_bytes,
+        }))
+    }
+
     async fn peer_chunks_inner(
         &self,
         peer: NodeId,
@@ -886,22 +1323,18 @@ impl PeerDeps {
         validate_peer_chunk_query(&query)?;
         let (grant, guard) = self.authorize_peer_request(peer, &query.namespace).await?;
         let context = self.context(Some(peer), Some(query.request_id.clone()));
-        let entry = if self.options.tier2_serving_enabled {
-            self.cache
-                .lookup_manifest(&query.namespace, &query.store_path)
-                .await?
-        } else {
-            None
-        };
-        if let Some(entry) = entry {
-            if entry.manifest_hash != query.manifest_hash {
-                return Err(NodError::artifact(
-                    "cache.not_found",
-                    "manifest hash does not match the active namespace manifest",
-                ));
-            }
-            return self
-                .open_tier2_stream(
+        let entry = self
+            .resolve_serving_entry(&query.namespace, &query.store_path)
+            .await?;
+        match entry {
+            Some(ServingEntry::Tier2(entry)) => {
+                if entry.manifest_hash != query.manifest_hash {
+                    return Err(NodError::artifact(
+                        "cache.not_found",
+                        "manifest hash does not match the active namespace manifest",
+                    ));
+                }
+                self.open_tier2_stream(
                     query.namespace.clone(),
                     query.store_path.clone(),
                     query,
@@ -910,34 +1343,57 @@ impl PeerDeps {
                     guard,
                     context,
                 )
-                .await;
-        }
-        if !self.store_serve_allowed(&query.namespace, &query.store_path) {
-            return Err(NodError::artifact(
+                .await
+            }
+            Some(ServingEntry::Tier0 {
+                manifest,
+                manifest_hash,
+            }) => {
+                if manifest_hash != query.manifest_hash {
+                    return Err(NodError::artifact(
+                        "cache.not_found",
+                        "manifest hash does not match the on-demand manifest",
+                    ));
+                }
+                self.open_tier0_stream(
+                    query.namespace.clone(),
+                    query.store_path.clone(),
+                    query,
+                    manifest,
+                    manifest_hash,
+                    grant,
+                    guard,
+                    context,
+                )
+                .await
+            }
+            Some(ServingEntry::Tier1b {
+                manifest,
+                manifest_hash,
+            }) => {
+                if manifest_hash != query.manifest_hash {
+                    return Err(NodError::artifact(
+                        "cache.not_found",
+                        "manifest hash does not match the cached Tier 1b manifest",
+                    ));
+                }
+                self.open_tier1b_stream(
+                    query.namespace.clone(),
+                    query.store_path.clone(),
+                    query,
+                    manifest,
+                    manifest_hash,
+                    grant,
+                    guard,
+                    context,
+                )
+                .await
+            }
+            None => Err(NodError::artifact(
                 "cache.not_found",
                 "store path is not available in the requested namespace",
-            ));
+            )),
         }
-        let (manifest, manifest_hash) = self
-            .ensure_tier0_manifest(&query.namespace, &query.store_path)
-            .await?;
-        if manifest_hash != query.manifest_hash {
-            return Err(NodError::artifact(
-                "cache.not_found",
-                "manifest hash does not match the on-demand manifest",
-            ));
-        }
-        self.open_tier0_stream(
-            query.namespace.clone(),
-            query.store_path.clone(),
-            query,
-            manifest,
-            manifest_hash,
-            grant,
-            guard,
-            context,
-        )
-        .await
     }
 
     async fn resolve_upstream_manifest(
@@ -1025,6 +1481,18 @@ impl PeerDeps {
     }
 }
 
+enum ServingEntry {
+    Tier0 {
+        manifest: CacheManifest,
+        manifest_hash: ArtifactHash,
+    },
+    Tier1b {
+        manifest: CacheManifest,
+        manifest_hash: ArtifactHash,
+    },
+    Tier2(StoredManifestEntry),
+}
+
 /// Peer cache orchestration service.
 pub struct CachePeerService {
     pub(super) deps: Arc<PeerDeps>,
@@ -1067,9 +1535,28 @@ impl CachePeerService {
                 options,
                 export_semaphore,
                 state,
+                peer_cache: None,
+                hints: None,
             }),
             fetch_locks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Binds the optional Tier 1b bounded peer-cache adapter.
+    pub fn with_peer_cache(mut self, port: Arc<dyn CachePeerCachePort>) -> Self {
+        if let Some(deps) = Arc::get_mut(&mut self.deps) {
+            deps.peer_cache = Some(port);
+        }
+        self
+    }
+
+    /// Binds an optional advisory availability hint source/publisher (for
+    /// example an I7 coordinator worker/registry).
+    pub fn with_availability_hints(mut self, port: Arc<dyn CacheAvailabilityHintPort>) -> Self {
+        if let Some(deps) = Arc::get_mut(&mut self.deps) {
+            deps.hints = Some(port);
+        }
+        self
     }
 
     /// Effective peer cache options.
@@ -1086,26 +1573,119 @@ impl CachePeerService {
         let mut status = self.deps.cache.status(namespace, http_listen).await?;
         status.tier0 = self.deps.tier0_status(&status.metrics);
         status.staging = self.deps.staging.stats().await?;
+        status.tier1b =
+            overlay_tier1b_metrics(self.deps.peer_cache_stats().await?, &status.metrics.peer);
+        let now = self.deps.cache.now();
+        let availability_hints = {
+            let mut state = self
+                .deps
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = state.availability.expire(now);
+            state.availability.len() as u64
+        };
+        status.seeding = self
+            .deps
+            .seeding_status(&status.metrics.peer, availability_hints);
         Ok(status)
+    }
+
+    /// Tenant export hook for the Tier 1b peer cache.
+    pub async fn export_peer_cache(
+        &self,
+        namespace: &CacheNamespace,
+        destination: &Path,
+    ) -> Result<u64, NodError> {
+        match &self.deps.peer_cache {
+            Some(peer_cache) => peer_cache.export_namespace(namespace, destination).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Tenant delete hook: clears a namespace's Tier 1b cached data.
+    pub async fn clear_peer_cache_namespace(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CachePeerCacheCleanupReport, NodError> {
+        let Some(peer_cache) = &self.deps.peer_cache else {
+            return Ok(CachePeerCacheCleanupReport::default());
+        };
+        let report = peer_cache.clear_namespace(namespace).await?;
+        if report.manifests_removed > 0 || report.chunks_removed > 0 {
+            let _ = self
+                .deps
+                .cache
+                .add_metrics_checked(
+                    namespace,
+                    &CacheMetrics {
+                        peer: CachePeerMetrics {
+                            tier1b_evictions: report.manifests_removed,
+                            tier1b_evicted_bytes: report.bytes_reclaimed,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await;
+            self.deps.cache.publish_event(Event::CachePeerCacheEvicted {
+                namespace: namespace.to_string(),
+                manifests: report.manifests_removed,
+                chunks: report.chunks_removed,
+                bytes: report.bytes_reclaimed,
+                reason: "namespace".into(),
+            });
+        }
+        Ok(report)
+    }
+
+    /// Tenant rebuild hook: verifies/repairs a namespace's Tier 1b data.
+    pub async fn rebuild_peer_cache_namespace(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<CachePeerCacheCleanupReport, NodError> {
+        let Some(peer_cache) = &self.deps.peer_cache else {
+            return Ok(CachePeerCacheCleanupReport::default());
+        };
+        let report = peer_cache.rebuild_namespace(namespace).await?;
+        if report.corruptions > 0
+            || report.expired_manifests > 0
+            || report.manifests_removed > 0
+            || report.chunks_removed > 0
+        {
+            self.deps.cache.publish_event(Event::CachePeerCacheEvicted {
+                namespace: namespace.to_string(),
+                manifests: report.manifests_removed,
+                chunks: report.chunks_removed,
+                bytes: report.bytes_reclaimed,
+                reason: "rebuild".into(),
+            });
+        }
+        Ok(report)
+    }
+
+    /// Lists Tier 1b cached manifests for a namespace (diagnostics/metering).
+    pub async fn peer_cache_manifests(
+        &self,
+        namespace: &CacheNamespace,
+    ) -> Result<Vec<StoredManifestEntry>, NodError> {
+        match &self.deps.peer_cache {
+            Some(peer_cache) => peer_cache.list_manifests(namespace).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Peer/availability report for one namespace.
     pub async fn peers(&self, request: CachePeersRequest) -> Result<CachePeersReport, NodError> {
         let namespace = request.namespace;
         let record = self.deps.cache.namespace_record_checked(&namespace).await?;
+        let _ = self.deps.load_external_hints(&namespace).await;
         let now = self.deps.cache.now();
         let peers = match &self.deps.discovery {
             Some(discovery) => discovery.list_peers(Some(&namespace), now).await?,
             None => Vec::new(),
         };
-        let availability = {
-            let mut state = self
-                .deps
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.availability.list(now, Some(&namespace), None)
-        };
+        let availability = self.deps.availability_snapshot(&namespace);
         let metrics = self
             .deps
             .cache
@@ -1114,6 +1694,11 @@ impl CachePeerService {
             .metrics(&namespace)
             .await
             .unwrap_or_default();
+        let tier1b = overlay_tier1b_metrics(self.deps.peer_cache_stats().await?, &metrics.peer);
+        let seeding = self
+            .deps
+            .seeding_status(&metrics.peer, availability.len() as u64);
+        let load = self.deps.load_status();
         let status = self.status(&namespace, None).await?;
         Ok(CachePeersReport {
             namespace,
@@ -1121,6 +1706,9 @@ impl CachePeerService {
             availability,
             tier0: status.tier0,
             staging: status.staging,
+            tier1b,
+            seeding,
+            load,
             quota: record.quota,
             metrics,
         })
@@ -1147,6 +1735,30 @@ impl CachePeerService {
                 chunks: report.chunks_removed,
                 bytes: report.bytes_reclaimed,
             });
+        }
+        if let Some(peer_cache) = &self.deps.peer_cache {
+            let peer_report = peer_cache.cleanup_expired().await?;
+            if peer_report.manifests_removed > 0 || peer_report.chunks_removed > 0 {
+                let namespace = self
+                    .deps
+                    .options
+                    .peer_cache_namespaces
+                    .iter()
+                    .next()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "all".to_string());
+                self.deps.cache.publish_event(Event::CachePeerCacheEvicted {
+                    namespace,
+                    manifests: peer_report.manifests_removed,
+                    chunks: peer_report.chunks_removed,
+                    bytes: peer_report.bytes_reclaimed,
+                    reason: if peer_report.expired_manifests > 0 {
+                        "ttl".into()
+                    } else {
+                        "cleanup".into()
+                    },
+                });
+            }
         }
         Ok(report)
     }
@@ -1179,7 +1791,7 @@ struct Tier0StreamResources {
     temp_path: PathBuf,
     lease: CacheGcRootLease,
     permit: OwnedSemaphorePermit,
-    _guard: PeerRequestGuard,
+    guard: PeerRequestGuard,
     namespace: CacheNamespace,
     bandwidth_limit: u64,
 }
@@ -1245,9 +1857,10 @@ impl CachePeerChunkStream for Tier0PeerChunkStream {
     }
 
     async fn close(&mut self) -> Result<(), NodError> {
-        let Some(resources) = self.resources.take() else {
+        let Some(mut resources) = self.resources.take() else {
             return Ok(());
         };
+        resources.guard.record_bytes(self.bytes_sent);
         let release = resources.nix_export.release_gc_root(&resources.lease).await;
         {
             let mut state = resources
@@ -1339,7 +1952,9 @@ impl CachePeerChunkStream for Tier2PeerChunkStream {
             return Ok(());
         }
         self.closed = true;
-        self.guard.take();
+        if let Some(mut guard) = self.guard.take() {
+            guard.record_bytes(self.bytes_sent);
+        }
         let _ = self
             .cache
             .add_metrics_checked(
@@ -1380,6 +1995,133 @@ impl CachePeerChunkStream for Tier2PeerChunkStream {
     }
 }
 
+struct Tier1bPeerChunkStream {
+    cache: Arc<CacheService>,
+    peer_cache: Arc<dyn CachePeerCachePort>,
+    manifest: CacheManifest,
+    manifest_hash: ArtifactHash,
+    store_path: String,
+    namespace: CacheNamespace,
+    request_id: String,
+    indices: Vec<u32>,
+    position: usize,
+    chunks_sent: u32,
+    bytes_sent: u64,
+    guard: Option<PeerRequestGuard>,
+    context: CacheOperationContext,
+    closed: bool,
+    started: Instant,
+    bandwidth_limit: u64,
+    max_chunk_bytes: u64,
+}
+
+#[async_trait]
+impl CachePeerChunkStream for Tier1bPeerChunkStream {
+    async fn next_chunk(&mut self) -> Result<Option<CachePeerChunkData>, NodError> {
+        if self.closed || self.position >= self.indices.len() {
+            return Ok(None);
+        }
+        let index = self.indices[self.position];
+        self.position += 1;
+        let chunk = self.manifest.chunks.get(index as usize).ok_or_else(|| {
+            NodError::artifact("cache.tier1b.invalid", "chunk index out of manifest bounds")
+        })?;
+        let data = match self
+            .peer_cache
+            .get_chunk(
+                &self.namespace,
+                &self.manifest_hash,
+                index,
+                self.max_chunk_bytes,
+            )
+            .await
+        {
+            Ok(data) => data,
+            Err(error) => {
+                if let Some(guard) = &mut self.guard {
+                    guard.record_failure();
+                }
+                return Err(error);
+            }
+        };
+        self.chunks_sent = self.chunks_sent.saturating_add(1);
+        self.bytes_sent = self.bytes_sent.saturating_add(chunk.raw_len);
+        Ok(Some(CachePeerChunkData {
+            request_id: self.request_id.clone(),
+            namespace: self.namespace.clone(),
+            store_path: self.store_path.clone(),
+            manifest_hash: self.manifest_hash,
+            chunk_index: index,
+            content_hash: chunk.content_hash,
+            raw_len: chunk.raw_len,
+            data,
+        }))
+    }
+
+    async fn close(&mut self) -> Result<(), NodError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if let Some(mut guard) = self.guard.take() {
+            guard.record_bytes(self.bytes_sent);
+        }
+        let _ = self
+            .cache
+            .add_metrics_checked(
+                &self.namespace,
+                &CacheMetrics {
+                    peer: CachePeerMetrics {
+                        peer_chunk_requests: 1,
+                        tier1b_served_bytes: self.bytes_sent,
+                        tier1b_served_chunks: self.chunks_sent as u64,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await;
+        self.cache.publish_usage(CacheUsageEvent {
+            namespace: self.namespace.clone(),
+            operation: CacheUsageOperation::Serve,
+            bytes_in: 0,
+            bytes_out: self.bytes_sent,
+            bytes_deduplicated: 0,
+            bytes_reclaimed: 0,
+            requests: 1,
+            manifests: 1,
+            chunks: self.chunks_sent as u64,
+            chunks_written: 0,
+            chunks_deduplicated: 0,
+            correlation_id: self.context.correlation_id.clone(),
+            actor: self.context.label(),
+            at: self.cache.now(),
+        });
+        let _ = self
+            .cache
+            .audit_cache_operation(
+                &self.context,
+                "cache.serve",
+                "peer",
+                "completed",
+                format!(
+                    "namespace={} path_hash={} tier=tier1b chunks={} bytes={}",
+                    self.namespace,
+                    store_path_hash(&self.store_path).unwrap_or("unknown"),
+                    self.chunks_sent,
+                    self.bytes_sent
+                ),
+                self.started,
+            )
+            .await;
+        Ok(())
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.bandwidth_limit
+    }
+}
+
 fn requested_indices(manifest: &CacheManifest, requested: &[u32]) -> Result<Vec<u32>, NodError> {
     if manifest.chunks.is_empty() {
         return Err(NodError::artifact(
@@ -1402,6 +2144,28 @@ fn requested_indices(manifest: &CacheManifest, requested: &[u32]) -> Result<Vec<
         }
     }
     Ok(indices)
+}
+
+fn overlay_tier1b_metrics(
+    mut stats: CachePeerCacheStats,
+    peer: &CachePeerMetrics,
+) -> CachePeerCacheStats {
+    stats.admissions = stats.admissions.max(peer.tier1b_admissions);
+    stats.evictions = stats.evictions.max(peer.tier1b_evictions);
+    stats.evicted_bytes = stats.evicted_bytes.max(peer.tier1b_evicted_bytes);
+    stats.quota_rejects = stats.quota_rejects.max(peer.tier1b_quota_rejects);
+    stats.hits = stats.hits.max(peer.tier1b_hits);
+    stats.misses = stats.misses.max(peer.tier1b_misses);
+    stats
+}
+
+fn combine_rate_cap(a: u32, b: u32) -> u32 {
+    match (a, b) {
+        (0, 0) => 0,
+        (0, b) => b,
+        (a, 0) => a,
+        (a, b) => a.min(b),
+    }
 }
 
 fn combine_bandwidth_cap(a: u64, b: u64) -> u64 {

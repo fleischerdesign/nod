@@ -9,12 +9,17 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cache::peer::CacheAvailabilityRecord;
 use crate::capability::EffectiveCapability;
 use crate::identity::{NodeId, Nonce, Signature};
 use crate::time::Timestamp;
 
 /// Snapshot schema version.
 pub const COORDINATOR_SNAPSHOT_VERSION: u32 = 1;
+/// Maximum accepted availability hint TTL (clock-skew fail-closed clamp).
+pub const COORDINATOR_AVAILABILITY_MAX_TTL_SECS: u64 = 3600;
+/// Maximum retained availability hints in a coordinator snapshot.
+pub const COORDINATOR_AVAILABILITY_MAX_ENTRIES: usize = 4096;
 
 /// One node known to a coordinator worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -225,6 +230,9 @@ pub struct CoordinatorSnapshot {
     /// Audit collection summary.
     #[serde(default)]
     pub audit: CoordinatorAuditSummary,
+    /// TTL-bound cache availability hints advertised by registered nodes.
+    #[serde(default)]
+    pub cache_availability: Vec<CacheAvailabilityRecord>,
 }
 
 impl CoordinatorSnapshot {
@@ -245,6 +253,7 @@ impl CoordinatorSnapshot {
             queue: Vec::new(),
             leases: Vec::new(),
             audit: CoordinatorAuditSummary::default(),
+            cache_availability: Vec::new(),
         }
     }
 }
@@ -283,10 +292,27 @@ mod tests {
             queue: Vec::new(),
             leases: Vec::new(),
             audit: CoordinatorAuditSummary::default(),
+            cache_availability: vec![crate::cache::peer::CacheAvailabilityRecord {
+                node_id,
+                namespace: crate::cache::CacheNamespace::default(),
+                store_path: Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into()),
+                manifest_hash: crate::artifact::ArtifactHash::of_bytes(b"manifest"),
+                tier: crate::cache::peer::CacheTier::Tier0,
+                expires_at: from_unix_secs(1_700_000_300),
+                capacity_hint: Some(1024),
+                authoritative: false,
+                rollout_wave: Some(1),
+                previous_generation: false,
+            }],
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let back: CoordinatorSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(snapshot, back);
         assert!(!back.nodes[0].supports_capability("exec.probe"));
+        assert_eq!(back.cache_availability.len(), 1);
+        assert_eq!(
+            back.cache_availability[0].tier,
+            crate::cache::peer::CacheTier::Tier0
+        );
     }
 }

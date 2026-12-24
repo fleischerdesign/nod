@@ -372,6 +372,33 @@
           "description": "Namespace served/used by default.",
           "type": "string"
         },
+        "peer": {
+          "$ref": "#/$defs/CachePeerCacheConfig",
+          "default": {
+            "enabled": false,
+            "eviction_policy": "lru",
+            "max_bytes": 1073741824,
+            "max_bytes_per_sec": 0,
+            "max_concurrent_requests": 8,
+            "max_disk_percent": null,
+            "max_manifests": 4096,
+            "max_requests_per_sec": 0,
+            "namespaces": [],
+            "ttl_secs": 86400
+          },
+          "description": "Optional Tier 1b bounded peer-cache role (`[cache.peer]`)."
+        },
+        "prefetch": {
+          "$ref": "#/$defs/CachePrefetchConfig",
+          "default": {
+            "allow_store": false,
+            "allow_tier1b": false,
+            "enabled": false,
+            "max_paths": 256,
+            "namespaces": []
+          },
+          "description": "Explicit policy-gated prefetch destination rules (`[cache.prefetch]`)."
+        },
         "quota": {
           "$ref": "#/$defs/CacheQuotaConfig",
           "default": {
@@ -381,6 +408,18 @@
             "max_pins": 10000
           },
           "description": "Namespace quota."
+        },
+        "seeding": {
+          "$ref": "#/$defs/CacheSeedingConfig",
+          "default": {
+            "max_chunks_per_peer": 64,
+            "max_parallel_chunks_per_peer": 4,
+            "publish_availability": true,
+            "rollback": false,
+            "rollout_wave": null,
+            "wave_preference": true
+          },
+          "description": "Rollout-aware peer seeding preference hints (`[cache.seeding]`)."
         },
         "signing_key_paths": {
           "default": [],
@@ -618,6 +657,136 @@
       },
       "type": "object"
     },
+    "CachePeerCacheConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.peer]` optional Tier 1b bounded, evictable peer-cache role.\n\nDisabled by default, default-deny namespaces, hard quota with no pins.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Enable the optional Tier 1b bounded peer-cache role.",
+          "type": "boolean"
+        },
+        "eviction_policy": {
+          "$ref": "#/$defs/CachePeerCacheEvictionPolicy",
+          "default": "lru",
+          "description": "Deterministic admission/eviction policy (no pins ever)."
+        },
+        "max_bytes": {
+          "default": 1073741824,
+          "description": "Hard byte quota for the peer cache (fail-closed).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes_per_sec": {
+          "default": 0,
+          "description": "Per-peer bandwidth cap in bytes/sec (0 = unlimited).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_requests": {
+          "default": 8,
+          "description": "Per-peer concurrent request cap.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_disk_percent": {
+          "default": null,
+          "description": "Optional filesystem percentage cap (1..=90) applied on top of bytes.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_manifests": {
+          "default": 4096,
+          "description": "Maximum cached manifests.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_sec": {
+          "default": 0,
+          "description": "Per-peer request rate cap (0 = unlimited).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces allowed to be cached/served (required when enabled).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ttl_secs": {
+          "default": 86400,
+          "description": "Entry TTL in seconds (expired manifests/chunks are evicted).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CachePeerCacheEvictionPolicy": {
+      "description": "Deterministic Tier 1b eviction policy.",
+      "oneOf": [
+        {
+          "const": "lru",
+          "description": "Evict least-recently-accessed manifests first.",
+          "type": "string"
+        },
+        {
+          "const": "fifo",
+          "description": "Evict oldest-admitted manifests first.",
+          "type": "string"
+        }
+      ]
+    },
+    "CachePrefetchConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.prefetch]` explicit policy-gated prefetch destination rules.",
+      "properties": {
+        "allow_store": {
+          "default": false,
+          "description": "Allow prefetch to fetch/import into the local Nix store (seed nodes).",
+          "type": "boolean"
+        },
+        "allow_tier1b": {
+          "default": false,
+          "description": "Allow prefetch to fill the Tier 1b peer cache without importing.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Enable explicit `cache.prefetch` operations (off by default).",
+          "type": "boolean"
+        },
+        "max_paths": {
+          "default": 256,
+          "description": "Maximum root paths per prefetch request.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "namespaces": {
+          "default": [],
+          "description": "Namespaces where prefetch is allowed (required when enabled).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "CacheQuotaConfig": {
       "additionalProperties": false,
       "description": "`[cache.quota]` hard limits.",
@@ -649,6 +818,52 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CacheSeedingConfig": {
+      "additionalProperties": false,
+      "description": "`[cache.seeding]` rollout-aware source preference hints.",
+      "properties": {
+        "max_chunks_per_peer": {
+          "default": 64,
+          "description": "Maximum chunks assigned to one peer per fetch round.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_chunks_per_peer": {
+          "default": 4,
+          "description": "Maximum concurrent chunk streams per peer.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "publish_availability": {
+          "default": true,
+          "description": "Publish local Tier 0 availability hints after import/activation.",
+          "type": "boolean"
+        },
+        "rollback": {
+          "default": false,
+          "description": "Rollback window: prefer previous-generation Tier 0 hints, then Tier 2.",
+          "type": "boolean"
+        },
+        "rollout_wave": {
+          "default": null,
+          "description": "Configured rollout wave of this node (advisory hint coordinate).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wave_preference": {
+          "default": true,
+          "description": "Prefer authorized Tier 0 peers from earlier activated rollout waves.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1923,11 +2138,38 @@
           "max_narinfo_bytes": 1048576
         },
         "namespace": "default",
+        "peer": {
+          "enabled": false,
+          "eviction_policy": "lru",
+          "max_bytes": 1073741824,
+          "max_bytes_per_sec": 0,
+          "max_concurrent_requests": 8,
+          "max_disk_percent": null,
+          "max_manifests": 4096,
+          "max_requests_per_sec": 0,
+          "namespaces": [],
+          "ttl_secs": 86400
+        },
+        "prefetch": {
+          "allow_store": false,
+          "allow_tier1b": false,
+          "enabled": false,
+          "max_paths": 256,
+          "namespaces": []
+        },
         "quota": {
           "max_bytes": 10737418240,
           "max_chunks": 1000000,
           "max_manifests": 100000,
           "max_pins": 10000
+        },
+        "seeding": {
+          "max_chunks_per_peer": 64,
+          "max_parallel_chunks_per_peer": 4,
+          "publish_availability": true,
+          "rollback": false,
+          "rollout_wave": null,
+          "wave_preference": true
         },
         "signing_key_paths": [],
         "stage": {

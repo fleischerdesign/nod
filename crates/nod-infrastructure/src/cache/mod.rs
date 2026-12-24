@@ -2,6 +2,7 @@
 //! NAR validation, redb metadata index, Nix NAR export, file signer and the
 //! opt-in HTTP binary-cache frontend.
 
+pub mod availability;
 pub mod compression;
 pub mod fastcdc;
 pub mod http;
@@ -9,6 +10,7 @@ pub mod index;
 pub mod iroh_peer;
 pub mod nar;
 pub mod nix_export;
+pub mod peer_cache;
 pub mod peer_directory;
 pub mod runtime;
 pub mod signer;
@@ -20,6 +22,7 @@ pub use http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 pub use index::RedbCacheIndex;
 pub use iroh_peer::IrohCachePeerClient;
 pub use nix_export::LocalCacheNixExport;
+pub use peer_cache::LocalPeerCache;
 pub use peer_directory::ConfiguredCachePeerDiscovery;
 pub use runtime::RuntimeCache;
 pub use signer::FileCacheSigner;

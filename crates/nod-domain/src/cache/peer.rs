@@ -33,6 +33,8 @@ pub enum CacheTier {
     Tier0,
     /// Tier 1: bounded ephemeral staging for in-flight/resumable pulls.
     Tier1,
+    /// Tier 1b: optional bounded, evictable peer-cache role (no pins).
+    Tier1b,
     /// Tier 2: retained namespace cache node (pins/GC/quota).
     Tier2,
     /// Explicitly configured upstream HTTP binary cache read-through.
@@ -45,6 +47,7 @@ impl CacheTier {
         match self {
             CacheTier::Tier0 => "tier0",
             CacheTier::Tier1 => "tier1",
+            CacheTier::Tier1b => "tier1b",
             CacheTier::Tier2 => "tier2",
             CacheTier::Upstream => "upstream",
         }
@@ -52,7 +55,10 @@ impl CacheTier {
 
     /// Whether a peer candidate can advertise this tier for peer serving.
     pub fn is_peer_servable(self) -> bool {
-        matches!(self, CacheTier::Tier0 | CacheTier::Tier2)
+        matches!(
+            self,
+            CacheTier::Tier0 | CacheTier::Tier1b | CacheTier::Tier2
+        )
     }
 }
 
@@ -132,6 +138,12 @@ pub struct CachePeerMetrics {
     /// Chunks resumed from local Tier 1 staging.
     #[serde(default)]
     pub source_tier1_chunks: u64,
+    /// Bytes fetched from Tier 1b peer-cache nodes.
+    #[serde(default)]
+    pub source_tier1b_bytes: u64,
+    /// Chunks fetched from Tier 1b peer-cache nodes.
+    #[serde(default)]
+    pub source_tier1b_chunks: u64,
     /// Bytes fetched from Tier 2 cache nodes.
     #[serde(default)]
     pub source_tier2_bytes: u64,
@@ -150,6 +162,60 @@ pub struct CachePeerMetrics {
     /// Chunks served to peers from Tier 2 storage.
     #[serde(default)]
     pub tier2_served_chunks: u64,
+    /// Bytes served to peers from Tier 1b peer cache.
+    #[serde(default)]
+    pub tier1b_served_bytes: u64,
+    /// Chunks served to peers from Tier 1b peer cache.
+    #[serde(default)]
+    pub tier1b_served_chunks: u64,
+    /// Tier 1b manifests admitted.
+    #[serde(default)]
+    pub tier1b_admissions: u64,
+    /// Tier 1b manifest evictions.
+    #[serde(default)]
+    pub tier1b_evictions: u64,
+    /// Tier 1b bytes evicted.
+    #[serde(default)]
+    pub tier1b_evicted_bytes: u64,
+    /// Tier 1b quota rejections.
+    #[serde(default)]
+    pub tier1b_quota_rejects: u64,
+    /// Tier 1b manifest hits.
+    #[serde(default)]
+    pub tier1b_hits: u64,
+    /// Tier 1b manifest/chunk misses.
+    #[serde(default)]
+    pub tier1b_misses: u64,
+    /// Per-peer rate-limited cache requests.
+    #[serde(default)]
+    pub peer_rate_limited: u64,
+    /// Per-peer concurrent cache request rejections.
+    #[serde(default)]
+    pub peer_busy: u64,
+    /// Chunks fetched from preferred earlier-wave sources.
+    #[serde(default)]
+    pub wave_seeding_hits: u64,
+    /// Chunks fetched from fallback sources while wave seeding was active.
+    #[serde(default)]
+    pub wave_seeding_misses: u64,
+    /// Counter of fallback reasons keyed by safe fixed reason labels.
+    #[serde(default)]
+    pub fallback_reasons: BTreeMap<String, u64>,
+    /// Prefetch runs.
+    #[serde(default)]
+    pub prefetch_runs: u64,
+    /// Store paths prefetched.
+    #[serde(default)]
+    pub prefetch_paths: u64,
+    /// Chunks fetched/admitted by prefetch.
+    #[serde(default)]
+    pub prefetch_chunks: u64,
+    /// Bytes fetched/admitted by prefetch.
+    #[serde(default)]
+    pub prefetch_bytes: u64,
+    /// Prefetch failures.
+    #[serde(default)]
+    pub prefetch_failures: u64,
 }
 
 impl CachePeerMetrics {
@@ -185,14 +251,313 @@ impl CachePeerMetrics {
             source_tier0_chunks,
             source_tier1_bytes,
             source_tier1_chunks,
+            source_tier1b_bytes,
+            source_tier1b_chunks,
             source_tier2_bytes,
             source_tier2_chunks,
             source_upstream_bytes,
             source_upstream_chunks,
             tier2_served_bytes,
             tier2_served_chunks,
+            tier1b_served_bytes,
+            tier1b_served_chunks,
+            tier1b_admissions,
+            tier1b_evictions,
+            tier1b_evicted_bytes,
+            tier1b_quota_rejects,
+            tier1b_hits,
+            tier1b_misses,
+            peer_rate_limited,
+            peer_busy,
+            wave_seeding_hits,
+            wave_seeding_misses,
+            prefetch_runs,
+            prefetch_paths,
+            prefetch_chunks,
+            prefetch_bytes,
+            prefetch_failures,
         );
+        for (reason, count) in &delta.fallback_reasons {
+            let entry = self.fallback_reasons.entry(reason.clone()).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
     }
+}
+
+/// Deterministic Tier 1b eviction policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePeerCacheEvictionPolicy {
+    /// Evict least-recently-accessed manifests first.
+    #[default]
+    Lru,
+    /// Evict oldest-admitted manifests first.
+    Fifo,
+}
+
+impl CachePeerCacheEvictionPolicy {
+    /// Stable label used in audit/metrics/events.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CachePeerCacheEvictionPolicy::Lru => "lru",
+            CachePeerCacheEvictionPolicy::Fifo => "fifo",
+        }
+    }
+}
+
+/// Runtime snapshot of the optional Tier 1b bounded peer cache (no pins).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePeerCacheStats {
+    /// Whether the Tier 1b peer cache role is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Namespaces allowed to be cached/served (default-deny when empty).
+    #[serde(default)]
+    pub namespaces: Vec<CacheNamespace>,
+    /// Configured hard byte quota.
+    #[serde(default)]
+    pub max_bytes: u64,
+    /// Optional filesystem percentage cap.
+    #[serde(default)]
+    pub max_disk_percent: Option<u8>,
+    /// Effective hard quota after applying the percentage cap.
+    #[serde(default)]
+    pub effective_max_bytes: u64,
+    /// Bytes currently used (chunks + manifest metadata).
+    #[serde(default)]
+    pub used_bytes: u64,
+    /// Distinct cached chunks.
+    #[serde(default)]
+    pub chunks: u64,
+    /// Cached manifests.
+    #[serde(default)]
+    pub manifests: u64,
+    /// Eviction policy.
+    #[serde(default)]
+    pub policy: CachePeerCacheEvictionPolicy,
+    /// Per-peer concurrent request cap.
+    #[serde(default)]
+    pub max_concurrent_requests: u32,
+    /// Per-peer request rate cap (0 = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: u32,
+    /// Per-peer bandwidth cap (0 = unlimited).
+    #[serde(default)]
+    pub max_bytes_per_sec: u64,
+    /// Entry TTL in seconds.
+    #[serde(default)]
+    pub ttl_secs: u64,
+    /// Maximum cached manifests.
+    #[serde(default)]
+    pub max_manifests: u32,
+    /// Manifests admitted.
+    #[serde(default)]
+    pub admissions: u64,
+    /// Manifests evicted (TTL, quota or corruption).
+    #[serde(default)]
+    pub evictions: u64,
+    /// Bytes reclaimed by evictions.
+    #[serde(default)]
+    pub evicted_bytes: u64,
+    /// Quota rejections (fail-closed).
+    #[serde(default)]
+    pub quota_rejects: u64,
+    /// Manifest hit count.
+    #[serde(default)]
+    pub hits: u64,
+    /// Manifest/chunk miss count.
+    #[serde(default)]
+    pub misses: u64,
+    /// Chunks currently being read (eviction skips these).
+    #[serde(default)]
+    pub active_reads: u64,
+    /// Cleanup passes performed.
+    #[serde(default)]
+    pub cleanup_runs: u64,
+    /// Corrupt files detected/quarantined.
+    #[serde(default)]
+    pub corruptions: u64,
+    /// Peak used bytes observed.
+    #[serde(default)]
+    pub peak_bytes: u64,
+}
+
+/// Result of a Tier 1b startup/cleanup/rebuild pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePeerCacheCleanupReport {
+    /// Manifests removed.
+    #[serde(default)]
+    pub manifests_removed: u64,
+    /// Chunks removed.
+    #[serde(default)]
+    pub chunks_removed: u64,
+    /// Bytes reclaimed.
+    #[serde(default)]
+    pub bytes_reclaimed: u64,
+    /// Expired manifests removed by TTL.
+    #[serde(default)]
+    pub expired_manifests: u64,
+    /// Corrupt files quarantined/removed.
+    #[serde(default)]
+    pub corruptions: u64,
+}
+
+/// Per-peer bounded load accounting (safe node-id labels only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePeerLoadStatus {
+    /// Peer node id.
+    pub node_id: NodeId,
+    /// Active authorized requests at snapshot time.
+    #[serde(default)]
+    pub active_requests: u32,
+    /// Effective per-peer concurrent request cap.
+    #[serde(default)]
+    pub max_concurrent_requests: u32,
+    /// Requests rejected by per-peer rate limiting.
+    #[serde(default)]
+    pub rate_limited: u64,
+    /// Requests rejected by per-peer concurrency caps.
+    #[serde(default)]
+    pub busy: u64,
+    /// Authorized requests served.
+    #[serde(default)]
+    pub requests_served: u64,
+    /// Bytes served to this peer.
+    #[serde(default)]
+    pub bytes_served: u64,
+    /// Request failures.
+    #[serde(default)]
+    pub failures: u64,
+}
+
+/// Rollout/seeding state surfaced by status/peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSeedingStatus {
+    /// Whether earlier-wave source preference is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Configured rollout wave of this node, when any.
+    #[serde(default)]
+    pub rollout_wave: Option<u32>,
+    /// Whether rollback previous-generation preference is active.
+    #[serde(default)]
+    pub rollback: bool,
+    /// Whether earlier-wave preference is enabled.
+    #[serde(default)]
+    pub wave_preference: bool,
+    /// Max chunks assigned to one peer per fetch round.
+    #[serde(default)]
+    pub max_chunks_per_peer: u32,
+    /// Max concurrent chunk streams per peer.
+    #[serde(default)]
+    pub max_parallel_chunks_per_peer: u32,
+    /// Active availability hints loaded at snapshot time.
+    #[serde(default)]
+    pub availability_hints: u64,
+    /// Availability hint TTL in seconds.
+    #[serde(default)]
+    pub availability_ttl_secs: u64,
+    /// Chunks fetched from preferred earlier-wave sources.
+    #[serde(default)]
+    pub wave_seeding_hits: u64,
+    /// Chunks fetched from fallback sources while wave seeding applied.
+    #[serde(default)]
+    pub wave_seeding_misses: u64,
+    /// Hit ratio in basis points when there were any wave-seeding decisions.
+    #[serde(default)]
+    pub wave_seeding_hit_ratio_bps: Option<u32>,
+    /// Whether explicit prefetch policy is enabled.
+    #[serde(default)]
+    pub prefetch_enabled: bool,
+    /// Prefetch-enabled namespaces.
+    #[serde(default)]
+    pub prefetch_namespaces: Vec<CacheNamespace>,
+    /// Whether prefetch may import into the local Nix store.
+    #[serde(default)]
+    pub prefetch_allow_store: bool,
+    /// Whether prefetch may fill the Tier 1b peer cache.
+    #[serde(default)]
+    pub prefetch_allow_tier1b: bool,
+}
+
+/// Prefetch destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePrefetchTarget {
+    /// Fetch and import into the local Nix store (seed/cache node).
+    Store,
+    /// Fetch chunks into the bounded Tier 1b peer cache without importing.
+    Tier1b,
+}
+
+impl CachePrefetchTarget {
+    /// Stable label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CachePrefetchTarget::Store => "store",
+            CachePrefetchTarget::Tier1b => "tier1b",
+        }
+    }
+
+    /// Parses a CLI/catalog target string.
+    pub fn parse(value: &str) -> Result<Self, ArtifactError> {
+        match value {
+            "store" => Ok(CachePrefetchTarget::Store),
+            "tier1b" | "peer-cache" | "peer_cache" => Ok(CachePrefetchTarget::Tier1b),
+            other => Err(ArtifactError::InvalidInput(format!(
+                "unknown cache prefetch target `{other}` (expected store or tier1b)"
+            ))),
+        }
+    }
+}
+
+/// Result of an explicit policy-gated cache prefetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CachePrefetchReport {
+    /// Namespace prefetched.
+    pub namespace: CacheNamespace,
+    /// Prefetch target.
+    pub target: CachePrefetchTarget,
+    /// Requested root store paths.
+    pub store_paths: Vec<String>,
+    /// Manifests resolved/admitted.
+    #[serde(default)]
+    pub manifests: u64,
+    /// Store paths skipped because already verified locally/staged.
+    #[serde(default)]
+    pub skipped_local: u64,
+    /// Chunks fetched from remote/upstream sources.
+    #[serde(default)]
+    pub chunks_fetched: u64,
+    /// Bytes fetched from remote/upstream sources.
+    #[serde(default)]
+    pub bytes_fetched: u64,
+    /// Chunks admitted to the target (Tier 1b).
+    #[serde(default)]
+    pub chunks_admitted: u64,
+    /// Bytes admitted to the target (Tier 1b).
+    #[serde(default)]
+    pub bytes_admitted: u64,
+    /// Paths imported into the local Nix store (store target).
+    #[serde(default)]
+    pub imported_paths: Vec<String>,
+    /// Whether the requested root paths were already present.
+    #[serde(default)]
+    pub already_present: bool,
+    /// Tier 1b evictions triggered during admission.
+    #[serde(default)]
+    pub evictions: u64,
+    /// Staging bytes reclaimed after successful admission/import.
+    #[serde(default)]
+    pub staging_bytes_reclaimed: u64,
+    /// Per-source breakdown.
+    #[serde(default)]
+    pub sources: Vec<CacheSourceUsage>,
 }
 
 /// Runtime status of the Tier 0 local-store serving policy.
@@ -445,6 +810,12 @@ pub struct CacheAvailabilityRecord {
     /// Whether the hint comes from explicit authoritative configuration.
     #[serde(default)]
     pub authoritative: bool,
+    /// Advisory rollout wave of the publishing node.
+    #[serde(default)]
+    pub rollout_wave: Option<u32>,
+    /// Advisory marker for a retained previous-generation path (rollback).
+    #[serde(default)]
+    pub previous_generation: bool,
 }
 
 impl CacheAvailabilityRecord {
@@ -456,7 +827,7 @@ impl CacheAvailabilityRecord {
         }
         if !self.tier.is_peer_servable() {
             return Err(ArtifactError::InvalidInput(
-                "availability tier must be Tier 0 or Tier 2".into(),
+                "availability tier must be Tier 0, Tier 1b or Tier 2".into(),
             ));
         }
         Ok(())
@@ -571,6 +942,58 @@ impl CacheAvailabilityTable {
             })
             .cloned()
             .collect()
+    }
+
+    /// Records an advisory hint with fail-closed TTL clamping: already
+    /// expired hints are rejected and hints claiming an expiry beyond
+    /// `max_ttl_secs` from local `now` are clamped (clock-skew safety).
+    pub fn record_clamped(
+        &mut self,
+        mut record: CacheAvailabilityRecord,
+        now: Timestamp,
+        max_ttl_secs: u64,
+    ) -> Result<(), ArtifactError> {
+        record.validate()?;
+        if record.is_expired(now) {
+            return Err(ArtifactError::InvalidInput(
+                "availability record must not already be expired".into(),
+            ));
+        }
+        let max_ttl = i64::try_from(max_ttl_secs).unwrap_or(i64::MAX);
+        if max_ttl <= 0 {
+            return Err(ArtifactError::InvalidInput(
+                "availability max TTL must be greater than zero".into(),
+            ));
+        }
+        let cap = now + chrono::Duration::seconds(max_ttl);
+        if record.expires_at > cap {
+            record.expires_at = cap;
+        }
+        self.record(record, now)
+    }
+
+    /// Merges an advisory hint batch, skipping invalid/expired records instead
+    /// of failing the whole fetch. Returns the number accepted.
+    pub fn merge_hints(
+        &mut self,
+        hints: &[CacheAvailabilityRecord],
+        now: Timestamp,
+        max_ttl_secs: u64,
+    ) -> usize {
+        let mut accepted = 0;
+        for hint in hints {
+            if self.record_clamped(hint.clone(), now, max_ttl_secs).is_ok() {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+
+    /// Removes every hint for a node (revocation / offline fail-closed).
+    pub fn purge_node(&mut self, node_id: &NodeId) -> usize {
+        let before = self.records.len();
+        self.records.retain(|record| &record.node_id != node_id);
+        before.saturating_sub(self.records.len())
     }
 
     fn sort(&mut self) {
@@ -742,6 +1165,15 @@ pub struct CachePeersReport {
     /// Tier 1 runtime status.
     #[serde(default)]
     pub staging: CacheStageStats,
+    /// Tier 1b bounded peer-cache runtime status.
+    #[serde(default)]
+    pub tier1b: CachePeerCacheStats,
+    /// Rollout/seeding state.
+    #[serde(default)]
+    pub seeding: CacheSeedingStatus,
+    /// Per-peer bounded load status.
+    #[serde(default)]
+    pub load: Vec<CachePeerLoadStatus>,
     /// Namespace quota.
     pub quota: CacheQuota,
     /// Namespace metrics including peer/tier counters.
@@ -971,6 +1403,8 @@ mod tests {
             expires_at: from_unix_secs(expires),
             capacity_hint: None,
             authoritative: false,
+            rollout_wave: None,
+            previous_generation: false,
         }
     }
 
@@ -1006,6 +1440,37 @@ mod tests {
         assert!(table
             .record(record(5, path_a, CacheTier::Tier1, 500), now)
             .is_err());
+    }
+
+    #[test]
+    fn availability_accepts_tier1b_and_clamps_clock_skew() {
+        let mut table = CacheAvailabilityTable::new(8);
+        let now = from_unix_secs(100);
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        let mut hint = record(1, path, CacheTier::Tier1b, 100_000);
+        hint.rollout_wave = Some(1);
+        table.record_clamped(hint, now, 300).unwrap();
+        let listed = table.list(now, None, Some(path));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tier, CacheTier::Tier1b);
+        assert_eq!(listed[0].rollout_wave, Some(1));
+        // The far-future expiry was clamped fail-closed to now + 300.
+        assert_eq!(listed[0].expires_at, from_unix_secs(400));
+        assert!(table.list(from_unix_secs(400), None, None).is_empty());
+        // Already expired hints are rejected.
+        assert!(table
+            .record_clamped(record(2, path, CacheTier::Tier0, 50), now, 300)
+            .is_err());
+        // Revocation/offline purge removes only that node's hints.
+        table
+            .record_clamped(record(1, path, CacheTier::Tier0, 200), now, 300)
+            .unwrap();
+        table
+            .record_clamped(record(2, path, CacheTier::Tier0, 200), now, 300)
+            .unwrap();
+        let node1 = node_id(1);
+        assert_eq!(table.purge_node(&node1), 1);
+        assert_eq!(table.len(), 1);
     }
 
     #[test]
