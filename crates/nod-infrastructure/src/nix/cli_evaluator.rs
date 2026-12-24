@@ -808,6 +808,36 @@ impl NixCliEvaluator {
 }
 
 impl NixCliEvaluator {
+    /// Deterministic non-empty revision fallback for path flakes that have no
+    /// Git commit. Prefer the flake's locked source digest/path, then the
+    /// canonical checkout path; explicit fallback revisions always win.
+    fn source_fallback_revision(
+        value: Option<&serde_json::Value>,
+        fallback_revision: &str,
+        flake_path: &Path,
+    ) -> String {
+        if !fallback_revision.trim().is_empty() {
+            return fallback_revision.to_string();
+        }
+        if let Some(digest) = value.and_then(|value| {
+            value
+                .pointer("/locked/narHash")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("narHash").and_then(serde_json::Value::as_str))
+        }) {
+            return format!("unpinned:{digest}");
+        }
+        if let Some(source_path) = value.and_then(|value| {
+            value
+                .pointer("/locked/path")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("path").and_then(serde_json::Value::as_str))
+        }) {
+            return format!("unpinned:{source_path}");
+        }
+        format!("unpinned:{}", flake_path.display())
+    }
+
     /// Parses `nix flake metadata --json` into a pinned source snapshot,
     /// falling back to the checkout path when no store path is reported.
     pub fn parse_source_snapshot(
@@ -815,6 +845,7 @@ impl NixCliEvaluator {
         fallback_revision: &str,
         flake_path: &Path,
     ) -> SourceSnapshot {
+        let fallback = Self::source_fallback_revision(Some(value), fallback_revision, flake_path);
         let revision = value
             .pointer("/locked/rev")
             .and_then(serde_json::Value::as_str)
@@ -837,7 +868,7 @@ impl NixCliEvaluator {
                     .and_then(serde_json::Value::as_str)
                     .filter(|rev| !rev.is_empty())
             })
-            .unwrap_or(fallback_revision)
+            .unwrap_or(&fallback)
             .to_string();
         let digest = value
             .pointer("/locked/narHash")
@@ -928,21 +959,25 @@ impl EvaluatorPort for NixCliEvaluator {
     ) -> Result<SourceSnapshot, NodError> {
         let canonical = match Self::canonical_flake(flake_path) {
             Ok(path) => path,
-            Err(_) => return Ok(SourceSnapshot::checkout(fallback_revision, flake_path)),
+            Err(_) => {
+                let fallback = Self::source_fallback_revision(None, fallback_revision, flake_path);
+                return Ok(SourceSnapshot::checkout(fallback, flake_path));
+            }
         };
+        let fallback = Self::source_fallback_revision(None, fallback_revision, &canonical);
         let output = Command::new("nix")
             .args(["flake", "metadata", "--json"])
             .arg(&canonical)
             .output()
             .await;
         let Ok(output) = output else {
-            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
         };
         if !output.status.success() {
-            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-            return Ok(SourceSnapshot::checkout(fallback_revision, flake_path));
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
         };
         Ok(Self::parse_source_snapshot(
             &value,
@@ -1404,6 +1439,24 @@ mod tests {
         assert!(!fallback.pinned);
         assert_eq!(fallback.revision, "fallback");
         assert_eq!(fallback.source_path, PathBuf::from("/repo"));
+
+        // Path flakes without a Git revision still receive a deterministic
+        // non-empty source identity so rollout state validation and semantic
+        // resume checks never see an empty revision.
+        let local = NixCliEvaluator::parse_source_snapshot(
+            &serde_json::json!({
+                "path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source",
+                "locked": {"narHash": "sha256-local"}
+            }),
+            "",
+            Path::new("/repo"),
+        );
+        assert!(local.pinned);
+        assert_eq!(local.revision, "unpinned:sha256-local");
+        assert_eq!(
+            NixCliEvaluator::source_fallback_revision(None, "", Path::new("/repo")),
+            "unpinned:/repo"
+        );
     }
 
     #[test]
