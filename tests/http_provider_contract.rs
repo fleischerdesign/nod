@@ -192,8 +192,8 @@ fn copy_provider(dir: &Path) -> PathBuf {
     let source_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("providers/http");
     let script = dir.join("nod-provider-http.py");
     std::fs::copy(source_dir.join("nod-provider-http.py"), &script).unwrap();
-    // Use a /bin/sh wrapper: /usr/bin/env is not present in the Nix build
-    // sandbox, while python3 is on PATH through the package's test inputs.
+    // Use a /bin/sh wrapper: /usr/bin/env is not present in hermetic Nix
+    // environments, while python3 is on PATH in the dev/test environment.
     let command = dir.join("nod-provider-http");
     std::fs::write(
         &command,
