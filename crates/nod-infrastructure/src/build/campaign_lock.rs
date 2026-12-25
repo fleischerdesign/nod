@@ -109,7 +109,22 @@ mod tests {
             NodError::Build(BuildError::LeaseConflict(_))
         ));
         drop(first);
-        lock.lock_campaign(&campaign).await.unwrap();
+        // Like `host_lock::tests::local_lock_is_exclusive_and_release_unblocks`,
+        // another test thread forking a subprocess can transiently inherit the
+        // open file description and delay flock release until the child execs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match lock.lock_campaign(&campaign).await {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                Err(error) => panic!("lock released on drop: {error:?}"),
+            }
+        }
         assert!(campaign_lock_path(dir.path(), &campaign).exists());
     }
 }

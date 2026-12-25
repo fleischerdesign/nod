@@ -321,7 +321,22 @@ mod tests {
         assert!(SyncLock::acquire(dir.path()).is_err());
 
         drop(first);
-        assert!(SyncLock::acquire(dir.path()).is_ok());
+        // A concurrent test thread forking between fork and exec can
+        // transiently keep the inherited open file description (and its
+        // flock) alive; retry within a bounded deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match SyncLock::acquire(dir.path()) {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("lock released on drop: {error:?}"),
+            }
+        }
     }
 
     #[test]

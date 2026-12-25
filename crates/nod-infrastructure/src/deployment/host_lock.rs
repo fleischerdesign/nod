@@ -202,6 +202,25 @@ mod tests {
     use nod_application::contract::{ApiError, ErrorKind};
     use std::os::unix::process::ExitStatusExt;
 
+    /// Acquires the lock after a guard was dropped, tolerating a *transient*
+    /// `Busy` while another thread of the test process is between `fork` and
+    /// `exec` (the forked child inherits the open file description and keeps
+    /// the `flock` alive until its CLOEXEC descriptor closes at `exec`).
+    ///
+    /// The deadline is still bounded, so a lock that is genuinely never
+    /// released fails the test.
+    fn acquire_after_drop(lock_path: &Path) -> Result<LocalHostLock, LocalLockError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match try_acquire_local(lock_path) {
+                Err(LocalLockError::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                other => return other,
+            }
+        }
+    }
+
     #[test]
     fn local_lock_is_exclusive_and_release_unblocks() {
         let dir = tempfile::tempdir().unwrap();
@@ -212,7 +231,27 @@ mod tests {
             other => panic!("expected busy, got {other:?}"),
         }
         drop(first);
-        let _second = try_acquire_local(&lock_path).expect("lock released on drop");
+        let _second = acquire_after_drop(&lock_path).expect("lock released on drop");
+    }
+
+    #[test]
+    fn duplicated_open_file_description_keeps_flock_held_after_guard_drop() {
+        // `flock` locks belong to the open file description, not the File
+        // wrapper: a duplicated/inherited descriptor keeps the lock after the
+        // original guard is dropped until the last descriptor closes. This is
+        // the mechanism behind the bounded retry above.
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("deploy.lock");
+        let first = try_acquire_local(&lock_path).expect("first lock acquired");
+        let duplicate = first._file.try_clone().expect("descriptor clone");
+        drop(first);
+        assert!(matches!(
+            try_acquire_local(&lock_path),
+            Err(LocalLockError::Busy)
+        ));
+        drop(duplicate);
+        let _second =
+            acquire_after_drop(&lock_path).expect("lock released once last descriptor closes");
     }
 
     #[test]
