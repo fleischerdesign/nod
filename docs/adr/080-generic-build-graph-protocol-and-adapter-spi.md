@@ -245,6 +245,9 @@ combinations fail typed (`build.verification_unsupported`):
 - Some Nix shapes remain unavailable in this environment (CA, impure, dynamic
   on Lix); they fail closed today and need CppNix/CI fixtures before they can
   ever be admitted as distributable.
-- Open refinements/questions are recorded in the spike notes and reported to
-  the lead: multi-output artifact packaging and GC-root release APIs, a
-  static rebuild-verifiability rule for Nix, and CppNix version coverage.
+- The approved refinements recorded in the spike notes are folded into the
+  binding design brief and D1: multi-output artifact packaging is one artifact
+  per output/closure with evidence listing all output refs, GC-root lifecycle
+  uses an explicit lease/release API, Nix rebuild verifiability is explicit
+  adapter metadata (FOD content hashes or an explicit opt-in list, never
+  inferred), and CppNix compatibility remains a CI constraint.

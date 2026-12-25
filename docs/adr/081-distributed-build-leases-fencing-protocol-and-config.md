@@ -95,9 +95,8 @@ several concrete constraints that must be recorded before D1/D2 product code:
   `build_cancel`, `build_step_result`, `build_step_result_ack`). Existing
   `LeaseRenew`/`LeaseRevoke`/`LeaseAck` (`messages.rs:1731-1897`) remain the
   desired-state authority lease messages and are not reused for per-step build
-  leases; build lease renewal is carried by `BuildProgress` (or an explicitly
-  named `BuildLeaseRenew` if the lead prefers). This naming refinement is
-  reported for brief approval before D2.
+  leases; build lease renewal is carried by `BuildProgress`. This naming
+  refinement is approved and folded into the binding design brief for D2.
 - Messages use canonical JSON strict fields/limits (`nod-protocol/src/codec.rs`,
   8 MiB frame maximum, depth/string/collection bounds), Ed25519 signature over
   canonical fields excluding `signature`, tenant/trust-domain and
@@ -255,8 +254,9 @@ several concrete constraints that must be recorded before D1/D2 product code:
     on each export because `created_at` changes. Plans/results must use
     canonical content/output/NAR digests for output identity and
     verification, not timestamped manifest hashes; idempotency keys are
-    separate. This packaging choice is reported as an open brief refinement
-    for lead approval before D2.
+    separate. This packaging choice is approved: one artifact per output/
+    closure with evidence listing all output refs and an explicit GC-root
+    lease/release API implemented in D1.
 - Deadlines/timeouts/cancellation use the existing safe-cancellation critical
   sections (`Build`, `Import`, `ArtifactVerify`) and idempotency journal;
   campaign/build failure remains pre-activation and never triggers rollout
@@ -304,7 +304,14 @@ several concrete constraints that must be recorded before D1/D2 product code:
 
 D0 adds only this ADR, ADR-080 and
 [distributed-build-d0-spike.md](../performance/distributed-build-d0-spike.md);
-no Rust/Nix/module/schema code changes are included. D1/D2/D3 touch (planned):
+no Rust/Nix/module/schema code changes are included. D1 implements the
+domain graph/plan/hash/state/lease/scheduler primitives, the strict `[build]`
+config section, application plan assembly/fallback without network, the Nix
+adapter planner/local executor/verifier hooks with per-output artifacts and
+the explicit GC-root lease/release API, and the atomic campaign state
+repository. D2/D3 still add the protocol feature/messages, distributed
+worker/coordinator, capability/catalog/CLI/MCP/policy mapping, runtime config
+validation and module integration; planned touch points remain
 `nod-domain` graph/lease/campaign/config/capability/error types,
 `nod-protocol` feature/messages/schema validation, `nod-application` policy
 mapping/catalog/operations/remote security, `nod-infrastructure` node
