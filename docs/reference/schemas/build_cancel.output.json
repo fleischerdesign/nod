@@ -237,6 +237,11 @@
         "usage": {
           "$ref": "#/$defs/BuildUsage",
           "description": "Campaign usage counters."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "default": "trusted-builder",
+          "description": "Verification policy bound to the campaign."
         }
       },
       "required": [
@@ -462,6 +467,26 @@
         "data"
       ],
       "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

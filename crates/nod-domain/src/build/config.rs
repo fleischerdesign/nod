@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::build::descriptor::{BuildSystemId, VerificationMode};
+use crate::build::descriptor::{BuildSystemId, FeatureLabel, PlatformLabel, VerificationMode};
 use crate::build::plan::BuildBatchingPolicy;
 use crate::errors::NodError;
 
@@ -94,6 +94,20 @@ pub struct BuildConfig {
     /// remote/federated coordinator leases unless explicitly granted.
     #[serde(default)]
     pub coordinator_quotas: BTreeMap<String, u32>,
+    /// Open platform/system labels this builder can execute. Empty uses the
+    /// local runtime platform for self candidates; remote candidates must
+    /// declare their platforms explicitly.
+    #[serde(default)]
+    pub platforms: Vec<PlatformLabel>,
+    /// Open feature labels this builder advertises (for example
+    /// `big-parallel`, `kvm`).
+    #[serde(default)]
+    pub features: Vec<FeatureLabel>,
+    /// Open adapter-local planner settings (for example the Nix adapter's
+    /// explicit `rebuild_verify_names` opt-in list). Validated as bounded
+    /// open metadata with no secret-like keys.
+    #[serde(default)]
+    pub adapter_settings: BTreeMap<String, String>,
 }
 
 impl Default for BuildConfig {
@@ -112,6 +126,9 @@ impl Default for BuildConfig {
             default_verification: VerificationMode::TrustedBuilder,
             batching: BuildBatchingPolicy::default(),
             coordinator_quotas: BTreeMap::new(),
+            platforms: Vec::new(),
+            features: Vec::new(),
+            adapter_settings: BTreeMap::new(),
         }
     }
 }
@@ -185,6 +202,34 @@ impl BuildConfig {
                 "build.coordinator_quotas must contain at most 1024 grants",
             ));
         }
+        if self.platforms.len() > 16 {
+            return Err(NodError::config(
+                "build.platforms must contain at most 16 platforms",
+            ));
+        }
+        let mut platforms = BTreeSet::new();
+        for platform in &self.platforms {
+            if !platforms.insert(platform.as_str()) {
+                return Err(NodError::config(format!(
+                    "build.platforms contains duplicate platform `{platform}`"
+                )));
+            }
+        }
+        if self.features.len() > 64 {
+            return Err(NodError::config(
+                "build.features must contain at most 64 features",
+            ));
+        }
+        let mut features = BTreeSet::new();
+        for feature in &self.features {
+            if !features.insert(feature.as_str()) {
+                return Err(NodError::config(format!(
+                    "build.features contains duplicate feature `{feature}`"
+                )));
+            }
+        }
+        crate::build::descriptor::validate_open_metadata(&self.adapter_settings)
+            .map_err(|error| NodError::config(format!("build.adapter_settings: {error}")))?;
         for (coordinator, slots) in &self.coordinator_quotas {
             if coordinator.trim().is_empty()
                 || coordinator.trim() != coordinator
@@ -247,6 +292,11 @@ mod tests {
                 max_total_slots: 4,
             },
             coordinator_quotas: [("node:coordinator".to_string(), 2)].into_iter().collect(),
+            platforms: vec![PlatformLabel::parse("x86_64-linux").unwrap()],
+            features: vec![FeatureLabel::parse("kvm").unwrap()],
+            adapter_settings: [("rebuild_verify_names".to_string(), "leaf".to_string())]
+                .into_iter()
+                .collect(),
         };
         parsed.validate().unwrap();
         assert!(parsed.is_enabled());

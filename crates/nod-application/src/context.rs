@@ -98,6 +98,7 @@ pub struct AppContext {
     build_artifacts: Option<Arc<dyn BuildArtifactTransferPort>>,
     build_transport: Option<Arc<dyn BuildTransportPort>>,
     build_registry: Option<Arc<dyn BuildAdapterRegistryPort>>,
+    build_coordinator: Option<Arc<crate::build_campaign::BuildCampaignCoordinator>>,
     node_keypair: Option<Arc<nod_domain::identity::NodeKeypair>>,
 }
 
@@ -155,6 +156,7 @@ impl AppContext {
             build_artifacts: None,
             build_transport: None,
             build_registry: None,
+            build_coordinator: None,
             node_keypair: None,
         }
     }
@@ -857,6 +859,23 @@ impl AppContext {
     /// Resolves the bound build adapter registry.
     pub fn build_registry(&self) -> Option<Arc<dyn BuildAdapterRegistryPort>> {
         self.build_registry.clone()
+    }
+
+    /// Binds the shared daemon-level build campaign coordinator so protocol
+    /// handlers and GitOps campaign runners share one coordinator runtime.
+    pub fn with_build_coordinator(
+        mut self,
+        coordinator: Arc<crate::build_campaign::BuildCampaignCoordinator>,
+    ) -> Self {
+        self.build_coordinator = Some(coordinator);
+        self
+    }
+
+    /// Resolves the shared build campaign coordinator, when bound.
+    pub fn build_coordinator(
+        &self,
+    ) -> Option<Arc<crate::build_campaign::BuildCampaignCoordinator>> {
+        self.build_coordinator.clone()
     }
 
     /// Binds the node identity keypair for signed build messages/campaigns.

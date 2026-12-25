@@ -25,6 +25,7 @@ use nod_domain::build::model::{BuildInput, BuildStepResult, BuildStepResultStatu
 use nod_domain::build::{BuildConfig, BuilderLeaseStatus};
 use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
+use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
     build_action, BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildBuilderStatePort,
@@ -230,10 +231,9 @@ impl BuildBuilderWorker {
         for result in results {
             if let Some(coordinator) = self.find_coordinator_for_result(&result).await {
                 match transport.send_step_result(coordinator, &result).await {
-                    Ok(ack) if ack.accepted => {
+                    Ok(ack) => {
                         self.mark_result_acked(&ack, now).await?;
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         tracing::debug!(%error, "unacked build result resend failed");
                     }
@@ -336,16 +336,9 @@ impl BuildBuilderWorker {
             .map(|step| step.requirements.slots)
             .fold(0u32, |sum, slots| sum.saturating_add(slots));
         let active = state.active_slots();
-        if active.saturating_add(requested) > self.config.slots {
-            let error = BuildError::SlotExhausted(format!(
-                "builder slots exhausted: {active} active + {requested} requested > {}",
-                self.config.slots
-            ));
-            return self
-                .rejected_ack_locked(&state, &lease, &error, now, Some(peer_node_id))
-                .await;
-        }
-        if !self.config.coordinator_quotas.is_empty() {
+        let quota_grant = if self.config.coordinator_quotas.is_empty() {
+            None
+        } else {
             let keys = self.quota_keys(&lease);
             let quota = keys
                 .iter()
@@ -358,6 +351,18 @@ impl BuildBuilderWorker {
                     .rejected_ack_locked(&state, &lease, &error, now, Some(peer_node_id))
                     .await;
             };
+            Some(quota)
+        };
+        if active.saturating_add(requested) > self.config.slots {
+            let error = BuildError::SlotExhausted(format!(
+                "builder slots exhausted: {active} active + {requested} requested > {}",
+                self.config.slots
+            ));
+            return self
+                .rejected_ack_locked(&state, &lease, &error, now, Some(peer_node_id))
+                .await;
+        }
+        if let Some(quota) = quota_grant {
             let used = state.coordinator_active_slots(lease.coordinator_node_id);
             if used.saturating_add(requested) > quota {
                 let error = BuildError::QuotaExceeded(format!(
@@ -366,6 +371,19 @@ impl BuildBuilderWorker {
                 return self
                     .rejected_ack_locked(&state, &lease, &error, now, Some(peer_node_id))
                     .await;
+            }
+            // Federated fairness: an idle granted coordinator keeps a
+            // one-slot reservation when enough global slots exist. A busy
+            // coordinator cannot starve another grant holder.
+            if let Some(reserved_for) = self.fairness_reservation(&lease, &state) {
+                if active.saturating_add(requested).saturating_add(1) > self.config.slots {
+                    let error = BuildError::SlotExhausted(format!(
+                        "builder capacity is reserved for federated coordinator `{reserved_for}`"
+                    ));
+                    return self
+                        .rejected_ack_locked(&state, &lease, &error, now, Some(peer_node_id))
+                        .await;
+                }
             }
         }
 
@@ -528,6 +546,35 @@ impl BuildBuilderWorker {
         ]
     }
 
+    /// Returns the first idle granted coordinator key that should keep a
+    /// one-slot fairness reservation from this lease, if reservations are
+    /// feasible for the configured grant count.
+    fn fairness_reservation(
+        &self,
+        lease: &BuildLease,
+        state: &BuildBuilderState,
+    ) -> Option<String> {
+        if self.config.coordinator_quotas.len() <= 1
+            || self.config.slots < self.config.coordinator_quotas.len() as u32
+        {
+            return None;
+        }
+        let own_keys = self.quota_keys(lease);
+        let active_keys: Vec<Vec<String>> = state
+            .leases
+            .iter()
+            .filter(|entry| entry.status.is_active())
+            .map(|entry| self.quota_keys(&entry.lease))
+            .collect();
+        for key in self.config.coordinator_quotas.keys() {
+            if own_keys.contains(key) || active_keys.iter().any(|keys| keys.contains(key)) {
+                continue;
+            }
+            return Some(key.clone());
+        }
+        None
+    }
+
     /// Executes all steps of an accepted lease using the adapter executor,
     /// publishes outputs and persists signed terminal results write-ahead.
     pub async fn execute_lease(
@@ -609,15 +656,10 @@ impl BuildBuilderWorker {
             let mut bytes_in = 0u64;
             for artifact in &input_refs {
                 if !self.artifacts.has_artifact(artifact).await? {
-                    self.emit(BuildLifecycleEvent::StepFailed {
-                        campaign_id: lease.campaign_id.clone(),
-                        step_id: lease_step.step_id.clone(),
-                        failure: BuildFailure::from_error(&BuildError::InputUnavailable(format!(
-                            "input artifact {} is unavailable",
-                            artifact.content_hash
-                        ))),
-                        at: now,
-                    });
+                    tracing::debug!(
+                        content_hash = %artifact.content_hash,
+                        "build input is not materialized locally; fetching before execution"
+                    );
                 }
                 match self.artifacts.fetch_input(artifact).await {
                     Ok(bytes) => bytes_in = bytes_in.saturating_add(bytes),
@@ -929,11 +971,25 @@ impl BuildBuilderWorker {
             ))
         })?;
         let mut state = self.state.lock().await;
-        if !ack.accepted {
-            return Ok(());
+        let leases: Option<Vec<GcRootLease>> = state
+            .lease(&lease_id)
+            .and_then(|entry| {
+                entry.results.iter().find(|record| {
+                    record.result.step_id == ack.step_id && record.result.attempt == ack.attempt
+                })
+            })
+            .map(|record| record.result.gc_root_leases.clone());
+        if ack.accepted || leases.is_some() {
+            state.mark_result_acked(&lease_id, &ack.step_id, ack.attempt, fencing_token, now)?;
+            self.state_store.save(&state).await?;
         }
-        state.mark_result_acked(&lease_id, &ack.step_id, ack.attempt, fencing_token, now)?;
-        self.state_store.save(&state).await
+        drop(state);
+        if let Some(leases) = leases {
+            for lease in &leases {
+                let _ = self.artifacts.release_gc_roots(lease).await;
+            }
+        }
+        Ok(())
     }
 
     async fn mark_result_acked(
@@ -948,14 +1004,24 @@ impl BuildBuilderWorker {
             return Ok(());
         };
         let mut state = self.state.lock().await;
-        if state.lease(lease_id).is_some_and(|entry| {
+        let leases: Option<Vec<GcRootLease>> = state.lease(lease_id).and_then(|entry| {
             entry
                 .results
                 .iter()
-                .any(|record| record.result.step_id == ack.step_id)
-        }) {
+                .find(|record| {
+                    record.result.step_id == ack.step_id && record.result.attempt == ack.attempt
+                })
+                .map(|record| record.result.gc_root_leases.clone())
+        });
+        if leases.is_some() {
             state.mark_result_acked(lease_id, &ack.step_id, ack.attempt, fencing, now)?;
             self.state_store.save(&state).await?;
+        }
+        drop(state);
+        if let Some(leases) = leases {
+            for lease in &leases {
+                let _ = self.artifacts.release_gc_roots(lease).await;
+            }
         }
         Ok(())
     }

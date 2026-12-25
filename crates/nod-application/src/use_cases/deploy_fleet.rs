@@ -254,6 +254,57 @@ impl DeployFleetUseCase {
             .await
     }
 
+    /// Like [`Self::execute_placed_with_rollout`] with prebuilt closures (or
+    /// pre-activation failures) from distributed build campaigns per host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_placed_with_rollout_and_prebuilt(
+        &self,
+        hosts: Vec<HostEntity>,
+        inventory: &[HostEntity],
+        over: BuilderOverride,
+        options: DeploymentOptions,
+        flake_path: &Path,
+        rollout: Option<RolloutPermitContext>,
+        prebuilt: HashMap<String, Result<RealizedClosure, NodError>>,
+    ) -> Result<FleetSummary, NodError> {
+        if hosts.is_empty() {
+            return Err(NodError::config("no hosts targeted for deployment"));
+        }
+        if options.is_dry_run() {
+            let targets = hosts
+                .into_iter()
+                .map(DeploymentTarget::local)
+                .collect::<Vec<_>>();
+            return self
+                .execute_targets_with_rollout(targets, options, flake_path, None)
+                .await;
+        }
+        let resolved = resolve_target_build_candidates(
+            &self.ctx,
+            &hosts,
+            inventory,
+            &over,
+            &self.ctx.build_config(),
+        )
+        .await;
+        let targets = hosts
+            .into_iter()
+            .zip(resolved)
+            .map(|(host, resolved)| {
+                let placement = resolved.primary_placement();
+                let candidates = resolved.candidates.clone();
+                let mut target =
+                    DeploymentTarget::new(host, None, placement).with_candidates(candidates);
+                if let Some(result) = prebuilt.get(&target.host.name).cloned() {
+                    target = target.with_prebuilt(result);
+                }
+                target
+            })
+            .collect();
+        self.execute_targets_with_rollout(targets, options, flake_path, rollout)
+            .await
+    }
+
     /// Runs `options` over runtime targets that already carry an optional
     /// inspected closure and a resolved build placement.
     pub async fn execute_targets(
@@ -641,6 +692,44 @@ impl DeployFleetUseCase {
         // candidate key -> (candidates, requests)
         let mut groups: HashMap<BuildGroupKey, PendingBuildGroup> = HashMap::new();
         for target in targets {
+            if let Some(prebuilt) = &target.prebuilt {
+                match prebuilt {
+                    Ok(closure) => {
+                        if let Some(rollout) = rollout {
+                            rollout
+                                .recorder
+                                .record_build_result(GitOpsBuildResult {
+                                    target: target.host.name.clone(),
+                                    state: GitOpsBuildResultState::Succeeded,
+                                    closure_path: Some(closure.path.display().to_string()),
+                                    provenance: closure
+                                        .provenance
+                                        .as_ref()
+                                        .map(provenance_to_build),
+                                    failure: None,
+                                })
+                                .await?;
+                        }
+                        results.insert(target.host.name.clone(), Ok(closure.clone()));
+                    }
+                    Err(error) => {
+                        if let Some(rollout) = rollout {
+                            rollout
+                                .recorder
+                                .record_build_result(GitOpsBuildResult {
+                                    target: target.host.name.clone(),
+                                    state: GitOpsBuildResultState::Failed,
+                                    closure_path: None,
+                                    provenance: None,
+                                    failure: Some(error.to_string()),
+                                })
+                                .await?;
+                        }
+                        results.insert(target.host.name.clone(), Err(error.clone()));
+                    }
+                }
+                continue;
+            }
             if let Some(rollout) = rollout {
                 if let Some(result) = rollout.recorder.build_result(&target.host.name).await {
                     if let Some(closure) = realized_closure_from_build(&result) {

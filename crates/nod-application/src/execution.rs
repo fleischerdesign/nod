@@ -36,7 +36,7 @@ use nod_domain::trust::Principal;
 /// `NodeDescriptor`.
 pub struct ExecutionRouter {
     local: Arc<RwLock<Arc<dyn CapabilityExecutorPort>>>,
-    remote: Arc<dyn RemoteNodePort>,
+    remote: RwLock<Arc<dyn RemoteNodePort>>,
     actor_chain: Vec<Principal>,
     local_node_config: Option<NodeConfig>,
     permit_signer: RwLock<Option<Arc<NodeKeypair>>>,
@@ -47,7 +47,7 @@ impl ExecutionRouter {
     pub fn new(local: Arc<dyn CapabilityExecutorPort>, remote: Arc<dyn RemoteNodePort>) -> Self {
         Self {
             local: Arc::new(RwLock::new(local)),
-            remote,
+            remote: RwLock::new(remote),
             actor_chain: vec![Principal::local_user("local", None, Vec::new())],
             local_node_config: None,
             permit_signer: RwLock::new(None),
@@ -81,8 +81,24 @@ impl ExecutionRouter {
         }
     }
 
+    /// Replaces the remote node transport (the daemon binds the single shared
+    /// Iroh endpoint after startup so outbound calls never bind a second
+    /// endpoint on the configured port).
+    pub fn set_remote(&self, remote: Arc<dyn RemoteNodePort>) {
+        if let Ok(mut slot) = self.remote.write() {
+            *slot = remote;
+        }
+    }
+
     fn local(&self) -> Arc<dyn CapabilityExecutorPort> {
         self.local
+            .read()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn remote(&self) -> Arc<dyn RemoteNodePort> {
+        self.remote
             .read()
             .map(|slot| slot.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
@@ -155,7 +171,7 @@ impl ExecutionRouter {
                 ),
             ));
         }
-        self.remote
+        self.remote()
             .execute_capability(&peer, request, progress)
             .await
             .map(|result| result.result)
@@ -204,7 +220,7 @@ impl ExecutionRouter {
 
         // A remote node that advertises exec.build builds its own closure.
         let peer = host.peer();
-        let descriptor = self.remote.descriptor(&peer).await?;
+        let descriptor = self.remote().descriptor(&peer).await?;
         let build_cap =
             NodeCapabilityId::parse(builtin::EXEC_BUILD).expect("builtin capability id");
         if descriptor.has_capability(&build_cap) {
@@ -827,7 +843,7 @@ impl ExecutionRouter {
                 ),
             ));
         }
-        self.remote.send_gitops_permit(&peer, permit).await
+        self.remote().send_gitops_permit(&peer, permit).await
     }
 
     /// Whether `host`'s advertised descriptor offers `capability`.
@@ -845,7 +861,7 @@ impl ExecutionRouter {
         if peer.endpoint.is_none() && peer.node_id.is_none() {
             return Ok(false);
         }
-        let descriptor = self.remote.descriptor(&peer).await?;
+        let descriptor = self.remote().descriptor(&peer).await?;
         Ok(descriptor.has_capability(&capability))
     }
 
@@ -897,7 +913,7 @@ impl ExecutionRouter {
         let expected_builder_node = match builder.node_id {
             Some(node_id) => Some(node_id.to_hex()),
             None => self
-                .remote
+                .remote()
                 .descriptor(&builder_host.peer())
                 .await
                 .ok()

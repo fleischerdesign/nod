@@ -1,5 +1,392 @@
 {
   "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildAuthorityPolicy": {
+      "additionalProperties": false,
+      "description": "Authority identity and scope policy bound into a plan.",
+      "properties": {
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identifier (open token; for example a coordinator node id)."
+        },
+        "scope": {
+          "default": [],
+          "description": "Authority scope labels/selectors (unordered set).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "authority_id"
+      ],
+      "type": "object"
+    },
+    "BuildBatchingPolicy": {
+      "additionalProperties": false,
+      "description": "Batching policy for grouping small ready steps into one lease/builder run.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether batching is enabled.",
+          "type": "boolean"
+        },
+        "max_steps_per_batch": {
+          "default": 16,
+          "description": "Maximum steps in one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_slots": {
+          "default": 8,
+          "description": "Maximum total slots consumed by one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildCandidate": {
+      "additionalProperties": false,
+      "description": "One declared builder candidate and its capability profile.",
+      "properties": {
+        "adapters": {
+          "description": "Adapter ids the candidate can execute.",
+          "items": {
+            "$ref": "#/$defs/BuildSystemId"
+          },
+          "type": "array"
+        },
+        "candidate_id": {
+          "$ref": "#/$defs/CandidateId",
+          "description": "Stable candidate id (host/candidate name)."
+        },
+        "features": {
+          "default": [],
+          "description": "Open feature labels the candidate advertises.",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
+        "isolation": {
+          "description": "Isolation policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/IsolationPolicy"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "default": null,
+          "description": "Open candidate origin label (for example `pool_host`, `configured`,\n`local`, `target`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local": {
+          "default": false,
+          "description": "Whether the candidate runs in the coordinator's local store.",
+          "type": "boolean"
+        },
+        "max_slots": {
+          "description": "Maximum concurrent slots advertised by the builder.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded candidate metadata.",
+          "type": "object"
+        },
+        "network_policies": {
+          "description": "Network policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/NetworkPolicy"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Pinned builder node identity, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platforms": {
+          "description": "Open platform labels the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
+        },
+        "selector": {
+          "default": null,
+          "description": "Open selector that produced this candidate, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verification_modes": {
+          "description": "Verification modes the candidate/builder supports.",
+          "items": {
+            "$ref": "#/$defs/VerificationMode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "adapters",
+        "platforms",
+        "verification_modes",
+        "isolation",
+        "network_policies",
+        "max_slots"
+      ],
+      "type": "object"
+    },
+    "BuildPlan": {
+      "additionalProperties": false,
+      "description": "Complete deterministic distributed build plan.",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter id."
+        },
+        "adapter_version": {
+          "description": "Adapter version label.",
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/BuildAuthorityPolicy",
+          "description": "Authority identity and scope policy."
+        },
+        "candidates": {
+          "default": [],
+          "description": "Deterministically ordered builder candidate/eligibility policy.",
+          "items": {
+            "$ref": "#/$defs/BuildCandidate"
+          },
+          "type": "array"
+        },
+        "descriptor_schema_version": {
+          "description": "Descriptor schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Content digest of the planned graph."
+        },
+        "limits": {
+          "$ref": "#/$defs/BuildPlanLimits",
+          "description": "Deterministic limits/policies."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded plan metadata.",
+          "type": "object"
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Canonical deterministic plan hash (`sha256:<hex>`)."
+        },
+        "plan_id": {
+          "default": "",
+          "description": "Derived stable plan id (excluded from the hash).",
+          "type": "string"
+        },
+        "pool_selectors": {
+          "default": [],
+          "description": "Normalized builder pool selectors (unordered set, sorted).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Plan schema version (must be [`BUILD_PLAN_SCHEMA_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourcePin",
+          "description": "Pinned source identity."
+        },
+        "targets": {
+          "description": "Top-level target outputs (unordered set, sorted/deduplicated).",
+          "items": {
+            "$ref": "#/$defs/OutputRef"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/BuildTrustPolicy",
+          "description": "Trust and distribution requirements for builders/final outputs."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Effective verification policy (required mode)."
+        }
+      },
+      "required": [
+        "schema_version",
+        "plan_hash",
+        "source",
+        "adapter_id",
+        "adapter_version",
+        "descriptor_schema_version",
+        "graph_digest",
+        "targets",
+        "verification",
+        "trust",
+        "authority",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildPlanLimits": {
+      "additionalProperties": false,
+      "description": "Deterministic plan limits/policies (never measured durations or live load).",
+      "properties": {
+        "batching": {
+          "$ref": "#/$defs/BuildBatchingPolicy",
+          "default": {
+            "enabled": false,
+            "max_steps_per_batch": 16,
+            "max_total_slots": 8
+          },
+          "description": "Batching policy."
+        },
+        "lease_ttl_secs": {
+          "description": "Build lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel": {
+          "description": "Maximum parallel steps in a campaign.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "description": "Retry budget per step.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step_timeout_ms": {
+          "default": null,
+          "description": "Default per-step timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_parallel",
+        "max_retries",
+        "lease_ttl_secs"
+      ],
+      "type": "object"
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "BuildTrustPolicy": {
+      "additionalProperties": false,
+      "description": "Declared trust policy for builders and final output distribution.",
+      "properties": {
+        "allow_untrusted_verified_builders": {
+          "default": false,
+          "description": "Allow untrusted builders for content-addressed/rebuild verification\nmodes; trusted-builder mode always requires explicit trust.",
+          "type": "boolean"
+        },
+        "distribution_trusted_nodes": {
+          "default": [],
+          "description": "Explicitly trusted distribution target node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_signed_outputs": {
+          "default": false,
+          "description": "Require signed output evidence/artifacts.",
+          "type": "boolean"
+        },
+        "trust_local": {
+          "default": true,
+          "description": "Trust the local executor/candidate by default.",
+          "type": "boolean"
+        },
+        "trusted_builder_node_ids": {
+          "default": [],
+          "description": "Explicitly trusted builder node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CandidateId": {
+      "description": "Open validated builder candidate id identifier.",
+      "type": "string"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
     "DeploymentAction": {
       "description": "What an individual target plan asks the pipeline to do.",
       "oneOf": [
@@ -31,6 +418,26 @@
         {
           "const": "rollback",
           "description": "Roll back a host to its previous generation (internal/event only).",
+          "type": "string"
+        }
+      ]
+    },
+    "DistributedBuildMode": {
+      "description": "Distributed build execution mode.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Distributed build disabled; keep the existing single-builder path.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Try distributed graph build; deterministically fall back before build\nwhen the graph/policy/candidates cannot be distributed.",
+          "type": "string"
+        },
+        {
+          "const": "required",
+          "description": "Require distributed graph build; fail typed instead of falling back.",
           "type": "string"
         }
       ]
@@ -206,6 +613,10 @@
           "type": "string"
         }
       ]
+    },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
     },
     "FleetPlanOutput": {
       "description": "Output for `fleet_plan`.",
@@ -411,6 +822,88 @@
       ],
       "type": "object"
     },
+    "GitOpsDistributedBuild": {
+      "description": "Distributed build policy and per-target plans attached to a GitOps plan\nwhen `gitops.build.distributed` is enabled.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/DistributedBuildMode",
+          "description": "Configured distributed build mode."
+        },
+        "targets": {
+          "default": [],
+          "description": "Per-target distributed build plans/fallback decisions, sorted by host.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistributedBuildTarget"
+          },
+          "type": "array"
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Configured verification policy."
+        }
+      },
+      "required": [
+        "mode",
+        "verification"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributedBuildStatus": {
+      "description": "Distributed build status for one GitOps target.",
+      "oneOf": [
+        {
+          "const": "distributed",
+          "description": "A deterministic distributed graph plan is ready for this target.",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "`auto` mode selected the deterministic single-builder fallback before\nany build started.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsDistributedBuildTarget": {
+      "description": "Distributed build plan summary for one GitOps target.",
+      "properties": {
+        "closure_attr": {
+          "default": "",
+          "description": "Flake closure attribute used as the build target selector.",
+          "type": "string"
+        },
+        "fallback_reason": {
+          "description": "Bounded deterministic fallback reason when status is `fallback`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Target host name.",
+          "type": "string"
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full deterministic build plan (includes graph digest, plan hash,\nverification mode, pool selectors, ordered candidates, trust policy and\nlimits). Present when status is `distributed`."
+        },
+        "status": {
+          "$ref": "#/$defs/GitOpsDistributedBuildStatus",
+          "description": "Distributed/fallback status."
+        }
+      },
+      "required": [
+        "host",
+        "status"
+      ],
+      "type": "object"
+    },
     "GitOpsDistribution": {
       "description": "Planned distribution order for one target.",
       "properties": {
@@ -553,6 +1046,17 @@
             "$ref": "#/$defs/GitOpsBuildGroup"
           },
           "type": "array"
+        },
+        "distributed_build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsDistributedBuild"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distributed build policy and deterministic per-target build plans,\npresent only when `gitops.build.distributed` is `auto` or `required`.\nOmitted from serialization when disabled so `off` plans/hashes stay\nunchanged."
         },
         "distribution": {
           "default": [],
@@ -854,6 +1358,10 @@
       ],
       "type": "object"
     },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
     "HostPlanDto": {
       "description": "One host in a fleet plan.",
       "properties": {
@@ -901,6 +1409,68 @@
       ],
       "type": "object"
     },
+    "IsolationPolicy": {
+      "description": "Semantic isolation requirement.",
+      "oneOf": [
+        {
+          "const": "sandboxed",
+          "description": "Build must run inside the adapter's local sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "unsandboxed",
+          "description": "Requested unsandboxed execution; adapters must reject this typed.",
+          "type": "string"
+        }
+      ]
+    },
+    "NetworkPolicy": {
+      "description": "Semantic step network requirement/policy.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network access; sandboxed build only.",
+          "type": "string"
+        },
+        {
+          "const": "fixed_output",
+          "description": "Fixed-output step allowed to fetch network content with hash\nverification; no other network access.",
+          "type": "string"
+        },
+        {
+          "const": "allowed",
+          "description": "Explicitly allowed general network access (still sandboxed).",
+          "type": "string"
+        }
+      ]
+    },
+    "OutputName": {
+      "description": "Open validated output name identifier.",
+      "type": "string"
+    },
+    "OutputRef": {
+      "additionalProperties": false,
+      "description": "Reference to one step output in a graph.",
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Output name on that step."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Producing step id."
+        }
+      },
+      "required": [
+        "step_id",
+        "output"
+      ],
+      "type": "object"
+    },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
     "ScopeSummary": {
       "description": "The scope a daemon owns.",
       "properties": {
@@ -938,6 +1508,49 @@
       ],
       "type": "object"
     },
+    "SourcePin": {
+      "additionalProperties": false,
+      "description": "Pinned source identity used for deterministic planning and resumption.",
+      "properties": {
+        "digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalDigest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical content digest of the pinned source, when available."
+        },
+        "locator": {
+          "default": null,
+          "description": "Opaque adapter-owned pinned source locator (for example a snapshot\nreference); the core never interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source was resolved to an immutable pinned snapshot.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Source revision/commit identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "type": "object"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
     "SuccessEnvelope": {
       "description": "Success envelope body.",
       "properties": {
@@ -969,6 +1582,26 @@
         "data"
       ],
       "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -471,6 +471,21 @@ pub struct BuildRuntimeSnapshot {
     /// Configured builder slots.
     #[serde(default)]
     pub total_slots: u64,
+    /// Latest distributed build campaign identifier, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<String>,
+    /// Latest distributed build plan hash, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
+    /// Latest distributed build graph digest, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_digest: Option<String>,
+    /// Latest distributed build verification policy, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// Latest distributed build campaign phase, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_phase: Option<String>,
 }
 
 /// Summary of the latest GitOps rollout cycle.

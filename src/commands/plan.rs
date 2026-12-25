@@ -100,6 +100,30 @@ pub async fn execute(
                 }
             }
         }
+        if let Some(distributed) = &gitops.distributed_build {
+            println!("\n{}", "Distributed build plan (preview):".bold());
+            println!(
+                "  mode={} verification={}",
+                distributed.mode.as_str(),
+                distributed.verification.as_str()
+            );
+            for target in &distributed.targets {
+                match (&target.plan, &target.fallback_reason) {
+                    (Some(plan), _) => println!(
+                        "  - {}: plan {} graph {} candidates {} (status distributed)",
+                        target.host,
+                        plan.plan_hash,
+                        plan.graph_digest,
+                        plan.candidates.len()
+                    ),
+                    (None, reason) => println!(
+                        "  - {}: fallback ({})",
+                        target.host,
+                        reason.as_deref().unwrap_or("not distributable")
+                    ),
+                }
+            }
+        }
         if !gitops.distribution.is_empty() {
             println!("\n{}", "Distribution (preview):".bold());
             for target in &gitops.distribution {

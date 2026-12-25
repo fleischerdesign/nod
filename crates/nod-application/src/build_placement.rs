@@ -827,6 +827,7 @@ namespaces = ["default"]
             allow_self_build: false,
             allow_local_fallback: true,
             max_parallel: 2,
+            ..GitOpsBuildConfig::default()
         }
     }
 
@@ -981,6 +982,7 @@ namespaces = ["default"]
             allow_self_build: false,
             allow_local_fallback: false,
             max_parallel: 1,
+            ..GitOpsBuildConfig::default()
         };
         let resolved = resolve_target_build_candidates(
             &ctx,

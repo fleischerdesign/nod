@@ -211,6 +211,9 @@ pub struct DeploymentTarget {
     pub placement: BuildPlacement,
     /// Ordered build candidates (empty means use `placement` alone).
     pub candidates: Vec<crate::gitops::GitOpsBuildCandidate>,
+    /// Closure already realized by a distributed build campaign (or its typed
+    /// pre-activation failure); skips the single-builder build phase.
+    pub prebuilt: Option<Result<crate::closure::RealizedClosure, NodError>>,
 }
 
 impl DeploymentTarget {
@@ -225,12 +228,23 @@ impl DeploymentTarget {
             declared,
             placement,
             candidates: Vec::new(),
+            prebuilt: None,
         }
     }
 
     /// Attaches the ordered build candidate list resolved by placement policy.
     pub fn with_candidates(mut self, candidates: Vec<crate::gitops::GitOpsBuildCandidate>) -> Self {
         self.candidates = candidates;
+        self
+    }
+
+    /// Attaches a prebuilt closure or pre-activation build failure from a
+    /// distributed build campaign.
+    pub fn with_prebuilt(
+        mut self,
+        prebuilt: Result<crate::closure::RealizedClosure, NodError>,
+    ) -> Self {
+        self.prebuilt = Some(prebuilt);
         self
     }
 

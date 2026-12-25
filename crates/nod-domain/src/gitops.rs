@@ -285,6 +285,50 @@ pub struct GitOpsWaves {
     pub waves: Vec<Vec<String>>,
 }
 
+/// Distributed build status for one GitOps target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOpsDistributedBuildStatus {
+    /// A deterministic distributed graph plan is ready for this target.
+    Distributed,
+    /// `auto` mode selected the deterministic single-builder fallback before
+    /// any build started.
+    Fallback,
+}
+
+/// Distributed build plan summary for one GitOps target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitOpsDistributedBuildTarget {
+    /// Target host name.
+    pub host: String,
+    /// Flake closure attribute used as the build target selector.
+    #[serde(default)]
+    pub closure_attr: String,
+    /// Distributed/fallback status.
+    pub status: GitOpsDistributedBuildStatus,
+    /// Full deterministic build plan (includes graph digest, plan hash,
+    /// verification mode, pool selectors, ordered candidates, trust policy and
+    /// limits). Present when status is `distributed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Box<crate::build::plan::BuildPlan>>,
+    /// Bounded deterministic fallback reason when status is `fallback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+/// Distributed build policy and per-target plans attached to a GitOps plan
+/// when `gitops.build.distributed` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitOpsDistributedBuild {
+    /// Configured distributed build mode.
+    pub mode: crate::build::plan::DistributedBuildMode,
+    /// Configured verification policy.
+    pub verification: crate::build::descriptor::VerificationMode,
+    /// Per-target distributed build plans/fallback decisions, sorted by host.
+    #[serde(default)]
+    pub targets: Vec<GitOpsDistributedBuildTarget>,
+}
+
 /// Rollout authority identity recorded in the plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsAuthority {
@@ -328,6 +372,12 @@ pub struct GitOpsPlan {
     pub waves: GitOpsWaves,
     /// Rollout authority identity.
     pub authority: GitOpsAuthority,
+    /// Distributed build policy and deterministic per-target build plans,
+    /// present only when `gitops.build.distributed` is `auto` or `required`.
+    /// Omitted from serialization when disabled so `off` plans/hashes stay
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distributed_build: Option<GitOpsDistributedBuild>,
     /// Canonical deterministic plan hash (`sha256:<hex>`).
     #[serde(default)]
     pub plan_hash: String,
@@ -359,6 +409,18 @@ impl GitOpsPlan {
         });
         self.distribution
             .sort_by(|left, right| left.host.cmp(&right.host));
+        if let Some(distributed) = &mut self.distributed_build {
+            distributed.targets.sort_by(|left, right| {
+                left.host
+                    .cmp(&right.host)
+                    .then_with(|| left.closure_attr.cmp(&right.closure_attr))
+            });
+            for target in &mut distributed.targets {
+                if let Some(plan) = &mut target.plan {
+                    plan.normalize();
+                }
+            }
+        }
         self.waves.last_hosts.sort();
         self.waves.last_hosts.dedup();
         for wave in &mut self.waves.waves {
@@ -495,6 +557,7 @@ mod tests {
                 last_hosts: Vec::new(),
                 waves: vec![vec!["b".into(), "a".into()]],
             },
+            distributed_build: None,
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(1),

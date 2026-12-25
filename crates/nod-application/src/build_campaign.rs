@@ -9,7 +9,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use nod_domain::audit::{AuditEntry, AuditOperation};
-use nod_domain::build::descriptor::{AuthorityId, CampaignId, LeaseId, StepId, VerificationMode};
+use nod_domain::build::descriptor::{
+    AuthorityId, CampaignId, LeaseId, RebuildVerifiability, StepId, VerificationMode,
+};
 use nod_domain::build::error::{BuildError, BuildFailure};
 use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
 use nod_domain::build::message::{
@@ -26,9 +28,11 @@ use nod_domain::build::scheduler::{
 };
 use nod_domain::build::state::{
     BuildCampaignPhase, BuildCampaignState, BuildEventOutcome, BuildLeaseRecordStatus,
-    BuildStateEvent, BuildStepStatus,
+    BuildStateEvent, BuildStepStatus, RebuildVerifyPhase,
 };
-use nod_domain::build::verify::require_verified_record;
+use nod_domain::build::verify::{
+    compare_rebuild_digests, digests_from_evidence, require_verified_record, CanonicalOutputDigest,
+};
 use nod_domain::build::BuildConfig;
 use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeId, NodeKeypair};
@@ -39,7 +43,7 @@ use nod_domain::ports::build::{
     BuildPolicyContext, BuildPolicyDecision, BuildPolicyPort, BuildProtocolHandlerPort,
     BuildTransportPort, BuildUsagePort, BuildUsageRecord, BuildVerificationRequest,
 };
-use nod_domain::time::Timestamp;
+use nod_domain::time::{now, Timestamp};
 use nod_domain::trust::{ReplayGuard, DEFAULT_REPLAY_CAPACITY, MAX_CLOCK_SKEW_SECS};
 
 use crate::build_worker::{deterministic_lease_id, deterministic_nonce, BuildNodeBinding};
@@ -89,6 +93,23 @@ pub struct AppliedBuildResult {
     pub ack: BuildStepResultAck,
     /// Whether the result was an idempotent duplicate.
     pub duplicate: bool,
+}
+
+/// Internal verification outcome for a succeeded step result.
+enum StepVerification {
+    /// Standard trusted-builder/content-addressed verification passed.
+    Verified(VerificationRecord),
+    /// First rebuild-verify result accepted provisionally.
+    RebuildPending {
+        outputs: Vec<BuildOutputEvidence>,
+        digests: Vec<CanonicalOutputDigest>,
+    },
+    /// Independent second rebuild matched; final outputs are from the first
+    /// attempt and verification is complete.
+    RebuildMatched {
+        outputs: Vec<BuildOutputEvidence>,
+        verification: VerificationRecord,
+    },
 }
 
 /// Campaign coordinator runtime.
@@ -170,13 +191,11 @@ impl BuildCampaignCoordinator {
     ) -> Result<BuildCampaignState, NodError> {
         let _mutation = self.mutation.lock().await;
         plan.verify_against_graph(graph)?;
+        if plan.verification == VerificationMode::RebuildVerify {
+            self.validate_independent_rebuild_candidates(plan, graph)?;
+        }
         let descriptor = self.registry.descriptor(&plan.adapter_id)?;
         plan.validate_against_descriptor(&descriptor, graph)?;
-        if plan.verification == VerificationMode::RebuildVerify {
-            return Err(NodError::build(BuildError::VerificationUnsupported(
-                "rebuild-verify independent-builder comparison is delivered in D3; refusing to downgrade".into(),
-            )));
-        }
         if self.binding.tenant != plan.authority.tenant
             || self.binding.trust_domain != plan.authority.trust_domain
         {
@@ -264,6 +283,55 @@ impl BuildCampaignCoordinator {
         state.updated_at = Some(now);
         self.state_store.save(&state).await?;
         Ok(state)
+    }
+
+    /// Rebuild-verify needs explicit rebuild-comparability metadata and at
+    /// least two distinct eligible builders per step (first + independent
+    /// second). Missing metadata/second builder is a typed verification
+    /// failure and never falls back to an unverified single-builder build.
+    fn validate_independent_rebuild_candidates(
+        &self,
+        plan: &BuildPlan,
+        graph: &nod_domain::build::BuildGraph,
+    ) -> Result<(), NodError> {
+        for step in &graph.steps {
+            if !matches!(
+                step.requirements.rebuild_verifiability,
+                RebuildVerifiability::Comparable | RebuildVerifiability::ContentAddressed
+            ) {
+                return Err(NodError::build(BuildError::VerificationFailed(format!(
+                    "rebuild-verify requires explicit rebuild-verifiability metadata for step `{}`",
+                    step.id
+                ))));
+            }
+            let mut builders = BTreeSet::new();
+            for candidate in &plan.candidates {
+                if !candidate.supports_step(&plan.adapter_id, step, plan.verification) {
+                    continue;
+                }
+                if plan
+                    .trust
+                    .authorize_builder(candidate, plan.verification)
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(node_id) = candidate
+                    .node_id
+                    .or_else(|| candidate.local.then_some(self.coordinator_node_id))
+                {
+                    builders.insert(node_id);
+                }
+            }
+            if builders.len() < 2 {
+                return Err(NodError::build(BuildError::VerificationFailed(format!(
+                    "rebuild-verify requires an independent second eligible builder for step `{}`; found {} distinct builder(s)",
+                    step.id,
+                    builders.len()
+                ))));
+            }
+        }
+        Ok(())
     }
 
     /// Authorizes one coordinator build action through the optional policy
@@ -547,7 +615,9 @@ impl BuildCampaignCoordinator {
             }
         }
 
-        // Dispatch deterministic batches up to max_parallel.
+        // Dispatch deterministic batches up to max_parallel. Rebuild-verify
+        // second attempts are dispatched alone so candidate selection can
+        // enforce independence from the first builder.
         let active_count = state
             .steps
             .values()
@@ -555,22 +625,47 @@ impl BuildCampaignCoordinator {
             .count();
         let mut capacity = (plan.limits.max_parallel as usize).saturating_sub(active_count);
         if capacity > 0 && !dispatch_ready.is_empty() {
-            let batches =
-                batch_ready_steps(graph, &dispatch_ready, &plan.limits.batching, |step| {
-                    requirement_group_key(&plan.adapter_id, step)
-                })?;
-            for batch in batches {
+            let (rebuild_ready, batch_ready): (Vec<StepId>, Vec<StepId>) =
+                dispatch_ready.into_iter().partition(|step_id| {
+                    state
+                        .steps
+                        .get(step_id)
+                        .and_then(|step| step.rebuild_verify.as_ref())
+                        .is_some()
+                });
+            for step_id in rebuild_ready {
                 if capacity == 0 {
                     break;
                 }
-                let take = capacity.min(batch.steps.len());
-                let batch_steps: Vec<StepId> = batch.steps.iter().take(take).cloned().collect();
-                if batch_steps.is_empty() {
-                    continue;
+                capacity -= 1;
+                self.dispatch_batch(
+                    campaign_id,
+                    plan,
+                    graph,
+                    &mut state,
+                    std::slice::from_ref(&step_id),
+                    now,
+                )
+                .await?;
+            }
+            if capacity > 0 && !batch_ready.is_empty() {
+                let batches =
+                    batch_ready_steps(graph, &batch_ready, &plan.limits.batching, |step| {
+                        requirement_group_key(&plan.adapter_id, step)
+                    })?;
+                for batch in batches {
+                    if capacity == 0 {
+                        break;
+                    }
+                    let take = capacity.min(batch.steps.len());
+                    let batch_steps: Vec<StepId> = batch.steps.iter().take(take).cloned().collect();
+                    if batch_steps.is_empty() {
+                        continue;
+                    }
+                    capacity -= batch_steps.len();
+                    self.dispatch_batch(campaign_id, plan, graph, &mut state, &batch_steps, now)
+                        .await?;
                 }
-                capacity -= batch_steps.len();
-                self.dispatch_batch(campaign_id, plan, graph, &mut state, &batch_steps, now)
-                    .await?;
             }
         }
 
@@ -654,6 +749,57 @@ impl BuildCampaignCoordinator {
         Ok(state)
     }
 
+    /// Runs a campaign to completion across asynchronous network results.
+    ///
+    /// Starts a fresh campaign, resumes an incomplete persisted campaign under
+    /// the same authority (emitting resume audit/events), or returns an already
+    /// terminal campaign. Ticks are spaced by `poll_interval`; exceeding
+    /// `deadline` cancels outstanding leases and returns a typed timeout.
+    pub async fn drive_campaign(
+        &self,
+        campaign_id: &CampaignId,
+        plan: &BuildPlan,
+        graph: &nod_domain::build::BuildGraph,
+        deadline: Timestamp,
+        poll_interval: std::time::Duration,
+    ) -> Result<BuildCampaignState, NodError> {
+        let started_now = now();
+        match self.state_store.load(campaign_id).await? {
+            None => {
+                self.start_campaign(Some(campaign_id), plan, graph, false, started_now)
+                    .await?;
+            }
+            Some(state) if state.phase.is_terminal() => {
+                state.verify_resume(plan, graph)?;
+                return Ok(state);
+            }
+            Some(_) => {
+                self.start_campaign(Some(campaign_id), plan, graph, true, started_now)
+                    .await?;
+            }
+        }
+        loop {
+            let state = self.tick_campaign(campaign_id, plan, graph, now()).await?;
+            if state.phase.is_terminal() {
+                return Ok(state);
+            }
+            if now() > deadline {
+                let cancelled = self
+                    .cancel_campaign(
+                        campaign_id,
+                        Some("distributed build campaign deadline exceeded".into()),
+                        now(),
+                    )
+                    .await?;
+                let _ = cancelled;
+                return Err(NodError::build(BuildError::Timeout(format!(
+                    "campaign `{campaign_id}` exceeded its deadline"
+                ))));
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+
     /// Runs scheduler ticks until the campaign is terminal or stops making
     /// progress (for example awaiting async network results).
     pub async fn run_campaign(
@@ -694,15 +840,40 @@ impl BuildCampaignCoordinator {
         let Some(candidate) =
             select_candidate_for_batch(campaign_id, plan, graph, state, step_ids, now)?
         else {
-            let failure = BuildFailure::from_error(&BuildError::NoEligibleBuilder(format!(
-                "no eligible builder candidate for step(s) {}",
-                step_ids
-                    .iter()
-                    .map(StepId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )));
+            let rebuild_failure = step_ids.iter().any(|step_id| {
+                state
+                    .steps
+                    .get(step_id)
+                    .and_then(|step| step.rebuild_verify.as_ref())
+                    .is_some()
+            });
+            let error = if rebuild_failure {
+                BuildError::VerificationFailed(format!(
+                    "rebuild-verify found no independent eligible second builder for step(s) {}",
+                    step_ids
+                        .iter()
+                        .map(StepId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+            } else {
+                BuildError::NoEligibleBuilder(format!(
+                    "no eligible builder candidate for step(s) {}",
+                    step_ids
+                        .iter()
+                        .map(StepId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+            };
+            let failure = BuildFailure::from_error(&error);
             for step_id in step_ids {
+                if let Some(step) = state.steps.get_mut(step_id) {
+                    if let Some(record) = &mut step.rebuild_verify {
+                        record.phase = RebuildVerifyPhase::Failed;
+                        record.detail = Some(error.detail().to_string());
+                    }
+                }
                 state.apply_event(BuildStateEvent::StepFailed {
                     step_id: step_id.clone(),
                     failure: failure.clone(),
@@ -776,10 +947,26 @@ impl BuildCampaignCoordinator {
                         input_refs.push(evidence.artifact.clone());
                     }
                     BuildInput::External {
+                        locator,
                         digest: Some(digest),
-                        ..
-                    } => input_digests.push(digest.clone()),
-                    BuildInput::External { digest: None, .. } => {}
+                    } => {
+                        input_digests.push(digest.clone());
+                        if let Some(artifact) =
+                            self.artifacts.prepare_external_input(locator).await?
+                        {
+                            input_refs.push(artifact);
+                        }
+                    }
+                    BuildInput::External {
+                        locator,
+                        digest: None,
+                    } => {
+                        if let Some(artifact) =
+                            self.artifacts.prepare_external_input(locator).await?
+                        {
+                            input_refs.push(artifact);
+                        }
+                    }
                 }
             }
             let mut lease_step = BuildLeaseStep {
@@ -1113,6 +1300,42 @@ impl BuildCampaignCoordinator {
                 ));
             }
         }
+        // Idempotent duplicates of rebuild-verify results that are already
+        // recorded/completed (first pending or final matched) are acknowledged
+        // without mutating state or applying pending transitions again.
+        if result.status == BuildStepResultStatus::Succeeded {
+            if let Some(step_state) = state.steps.get(&result.step_id) {
+                if let Some(record) = &step_state.rebuild_verify {
+                    let same_first = record.phase == RebuildVerifyPhase::AwaitingSecond
+                        && record.first_lease_id == result.lease_id
+                        && record.first_fencing_token == result.fencing_token
+                        && record.first_outputs == result.outputs;
+                    let matched_duplicate = record.phase == RebuildVerifyPhase::Matched
+                        && result
+                            .lease_id
+                            .as_ref()
+                            .and_then(|lease_id| {
+                                state
+                                    .leases
+                                    .iter()
+                                    .find(|lease| &lease.lease_id == lease_id)
+                            })
+                            .is_some_and(|lease| {
+                                lease.status == BuildLeaseRecordStatus::Completed
+                                    && Some(lease.fencing_token) == result.fencing_token
+                            })
+                        && digests_from_evidence(&result.outputs).ok()
+                            == digests_from_evidence(&record.first_outputs).ok();
+                    if same_first || matched_duplicate {
+                        let ack = self.result_ack(result, true, true, None, None, now)?;
+                        return Ok(AppliedBuildResult {
+                            ack,
+                            duplicate: true,
+                        });
+                    }
+                }
+            }
+        }
         let outcome = match state.apply_step_result(result, now) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1131,10 +1354,10 @@ impl BuildCampaignCoordinator {
         match result.status {
             BuildStepResultStatus::Succeeded => {
                 match self
-                    .verify_result(plan, graph, state, step, result, now)
+                    .verify_step_result(plan, graph, state, step, result, now)
                     .await
                 {
-                    Ok(verification) => {
+                    Ok(StepVerification::Verified(verification)) => {
                         state.apply_event(BuildStateEvent::StepVerified {
                             step_id: result.step_id.clone(),
                             verification: verification.clone(),
@@ -1167,9 +1390,6 @@ impl BuildCampaignCoordinator {
                                 let _ = state.record_gc_root_lease(roots);
                             }
                         }
-                        for root in &result.gc_root_leases {
-                            let _ = state.record_gc_root_lease(root.clone());
-                        }
                         self.emit(BuildLifecycleEvent::StepVerified {
                             campaign_id: campaign_id.clone(),
                             step_id: result.step_id.clone(),
@@ -1194,11 +1414,120 @@ impl BuildCampaignCoordinator {
                             duplicate: false,
                         })
                     }
-                    Err(error) => {
-                        for root in &result.gc_root_leases {
-                            let _ = self.artifacts.release_gc_roots(root).await;
+                    Ok(StepVerification::RebuildPending { outputs, digests }) => {
+                        let output_paths: Vec<String> = outputs
+                            .iter()
+                            .filter_map(|evidence| evidence.artifact.native_locator.clone())
+                            .collect();
+                        if !output_paths.is_empty() {
+                            let root_id = format!(
+                                "campaign-{campaign_id}-rebuild-first-{}-{}",
+                                result.step_id, result.attempt
+                            );
+                            if let Ok(roots) = self
+                                .artifacts
+                                .acquire_gc_roots(&root_id, &output_paths)
+                                .await
+                            {
+                                let _ = state.record_gc_root_lease(roots);
+                            }
                         }
+                        state.apply_event(BuildStateEvent::StepRebuildPending {
+                            step_id: result.step_id.clone(),
+                            first_builder_node_id: result.builder_node_id,
+                            first_attempt: result.attempt,
+                            first_lease_id: result.lease_id.clone(),
+                            first_fencing_token: result.fencing_token,
+                            outputs,
+                            digests,
+                            at: now,
+                        })?;
+                        self.audit(
+                            now,
+                            "rebuild_pending",
+                            plan,
+                            Some(state),
+                            &format!(
+                                "campaign={campaign_id} step={} builder={}",
+                                result.step_id, result.builder_node_id
+                            ),
+                        )
+                        .await;
+                        let ack = self.result_ack(result, true, false, None, None, now)?;
+                        Ok(AppliedBuildResult {
+                            ack,
+                            duplicate: false,
+                        })
+                    }
+                    Ok(StepVerification::RebuildMatched {
+                        outputs,
+                        verification,
+                    }) => {
+                        state.apply_event(BuildStateEvent::StepRebuildVerified {
+                            step_id: result.step_id.clone(),
+                            outputs: outputs.clone(),
+                            second_builder_node_id: result.builder_node_id,
+                            verification: verification.clone(),
+                            at: now,
+                        })?;
+                        state.apply_event(BuildStateEvent::StepConsumed {
+                            step_id: result.step_id.clone(),
+                            at: now,
+                        })?;
+                        state.apply_event(BuildStateEvent::StepDone {
+                            step_id: result.step_id.clone(),
+                            at: now,
+                        })?;
+                        let output_paths: Vec<String> = outputs
+                            .iter()
+                            .filter_map(|evidence| evidence.artifact.native_locator.clone())
+                            .collect();
+                        if !output_paths.is_empty() {
+                            let root_id = format!(
+                                "campaign-{campaign_id}-output-{}-{}",
+                                result.step_id, result.attempt
+                            );
+                            if let Ok(roots) = self
+                                .artifacts
+                                .acquire_gc_roots(&root_id, &output_paths)
+                                .await
+                            {
+                                let _ = state.record_gc_root_lease(roots);
+                            }
+                        }
+                        self.emit(BuildLifecycleEvent::StepVerified {
+                            campaign_id: campaign_id.clone(),
+                            step_id: result.step_id.clone(),
+                            verification,
+                            at: now,
+                        });
+                        self.audit(
+                            now,
+                            "verified",
+                            plan,
+                            Some(state),
+                            &format!(
+                                "campaign={campaign_id} step={} mode=rebuild-verify independent-second-builder",
+                                result.step_id
+                            ),
+                        )
+                        .await;
+                        let ack = self.result_ack(result, true, false, None, None, now)?;
+                        Ok(AppliedBuildResult {
+                            ack,
+                            duplicate: false,
+                        })
+                    }
+                    Err(error) => {
                         let failure = BuildFailure::from_error(&error);
+                        if let Some(step) = state.steps.get_mut(&result.step_id) {
+                            if let Some(record) = &mut step.rebuild_verify {
+                                if failure.code == "build.verification_failed" {
+                                    record.phase = RebuildVerifyPhase::Failed;
+                                    record.detail = Some(failure.detail.clone());
+                                }
+                            }
+                        }
                         let _ = state.apply_event(BuildStateEvent::StepFailed {
                             step_id: result.step_id.clone(),
                             failure: failure.clone(),
@@ -1240,9 +1569,6 @@ impl BuildCampaignCoordinator {
             BuildStepResultStatus::Failed
             | BuildStepResultStatus::TimedOut
             | BuildStepResultStatus::Cancelled => {
-                for root in &result.gc_root_leases {
-                    let _ = self.artifacts.release_gc_roots(root).await;
-                }
                 if let Some(failure) = &result.failure {
                     self.audit(
                         now,
@@ -1265,7 +1591,7 @@ impl BuildCampaignCoordinator {
         }
     }
 
-    async fn verify_result(
+    async fn verify_step_result(
         &self,
         plan: &BuildPlan,
         graph: &nod_domain::build::BuildGraph,
@@ -1273,12 +1599,7 @@ impl BuildCampaignCoordinator {
         step: &nod_domain::build::BuildStep,
         result: &BuildStepResult,
         now: Timestamp,
-    ) -> Result<VerificationRecord, BuildError> {
-        if plan.verification == VerificationMode::RebuildVerify {
-            return Err(BuildError::VerificationUnsupported(
-                "rebuild-verify independent-builder comparison is delivered in D3".into(),
-            ));
-        }
+    ) -> Result<StepVerification, BuildError> {
         let candidate = plan
             .candidates
             .iter()
@@ -1293,6 +1614,17 @@ impl BuildCampaignCoordinator {
                 ))
             })?;
         plan.trust.authorize_builder(candidate, plan.verification)?;
+        if plan.verification == VerificationMode::RebuildVerify
+            && !matches!(
+                step.requirements.rebuild_verifiability,
+                RebuildVerifiability::Comparable | RebuildVerifiability::ContentAddressed
+            )
+        {
+            return Err(BuildError::VerificationFailed(format!(
+                "step `{}` lacks explicit rebuild-verifiability metadata",
+                result.step_id
+            )));
+        }
         let step_state = state
             .steps
             .get(&result.step_id)
@@ -1318,6 +1650,7 @@ impl BuildCampaignCoordinator {
             )));
         }
         let action_digest = step.action.action_digest()?;
+        let mut remote_digests: Vec<CanonicalOutputDigest> = Vec::new();
         for spec in &step.outputs {
             let evidence = result
                 .outputs
@@ -1349,7 +1682,17 @@ impl BuildCampaignCoordinator {
                     spec.name
                 )));
             }
-            require_verified_record(Some(&evidence.verification), plan.verification)?;
+            if plan.verification == VerificationMode::RebuildVerify {
+                if evidence.verification.mode != VerificationMode::RebuildVerify {
+                    return Err(BuildError::VerificationFailed(format!(
+                        "output `{}` verification record mode `{}` does not match rebuild-verify",
+                        spec.name,
+                        evidence.verification.mode.as_str()
+                    )));
+                }
+            } else {
+                require_verified_record(Some(&evidence.verification), plan.verification)?;
+            }
             if let Some(expected) = &spec.expected_identity {
                 if &evidence.canonical_digest != expected {
                     return Err(BuildError::OutputMismatch(format!(
@@ -1363,11 +1706,85 @@ impl BuildCampaignCoordinator {
                     result.step_id, spec.name
                 )));
             }
-            let present = self
+            if plan.verification == VerificationMode::RebuildVerify {
+                match self
+                    .artifacts
+                    .verify_artifact_digest(&evidence.artifact)
+                    .await
+                {
+                    Ok(Some(digest)) => {
+                        if digest != evidence.canonical_digest {
+                            return Err(BuildError::VerificationFailed(format!(
+                                "output `{}` artifact NAR digest {} does not match signed evidence {}",
+                                spec.name, digest, evidence.canonical_digest
+                            )));
+                        }
+                        remote_digests.push(CanonicalOutputDigest {
+                            output: spec.name.clone(),
+                            digest,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(BuildError::VerificationFailed(format!(
+                            "cannot verify output `{}` artifact {}: {error}",
+                            spec.name, evidence.artifact.content_hash
+                        )));
+                    }
+                }
+            }
+        }
+        // Compare the independent rebuild's verified remote manifest digests
+        // before importing/materializing it into the coordinator store. A
+        // non-deterministic rebuild can share the same Nix store path with a
+        // different NAR payload; compare first so a mismatch is reported as a
+        // typed verification failure (and quarantined) instead of a store
+        // import error.
+        if plan.verification == VerificationMode::RebuildVerify
+            && remote_digests.len() == step.outputs.len()
+        {
+            remote_digests.sort_by(|left, right| left.output.cmp(&right.output));
+            if let Some(record) = &step_state.rebuild_verify {
+                if record.phase == RebuildVerifyPhase::AwaitingSecond {
+                    compare_rebuild_digests(&record.first_digests, &remote_digests)?;
+                }
+            }
+        }
+        for spec in &step.outputs {
+            let evidence = result
+                .outputs
+                .iter()
+                .find(|evidence| evidence.output == spec.name)
+                .ok_or_else(|| {
+                    BuildError::OutputMismatch(format!(
+                        "step `{}` result is missing output `{}`",
+                        result.step_id, spec.name
+                    ))
+                })?;
+            let mut present = self
                 .artifacts
                 .has_artifact(&evidence.artifact)
                 .await
                 .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+            if !present
+                && evidence.artifact.manifest_hash.is_some()
+                && evidence.artifact.source_ticket.is_some()
+            {
+                self.artifacts
+                    .fetch_input(&evidence.artifact)
+                    .await
+                    .map_err(|error| {
+                        BuildError::OutputCorrupt(format!(
+                            "cannot materialize output `{}` artifact {}: {error}",
+                            spec.name, evidence.artifact.content_hash
+                        ))
+                    })?;
+                present = self
+                    .artifacts
+                    .has_artifact(&evidence.artifact)
+                    .await
+                    .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+            }
             if !present {
                 return Err(BuildError::OutputCorrupt(format!(
                     "output `{}` artifact {} is not present/verifiable",
@@ -1375,6 +1792,7 @@ impl BuildCampaignCoordinator {
                 )));
             }
         }
+        let mut verifier_digests: Option<Vec<CanonicalOutputDigest>> = None;
         if let Some(verifier) = self.registry.verifier_optional(&plan.adapter_id) {
             let outcome = verifier
                 .verify(&BuildVerificationRequest {
@@ -1396,9 +1814,63 @@ impl BuildCampaignCoordinator {
                         .unwrap_or_else(|| "adapter verifier rejected output".into()),
                 ));
             }
+            if plan.verification == VerificationMode::RebuildVerify {
+                if outcome.digests.is_empty() {
+                    return Err(BuildError::VerificationFailed(
+                        "adapter verifier returned no canonical rebuild digests".into(),
+                    ));
+                }
+                verifier_digests = Some(outcome.digests);
+            }
+        } else if plan.verification == VerificationMode::RebuildVerify {
+            return Err(BuildError::VerificationUnsupported(format!(
+                "adapter `{}` provides no canonical digest verifier for rebuild-verify",
+                plan.adapter_id
+            )));
         }
         let _ = now;
-        Ok(VerificationRecord::verified(plan.verification))
+        if plan.verification != VerificationMode::RebuildVerify {
+            return Ok(StepVerification::Verified(VerificationRecord::verified(
+                plan.verification,
+            )));
+        }
+        let digests = verifier_digests.expect("rebuild verifier digests checked");
+        let evidence_digests = digests_from_evidence(&result.outputs)?;
+        compare_rebuild_digests(&digests, &evidence_digests)?;
+        match step_state.rebuild_verify.clone() {
+            None => Ok(StepVerification::RebuildPending {
+                outputs: result.outputs.clone(),
+                digests,
+            }),
+            Some(record) => {
+                if record.phase != RebuildVerifyPhase::AwaitingSecond {
+                    return Err(BuildError::VerificationFailed(format!(
+                        "step `{}` rebuild-verify record is in phase {:?}",
+                        result.step_id, record.phase
+                    )));
+                }
+                if result.builder_node_id == record.first_builder_node_id {
+                    return Err(BuildError::VerificationFailed(format!(
+                        "rebuild-verify second attempt for step `{}` ran on the same builder `{}` as the first",
+                        result.step_id, result.builder_node_id
+                    )));
+                }
+                if result.attempt <= record.first_attempt {
+                    return Err(BuildError::VerificationFailed(format!(
+                        "rebuild-verify second attempt for step `{}` did not advance the attempt counter",
+                        result.step_id
+                    )));
+                }
+                compare_rebuild_digests(&record.first_digests, &digests)?;
+                let first_evidence = digests_from_evidence(&record.first_outputs)?;
+                compare_rebuild_digests(&first_evidence, &digests)?;
+                compare_rebuild_digests(&record.first_digests, &evidence_digests)?;
+                Ok(StepVerification::RebuildMatched {
+                    outputs: record.first_outputs,
+                    verification: VerificationRecord::verified(VerificationMode::RebuildVerify),
+                })
+            }
+        }
     }
 
     fn rejected_result_ack(
@@ -1824,6 +2296,14 @@ impl BuildCampaignCoordinator {
                 let Some(step) = runtime.graph.step(&step_id) else {
                     continue;
                 };
+                let rebuild_first_builder = state
+                    .steps
+                    .get(&step_id)
+                    .and_then(|step| step.rebuild_verify.as_ref())
+                    .map(|record| record.first_builder_node_id);
+                if rebuild_first_builder == Some(peer_node_id) {
+                    continue;
+                }
                 let candidate = runtime.plan.candidates.iter().find(|candidate| {
                     candidate.node_id == Some(peer_node_id)
                         && candidate.supports_step(
@@ -1886,10 +2366,26 @@ impl BuildCampaignCoordinator {
                             input_refs.push(evidence.artifact.clone());
                         }
                         BuildInput::External {
+                            locator,
                             digest: Some(digest),
-                            ..
-                        } => input_digests.push(digest.clone()),
-                        BuildInput::External { digest: None, .. } => {}
+                        } => {
+                            input_digests.push(digest.clone());
+                            if let Some(artifact) =
+                                self.artifacts.prepare_external_input(locator).await?
+                            {
+                                input_refs.push(artifact);
+                            }
+                        }
+                        BuildInput::External {
+                            locator,
+                            digest: None,
+                        } => {
+                            if let Some(artifact) =
+                                self.artifacts.prepare_external_input(locator).await?
+                            {
+                                input_refs.push(artifact);
+                            }
+                        }
                     }
                 }
                 let mut lease_step = BuildLeaseStep {
@@ -2199,13 +2695,52 @@ fn select_candidate_for_batch(
         })?;
         steps.push(step);
     }
-    let tried_nodes: BTreeSet<NodeId> = step_ids
+    let mut tried_nodes: BTreeSet<NodeId> = step_ids
         .iter()
         .filter_map(|step_id| state.steps.get(step_id))
         .flat_map(|step| step.attempts.iter())
+        .filter(|attempt| {
+            !matches!(
+                attempt.status,
+                nod_domain::build::BuildAttemptStatus::Rejected
+            ) || !attempt.failure.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.code.as_str(),
+                    "build.slot_exhausted" | "build.quota_exceeded"
+                )
+            })
+        })
         .filter_map(|attempt| attempt.builder_node_id)
         .collect();
-    let mut eligible: Vec<&BuildCandidate> = plan
+    for step_id in step_ids {
+        if let Some(record) = state
+            .steps
+            .get(step_id)
+            .and_then(|step| step.rebuild_verify.as_ref())
+        {
+            tried_nodes.insert(record.first_builder_node_id);
+        }
+    }
+    let requested_slots = steps
+        .iter()
+        .map(|step| step.requirements.slots)
+        .fold(0u32, u32::saturating_add);
+    let active_slots = |node_id: NodeId| -> u32 {
+        state
+            .steps
+            .values()
+            .filter_map(|step| {
+                let active = step.active_lease.as_ref()?;
+                if active.builder_node_id != node_id {
+                    return None;
+                }
+                graph
+                    .step(&step.step_id)
+                    .map(|graph_step| graph_step.requirements.slots)
+            })
+            .fold(0u32, u32::saturating_add)
+    };
+    let candidates: Vec<&BuildCandidate> = plan
         .candidates
         .iter()
         .filter(|candidate| {
@@ -2221,13 +2756,23 @@ fn select_candidate_for_batch(
                         .trust
                         .authorize_builder(candidate, plan.verification)
                         .is_ok()
-            }) && steps
-                .iter()
-                .map(|step| step.requirements.slots)
-                .fold(0u32, u32::saturating_add)
-                <= candidate.max_slots
+            }) && requested_slots <= candidate.max_slots
         })
         .collect();
+    // Prefer candidates with free advertised capacity so independent parallel
+    // steps spread across builders deterministically. When every eligible
+    // builder is at capacity, keep them eligible and let builder admission
+    // reject transiently (slot/quota) instead of failing the step.
+    let free: Vec<&BuildCandidate> = candidates
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            candidate.node_id.is_some_and(|node_id| {
+                active_slots(node_id).saturating_add(requested_slots) <= candidate.max_slots
+            })
+        })
+        .collect();
+    let mut eligible = if free.is_empty() { candidates } else { free };
     if eligible.is_empty() {
         return Ok(None);
     }
@@ -2253,6 +2798,7 @@ pub fn campaign_summary(state: &BuildCampaignState) -> CampaignStatusSummary {
         campaign_id: state.campaign_id.clone(),
         plan_hash: state.plan_hash.clone(),
         graph_digest: state.graph_digest.clone(),
+        verification: state.verification,
         phase: state.phase,
         authority_id: state.authority_id.clone(),
         authority_epoch: state.authority_epoch,
@@ -2284,6 +2830,9 @@ pub struct CampaignStatusSummary {
     pub plan_hash: BuildPlanHash,
     /// Graph digest.
     pub graph_digest: GraphDigest,
+    /// Verification policy bound to the campaign.
+    #[serde(default)]
+    pub verification: VerificationMode,
     /// Current campaign phase.
     pub phase: BuildCampaignPhase,
     /// Authority identity.

@@ -13,6 +13,10 @@ use crate::catalog::ScopeRequirement;
 use crate::concurrency::{map_bounded, DEFAULT_QUERY_CONCURRENCY};
 use crate::context::AppContext;
 use crate::contract::ApiError;
+use crate::gitops_build::{
+    execute_gitops_distributed_target, plan_gitops_distributed_builds, verify_distributed_summary,
+    PreparedGitOpsBuilds,
+};
 use crate::governance::{enforce_destructive, policy_hosts, DestructiveCheck};
 use crate::observability::OperationEvents;
 use crate::operations::{
@@ -725,9 +729,16 @@ pub async fn deploy_apply_inner(
             .is_some_and(|gitops| gitops.pull.enabled)
     });
     let rollout_store = app.gitops_rollout();
+    let distributed_build_enabled = app
+        .node_config()
+        .and_then(|node| node.gitops.as_ref())
+        .is_some_and(|gitops| {
+            gitops.build.distributed != nod_domain::build::DistributedBuildMode::Off
+        });
     let needs_plan = permit.constraints.plan_required
         || input.plan_hash.is_some()
-        || input.approval_id.is_some();
+        || input.approval_id.is_some()
+        || distributed_build_enabled;
     let mut plan_bundle: Option<(DeploymentPlan, String)> = None;
     let mut rollout_resume: Option<GitOpsRolloutState> = None;
     let mut previous_rollout: Option<GitOpsRolloutState> = None;
@@ -842,6 +853,43 @@ pub async fn deploy_apply_inner(
         .map_err(ApiError::from)?;
     }
 
+    let mut prepared_distributed: Option<PreparedGitOpsBuilds> = None;
+    if !dry_run && distributed_build_enabled {
+        let Some((plan, _hash)) = &plan_bundle else {
+            return Err(ApiError::from(NodError::config(
+                "distributed build deployment requires a computed GitOps plan",
+            )));
+        };
+        let Some(gitops_plan) = plan.gitops_plan.as_ref() else {
+            return Err(ApiError::from(NodError::config(
+                "distributed build deployment requires a GitOps plan snapshot",
+            )));
+        };
+        let Some(snapshot) = source_snapshot.as_ref() else {
+            return Err(ApiError::from(NodError::config(
+                "distributed build deployment requires a pinned source snapshot",
+            )));
+        };
+        let build_config = app
+            .node_config()
+            .and_then(|node| node.gitops.as_ref())
+            .map(|gitops| gitops.build.clone())
+            .unwrap_or_else(|| app.build_config());
+        let prepared = plan_gitops_distributed_builds(
+            &app,
+            &build_config,
+            &inventory,
+            &gitops_plan.targets,
+            snapshot,
+            &gitops_plan.scope,
+        )
+        .await
+        .map_err(ApiError::from)?;
+        verify_distributed_summary(gitops_plan.distributed_build.as_ref(), &prepared)
+            .map_err(ApiError::from)?;
+        prepared_distributed = Some(prepared);
+    }
+
     let (canary_hold_secs, require_canary_healthy) = permit
         .constraints
         .effective_canary_gate(input.canary_hold_secs, input.require_canary_healthy);
@@ -934,14 +982,44 @@ pub async fn deploy_apply_inner(
             abort_reason: None,
         }
     } else {
+        let mut prebuilt = std::collections::HashMap::new();
+        if let Some(prepared) = &prepared_distributed {
+            let target_closures: std::collections::HashMap<String, String> = plan_bundle
+                .as_ref()
+                .and_then(|(plan, _)| plan.gitops_plan.as_ref())
+                .map(|gitops| {
+                    gitops
+                        .targets
+                        .iter()
+                        .filter_map(|target| {
+                            target
+                                .target_closure
+                                .clone()
+                                .map(|closure| (target.host.clone(), closure))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for host in &remaining_staged {
+                if let Some(entry) = prepared.target(&host.name) {
+                    if entry.status == nod_domain::gitops::GitOpsDistributedBuildStatus::Distributed
+                    {
+                        let expected = target_closures.get(&host.name).map(String::as_str);
+                        let result = execute_gitops_distributed_target(&app, entry, expected).await;
+                        prebuilt.insert(host.name.clone(), result);
+                    }
+                }
+            }
+        }
         DeployFleetUseCase::new(app.clone())
-            .execute_placed_with_rollout(
+            .execute_placed_with_rollout_and_prebuilt(
                 remaining_staged,
                 &inventory,
                 BuilderOverride::None,
                 options,
                 &build_source,
                 rollout_ctx,
+                prebuilt,
             )
             .await?
     };
@@ -2931,6 +3009,7 @@ namespaces = ["default"]
             allow_self_build: true,
             allow_local_fallback: true,
             max_parallel: 2,
+            ..nod_domain::node_config::GitOpsBuildConfig::default()
         });
         let output = fleet_plan(
             &ctx(app),

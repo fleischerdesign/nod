@@ -12,9 +12,9 @@ use std::sync::Arc;
 use nod_domain::artifact::{
     artifact_id_for_store_path, ensure_disk_space, manifest_from_chunks, required_import_space,
     validate_artifact_id, validate_nix_store_path, ArtifactCancellation, ArtifactError,
-    ArtifactHash, ArtifactKind, ArtifactLimits, ArtifactManifest, ArtifactProgress,
-    ArtifactProgressCallback, ArtifactPullReport, ArtifactSource, ArtifactTrustPolicy,
-    ServedArtifact,
+    ArtifactFetchReport, ArtifactHash, ArtifactKind, ArtifactLimits, ArtifactManifest,
+    ArtifactProgress, ArtifactProgressCallback, ArtifactPullReport, ArtifactSource,
+    ArtifactTrustPolicy, ServedArtifact,
 };
 use nod_domain::errors::NodError;
 use nod_domain::idempotency::{JournalOutcome, JournalState};
@@ -52,6 +52,14 @@ impl std::fmt::Debug for ArtifactPullRequest {
             .field("idempotency_key", &self.idempotency_key)
             .finish()
     }
+}
+
+struct PreparedArtifactPull {
+    manifest: ArtifactManifest,
+    manifest_bytes: Vec<u8>,
+    manifest_hash: ArtifactHash,
+    fetch_report: ArtifactFetchReport,
+    temp: std::path::PathBuf,
 }
 
 /// Artifact use-case service.
@@ -295,6 +303,117 @@ impl ArtifactService {
         Ok((served_artifacts, served_hashes))
     }
 
+    /// Exports arbitrary content-addressed bytes (for example a build graph
+    /// document) as a signed generic artifact and exposes it for serving.
+    pub async fn export_bytes(
+        &self,
+        artifact_id: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<ServedArtifact, NodError> {
+        let artifact_id = artifact_id.into();
+        validate_artifact_id(&artifact_id)?;
+        let signer = self.signer.as_ref().ok_or_else(|| {
+            NodError::artifact(
+                "artifact.unavailable.signer",
+                "no node identity keypair is configured to sign artifact manifests",
+            )
+        })?;
+        let temp = self.workspace.create_temp("bytes").await?;
+        let result: Result<ServedArtifact, NodError> = async {
+            std::fs::write(&temp, bytes).map_err(|error| {
+                NodError::artifact(
+                    "artifact.io",
+                    format!("cannot stage artifact bytes: {error}"),
+                )
+            })?;
+            let chunking = self
+                .workspace
+                .store_file_chunked(&temp, self.limits.normalized_chunk_bytes(), None)
+                .await?;
+            let mut manifest = manifest_from_chunks(
+                artifact_id.clone(),
+                ArtifactKind::generic(),
+                chunking.content_hash,
+                chunking.size_bytes,
+                chunking.chunks,
+                None,
+                signer.node_id(),
+            );
+            manifest.validate_with_limits(&self.limits)?;
+            manifest.sign(signer)?;
+            let manifest_bytes = manifest.canonical_bytes()?;
+            let manifest_hash = ArtifactHash::of_bytes(&manifest_bytes);
+            self.cache
+                .put_bytes(&manifest_hash, &manifest_bytes)
+                .await?;
+            self.workspace
+                .index_manifest(&manifest, &manifest_hash)
+                .await?;
+            self.cache.allow_serving(&manifest_hash).await?;
+            for chunk in &manifest.chunks {
+                self.cache.allow_serving(&chunk.hash).await?;
+            }
+            Ok(ServedArtifact {
+                artifact_id: manifest.artifact_id.clone(),
+                content_hash: manifest.content_hash,
+                manifest_hash,
+                nix_store_path: manifest.nix_store_path.clone(),
+                size_bytes: manifest.size_bytes,
+                chunks: manifest.chunks.clone(),
+                serving_node_id: manifest.serving_node_id,
+                manifest,
+            })
+        }
+        .await;
+        let _ = self.workspace.remove_temp(&temp).await;
+        result
+    }
+
+    /// Reads and verifies a locally indexed generic artifact's payload bytes.
+    pub async fn read_artifact_bytes(
+        &self,
+        artifact_id: &str,
+        expected_manifest_hash: Option<&ArtifactHash>,
+    ) -> Result<Vec<u8>, NodError> {
+        let Some((manifest, manifest_hash)) = self.workspace.load_manifest(artifact_id).await?
+        else {
+            return Err(ArtifactError::NotFound(artifact_id.to_string()).into());
+        };
+        manifest.validate_with_limits(&self.limits)?;
+        if let Some(expected) = expected_manifest_hash {
+            if expected != &manifest_hash {
+                return Err(ArtifactError::HashMismatch {
+                    expected: expected.to_hex(),
+                    actual: manifest_hash.to_hex(),
+                }
+                .into());
+            }
+        }
+        self.trust.verify_manifest(&manifest)?;
+        let temp = self.workspace.create_temp("read").await?;
+        let result = async {
+            let (size, content_hash) = self
+                .workspace
+                .assemble_file(&manifest.chunks, &temp, None)
+                .await?;
+            if size != manifest.size_bytes || content_hash != manifest.content_hash {
+                return Err(NodError::from(ArtifactError::HashMismatch {
+                    expected: manifest.content_hash.to_hex(),
+                    actual: content_hash.to_hex(),
+                }));
+            }
+            std::fs::read(&temp).map_err(|error| {
+                NodError::artifact(
+                    "artifact.io",
+                    format!("cannot read artifact bytes: {error}"),
+                )
+            })
+        }
+        .await;
+        let _ = self.workspace.remove_temp(&temp).await;
+        result
+    }
+
     /// Pulls, verifies and imports one artifact from `request.source`.
     pub async fn pull(&self, request: ArtifactPullRequest) -> Result<ArtifactPullReport, NodError> {
         request.source.validate()?;
@@ -307,11 +426,113 @@ impl ArtifactService {
         result
     }
 
+    /// Whether the local artifact index currently contains `manifest_hash`
+    /// for `artifact_id`.
+    pub async fn has_indexed_manifest(
+        &self,
+        artifact_id: &str,
+        manifest_hash: &ArtifactHash,
+    ) -> Result<bool, NodError> {
+        let Some((_, actual)) = self.workspace.load_manifest(artifact_id).await? else {
+            return Ok(false);
+        };
+        Ok(&actual == manifest_hash)
+    }
+
+    /// Pulls and validates an artifact's manifest, chunks and (for Nix
+    /// closures) its full export stream against the signed NAR metadata,
+    /// without importing it into the local store. Returns the verified
+    /// manifest.
+    pub async fn pull_verified_manifest(
+        &self,
+        request: ArtifactPullRequest,
+    ) -> Result<ArtifactManifest, NodError> {
+        request.source.validate()?;
+        request.cancellation.check()?;
+        let prepared = self.fetch_verified_payload(&request).await?;
+        let result = async {
+            if prepared.manifest.nix.is_some()
+                || prepared.manifest.kind == ArtifactKind::nix_store_closure()
+            {
+                self.nix
+                    .verify_closure_export(
+                        &prepared.temp,
+                        &prepared.manifest,
+                        &self.trust,
+                        &self.limits,
+                    )
+                    .await?;
+            }
+            Ok(prepared.manifest.clone())
+        }
+        .await;
+        let _ = self.workspace.remove_temp(&prepared.temp).await;
+        result
+    }
+
     async fn pull_inner(
         &self,
         request: &ArtifactPullRequest,
         _journal_key: &Option<PullJournalKey>,
     ) -> Result<ArtifactPullReport, NodError> {
+        request.cancellation.check()?;
+        let PreparedArtifactPull {
+            manifest,
+            manifest_bytes,
+            manifest_hash,
+            fetch_report,
+            temp,
+        } = self.fetch_verified_payload(request).await?;
+        let result: Result<ArtifactPullReport, NodError> = async {
+            let import =
+                if manifest.nix.is_some() || manifest.kind == ArtifactKind::nix_store_closure() {
+                    self.nix
+                        .import_closure(
+                            &temp,
+                            &manifest,
+                            &self.trust,
+                            &self.limits,
+                            request.progress.clone(),
+                        )
+                        .await?
+                } else {
+                    nod_domain::artifact::ArtifactImportReport::default()
+                };
+            self.cache
+                .put_bytes(&manifest_hash, &manifest_bytes)
+                .await?;
+            self.workspace
+                .index_manifest(&manifest, &manifest_hash)
+                .await?;
+            let chunks_total = manifest.chunks.len() as u32;
+            let chunks_downloaded = fetch_report.downloaded;
+            let chunks_deduplicated = chunks_total.saturating_sub(chunks_downloaded);
+            Ok(ArtifactPullReport {
+                artifact_id: manifest.artifact_id.clone(),
+                content_hash: manifest.content_hash,
+                manifest_hash,
+                size_bytes: manifest.size_bytes,
+                nix_store_path: manifest.nix_store_path.clone(),
+                closure_paths: manifest.closure_paths(),
+                chunks_total,
+                chunks_downloaded,
+                chunks_deduplicated,
+                bytes_downloaded: fetch_report.bytes,
+                gc_root: import.gc_root,
+                imported_paths: import.imported_paths,
+                already_present: import.already_present,
+                idempotent_replay: false,
+            })
+        }
+        .await;
+        let _ = self.workspace.remove_temp(&temp).await;
+        result
+    }
+
+    async fn fetch_verified_payload(
+        &self,
+        request: &ArtifactPullRequest,
+    ) -> Result<PreparedArtifactPull, NodError> {
         request.cancellation.check()?;
         let source_port = self
             .sources
@@ -358,7 +579,7 @@ impl ArtifactService {
         }
         let missing_hashes: Vec<ArtifactHash> = missing.iter().copied().collect();
         let fetch_report = if missing_hashes.is_empty() {
-            Default::default()
+            ArtifactFetchReport::default()
         } else {
             let progress = request.progress.clone();
             source_port
@@ -410,7 +631,7 @@ impl ArtifactService {
         }
 
         let temp = self.workspace.create_temp("import").await?;
-        let result: Result<ArtifactPullReport, NodError> = async {
+        let result: Result<PreparedArtifactPull, NodError> = async {
             let (size, content_hash) = self
                 .workspace
                 .assemble_file(&manifest.chunks, &temp, request.progress.clone())
@@ -425,48 +646,18 @@ impl ArtifactService {
             // Cancellation is only honored before the import critical section;
             // once Nix import starts it runs to completion and reports final state.
             request.cancellation.check()?;
-            let import =
-                if manifest.nix.is_some() || manifest.kind == ArtifactKind::nix_store_closure() {
-                    self.nix
-                        .import_closure(
-                            &temp,
-                            &manifest,
-                            &self.trust,
-                            &self.limits,
-                            request.progress.clone(),
-                        )
-                        .await?
-                } else {
-                    nod_domain::artifact::ArtifactImportReport::default()
-                };
-            self.cache
-                .put_bytes(&manifest_hash, &manifest_bytes)
-                .await?;
-            self.workspace
-                .index_manifest(&manifest, &manifest_hash)
-                .await?;
-            let chunks_total = manifest.chunks.len() as u32;
-            let chunks_downloaded = fetch_report.downloaded;
-            let chunks_deduplicated = chunks_total.saturating_sub(chunks_downloaded);
-            Ok(ArtifactPullReport {
-                artifact_id: manifest.artifact_id.clone(),
-                content_hash: manifest.content_hash,
+            Ok(PreparedArtifactPull {
+                manifest,
+                manifest_bytes,
                 manifest_hash,
-                size_bytes: manifest.size_bytes,
-                nix_store_path: manifest.nix_store_path.clone(),
-                closure_paths: manifest.closure_paths(),
-                chunks_total,
-                chunks_downloaded,
-                chunks_deduplicated,
-                bytes_downloaded: fetch_report.bytes,
-                gc_root: import.gc_root,
-                imported_paths: import.imported_paths,
-                already_present: import.already_present,
-                idempotent_replay: false,
+                fetch_report,
+                temp: temp.clone(),
             })
         }
         .await;
-        let _ = self.workspace.remove_temp(&temp).await;
+        if result.is_err() {
+            let _ = self.workspace.remove_temp(&temp).await;
+        }
         result
     }
 
@@ -961,6 +1152,19 @@ pub(crate) mod test_support {
                 gc_root: Some("/tmp/gc-root".into()),
                 already_present: false,
             })
+        }
+
+        async fn verify_closure_export(
+            &self,
+            payload: &Path,
+            manifest: &ArtifactManifest,
+            trust: &ArtifactTrustPolicy,
+            _limits: &ArtifactLimits,
+        ) -> Result<(), NodError> {
+            trust.verify_nix_metadata(manifest)?;
+            let data = std::fs::read(payload).unwrap();
+            assert_eq!(ArtifactHash::of_bytes(&data), manifest.content_hash);
+            Ok(())
         }
 
         async fn has_store_path(&self, _path: &str) -> Result<bool, NodError> {
@@ -1461,6 +1665,42 @@ pub(crate) mod test_support {
         req.cancellation = cancel;
         let report = target.service.pull(req).await.unwrap();
         assert_eq!(report.imported_paths.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn verified_manifest_pull_verifies_without_importing_or_indexing() {
+        let fixture = fixture().await;
+        let target = target_fixture(&fixture, u64::MAX).await;
+        assert!(!target
+            .service
+            .has_indexed_manifest("artifact-1", &fixture.served.manifest_hash)
+            .await
+            .unwrap());
+        let manifest = target
+            .service
+            .pull_verified_manifest(request(&fixture, None))
+            .await
+            .unwrap();
+        assert_eq!(manifest.content_hash, fixture.served.content_hash);
+        assert!(target.nix.imported.lock().unwrap().is_empty());
+        assert_eq!(target.cache.temp_files(), 0);
+        assert!(!target
+            .service
+            .has_indexed_manifest("artifact-1", &fixture.served.manifest_hash)
+            .await
+            .unwrap());
+        let report = target
+            .service
+            .pull(request(&fixture, Some("verify-then-pull")))
+            .await
+            .unwrap();
+        assert_eq!(report.content_hash, fixture.served.content_hash);
+        assert!(target
+            .service
+            .has_indexed_manifest("artifact-1", &fixture.served.manifest_hash)
+            .await
+            .unwrap());
+        assert_eq!(target.nix.imported.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

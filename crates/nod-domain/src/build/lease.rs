@@ -530,6 +530,8 @@ mod tests {
                 size_bytes: 5,
                 artifact_id: Some("input-1".into()),
                 native_locator: None,
+                manifest_hash: None,
+                source_ticket: None,
                 signatures: vec!["sig-b".into(), "sig-a".into(), "sig-a".into()],
             }],
             verification: VerificationMode::RebuildVerify,

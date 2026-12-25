@@ -332,6 +332,8 @@ fn evidence_for(
                         output.name
                     )),
                     native_locator: None,
+                    manifest_hash: None,
+                    source_ticket: None,
                     signatures: Vec::new(),
                 },
                 canonical_digest: digest,

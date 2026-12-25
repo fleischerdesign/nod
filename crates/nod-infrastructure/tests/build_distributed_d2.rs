@@ -53,9 +53,10 @@ use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
     build_action, BuildArtifactTransferPort, BuildBuilderStatePort, BuildCampaignLockPort,
-    BuildCampaignStatePort, BuildEventSinkPort, BuildLifecycleEvent, BuildPolicyContext,
-    BuildPolicyDecision, BuildPolicyPort, BuildStepExecutionRequest, BuildStepExecutorPort,
-    BuildSystemAdapter, BuildTransportPort, BuildUsagePort, BuildUsageRecord,
+    BuildCampaignStatePort, BuildCanonicalDigestRequest, BuildEventSinkPort, BuildLifecycleEvent,
+    BuildPolicyContext, BuildPolicyDecision, BuildPolicyPort, BuildStepExecutionRequest,
+    BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter, BuildTransportPort,
+    BuildUsagePort, BuildUsageRecord, BuildVerificationOutcome, BuildVerificationRequest,
 };
 use nod_domain::time::{from_unix_secs, now, Timestamp};
 use nod_infrastructure::build::{
@@ -175,6 +176,20 @@ fn build_graph() -> BuildGraph {
     .unwrap()
 }
 
+fn rebuild_graph() -> BuildGraph {
+    let mut graph = build_graph();
+    for step in &mut graph.steps {
+        for output in &mut step.outputs {
+            output.expected_identity = None;
+        }
+        step.requirements.rebuild_verifiability = RebuildVerifiability::Comparable;
+        step.normalize();
+    }
+    graph.normalize();
+    graph.digest = graph.compute_digest().unwrap();
+    graph
+}
+
 fn candidate(id: &str, node_id: NodeId, max_slots: u32) -> BuildCandidate {
     BuildCandidate {
         candidate_id: CandidateId::parse(id).unwrap(),
@@ -188,6 +203,7 @@ fn candidate(id: &str, node_id: NodeId, max_slots: u32) -> BuildCandidate {
         verification_modes: vec![
             VerificationMode::TrustedBuilder,
             VerificationMode::ContentAddressed,
+            VerificationMode::RebuildVerify,
         ],
         isolation: vec![IsolationPolicy::Sandboxed],
         network_policies: vec![NetworkPolicy::None, NetworkPolicy::FixedOutput],
@@ -360,6 +376,7 @@ struct TestExecutor {
     transfer: Arc<TestTransfer>,
     fail_steps: Arc<Mutex<BTreeSet<String>>>,
     wrong_digest_steps: Arc<Mutex<BTreeSet<String>>>,
+    tamper_builders: Arc<Mutex<BTreeSet<NodeId>>>,
 }
 
 #[async_trait]
@@ -418,7 +435,12 @@ impl BuildStepExecutorPort for TestExecutor {
             .lock()
             .unwrap()
             .contains(request.step.id.as_str());
-        let digest = if wrong {
+        let builder_tampered = self
+            .tamper_builders
+            .lock()
+            .unwrap()
+            .contains(&self.keypair.node_id());
+        let digest = if wrong || builder_tampered {
             output_digest(b"tampered")
         } else {
             output_digest(payload)
@@ -441,6 +463,8 @@ impl BuildStepExecutorPort for TestExecutor {
                 size_bytes: artifact.size_bytes,
                 artifact_id: Some(format!("artifact-{}", request.step.id)),
                 native_locator: Some(store_locator(request.step.id.as_str())),
+                manifest_hash: None,
+                source_ticket: None,
                 signatures: Vec::new(),
             },
             canonical_digest: digest,
@@ -479,6 +503,7 @@ impl BuildStepExecutorPort for TestExecutor {
 struct TestAdapter {
     descriptor: BuildSystemDescriptor,
     executor: Option<Arc<dyn BuildStepExecutorPort>>,
+    verifier: Option<Arc<dyn BuildStepVerifierPort>>,
 }
 
 impl BuildSystemAdapter for TestAdapter {
@@ -488,6 +513,52 @@ impl BuildSystemAdapter for TestAdapter {
     fn executor(&self) -> Option<Arc<dyn BuildStepExecutorPort>> {
         self.executor.clone()
     }
+    fn verifier(&self) -> Option<Arc<dyn BuildStepVerifierPort>> {
+        self.verifier.clone()
+    }
+}
+
+struct TestVerifier;
+
+#[async_trait]
+impl BuildStepVerifierPort for TestVerifier {
+    async fn verify(
+        &self,
+        request: &BuildVerificationRequest,
+    ) -> Result<BuildVerificationOutcome, NodError> {
+        request.validate()?;
+        request.result.verify_signature()?;
+        for output in &request.result.outputs {
+            output.verify_signature()?;
+        }
+        let digests = nod_domain::build::verify::digests_from_evidence(&request.result.outputs)?;
+        Ok(BuildVerificationOutcome {
+            mode: request.verification,
+            verified: true,
+            digests,
+            detail: None,
+        })
+    }
+
+    async fn canonical_digests(
+        &self,
+        request: &BuildCanonicalDigestRequest,
+    ) -> Result<Vec<nod_domain::build::verify::CanonicalOutputDigest>, NodError> {
+        request.step.validate()?;
+        request.result.validate()?;
+        request.config.validate()?;
+        Ok(nod_domain::build::verify::digests_from_evidence(
+            &request.result.outputs,
+        )?)
+    }
+
+    fn compare_rebuild_outputs(
+        &self,
+        first: &[nod_domain::build::verify::CanonicalOutputDigest],
+        second: &[nod_domain::build::verify::CanonicalOutputDigest],
+    ) -> Result<(), NodError> {
+        nod_domain::build::verify::compare_rebuild_digests(first, second).map_err(NodError::from)
+    }
 }
 
 struct BuilderNode {
@@ -496,12 +567,25 @@ struct BuilderNode {
     store: Arc<PrivateBuildBuilderStateStore>,
     fail_steps: Arc<Mutex<BTreeSet<String>>>,
     wrong_digest_steps: Arc<Mutex<BTreeSet<String>>>,
+    tamper_builders: Arc<Mutex<BTreeSet<NodeId>>>,
+    events: Arc<RecordingEvents>,
+    usage: Arc<RecordingUsage>,
+    audit: Arc<RecordingAudit>,
 }
 
 async fn make_builder(
     state_root: &Path,
     transfer: Arc<TestTransfer>,
     config: BuildConfig,
+) -> BuilderNode {
+    make_builder_with_policy(state_root, transfer, config, None).await
+}
+
+async fn make_builder_with_policy(
+    state_root: &Path,
+    transfer: Arc<TestTransfer>,
+    config: BuildConfig,
+    policy: Option<Arc<dyn BuildPolicyPort>>,
 ) -> BuilderNode {
     let seed = state_root
         .to_string_lossy()
@@ -511,18 +595,24 @@ async fn make_builder(
     let keypair = Arc::new(NodeKeypair::from_secret_bytes([seed; 32]));
     let fail_steps = Arc::new(Mutex::new(BTreeSet::new()));
     let wrong_digest_steps = Arc::new(Mutex::new(BTreeSet::new()));
+    let tamper_builders = Arc::new(Mutex::new(BTreeSet::new()));
     let executor = Arc::new(TestExecutor {
         keypair: keypair.clone(),
         transfer: transfer.clone(),
         fail_steps: fail_steps.clone(),
         wrong_digest_steps: wrong_digest_steps.clone(),
+        tamper_builders: tamper_builders.clone(),
     });
     let adapter: Arc<dyn BuildSystemAdapter> = Arc::new(TestAdapter {
         descriptor: descriptor(),
         executor: Some(executor as Arc<dyn BuildStepExecutorPort>),
+        verifier: Some(Arc::new(TestVerifier)),
     });
     let registry = Arc::new(InMemoryBuildAdapterRegistry::with_adapters([adapter]).unwrap());
     let store = Arc::new(PrivateBuildBuilderStateStore::new(state_root));
+    let events = Arc::new(RecordingEvents::default());
+    let usage = Arc::new(RecordingUsage::default());
+    let audit = Arc::new(RecordingAudit::default());
     let worker = Arc::new(
         BuildBuilderWorker::new(BuildBuilderWorkerConfig {
             keypair: keypair.clone(),
@@ -535,10 +625,10 @@ async fn make_builder(
             registry,
             artifacts: transfer,
             state_store: store.clone(),
-            policy: None,
-            events: None,
-            usage: None,
-            audit: None,
+            policy,
+            events: Some(events.clone() as Arc<dyn BuildEventSinkPort>),
+            usage: Some(usage.clone() as Arc<dyn BuildUsagePort>),
+            audit: Some(audit.clone() as Arc<dyn AuditStorePort>),
         })
         .await
         .unwrap(),
@@ -549,6 +639,10 @@ async fn make_builder(
         store,
         fail_steps,
         wrong_digest_steps,
+        tamper_builders,
+        events,
+        usage,
+        audit,
     }
 }
 
@@ -757,6 +851,7 @@ fn make_coordinator(
     let adapter: Arc<dyn BuildSystemAdapter> = Arc::new(TestAdapter {
         descriptor: descriptor(),
         executor: None,
+        verifier: Some(Arc::new(TestVerifier)),
     });
     let registry = Arc::new(InMemoryBuildAdapterRegistry::with_adapters([adapter]).unwrap());
     let events = Arc::new(RecordingEvents::default());
@@ -958,6 +1053,8 @@ async fn cache_presence_skips_verified_steps_and_untrusted_presence_rebuilds() {
                 size_bytes: artifact_ref.size_bytes,
                 artifact_id: Some("cached-leaf-a".into()),
                 native_locator: Some(store_locator("cached-leaf-a")),
+                manifest_hash: None,
+                source_ticket: None,
                 signatures: Vec::new(),
             }),
             trusted: true,
@@ -1751,6 +1848,8 @@ async fn campaign_resume_corruption_lock_duplicate_and_stale_result_rejection() 
             size_bytes: artifact.size_bytes,
             artifact_id: Some("artifact-leaf-a".into()),
             native_locator: Some(store_locator("leaf-a")),
+            manifest_hash: None,
+            source_ticket: None,
             signatures: Vec::new(),
         },
         canonical_digest: output_digest(&payload),
@@ -2054,4 +2153,403 @@ fn build_plan_catalog_operation_previews_without_building() {
             builder_node_id: builder,
         },
     );
+}
+
+#[tokio::test]
+async fn d3_rebuild_verify_requires_explicit_metadata_and_independent_second_builder() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let builder_a = make_builder(
+        temp.path().join("builder-a").as_path(),
+        transfer.clone(),
+        builder_config(1),
+    )
+    .await;
+    let builder_b = make_builder(
+        temp.path().join("builder-b").as_path(),
+        transfer.clone(),
+        builder_config(1),
+    )
+    .await;
+    let a_id = builder_a.keypair.node_id();
+    let b_id = builder_b.keypair.node_id();
+    let transport = TestTransport::new();
+    transport.register(a_id, builder_a.worker.clone());
+    transport.register(b_id, builder_b.worker.clone());
+    let harness = make_coordinator(&state, transfer.clone(), transport, None);
+    let at = from_unix_secs(1_700_000_000);
+
+    // Missing explicit rebuild-verifiability metadata is a typed failure.
+    let mut metadata_graph = rebuild_graph();
+    for step in &mut metadata_graph.steps {
+        step.requirements.rebuild_verifiability = RebuildVerifiability::NotSupported;
+        step.normalize();
+    }
+    metadata_graph.normalize();
+    metadata_graph.digest = metadata_graph.compute_digest().unwrap();
+    let metadata_plan = build_plan(
+        &metadata_graph,
+        vec![
+            candidate("builder-a", a_id, 1),
+            candidate("builder-b", b_id, 1),
+        ],
+        VerificationMode::RebuildVerify,
+        BuildBatchingPolicy::default(),
+        0,
+    );
+    let error = harness
+        .coordinator
+        .start_campaign(
+            Some(&campaign_id("rebuild-no-metadata")),
+            &metadata_plan,
+            &metadata_graph,
+            false,
+            at,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Build(BuildError::VerificationFailed(_))),
+        "got {error:?}"
+    );
+
+    // A single distinct builder cannot satisfy independent rebuild verify.
+    let graph = rebuild_graph();
+    let single_plan = build_plan(
+        &graph,
+        vec![candidate("builder-a", a_id, 1)],
+        VerificationMode::RebuildVerify,
+        BuildBatchingPolicy::default(),
+        0,
+    );
+    let error = harness
+        .coordinator
+        .start_campaign(
+            Some(&campaign_id("rebuild-single-builder")),
+            &single_plan,
+            &graph,
+            false,
+            at,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Build(BuildError::VerificationFailed(_))),
+        "got {error:?}"
+    );
+
+    let same_node_plan = build_plan(
+        &graph,
+        vec![
+            candidate("builder-a", a_id, 1),
+            candidate("builder-b", a_id, 1),
+        ],
+        VerificationMode::RebuildVerify,
+        BuildBatchingPolicy::default(),
+        0,
+    );
+    let error = harness
+        .coordinator
+        .start_campaign(
+            Some(&campaign_id("rebuild-same-node")),
+            &same_node_plan,
+            &graph,
+            false,
+            at,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Build(BuildError::VerificationFailed(_))),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn d3_rebuild_verify_runs_independent_second_builder_and_compares_canonical_digests() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let builder_a = make_builder(
+        temp.path().join("builder-a").as_path(),
+        transfer.clone(),
+        builder_config(2),
+    )
+    .await;
+    let builder_b = make_builder(
+        temp.path().join("builder-b").as_path(),
+        transfer.clone(),
+        builder_config(2),
+    )
+    .await;
+    let a_id = builder_a.keypair.node_id();
+    let b_id = builder_b.keypair.node_id();
+    let transport = TestTransport::new();
+    transport.register(a_id, builder_a.worker.clone());
+    transport.register(b_id, builder_b.worker.clone());
+    let harness = make_coordinator(&state, transfer.clone(), transport, None);
+    let graph = rebuild_graph();
+    let plan = build_plan(
+        &graph,
+        vec![
+            candidate("builder-a", a_id, 2),
+            candidate("builder-b", b_id, 2),
+        ],
+        VerificationMode::RebuildVerify,
+        BuildBatchingPolicy::default(),
+        0,
+    );
+    let id = campaign_id("rebuild-match");
+    let at = from_unix_secs(1_700_000_000);
+    let state = harness
+        .coordinator
+        .run_campaign(&id, &plan, &graph, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        BuildCampaignPhase::Completed,
+        "{:?}",
+        state.failure
+    );
+    let mut builders = BTreeSet::new();
+    for step in state.steps.values() {
+        assert_eq!(step.status, BuildStepStatus::Done);
+        let record = step
+            .rebuild_verify
+            .as_ref()
+            .expect("rebuild record persisted");
+        assert_eq!(
+            record.phase,
+            nod_domain::build::state::RebuildVerifyPhase::Matched
+        );
+        let second = record
+            .second_builder_node_id
+            .expect("second independent builder recorded");
+        assert_ne!(second, record.first_builder_node_id);
+        builders.insert(record.first_builder_node_id);
+        builders.insert(second);
+        assert_eq!(
+            step.verification.as_ref().unwrap().mode,
+            VerificationMode::RebuildVerify
+        );
+        assert!(step.verification.as_ref().unwrap().verified);
+    }
+    assert_eq!(
+        builders.len(),
+        2,
+        "both independent builders must have produced results"
+    );
+    let state_events = harness.events.0.lock().unwrap();
+    assert!(state_events
+        .iter()
+        .any(|event| matches!(event, BuildLifecycleEvent::StepVerified { verification, .. } if verification.mode == VerificationMode::RebuildVerify)));
+    assert!(!state_events
+        .iter()
+        .any(|event| matches!(event, BuildLifecycleEvent::VerificationFailed { .. })));
+    let usage = harness.usage.0.lock().unwrap();
+    assert!(usage.len() >= 3);
+    let audit = harness.audit.0.lock().unwrap();
+    assert!(audit.iter().any(|entry| entry.outcome == "verified"));
+    assert!(audit.iter().any(|entry| entry.outcome == "rebuild_pending"));
+    // All independent attempts were issued as distinct builder leases.
+    let lease_builders: BTreeSet<NodeId> = state
+        .leases
+        .iter()
+        .map(|lease| lease.builder_node_id)
+        .collect();
+    assert_eq!(lease_builders.len(), 2);
+}
+
+#[tokio::test]
+async fn d3_rebuild_verify_mismatch_fails_without_downgrade() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_root = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let builder_a = make_builder(
+        temp.path().join("builder-a").as_path(),
+        transfer.clone(),
+        builder_config(2),
+    )
+    .await;
+    let builder_b = make_builder(
+        temp.path().join("builder-b").as_path(),
+        transfer.clone(),
+        builder_config(2),
+    )
+    .await;
+    let a_id = builder_a.keypair.node_id();
+    let b_id = builder_b.keypair.node_id();
+    builder_b.tamper_builders.lock().unwrap().insert(b_id);
+    let transport = TestTransport::new();
+    transport.register(a_id, builder_a.worker.clone());
+    transport.register(b_id, builder_b.worker.clone());
+    let harness = make_coordinator(&state_root, transfer.clone(), transport, None);
+    let graph = rebuild_graph();
+    let plan = build_plan(
+        &graph,
+        vec![
+            candidate("builder-a", a_id, 2),
+            candidate("builder-b", b_id, 2),
+        ],
+        VerificationMode::RebuildVerify,
+        BuildBatchingPolicy::default(),
+        0,
+    );
+    let id = campaign_id("rebuild-mismatch");
+    let at = from_unix_secs(1_700_000_000);
+    let state = harness
+        .coordinator
+        .run_campaign(&id, &plan, &graph, at)
+        .await
+        .unwrap();
+    assert_eq!(state.phase, BuildCampaignPhase::Failed);
+    let failure = state.failure.as_ref().expect("campaign failure recorded");
+    assert_eq!(failure.code, "build.verification_failed", "{failure:?}");
+    assert!(state
+        .steps
+        .values()
+        .any(|step| step.status == BuildStepStatus::Failed));
+    assert!(!state
+        .steps
+        .values()
+        .any(|step| step.status == BuildStepStatus::Done));
+    let events = harness.events.0.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, BuildLifecycleEvent::VerificationFailed { .. })));
+    let audit = harness.audit.0.lock().unwrap();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.outcome == "verification_failed"));
+}
+
+#[tokio::test]
+async fn d3_federated_shared_builder_enforces_quotas_fairness_and_denial() {
+    let temp = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let coord_a = NodeKeypair::from_secret_bytes([1; 32]);
+    let coord_b = NodeKeypair::from_secret_bytes([2; 32]);
+    let outsider = NodeKeypair::from_secret_bytes([3; 32]);
+    let mut config = builder_config(2);
+    config.coordinator_quotas = BTreeMap::from([
+        (format!("node:{}", coord_a.node_id().to_hex()), 2),
+        (format!("node:{}", coord_b.node_id().to_hex()), 2),
+    ]);
+    let builder = make_builder(
+        temp.path().join("builder").as_path(),
+        transfer.clone(),
+        config,
+    )
+    .await;
+    let issued = from_unix_secs(1_700_000_000);
+    let expires = from_unix_secs(1_700_000_060);
+    let at = from_unix_secs(1_700_000_010);
+    let graph = build_graph();
+    transfer.inner.put_graph(&graph).await.unwrap();
+    let lease = |coord: &NodeKeypair, id: &str, token: u64, steps: &[&str]| -> BuildLease {
+        let mut lease = signed_lease(
+            coord,
+            &builder.keypair,
+            "fed-campaign",
+            id,
+            steps,
+            token,
+            token as u8,
+            issued,
+            expires,
+        );
+        lease.graph_digest = graph.digest.clone();
+        for lease_step in &mut lease.steps {
+            if let Some(step) = graph.step(&lease_step.step_id) {
+                lease_step.action_digest = step.action.action_digest().unwrap();
+                lease_step.requirements = step.requirements.clone();
+            }
+        }
+        lease.signature = None;
+        lease.sign(coord).unwrap();
+        lease
+    };
+    let first_a = lease(&coord_a, "fed-a-1", 1, &["leaf-a"]);
+    let ack = builder
+        .worker
+        .handle_lease(first_a.clone(), coord_a.node_id(), at)
+        .await
+        .unwrap();
+    assert!(ack.accepted && ack.queued);
+    // Fairness keeps one global slot available for the idle granted peer.
+    let second_a = lease(&coord_a, "fed-a-2", 2, &["leaf-b"]);
+    let rejected = builder
+        .worker
+        .handle_lease(second_a, coord_a.node_id(), at)
+        .await
+        .unwrap();
+    assert!(!rejected.accepted);
+    assert_eq!(
+        rejected.reason_code.as_deref(),
+        Some("build.slot_exhausted"),
+        "{rejected:?}"
+    );
+    // The other granted coordinator still acquires its reserved slot.
+    let first_b = lease(&coord_b, "fed-b-1", 3, &["parent"]);
+    let ack = builder
+        .worker
+        .handle_lease(first_b.clone(), coord_b.node_id(), at)
+        .await
+        .unwrap();
+    assert!(ack.accepted && ack.queued);
+    assert_eq!(builder.worker.active_slots().await, 2);
+    // No double booking once global slots are full.
+    let next_b = lease(&coord_b, "fed-b-2", 4, &["leaf-b"]);
+    let rejected = builder
+        .worker
+        .handle_lease(next_b, coord_b.node_id(), at)
+        .await
+        .unwrap();
+    assert!(!rejected.accepted);
+    assert_eq!(
+        rejected.reason_code.as_deref(),
+        Some("build.slot_exhausted")
+    );
+    // A coordinator without an explicit grant is denied typed.
+    let unapproved = lease(&outsider, "fed-out-1", 5, &["leaf-a"]);
+    let rejected = builder
+        .worker
+        .handle_lease(unapproved, outsider.node_id(), at)
+        .await
+        .unwrap();
+    assert!(!rejected.accepted);
+    assert_eq!(
+        rejected.reason_code.as_deref(),
+        Some("build.quota_exceeded")
+    );
+    // Events, audit and usage capture federation admission lifecycle.
+    {
+        let events = builder.events.0.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BuildLifecycleEvent::LeaseAccepted { lease_id, .. } if lease_id == &first_a.lease_id
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, BuildLifecycleEvent::LeaseRejected { .. })));
+    }
+    tokio::task::yield_now().await;
+    {
+        let audit = builder.audit.0.lock().unwrap();
+        assert!(audit.iter().any(|entry| entry.outcome == "accepted"));
+        assert!(audit.iter().any(|entry| entry.outcome == "rejected"));
+    }
+    // Execute one lease and confirm usage is recorded per builder/campaign.
+    let results = builder
+        .worker
+        .execute_lease(&first_a.lease_id, at)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    let usage = builder.usage.0.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].builder_node_id, Some(builder.keypair.node_id()));
+    assert_eq!(usage[0].campaign_id, first_a.campaign_id);
 }

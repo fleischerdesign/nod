@@ -566,6 +566,14 @@ pub struct ArtifactRef {
     /// never interprets it.
     #[serde(default)]
     pub native_locator: Option<String>,
+    /// Hash of the canonical signed artifact manifest blob, when this
+    /// reference is transferable over the artifact plane.
+    #[serde(default)]
+    pub manifest_hash: Option<String>,
+    /// Iroh/endpoint ticket of the node serving this artifact, when known.
+    /// Runtime transfer metadata; never carries credentials.
+    #[serde(default)]
+    pub source_ticket: Option<String>,
     /// Signatures/trust evidence attached to the artifact reference.
     #[serde(default)]
     pub signatures: Vec<String>,
@@ -586,6 +594,22 @@ impl ArtifactRef {
         }
         if let Some(locator) = &self.native_locator {
             validate_locator("artifact native_locator", locator)?;
+        }
+        if let Some(manifest_hash) = &self.manifest_hash {
+            crate::artifact::ArtifactHash::parse_hex(manifest_hash).map_err(|error| {
+                BuildError::GraphInvalid(format!("artifact manifest_hash is invalid: {error}"))
+            })?;
+        }
+        if let Some(ticket) = &self.source_ticket {
+            if ticket.trim().is_empty()
+                || ticket.trim() != ticket
+                || ticket.len() > 8192
+                || ticket.chars().any(char::is_control)
+            {
+                return Err(BuildError::GraphInvalid(
+                    "artifact source_ticket must be 1..=8192 trimmed non-control characters".into(),
+                ));
+            }
         }
         if self.signatures.len() > 32 {
             return Err(BuildError::GraphInvalid(
@@ -2073,6 +2097,8 @@ mod tests {
                 size_bytes: 7,
                 artifact_id: Some("artifact-1".into()),
                 native_locator: Some("/nix/store/00000000000000000000000000000000-out".into()),
+                manifest_hash: None,
+                source_ticket: None,
                 signatures: vec!["sig".into()],
             },
             canonical_digest: CanonicalDigest::sha256_hex(&"ab".repeat(32)).unwrap(),

@@ -19,7 +19,9 @@ use nod_domain::artifact::{
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::{HttpCacheConfig, IrohTransportConfig};
-use nod_domain::ports::artifact::{ArtifactCachePort, ArtifactSourcePort, NixStorePort};
+use nod_domain::ports::artifact::{
+    ArtifactCachePort, ArtifactSourcePort, GcRootLeasePort, NixStorePort,
+};
 use nod_domain::ports::transport::TransportPort;
 use nod_infrastructure::artifacts::{
     HttpArtifactCache, IrohArtifactDataPlane, LocalArtifactCache, LocalNixStoreAdapter,
@@ -992,4 +994,62 @@ async fn disk_full_preflight_refuses_import_before_transfer() {
     assert!(!imported.exists(), "disk-full preflight must not import");
     target_cache.shutdown().await;
     source_cache.shutdown().await;
+}
+
+#[tokio::test]
+async fn gc_root_lease_roots_derivation_paths_without_realising_them() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("gc-root-store");
+    std::fs::create_dir_all(&store).unwrap();
+    let drv = run(Command::new("nix-instantiate")
+        .arg("--store")
+        .arg(&store)
+        .arg("--expr")
+        .arg(
+            "derivation { name = \"nod-gc-root-test\"; system = \"x86_64-linux\"; \
+             builder = \"/bin/sh\"; args = [ \"-c\" \"exit 0\" ]; }",
+        ));
+    assert!(drv.ends_with(".drv"), "unexpected drv path: {drv}");
+    let gc_roots = temp.path().join("gcroots");
+    let adapter = LocalNixStoreAdapter::new(Some(store.clone()), gc_roots.clone());
+    let lease = adapter
+        .acquire_gc_root_lease("lease-root-test", std::slice::from_ref(&drv))
+        .await
+        .unwrap();
+    assert_eq!(lease.entries.len(), 1);
+    let root_link = PathBuf::from(&lease.entries[0].root_link);
+    assert_eq!(std::fs::read_link(&root_link).unwrap(), Path::new(&drv));
+    assert!(adapter.has_gc_root_lease(&lease).await.unwrap());
+    let auto = store.join("nix/var/nix/gcroots/auto");
+    let auto_links: Vec<PathBuf> = std::fs::read_dir(&auto)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        auto_links
+            .iter()
+            .any(|entry| std::fs::read_link(entry).ok().as_deref() == Some(root_link.as_path())),
+        "expected indirect GC root in {}",
+        auto.display()
+    );
+    adapter.release_gc_root_lease(&lease).await.unwrap();
+    assert!(std::fs::symlink_metadata(&root_link).is_err());
+
+    let missing = "/nix/store/00000000000000000000000000000000-missing";
+    let error = adapter
+        .acquire_gc_root_lease("lease-missing-test", &[missing.to_string()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NodError::Artifact { ref code, .. } if code == "artifact.gc_root"),
+        "unexpected error: {error:?}"
+    );
+    assert!(std::fs::read_dir(&gc_roots)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true));
 }

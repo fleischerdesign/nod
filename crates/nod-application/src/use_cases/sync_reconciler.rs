@@ -29,6 +29,9 @@ use crate::build_placement::{
 use crate::catalog::CapabilityId;
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
+use crate::gitops_build::{
+    execute_gitops_distributed_target, plan_gitops_distributed_builds, verify_distributed_summary,
+};
 use crate::gitops_plan::{
     authority_for_epoch, distribution_for, scope_for, source_for, validate_depends_on_scope,
     waves_for,
@@ -861,6 +864,21 @@ impl SyncReconcilerUseCase {
                 ));
             }
         }
+        let gitops_build_config = self
+            .ctx
+            .node_config()
+            .and_then(|node| node.gitops.as_ref())
+            .map(|gitops| gitops.build.clone())
+            .unwrap_or_else(|| options.build_config());
+        let distributed = plan_gitops_distributed_builds(
+            &self.ctx,
+            &gitops_build_config,
+            &inventory,
+            &target_plans,
+            &source_snapshot,
+            &plan_scope,
+        )
+        .await?;
         let gitops_plan = GitOpsPlan {
             schema_version: GITOPS_PLAN_SCHEMA_VERSION,
             action: "switch".to_string(),
@@ -872,6 +890,7 @@ impl SyncReconcilerUseCase {
             distribution,
             waves,
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
+            distributed_build: distributed.summary.clone(),
             plan_hash: String::new(),
         }
         .with_hash();
@@ -1153,27 +1172,40 @@ impl SyncReconcilerUseCase {
                 recorder: recorder.clone(),
             });
 
+        verify_distributed_summary(gitops_plan.distributed_build.as_ref(), &distributed)?;
         let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
         let changed_names: Vec<String> =
             changed_hosts.iter().map(|host| host.name.clone()).collect();
-        let targets = changed_hosts
-            .into_iter()
-            .map(|host| {
-                let declared = closures
-                    .get(&host.name)
-                    .cloned()
-                    .expect("a changed host has a declared closure");
-                let resolved = resolved_by_target.remove(&host.name);
-                let placement = resolved
-                    .as_ref()
-                    .map(TargetBuildCandidates::primary_placement)
-                    .unwrap_or(BuildPlacement::Local);
-                let candidates = resolved
-                    .map(|resolved| resolved.candidates)
-                    .unwrap_or_default();
-                DeploymentTarget::new(host, Some(declared), placement).with_candidates(candidates)
-            })
-            .collect();
+        let mut targets = Vec::with_capacity(changed_hosts.len());
+        for host in changed_hosts {
+            let declared = closures
+                .get(&host.name)
+                .cloned()
+                .expect("a changed host has a declared closure");
+            let resolved = resolved_by_target.remove(&host.name);
+            let placement = resolved
+                .as_ref()
+                .map(TargetBuildCandidates::primary_placement)
+                .unwrap_or(BuildPlacement::Local);
+            let candidates = resolved
+                .map(|resolved| resolved.candidates)
+                .unwrap_or_default();
+            let mut target = DeploymentTarget::new(host.clone(), Some(declared.clone()), placement)
+                .with_candidates(candidates);
+            if let Some(prepared) = distributed.target(&host.name) {
+                if prepared.status == nod_domain::gitops::GitOpsDistributedBuildStatus::Distributed
+                {
+                    let result = execute_gitops_distributed_target(
+                        &self.ctx,
+                        prepared,
+                        Some(&declared.out_path.display().to_string()),
+                    )
+                    .await;
+                    target = target.with_prebuilt(result);
+                }
+            }
+            targets.push(target);
+        }
         let deploy_started = Instant::now();
         let summary = DeployFleetUseCase::new(self.ctx.clone())
             .execute_targets_with_rollout(targets, deployment, &build_source, rollout_ctx)

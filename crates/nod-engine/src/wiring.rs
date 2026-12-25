@@ -23,7 +23,7 @@ use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
-use nod_domain::ports::build::BuildAdapterRegistryPort;
+use nod_domain::ports::build::{BuildAdapterRegistryPort, BuildArtifactTransferPort};
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
@@ -34,6 +34,7 @@ use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
 use nod_infrastructure::build::{
     build_artifacts_root, FileBuildCampaignLock, JsonBuildCampaignStore,
     LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter, NodeProtocolBuildTransport,
+    RemoteBuildArtifactTransfer,
 };
 use nod_infrastructure::capabilities::detect_runtime_environment;
 use nod_infrastructure::config::policy::FilePolicyLoader;
@@ -243,9 +244,14 @@ fn production_with_config(
         node_config.artifacts.nix_store_root.clone(),
         &build_gc_roots,
     ));
-    let build_artifacts = Arc::new(
-        LocalBuildArtifactTransfer::new(build_artifacts_root(&state_dir)).with_nix_store(nix_store),
-    );
+    let local_build_artifacts =
+        LocalBuildArtifactTransfer::new(build_artifacts_root(&state_dir)).with_nix_store(nix_store);
+    let build_artifacts: Arc<dyn BuildArtifactTransferPort> = match &artifact_service {
+        Some(service) => Arc::new(
+            RemoteBuildArtifactTransfer::new(local_build_artifacts).with_artifacts(service.clone()),
+        ),
+        None => Arc::new(local_build_artifacts),
+    };
     let build_transport = Arc::new(NodeProtocolBuildTransport::new(
         remote_client.clone(),
         node_config,
@@ -599,12 +605,32 @@ pub async fn resolve_agent_actor(mut governance: Governance) -> Result<Governanc
 /// sync options rather than from the flake; the composition root still owns
 /// the concrete adapters.
 pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodError> {
+    let node_config = ctx.node_config().cloned().unwrap_or_default();
+    let build_gc_roots = node_config
+        .artifacts
+        .resolved_cache_dir(&node_config.state)
+        .join("gcroots");
+    let nix_store = Arc::new(LocalNixStoreAdapter::new(
+        node_config.artifacts.nix_store_root.clone(),
+        &build_gc_roots,
+    ));
+    let local_build_artifacts =
+        LocalBuildArtifactTransfer::new(build_artifacts_root(state_dir)).with_nix_store(nix_store);
+    let build_artifacts: Arc<dyn BuildArtifactTransferPort> = match ctx.artifact_service_opt() {
+        Some(service) => Arc::new(
+            RemoteBuildArtifactTransfer::new(local_build_artifacts).with_artifacts(service),
+        ),
+        None => Arc::new(local_build_artifacts),
+    };
     Ok(ctx
         .with_git_port(Arc::new(CliGit::new()))
         .with_state_dir(state_dir.to_path_buf())
         .with_gitops_rollout(Arc::new(JsonGitOpsRolloutStore::new(state_dir)))
         .with_pull_permit_state(Arc::new(PrivatePullPermitStore::new(state_dir)))
-        .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir))))
+        .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir)))
+        .with_build_state_store(Arc::new(JsonBuildCampaignStore::new(state_dir)))
+        .with_build_lock(Arc::new(FileBuildCampaignLock::new(state_dir)))
+        .with_build_artifacts(build_artifacts))
 }
 
 /// Acquires the single-reconciler lock for `state_dir`.

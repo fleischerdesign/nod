@@ -19,6 +19,9 @@ use crate::daemon::EventSubscription;
 use nod_application::agent::AgentService;
 use nod_application::approval::ApprovalService;
 use nod_application::audit::AuditService;
+use nod_application::build::InMemoryBuildAdapterRegistry;
+use nod_application::build_campaign::{BuildCampaignCoordinator, BuildCampaignCoordinatorConfig};
+use nod_application::build_protocol::CompositeBuildProtocolHandler;
 use nod_application::build_worker::{
     BuildBuilderWorker, BuildBuilderWorkerConfig, BuildNodeBinding,
 };
@@ -59,7 +62,8 @@ use nod_domain::ports::approval_store::{
 };
 use nod_domain::ports::audit_store::{AuditInfo, AuditStorePort, AuditVerifyResult};
 use nod_domain::ports::build::{
-    BuildBuilderStatePort, BuildEventSinkPort, BuildProtocolHandlerPort, BuildTransportPort,
+    BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildBuilderStatePort, BuildEventSinkPort,
+    BuildProtocolHandlerPort, BuildTransportPort, BuildUsagePort, BuildUsageRecord,
 };
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
@@ -74,8 +78,11 @@ use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
-use nod_infrastructure::artifacts::RuntimeArtifacts;
-use nod_infrastructure::build::{NodeProtocolBuildTransport, PrivateBuildBuilderStateStore};
+use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
+use nod_infrastructure::build::{
+    build_artifacts_root, LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter,
+    NodeProtocolBuildTransport, PrivateBuildBuilderStateStore, RemoteBuildArtifactTransfer,
+};
 use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
@@ -880,6 +887,11 @@ impl DaemonRuntime {
             queue_depth: 0,
             active_slots: 0,
             total_slots: build_total_slots,
+            campaign_id: None,
+            plan_hash: None,
+            graph_digest: None,
+            verification: None,
+            campaign_phase: None,
         });
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -1153,6 +1165,17 @@ impl DaemonRuntime {
                 return Err(error);
             }
         };
+        if let (Some(router), Some(iroh), Some(keypair)) = (
+            ctx.execution_router(),
+            transports.iroh(),
+            config.node_keypair.clone(),
+        ) {
+            router.set_remote(Arc::new(IrohRemoteNodePort::new_with_transport(
+                config.node_config.clone(),
+                keypair,
+                iroh.clone(),
+            )));
+        }
         let artifacts = if config.node_config.artifacts.enabled {
             match RuntimeArtifacts::start(
                 &config.node_config,
@@ -1210,6 +1233,85 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let mut runtime_ctx = ctx.as_ref().clone();
+        if let Some(artifacts) = &artifacts {
+            runtime_ctx = runtime_ctx.with_artifact_service(artifacts.service());
+        }
+        if !config.node_config.build.adapters.is_empty() {
+            let (registry, transfer) = rebuild_build_runtime(
+                &config.node_config,
+                &config.options.state_dir,
+                config.node_keypair.as_ref(),
+                artifacts.as_ref().map(|runtime| runtime.service()),
+            )?;
+            runtime_ctx = runtime_ctx
+                .with_build_registry(registry)
+                .with_build_artifacts(transfer);
+            if let (Some(iroh), Some(keypair)) = (transports.iroh(), config.node_keypair.clone()) {
+                let client = Arc::new(IrohRemoteNodePort::new_with_transport(
+                    config.node_config.clone(),
+                    keypair,
+                    iroh.clone(),
+                ));
+                runtime_ctx = runtime_ctx.with_build_transport(Arc::new(
+                    NodeProtocolBuildTransport::new(client, &config.node_config)?,
+                ));
+            }
+        }
+        let build_usage: Option<Arc<dyn BuildUsagePort>> = Some(Arc::new(DaemonBuildUsage {
+            snapshot: snapshot.clone(),
+        }));
+        let build_coordinator = if !config.node_config.build.adapters.is_empty() {
+            match (
+                runtime_ctx.node_keypair(),
+                runtime_ctx.build_state_store(),
+                runtime_ctx.build_artifacts(),
+                runtime_ctx.build_transport(),
+                runtime_ctx.build_registry(),
+            ) {
+                (
+                    Some(keypair),
+                    Some(state_store),
+                    Some(artifacts),
+                    Some(transport),
+                    Some(registry),
+                ) => {
+                    let events: Arc<dyn BuildEventSinkPort> = Arc::new(
+                        BuildLifecycleEventBridge::new(event_bus.clone() as Arc<dyn EventSink>),
+                    );
+                    let audit = config
+                        .audit_service
+                        .clone()
+                        .map(|service| service as Arc<dyn AuditStorePort>);
+                    Some(Arc::new(BuildCampaignCoordinator::new(
+                        BuildCampaignCoordinatorConfig {
+                            keypair,
+                            config: config.node_config.build.clone(),
+                            binding: BuildNodeBinding {
+                                tenant: config.node_config.trust.tenant.clone(),
+                                trust_domain: config.node_config.trust.trust_domain.clone(),
+                            },
+                            state_store,
+                            lock: runtime_ctx.build_lock(),
+                            artifacts,
+                            transport,
+                            registry,
+                            policy: None,
+                            events: Some(events),
+                            usage: build_usage.clone(),
+                            audit,
+                        },
+                    )))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(coordinator) = &build_coordinator {
+            runtime_ctx = runtime_ctx.with_build_coordinator(coordinator.clone());
+        }
+        let ctx = Arc::new(runtime_ctx);
         handle.set_live_transports(transports.clone());
         let transport_descriptors = transports.descriptors(&config.node_config);
 
@@ -1310,7 +1412,7 @@ impl DaemonRuntime {
                     state_store,
                     policy: None,
                     events: Some(events),
-                    usage: None,
+                    usage: build_usage.clone(),
                     audit,
                 })
                 .await?,
@@ -1320,9 +1422,21 @@ impl DaemonRuntime {
         } else {
             None
         };
-        let build_handler: Option<Arc<dyn BuildProtocolHandlerPort>> = build_worker
+        let builder_handler: Option<Arc<dyn BuildProtocolHandlerPort>> = build_worker
             .clone()
             .map(|worker| worker as Arc<dyn BuildProtocolHandlerPort>);
+        let coordinator_handler: Option<Arc<dyn BuildProtocolHandlerPort>> = build_coordinator
+            .clone()
+            .map(|coordinator| coordinator as Arc<dyn BuildProtocolHandlerPort>);
+        let build_handler: Option<Arc<dyn BuildProtocolHandlerPort>> =
+            match (builder_handler, coordinator_handler) {
+                (None, None) => None,
+                (Some(builder), None) => Some(builder),
+                (None, Some(coordinator)) => Some(coordinator),
+                (Some(builder), Some(coordinator)) => Some(Arc::new(
+                    CompositeBuildProtocolHandler::new(Some(builder), Some(coordinator)),
+                )),
+            };
         let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
             (Some(iroh), Some(keypair)) => {
                 let Some(remote_security) = config.remote_security.clone() else {
@@ -1385,7 +1499,7 @@ impl DaemonRuntime {
             }
             _ => None,
         };
-        let mut build_worker_task = if let Some(worker) = build_worker {
+        let build_transport: Option<Arc<NodeProtocolBuildTransport>> = if build_worker.is_some() {
             match (transports.iroh(), config.node_keypair.clone()) {
                 (Some(iroh), Some(keypair)) => {
                     let client = Arc::new(IrohRemoteNodePort::new_with_transport(
@@ -1393,10 +1507,19 @@ impl DaemonRuntime {
                         keypair,
                         iroh.clone(),
                     ));
-                    let transport = Arc::new(NodeProtocolBuildTransport::new(
+                    Some(Arc::new(NodeProtocolBuildTransport::new(
                         client,
                         &config.node_config,
-                    )?);
+                    )?))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut build_worker_task = if let Some(worker) = build_worker.clone() {
+            if let Some(transport) = build_transport.clone() {
+                {
                     let worker_slots = config.node_config.build.slots;
                     let (shutdown, mut shutdown_rx) = watch::channel(false);
                     let snapshot_for_worker = snapshot.clone();
@@ -1469,6 +1592,52 @@ impl DaemonRuntime {
                                     }
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                        }
+                    });
+                    Some(PullWorkerTask { shutdown, join })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let claim_coordinators = if config.node_config.build.pull_mode {
+            build_claim_coordinators(&config.node_config)?
+        } else {
+            Vec::new()
+        };
+        let mut build_claim_task = if !claim_coordinators.is_empty() {
+            match (build_worker.clone(), build_transport.clone()) {
+                (Some(worker), Some(transport)) => {
+                    let (shutdown, mut shutdown_rx) = watch::channel(false);
+                    let join = tokio::spawn(async move {
+                        loop {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            for coordinator in &claim_coordinators {
+                                if let Err(error) = worker
+                                    .claim_work(*coordinator, transport.as_ref(), now())
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        %error,
+                                        "builder claim request failed"
+                                    );
+                                }
+                            }
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                             }
                         }
                     });
@@ -1585,6 +1754,9 @@ impl DaemonRuntime {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
                 if let Some(task) = build_worker_task.take() {
+                    task.shutdown().await;
+                }
+                if let Some(task) = build_claim_task.take() {
                     task.shutdown().await;
                 }
                 if let Some(task) = pull_worker_task.take() {
@@ -1921,6 +2093,7 @@ impl DaemonRuntime {
                         } => {
                             let duration_ms = u64::try_from(started_instant.elapsed().as_millis())
                                 .unwrap_or(u64::MAX);
+                            refresh_build_snapshot(&ctx, &snapshot).await;
                             match *result {
                                 Ok(report) => {
                                     if let Err(error) = sync_cycle::record_sync_audit(
@@ -2210,6 +2383,9 @@ impl DaemonRuntime {
         if let Some(task) = build_worker_task.take() {
             task.shutdown().await;
         }
+        if let Some(task) = build_claim_task.take() {
+            task.shutdown().await;
+        }
         if let Some(task) = pull_worker_task.take() {
             task.shutdown().await;
         }
@@ -2225,6 +2401,168 @@ impl DaemonRuntime {
         transports.shutdown().await;
         Ok(())
     }
+}
+
+type BuildRuntimeAdapters = (
+    Arc<dyn BuildAdapterRegistryPort>,
+    Arc<dyn BuildArtifactTransferPort>,
+);
+
+fn rebuild_build_runtime(
+    config: &NodeConfig,
+    state_dir: &Path,
+    keypair: Option<&Arc<NodeKeypair>>,
+    artifact_service: Option<Arc<nod_application::artifacts::ArtifactService>>,
+) -> Result<BuildRuntimeAdapters, NodError> {
+    let build_gc_roots = config
+        .artifacts
+        .resolved_cache_dir(&config.state)
+        .join("gcroots");
+    let nix_store = Arc::new(LocalNixStoreAdapter::new(
+        config.artifacts.nix_store_root.clone(),
+        &build_gc_roots,
+    ));
+    let local_transfer =
+        LocalBuildArtifactTransfer::new(build_artifacts_root(state_dir)).with_nix_store(nix_store);
+    let transfer: Arc<dyn BuildArtifactTransferPort> = match &artifact_service {
+        Some(service) => Arc::new(
+            RemoteBuildArtifactTransfer::new(local_transfer).with_artifacts(service.clone()),
+        ),
+        None => Arc::new(local_transfer),
+    };
+    let registry = InMemoryBuildAdapterRegistry::new();
+    for adapter_id in &config.build.adapters {
+        if adapter_id.as_str() != nod_infrastructure::build::NIX_ADAPTER_ID {
+            return Err(NodError::config(format!(
+                "build adapter `{adapter_id}` is not available in this node runtime"
+            )));
+        }
+        let nix_config = NixAdapterConfig::new(build_gc_roots.clone())
+            .with_store_root(config.artifacts.nix_store_root.clone());
+        let mut adapter = NixBuildAdapter::new(nix_config);
+        if let (Some(service), Some(keypair)) = (&artifact_service, keypair) {
+            adapter = adapter.with_execution(service.clone(), keypair.clone());
+        }
+        registry
+            .register(Arc::new(adapter))
+            .map_err(|error| NodError::config(format!("build adapter registration: {error}")))?;
+    }
+    let registry: Arc<dyn BuildAdapterRegistryPort> = Arc::new(registry);
+    Ok((registry, transfer))
+}
+
+fn build_claim_coordinators(config: &NodeConfig) -> Result<Vec<NodeId>, NodError> {
+    let mut candidates = Vec::new();
+    for key in config.build.coordinator_quotas.keys() {
+        let raw = key.strip_prefix("node:").unwrap_or(key);
+        if let Ok(id) = NodeId::parse_hex(raw) {
+            candidates.push(id);
+        }
+    }
+    if let Some(coordinator) = &config.coordinator {
+        if coordinator.enabled {
+            if let Some(raw) = &coordinator.node_id {
+                if let Ok(id) = NodeId::parse_hex(raw) {
+                    candidates.push(id);
+                }
+            }
+        }
+    }
+    if let Some(authority) = &config.authority {
+        if let Some(raw) = &authority.coordinator_node_id {
+            if let Ok(id) = NodeId::parse_hex(raw) {
+                candidates.push(id);
+            }
+        }
+    }
+    let peer_ids: Vec<NodeId> = config
+        .peers
+        .values()
+        .filter_map(|peer| peer.node_id().ok())
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    candidates.retain(|id| peer_ids.contains(id));
+    Ok(candidates)
+}
+
+struct DaemonBuildUsage {
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+}
+
+impl BuildUsagePort for DaemonBuildUsage {
+    fn record_usage(&self, record: &BuildUsageRecord) -> Result<(), NodError> {
+        record.validate().map_err(NodError::from)?;
+        update_snapshot_runtime(&self.snapshot, |current| {
+            current.metrics.build_bytes_in = current
+                .metrics
+                .build_bytes_in
+                .saturating_add(record.usage.bytes_in);
+            current.metrics.build_bytes_out = current
+                .metrics
+                .build_bytes_out
+                .saturating_add(record.usage.bytes_out);
+        });
+        Ok(())
+    }
+}
+
+async fn refresh_build_snapshot(ctx: &AppContext, snapshot: &Arc<RwLock<RuntimeSnapshot>>) {
+    let Some(coordinator) = ctx.build_coordinator() else {
+        return;
+    };
+    let Ok(states) = coordinator.list_campaigns().await else {
+        return;
+    };
+    let active_campaigns = states
+        .iter()
+        .filter(|state| !state.phase.is_terminal())
+        .count() as u32;
+    let mut active_leases = 0u64;
+    let mut active_steps = 0u64;
+    let mut queue_depth = 0u64;
+    for state in &states {
+        active_leases = active_leases.saturating_add(
+            state
+                .leases
+                .iter()
+                .filter(|lease| lease.status.is_active())
+                .count() as u64,
+        );
+        for step in state.steps.values() {
+            if step.status.has_active_lease() {
+                active_steps = active_steps.saturating_add(1);
+            }
+            if matches!(
+                step.status,
+                nod_domain::build::BuildStepStatus::Pending
+                    | nod_domain::build::BuildStepStatus::Ready
+                    | nod_domain::build::BuildStepStatus::Retrying
+                    | nod_domain::build::BuildStepStatus::Blocked
+            ) {
+                queue_depth = queue_depth.saturating_add(1);
+            }
+        }
+    }
+    let latest = states.iter().max_by_key(|state| state.updated_at);
+    update_snapshot_runtime(snapshot, |current| {
+        let previous = current.build.clone().unwrap_or_default();
+        current.build = Some(BuildRuntimeSnapshot {
+            active_campaigns,
+            active_leases,
+            active_steps,
+            queue_depth,
+            campaign_id: latest.map(|state| state.campaign_id.to_string()),
+            plan_hash: latest.map(|state| state.plan_hash.to_string()),
+            graph_digest: latest.map(|state| state.graph_digest.to_string()),
+            verification: latest.map(|state| state.verification.as_str().to_string()),
+            campaign_phase: latest.map(|state| state.phase.as_str().to_string()),
+            ..previous
+        });
+        current.metrics.build_active_leases = active_leases;
+        current.metrics.build_active_steps = active_steps;
+        current.metrics.build_queue_depth = queue_depth;
+    });
 }
 
 fn build_coordinator_allowlist(config: &NodeConfig) -> Result<Vec<NodeId>, NodError> {

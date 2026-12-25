@@ -485,7 +485,9 @@ fn validate_payload_against_step(
     Ok(())
 }
 
-fn canonical_nar_digest_from_path_info(nar_hash: &str) -> Result<CanonicalDigest, BuildError> {
+pub(crate) fn canonical_nar_digest_from_path_info(
+    nar_hash: &str,
+) -> Result<CanonicalDigest, BuildError> {
     let encoded = nar_hash.strip_prefix("sha256-").ok_or_else(|| {
         BuildError::OutputCorrupt(format!("unsupported NAR hash format `{nar_hash}`"))
     })?;
@@ -981,6 +983,88 @@ fn parse_derivation(
     })
 }
 
+fn normalize_derivation_locator(raw: &str) -> Result<String, ClassifiedFailure> {
+    let full = if raw.starts_with("/nix/store/") {
+        raw.to_string()
+    } else {
+        format!("/nix/store/{raw}")
+    };
+    validate_nix_store_path(&full)
+        .map_err(|error| ClassifiedFailure::Error(BuildError::GraphInvalid(error.to_string())))?;
+    Ok(full)
+}
+
+fn normalize_format4_entry(
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, ClassifiedFailure> {
+    let mut object = value
+        .as_object()
+        .ok_or_else(|| {
+            ClassifiedFailure::Error(BuildError::GraphInvalid(
+                "derivation entry must be a JSON object".into(),
+            ))
+        })?
+        .clone();
+    if let Some(inputs) = object.remove("inputs") {
+        let inputs = inputs.as_object().ok_or_else(|| {
+            ClassifiedFailure::Error(BuildError::GraphInvalid(
+                "Nix derivation inputs must be an object".into(),
+            ))
+        })?;
+        if !object.contains_key("inputDrvs") {
+            let mut normalized = serde_json::Map::new();
+            if let Some(raw_drvs) = inputs.get("drvs") {
+                let drvs = raw_drvs.as_object().ok_or_else(|| {
+                    ClassifiedFailure::Error(BuildError::GraphInvalid(
+                        "Nix derivation inputs.drvs must be an object".into(),
+                    ))
+                })?;
+                for (drv, entry) in drvs {
+                    normalized.insert(normalize_derivation_locator(drv)?, entry.clone());
+                }
+            }
+            object.insert("inputDrvs".into(), serde_json::Value::Object(normalized));
+        }
+        if !object.contains_key("inputSrcs") {
+            let mut srcs = Vec::new();
+            if let Some(raw_srcs) = inputs.get("srcs") {
+                let entries = raw_srcs.as_array().ok_or_else(|| {
+                    ClassifiedFailure::Error(BuildError::GraphInvalid(
+                        "Nix derivation inputs.srcs must be an array".into(),
+                    ))
+                })?;
+                for entry in entries {
+                    let raw = entry.as_str().ok_or_else(|| {
+                        ClassifiedFailure::Error(BuildError::GraphInvalid(
+                            "Nix derivation inputs.srcs entries must be strings".into(),
+                        ))
+                    })?;
+                    srcs.push(serde_json::Value::String(normalize_derivation_locator(
+                        raw,
+                    )?));
+                }
+            }
+            object.insert("inputSrcs".into(), serde_json::Value::Array(srcs));
+        }
+    }
+    if let Some(outputs) = object
+        .get_mut("outputs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for output in outputs.values_mut() {
+            let Some(output) = output.as_object_mut() else {
+                continue;
+            };
+            if let Some(path) = output.get_mut("path") {
+                if let Some(raw) = path.as_str() {
+                    *path = serde_json::Value::String(normalize_derivation_locator(raw)?);
+                }
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
 fn parse_derivation_graph(
     raw_json: &str,
     opt_in_names: &BTreeSet<String>,
@@ -995,11 +1079,31 @@ fn parse_derivation_graph(
             "nix derivation show JSON must be an object".into(),
         )));
     };
+    let format4 = object.get("derivations").is_some();
+    let entries = if let Some(derivations) = object.get("derivations") {
+        derivations.as_object().ok_or_else(|| {
+            ClassifiedFailure::Error(BuildError::GraphInvalid(
+                "nix derivation show derivations field must be an object".into(),
+            ))
+        })?
+    } else {
+        object
+    };
     let mut parsed = BTreeMap::new();
-    for (drv_path, entry) in object {
+    for (raw_drv_path, entry) in entries {
+        let drv_path = if format4 {
+            normalize_derivation_locator(raw_drv_path)?
+        } else {
+            raw_drv_path.clone()
+        };
+        let normalized = if format4 && entry.get("inputs").is_some() {
+            normalize_format4_entry(entry)?
+        } else {
+            entry.clone()
+        };
         parsed.insert(
             drv_path.clone(),
-            parse_derivation(drv_path, entry, opt_in_names)?,
+            parse_derivation(&drv_path, &normalized, opt_in_names)?,
         );
     }
     Ok(parsed)
@@ -1290,6 +1394,12 @@ impl NixBuildPlanner {
                     digest: None,
                 });
             }
+            // The derivation metadata itself must be transferable to a remote
+            // builder (its closure includes input derivations and sources).
+            inputs.push(BuildInput::External {
+                locator: derivation.drv_path.clone(),
+                digest: None,
+            });
             input_drv_paths.sort();
             input_drv_paths.dedup();
             input_output_paths.sort();
@@ -1855,7 +1965,7 @@ impl BuildStepExecutorPort for NixBuildExecutor {
                 output_artifact_id(&request.graph_digest, &request.step.id, &output_name);
             let served = match self
                 .artifacts
-                .export_store_path(&output.path, Some(artifact_id), false, None)
+                .export_store_path(&output.path, Some(artifact_id), true, None)
                 .await
             {
                 Ok(served) => served,
@@ -1877,6 +1987,8 @@ impl BuildStepExecutorPort for NixBuildExecutor {
                     size_bytes: served.size_bytes,
                     artifact_id: Some(served.artifact_id),
                     native_locator: Some(output.path.clone()),
+                    manifest_hash: Some(served.manifest_hash.to_hex()),
+                    source_ticket: self.artifacts.local_ticket().map(ToOwned::to_owned),
                     signatures: Vec::new(),
                 },
                 canonical_digest: canonical_digest.clone(),
@@ -2440,6 +2552,79 @@ mod tests {
         assert_eq!(
             parse_opt_in_names(&config).unwrap(),
             BTreeSet::from(["leaf".to_string(), "parent".to_string()])
+        );
+    }
+
+    #[test]
+    fn parses_nix_2_34_format4_derivation_show_graph() {
+        let leaf = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-leaf.drv";
+        let parent = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-parent.drv";
+        let format4 = serde_json::json!({
+            "version": 4,
+            "derivations": {
+                "0123456789abcdfghijklmnpqrsvwxyz-leaf.drv": {
+                    "args": ["-c", "echo leaf > $out"],
+                    "builder": "/bin/sh",
+                    "env": {
+                        "name": "leaf",
+                        "out": "/nix/store/11111111111111111111111111111111-leaf",
+                        "system": "x86_64-linux"
+                    },
+                    "inputs": {"drvs": {}, "srcs": []},
+                    "name": "leaf",
+                    "outputs": {
+                        "out": {"path": "11111111111111111111111111111111-leaf"}
+                    },
+                    "system": "x86_64-linux",
+                    "version": 4
+                },
+                "0123456789abcdfghijklmnpqrsvwxyz-parent.drv": {
+                    "args": ["-c", "cat $LEAF > $out"],
+                    "builder": "/bin/sh",
+                    "env": {
+                        "name": "parent",
+                        "system": "x86_64-linux"
+                    },
+                    "inputs": {
+                        "drvs": {
+                            "0123456789abcdfghijklmnpqrsvwxyz-leaf.drv": {
+                                "outputs": ["out"],
+                                "dynamicOutputs": {}
+                            }
+                        },
+                        "srcs": ["22222222222222222222222222222222-source"]
+                    },
+                    "name": "parent",
+                    "outputs": {
+                        "out": {"path": "33333333333333333333333333333333-parent"}
+                    },
+                    "system": "x86_64-linux",
+                    "version": 4
+                }
+            }
+        });
+        let mut opt_in = BTreeSet::new();
+        opt_in.insert("parent".to_string());
+        let parsed = parse_derivation_graph(&format4.to_string(), &opt_in).unwrap();
+        let leaf_entry = parsed.get(leaf).unwrap();
+        assert_eq!(
+            leaf_entry.outputs["out"].path,
+            "/nix/store/11111111111111111111111111111111-leaf"
+        );
+        let parent_entry = parsed.get(parent).unwrap();
+        assert_eq!(parent_entry.input_drvs[0].0, leaf);
+        assert_eq!(parent_entry.input_drvs[0].1, vec!["out"]);
+        assert_eq!(
+            parent_entry.input_srcs,
+            vec!["/nix/store/22222222222222222222222222222222-source".to_string()]
+        );
+        assert_eq!(
+            parent_entry.outputs["out"].path,
+            "/nix/store/33333333333333333333333333333333-parent"
+        );
+        assert_eq!(
+            parent_entry.rebuild_verifiability,
+            RebuildVerifiability::Comparable
         );
     }
 

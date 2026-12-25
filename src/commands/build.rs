@@ -398,7 +398,9 @@ pub async fn execute_distributed(
         },
         mode,
         verification,
-        planner_config: crate::domain::ports::build::BuildPlannerConfig::empty(),
+        planner_config: crate::domain::ports::build::BuildPlannerConfig {
+            settings: config.build.adapter_settings.clone(),
+        },
         pool_selectors: normalize_pool_selectors(cli.pool)
             .map_err(|error| ApiError::from(NodError::from(error)))?,
         candidates,
@@ -585,6 +587,7 @@ fn build_candidates_for_cli(
             verification_modes: vec![
                 VerificationMode::TrustedBuilder,
                 VerificationMode::ContentAddressed,
+                VerificationMode::RebuildVerify,
             ],
             isolation: vec![crate::domain::build::IsolationPolicy::Sandboxed],
             network_policies: vec![

@@ -3,6 +3,7 @@
 pub mod builder_state;
 pub mod campaign_lock;
 pub mod nix;
+pub mod remote_transfer;
 pub mod state;
 pub mod transfer;
 pub mod transport;
@@ -15,6 +16,7 @@ pub use nix::{
     NixFixedOutput, NixOutputPayload, NIX_ACTION_KIND, NIX_ACTION_SCHEMA_VERSION, NIX_ADAPTER_ID,
     NIX_ADAPTER_VERSION, NIX_REBUILD_OPT_IN_SETTING,
 };
+pub use remote_transfer::RemoteBuildArtifactTransfer;
 pub use state::JsonBuildCampaignStore;
 pub use transfer::{build_artifacts_root, distinct_store_paths, LocalBuildArtifactTransfer};
 pub use transport::NodeProtocolBuildTransport;

@@ -107,6 +107,29 @@ pub(crate) fn emit(report: &SyncReport, options: &SyncOptions) {
         println!("  next attempt in {}s", report.backoff_secs);
     }
     if let Some(plan) = &report.gitops_plan {
+        if let Some(distributed) = &plan.distributed_build {
+            if options.plan || options.dry_run {
+                println!(
+                    "  distributed build: mode={} verification={}",
+                    distributed.mode.as_str(),
+                    distributed.verification.as_str()
+                );
+                for target in &distributed.targets {
+                    if let Some(target_plan) = &target.plan {
+                        println!(
+                            "    {}: plan {} graph {}",
+                            target.host, target_plan.plan_hash, target_plan.graph_digest
+                        );
+                    } else {
+                        println!(
+                            "    {}: fallback ({})",
+                            target.host,
+                            target.fallback_reason.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+        }
         if !plan.build_groups.is_empty() && (options.plan || options.dry_run) {
             println!("  build groups:");
             for group in &plan.build_groups {

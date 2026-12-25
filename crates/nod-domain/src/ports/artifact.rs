@@ -231,6 +231,18 @@ pub trait NixStorePort: Send + Sync {
         progress: Option<ArtifactProgressCallback>,
     ) -> Result<ArtifactImportReport, NodError>;
 
+    /// Verifies a Nix export stream against `manifest`, metadata and trust
+    /// policy without importing it into the local store. Used by independent
+    /// rebuild verification to authenticate remote output bytes even when the
+    /// same store path is already materialized locally.
+    async fn verify_closure_export(
+        &self,
+        payload: &Path,
+        manifest: &ArtifactManifest,
+        trust: &ArtifactTrustPolicy,
+        limits: &ArtifactLimits,
+    ) -> Result<(), NodError>;
+
     /// Whether a store path is already present in the local store.
     async fn has_store_path(&self, path: &str) -> Result<bool, NodError>;
 

@@ -998,6 +998,8 @@ mod tests {
             size_bytes: 3,
             artifact_id: Some("a".into()),
             native_locator: None,
+            manifest_hash: None,
+            source_ticket: None,
             signatures: Vec::new(),
         };
         let trusted = CachedOutputPresence {

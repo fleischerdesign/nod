@@ -21,6 +21,7 @@ use crate::build::model::{
     BuildStepResultStatus, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
 };
 use crate::build::plan::BuildPlan;
+use crate::build::verify::CanonicalOutputDigest;
 use crate::identity::NodeId;
 use crate::ports::artifact::GcRootLease;
 use crate::time::Timestamp;
@@ -308,6 +309,86 @@ impl BuildLeaseRecord {
     }
 }
 
+/// Phase of an independent rebuild verification record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuildVerifyPhase {
+    /// First result accepted provisionally; awaiting an independent second
+    /// builder attempt.
+    AwaitingSecond,
+    /// Independent second rebuild matched the first canonical digests.
+    Matched,
+    /// Independent second rebuild failed comparison/quarantine.
+    Failed,
+}
+
+/// Persisted rebuild-verify comparison state for one step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RebuildVerifyRecord {
+    /// Builder that produced the first accepted output.
+    pub first_builder_node_id: NodeId,
+    /// Attempt number of the first accepted output.
+    pub first_attempt: u32,
+    /// Lease id of the first accepted output, when leased.
+    #[serde(default)]
+    pub first_lease_id: Option<LeaseId>,
+    /// Fencing token of the first accepted output, when leased.
+    #[serde(default)]
+    pub first_fencing_token: Option<u64>,
+    /// First accepted output evidence.
+    pub first_outputs: Vec<BuildOutputEvidence>,
+    /// Canonical content/NAR digests verified for the first output.
+    pub first_digests: Vec<CanonicalOutputDigest>,
+    /// Independent second builder that confirmed the rebuild, when completed.
+    #[serde(default)]
+    pub second_builder_node_id: Option<NodeId>,
+    /// Current phase.
+    pub phase: RebuildVerifyPhase,
+    /// Bounded detail (never secrets).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl RebuildVerifyRecord {
+    /// Validates bounded fields and evidence/digests.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        if self.first_attempt == 0 {
+            return Err(BuildError::StateInconsistent(
+                "rebuild-verify first_attempt must be greater than zero".into(),
+            ));
+        }
+        if self.first_outputs.is_empty() || self.first_digests.is_empty() {
+            return Err(BuildError::StateInconsistent(
+                "rebuild-verify record requires first outputs and digests".into(),
+            ));
+        }
+        let mut outputs = BTreeSet::new();
+        for output in &self.first_outputs {
+            output.validate()?;
+            if !outputs.insert(output.output.as_str()) {
+                return Err(BuildError::StateInconsistent(format!(
+                    "rebuild-verify has duplicate first output `{}`",
+                    output.output
+                )));
+            }
+        }
+        let mut digests = BTreeSet::new();
+        for digest in &self.first_digests {
+            if !digests.insert(digest.output.as_str()) {
+                return Err(BuildError::StateInconsistent(format!(
+                    "rebuild-verify has duplicate first digest for `{}`",
+                    digest.output
+                )));
+            }
+        }
+        if let Some(detail) = &self.detail {
+            validate_detail(detail)?;
+        }
+        Ok(())
+    }
+}
+
 /// Per-step campaign state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -331,6 +412,9 @@ pub struct BuildStepState {
     /// Latest verification result.
     #[serde(default)]
     pub verification: Option<VerificationRecord>,
+    /// Pending/complete independent rebuild-verification comparison state.
+    #[serde(default)]
+    pub rebuild_verify: Option<RebuildVerifyRecord>,
     /// Latest typed failure, when failed/retrying/blocked.
     #[serde(default)]
     pub failure: Option<BuildFailure>,
@@ -356,6 +440,7 @@ impl BuildStepState {
             active_lease: None,
             outputs: Vec::new(),
             verification: None,
+            rebuild_verify: None,
             failure: None,
             detail: None,
             usage: BuildUsage::default(),
@@ -422,6 +507,28 @@ impl BuildStepState {
         if let Some(verification) = &self.verification {
             verification.validate()?;
         }
+        if let Some(rebuild) = &self.rebuild_verify {
+            rebuild.validate()?;
+            if !matches!(
+                self.status,
+                BuildStepStatus::Ready
+                    | BuildStepStatus::Retrying
+                    | BuildStepStatus::Leased
+                    | BuildStepStatus::Running
+                    | BuildStepStatus::OutputAvailable
+                    | BuildStepStatus::Verified
+                    | BuildStepStatus::Consumed
+                    | BuildStepStatus::Done
+                    | BuildStepStatus::Failed
+                    | BuildStepStatus::Cancelled
+            ) {
+                return Err(BuildError::StateInconsistent(format!(
+                    "step `{}` carries rebuild-verify state in status {}",
+                    self.step_id,
+                    self.status.as_str()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -459,6 +566,9 @@ pub struct BuildCampaignState {
     pub adapter_id: BuildSystemId,
     /// Adapter version label.
     pub adapter_version: String,
+    /// Verification mode bound to the campaign plan.
+    #[serde(default)]
+    pub verification: crate::build::descriptor::VerificationMode,
     /// Authority identity.
     pub authority_id: AuthorityId,
     /// Current authority epoch.
@@ -651,6 +761,39 @@ pub enum BuildStateEvent {
         /// Event time.
         at: Timestamp,
     },
+    /// First rebuild-verifiable result accepted provisionally; the step is
+    /// ready for an independent second-builder attempt.
+    StepRebuildPending {
+        /// Step identifier.
+        step_id: StepId,
+        /// First result builder node id.
+        first_builder_node_id: NodeId,
+        /// First result attempt number.
+        first_attempt: u32,
+        /// First result lease id, when leased.
+        first_lease_id: Option<LeaseId>,
+        /// First result fencing token, when leased.
+        first_fencing_token: Option<u64>,
+        /// First output evidence.
+        outputs: Vec<BuildOutputEvidence>,
+        /// Verified canonical content/NAR digests for the first outputs.
+        digests: Vec<CanonicalOutputDigest>,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Both independent rebuild-verify attempts matched; outputs are verified.
+    StepRebuildVerified {
+        /// Step identifier.
+        step_id: StepId,
+        /// Canonical outputs retained from the first attempt.
+        outputs: Vec<BuildOutputEvidence>,
+        /// Independent second builder that matched the first output.
+        second_builder_node_id: NodeId,
+        /// Verification record (`rebuild-verify`, verified).
+        verification: VerificationRecord,
+        /// Event time.
+        at: Timestamp,
+    },
     /// Step outputs verified under the campaign mode.
     StepVerified {
         /// Step identifier.
@@ -748,6 +891,7 @@ impl BuildCampaignState {
             source: plan.source.clone(),
             adapter_id: plan.adapter_id.clone(),
             adapter_version: plan.adapter_version.clone(),
+            verification: plan.verification,
             authority_id: plan.authority.authority_id.clone(),
             authority_epoch,
             authority_sequence: 0,
@@ -892,6 +1036,11 @@ impl BuildCampaignState {
         if self.adapter_id != plan.adapter_id || self.adapter_version != plan.adapter_version {
             return Err(BuildError::ResumeMismatch(
                 "campaign adapter identity does not match the supplied plan".into(),
+            ));
+        }
+        if self.verification != plan.verification {
+            return Err(BuildError::ResumeMismatch(
+                "campaign verification policy does not match the supplied plan".into(),
             ));
         }
         let graph_steps: BTreeSet<&str> = graph.steps.iter().map(|s| s.id.as_str()).collect();
@@ -1409,6 +1558,176 @@ impl BuildCampaignState {
                     }
                 }
                 Ok(BuildEventOutcome::Applied)
+            }
+            BuildStateEvent::StepRebuildPending {
+                step_id,
+                first_builder_node_id,
+                first_attempt,
+                first_lease_id,
+                first_fencing_token,
+                mut outputs,
+                mut digests,
+                ..
+            } => {
+                for output in &mut outputs {
+                    output.normalize();
+                    output.validate()?;
+                }
+                outputs.sort_by(|left, right| left.output.cmp(&right.output));
+                digests.sort_by(|left, right| left.output.cmp(&right.output));
+                if outputs.is_empty() || digests.is_empty() {
+                    return Err(BuildError::StateInconsistent(
+                        "rebuild-verify pending event requires outputs and digests".into(),
+                    ));
+                }
+                let step = self.step_mut(&step_id)?;
+                match step.status {
+                    BuildStepStatus::Ready
+                    | BuildStepStatus::Retrying
+                    | BuildStepStatus::Leased
+                    | BuildStepStatus::Running => {
+                        if let Some(existing) = &step.rebuild_verify {
+                            if existing.first_builder_node_id == first_builder_node_id
+                                && existing.first_attempt == first_attempt
+                                && existing.first_outputs == outputs
+                                && existing.first_digests == digests
+                            {
+                                return Ok(BuildEventOutcome::Duplicate);
+                            }
+                            return Err(BuildError::StateInconsistent(format!(
+                                "step `{step_id}` already has a different rebuild-verify record"
+                            )));
+                        }
+                        let record = RebuildVerifyRecord {
+                            first_builder_node_id,
+                            first_attempt,
+                            first_lease_id,
+                            first_fencing_token,
+                            first_outputs: outputs,
+                            first_digests: digests,
+                            second_builder_node_id: None,
+                            phase: RebuildVerifyPhase::AwaitingSecond,
+                            detail: Some(
+                                "first result accepted; awaiting independent second rebuild".into(),
+                            ),
+                        };
+                        record.validate()?;
+                        step.rebuild_verify = Some(record);
+                        step.outputs.clear();
+                        step.status = BuildStepStatus::Ready;
+                        step.active_lease = None;
+                        step.detail =
+                            Some("rebuild-verify: awaiting independent second builder".into());
+                        step.updated_at = Some(at);
+                        Ok(BuildEventOutcome::Applied)
+                    }
+                    BuildStepStatus::OutputAvailable => {
+                        if let Some(existing) = &step.rebuild_verify {
+                            if existing.first_builder_node_id == first_builder_node_id
+                                && existing.first_attempt == first_attempt
+                                && existing.first_outputs == outputs
+                                && existing.first_digests == digests
+                            {
+                                return Ok(BuildEventOutcome::Duplicate);
+                            }
+                            return Err(BuildError::StateInconsistent(format!(
+                                "step `{step_id}` already has a different rebuild-verify record"
+                            )));
+                        }
+                        let record = RebuildVerifyRecord {
+                            first_builder_node_id,
+                            first_attempt,
+                            first_lease_id,
+                            first_fencing_token,
+                            first_outputs: outputs,
+                            first_digests: digests,
+                            second_builder_node_id: None,
+                            phase: RebuildVerifyPhase::AwaitingSecond,
+                            detail: Some(
+                                "first result accepted; awaiting independent second rebuild".into(),
+                            ),
+                        };
+                        record.validate()?;
+                        step.rebuild_verify = Some(record);
+                        step.outputs.clear();
+                        step.status = BuildStepStatus::Ready;
+                        step.active_lease = None;
+                        step.detail =
+                            Some("rebuild-verify: awaiting independent second builder".into());
+                        step.updated_at = Some(at);
+                        Ok(BuildEventOutcome::Applied)
+                    }
+                    other => Err(BuildError::StateInconsistent(format!(
+                        "cannot record rebuild-pending step `{step_id}` from status {}",
+                        other.as_str()
+                    ))),
+                }
+            }
+            BuildStateEvent::StepRebuildVerified {
+                step_id,
+                mut outputs,
+                second_builder_node_id,
+                verification,
+                ..
+            } => {
+                verification.validate()?;
+                if !verification.verified
+                    || verification.mode
+                        != crate::build::descriptor::VerificationMode::RebuildVerify
+                {
+                    return Err(BuildError::VerificationFailed(
+                        "rebuild-verify success requires a verified rebuild-verify record".into(),
+                    ));
+                }
+                for output in &mut outputs {
+                    output.normalize();
+                    output.validate()?;
+                }
+                outputs.sort_by(|left, right| left.output.cmp(&right.output));
+                let step = self.step_mut(&step_id)?;
+                let record = step.rebuild_verify.as_ref().ok_or_else(|| {
+                    BuildError::StateInconsistent(format!(
+                        "step `{step_id}` has no rebuild-verify record to complete"
+                    ))
+                })?;
+                match step.status {
+                    BuildStepStatus::Verified
+                    | BuildStepStatus::Consumed
+                    | BuildStepStatus::Done => {
+                        if step.outputs == outputs
+                            && step.verification.as_ref() == Some(&verification)
+                        {
+                            Ok(BuildEventOutcome::Duplicate)
+                        } else {
+                            Err(BuildError::StateInconsistent(format!(
+                                "step `{step_id}` already verified with different rebuild outputs"
+                            )))
+                        }
+                    }
+                    BuildStepStatus::OutputAvailable => {
+                        if second_builder_node_id == record.first_builder_node_id {
+                            return Err(BuildError::VerificationFailed(
+                                "rebuild-verify second builder must differ from the first".into(),
+                            ));
+                        }
+                        let mut record = record.clone();
+                        record.phase = RebuildVerifyPhase::Matched;
+                        record.second_builder_node_id = Some(second_builder_node_id);
+                        record.detail = None;
+                        step.rebuild_verify = Some(record);
+                        step.outputs = outputs;
+                        step.verification = Some(verification);
+                        step.status = BuildStepStatus::Verified;
+                        step.active_lease = None;
+                        step.detail = None;
+                        step.updated_at = Some(at);
+                        Ok(BuildEventOutcome::Applied)
+                    }
+                    other => Err(BuildError::StateInconsistent(format!(
+                        "cannot verify rebuild step `{step_id}` from status {}",
+                        other.as_str()
+                    ))),
+                }
             }
             BuildStateEvent::StepVerified {
                 step_id,
@@ -2451,6 +2770,8 @@ fn event_at(event: &BuildStateEvent) -> Result<Timestamp, BuildError> {
         | BuildStateEvent::LeaseCancelled { at, .. }
         | BuildStateEvent::StepRunning { at, .. }
         | BuildStateEvent::StepOutputAvailable { at, .. }
+        | BuildStateEvent::StepRebuildPending { at, .. }
+        | BuildStateEvent::StepRebuildVerified { at, .. }
         | BuildStateEvent::StepVerified { at, .. }
         | BuildStateEvent::StepConsumed { at, .. }
         | BuildStateEvent::StepDone { at, .. }
@@ -2606,6 +2927,8 @@ mod tests {
                 size_bytes: 3,
                 artifact_id: Some("artifact-out".into()),
                 native_locator: None,
+                manifest_hash: None,
+                source_ticket: None,
                 signatures: Vec::new(),
             },
             canonical_digest: digest.clone(),
@@ -3033,5 +3356,79 @@ mod tests {
         assert_eq!(state.step_count(), 1);
         let _ = RebuildVerifiability::NotSupported;
         let _ = PlatformLabel::parse("linux").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod d3_rebuild_verify_state_tests {
+    use super::*;
+    use crate::build::model::{
+        ArtifactRef, BuildOutputEvidence, BuildProvenance, CanonicalDigest, VerificationRecord,
+    };
+    use crate::build::verify::CanonicalOutputDigest;
+    use crate::identity::NodeKeypair;
+    use crate::time::from_unix_secs;
+
+    fn evidence(builder: NodeId, digest: CanonicalDigest) -> BuildOutputEvidence {
+        BuildOutputEvidence {
+            output: crate::build::descriptor::OutputName::parse("out").unwrap(),
+            artifact: ArtifactRef {
+                content_hash: crate::artifact::ArtifactHash::of_bytes(b"out"),
+                size_bytes: 3,
+                artifact_id: Some("a".into()),
+                native_locator: None,
+                manifest_hash: None,
+                source_ticket: None,
+                signatures: Vec::new(),
+            },
+            canonical_digest: digest.clone(),
+            provenance: BuildProvenance {
+                step_id: crate::build::descriptor::StepId::parse("leaf").unwrap(),
+                graph_digest: GraphDigest::from_hex(&"a".repeat(64)).unwrap(),
+                builder_node_id: builder,
+                adapter_id: BuildSystemId::parse("test").unwrap(),
+                action_digest: crate::artifact::ArtifactHash::of_bytes(b"action"),
+                input_digests: Vec::new(),
+                lease_id: Some(LeaseId::parse("l1").unwrap()),
+                fencing_token: Some(1),
+            },
+            verification: VerificationRecord::pending(
+                crate::build::descriptor::VerificationMode::RebuildVerify,
+                "awaiting",
+            ),
+            builder_signature: None,
+        }
+    }
+
+    #[test]
+    fn rebuild_pending_requires_second_builder_and_verified_record() {
+        let first = NodeKeypair::from_secret_bytes([1; 32]).node_id();
+        let second = NodeKeypair::from_secret_bytes([2; 32]).node_id();
+        let digest = CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap();
+        let at = from_unix_secs(1_700_000_000);
+        let outputs = vec![evidence(first, digest.clone())];
+        let digests = vec![CanonicalOutputDigest {
+            output: crate::build::descriptor::OutputName::parse("out").unwrap(),
+            digest: digest.clone(),
+        }];
+        let record = RebuildVerifyRecord {
+            first_builder_node_id: first,
+            first_attempt: 1,
+            first_lease_id: Some(LeaseId::parse("l1").unwrap()),
+            first_fencing_token: Some(1),
+            first_outputs: outputs,
+            first_digests: digests,
+            second_builder_node_id: Some(second),
+            phase: RebuildVerifyPhase::Matched,
+            detail: None,
+        };
+        record.validate().unwrap();
+        assert_ne!(record.first_builder_node_id, second);
+        let mut bad = record.clone();
+        bad.first_outputs.clear();
+        assert!(bad.validate().is_err());
+        let bad = record;
+        bad.validate().unwrap();
+        let _ = at;
     }
 }

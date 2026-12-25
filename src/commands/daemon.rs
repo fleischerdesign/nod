@@ -588,6 +588,16 @@ fn render_status(snapshot: &RuntimeSnapshot) {
                 worker.slots, worker.active_slots, worker.active_leases, worker.unacked_results
             );
         }
+        if let Some(campaign_id) = &build.campaign_id {
+            println!(
+                "    campaign: id={} phase={} verification={} plan_hash={} graph_digest={}",
+                campaign_id,
+                build.campaign_phase.as_deref().unwrap_or("-"),
+                build.verification.as_deref().unwrap_or("-"),
+                build.plan_hash.as_deref().unwrap_or("-"),
+                build.graph_digest.as_deref().unwrap_or("-")
+            );
+        }
     }
     let capabilities = if snapshot.node_descriptor.capabilities.is_empty() {
         "-".to_string()

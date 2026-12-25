@@ -511,7 +511,7 @@ impl GitOpsRolloutState {
                 return false;
             }
             if current.status == crate::gitops::GitOpsTargetStatus::Planned || current.drifted {
-                if target.candidates != current.candidates {
+                if !candidates_resume_match(&target.candidates, &current.candidates) {
                     return false;
                 }
                 saved_build_targets.insert(target.host.clone(), target.candidates.clone());
@@ -534,7 +534,7 @@ impl GitOpsRolloutState {
                 continue;
             }
             match recomputed_groups.get(&active) {
-                Some(current) if current.primary == group.primary => {}
+                Some(current) if candidate_resume_match(&current.primary, &group.primary) => {}
                 _ => return false,
             }
         }
@@ -655,6 +655,31 @@ impl GitOpsRolloutState {
     }
 }
 
+/// Compares two build candidates for resume matching while ignoring
+/// execution-only fields that are intentionally absent from serialized plans
+/// (peer tickets), so a plan reloaded from state matches its recomputation.
+fn candidate_resume_match(
+    saved: &crate::gitops::GitOpsBuildCandidate,
+    recomputed: &crate::gitops::GitOpsBuildCandidate,
+) -> bool {
+    saved.kind == recomputed.kind
+        && saved.host == recomputed.host
+        && saved.node_id == recomputed.node_id
+        && saved.local == recomputed.local
+        && saved.selector == recomputed.selector
+}
+
+fn candidates_resume_match(
+    saved: &[crate::gitops::GitOpsBuildCandidate],
+    recomputed: &[crate::gitops::GitOpsBuildCandidate],
+) -> bool {
+    saved.len() == recomputed.len()
+        && saved
+            .iter()
+            .zip(recomputed.iter())
+            .all(|(saved, recomputed)| candidate_resume_match(saved, recomputed))
+}
+
 /// Chooses the authority epoch for a recomputed plan from saved rollout state.
 ///
 /// An incomplete rollout with the same revision and scope keeps its epoch so a
@@ -743,6 +768,7 @@ mod tests {
                 last_hosts: Vec::new(),
                 waves: vec![vec!["a".into()]],
             },
+            distributed_build: None,
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(2),
@@ -828,5 +854,33 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("wave_index"));
+    }
+
+    #[test]
+    fn serialized_plan_ignores_execution_only_peer_endpoint_when_resuming() {
+        let now = from_unix_secs(1_700_000_000);
+        let candidate = crate::gitops::GitOpsBuildCandidate {
+            kind: crate::gitops::GitOpsBuildCandidateKind::PoolHost,
+            host: Some("builder".into()),
+            node_id: Some("a".repeat(64)),
+            peer_endpoint: Some("nod-iroh:v1:ticket".into()),
+            local: false,
+            selector: Some("tag:builder".into()),
+        };
+        let mut plan = plan();
+        plan.targets[0].candidates = vec![candidate];
+        plan.build_groups = vec![crate::gitops::GitOpsBuildGroup {
+            primary: plan.targets[0].candidates[0].clone(),
+            candidates: plan.targets[0].candidates.clone(),
+            targets: vec!["a".into()],
+        }];
+        let plan = plan.with_hash();
+        let state = GitOpsRolloutState::from_plan(&plan, now);
+        let serialized = serde_json::to_vec(&state).unwrap();
+        let restored: GitOpsRolloutState = serde_json::from_slice(&serialized).unwrap();
+        assert!(restored.plan.as_ref().unwrap().targets[0].candidates[0]
+            .peer_endpoint
+            .is_none());
+        assert!(restored.resumes_plan(&plan));
     }
 }

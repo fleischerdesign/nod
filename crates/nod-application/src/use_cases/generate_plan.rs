@@ -10,6 +10,7 @@ use crate::build_placement::{
     group_build_candidates, resolve_target_build_candidates, BuilderOverride, TargetBuildCandidates,
 };
 use crate::context::AppContext;
+use crate::gitops_build::plan_gitops_distributed_builds;
 use crate::gitops_plan::{
     authority_epoch_for, authority_for_epoch, distribution_for, source_for,
     validate_depends_on_scope, waves_for,
@@ -281,6 +282,21 @@ impl GeneratePlanUseCase {
             .unwrap_or("local");
         let authority_epoch =
             authority_epoch_for(&self.ctx, &source_snapshot.revision, &scope).await;
+        let build_config = self
+            .ctx
+            .node_config()
+            .and_then(|node| node.gitops.as_ref())
+            .map(|gitops| gitops.build.clone())
+            .unwrap_or_else(|| self.ctx.build_config());
+        let distributed = plan_gitops_distributed_builds(
+            &self.ctx,
+            &build_config,
+            inventory,
+            &target_plans,
+            &source_snapshot,
+            &scope,
+        )
+        .await?;
         let gitops_plan = GitOpsPlan {
             schema_version: GITOPS_PLAN_SCHEMA_VERSION,
             action: options.action.to_str().to_string(),
@@ -292,6 +308,7 @@ impl GeneratePlanUseCase {
             distribution,
             waves,
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
+            distributed_build: distributed.summary,
             plan_hash: String::new(),
         }
         .with_hash();

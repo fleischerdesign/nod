@@ -218,6 +218,8 @@ impl BuildError {
                 | BuildError::LeaseExpired(_)
                 | BuildError::Timeout(_)
                 | BuildError::SlotExhausted(_)
+                | BuildError::QuotaExceeded(_)
+                | BuildError::DiskFull(_)
                 | BuildError::InputUnavailable(_)
                 | BuildError::ExecutionFailed(_)
         )

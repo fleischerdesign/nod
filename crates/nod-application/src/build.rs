@@ -7,7 +7,7 @@
 //! Preview/planning never invokes an executor or verifier and never activates
 //! anything.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -17,6 +17,7 @@ use nod_domain::build::{
     BuildSystemId, BuildTrustPolicy, DistributedBuildMode, VerificationMode,
 };
 use nod_domain::errors::NodError;
+use nod_domain::identity::NodeId;
 use nod_domain::ports::build::{
     build_action, BuildAdapterRegistryPort, BuildEventSinkPort, BuildLifecycleEvent,
     BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort, BuildPolicyContext,
@@ -287,13 +288,21 @@ impl DistributedBuildPlanner {
         let adapter_id = normalized.request.adapter_id.clone();
         let descriptor = self.registry.descriptor(&adapter_id)?;
         if !descriptor.supports_distributed_graph {
-            return self.fallback_or_error(
-                normalized.mode,
-                BuildError::NotDistributable(format!(
+            return if normalized.mode == DistributedBuildMode::Auto
+                && effective_verification == VerificationMode::TrustedBuilder
+            {
+                self.fallback_or_error(
+                    normalized.mode,
+                    BuildError::NotDistributable(format!(
+                        "adapter `{adapter_id}` does not support distributed graphs"
+                    )),
+                    &adapter_id,
+                )
+            } else {
+                Err(NodError::build(BuildError::NotDistributable(format!(
                     "adapter `{adapter_id}` does not support distributed graphs"
-                )),
-                &adapter_id,
-            );
+                ))))
+            };
         }
         let planner = self.registry.planner(&adapter_id)?;
         let outcome = match planner
@@ -303,6 +312,7 @@ impl DistributedBuildPlanner {
             Ok(outcome) => outcome,
             Err(NodError::Build(error))
                 if normalized.mode == DistributedBuildMode::Auto
+                    && effective_verification == VerificationMode::TrustedBuilder
                     && error.allows_auto_fallback() =>
             {
                 let detail = format!("{}: {}", error.code(), error.detail());
@@ -317,7 +327,9 @@ impl DistributedBuildPlanner {
         let graph = match outcome {
             BuildPlannerOutcome::NotDistributable { reason, fallback } => {
                 let detail = format!("adapter `{adapter_id}` reported not distributable: {reason}");
-                if normalized.mode == DistributedBuildMode::Auto {
+                if normalized.mode == DistributedBuildMode::Auto
+                    && effective_verification == VerificationMode::TrustedBuilder
+                {
                     fallback.validate().map_err(NodError::from)?;
                     self.emit_fallback(&adapter_id, &detail);
                     return Ok(BuildPlanSelection::Fallback {
@@ -348,6 +360,7 @@ impl DistributedBuildPlanner {
             }
             Err(NodError::Build(error))
                 if normalized.mode == DistributedBuildMode::Auto
+                    && effective_verification == VerificationMode::TrustedBuilder
                     && error.allows_auto_fallback() =>
             {
                 let detail = format!("{}: {}", error.code(), error.detail());
@@ -445,6 +458,27 @@ impl DistributedBuildPlanner {
             request.metadata.clone(),
         )?;
         plan.validate_against_descriptor(descriptor, &graph)?;
+        if effective_verification == VerificationMode::RebuildVerify
+            && plan
+                .candidates
+                .iter()
+                .any(|candidate| candidate.node_id.is_some())
+        {
+            for step in &graph.steps {
+                let builders: BTreeSet<NodeId> = plan
+                    .eligible_candidates_for_step(step)
+                    .into_iter()
+                    .filter_map(|candidate| candidate.node_id)
+                    .collect();
+                if builders.len() < 2 {
+                    return Err(NodError::build(BuildError::VerificationFailed(format!(
+                        "rebuild-verify requires an independent second eligible builder for step `{}`; found {} distinct builder(s)",
+                        step.id,
+                        builders.len()
+                    ))));
+                }
+            }
+        }
         Ok(BuildPlanSelection::Distributed {
             plan: Box::new(plan),
             graph: Box::new(graph),

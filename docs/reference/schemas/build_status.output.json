@@ -17,6 +17,14 @@
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
+        "manifest_hash": {
+          "default": null,
+          "description": "Hash of the canonical signed artifact manifest blob, when this\nreference is transferable over the artifact plane.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "native_locator": {
           "default": null,
           "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
@@ -38,6 +46,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "source_ticket": {
+          "default": null,
+          "description": "Iroh/endpoint ticket of the node serving this artifact, when known.\nRuntime transfer metadata; never carries credentials.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -330,6 +346,11 @@
             "wall_time_ms": 0
           },
           "description": "Campaign usage counters."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "default": "trusted-builder",
+          "description": "Verification mode bound to the campaign plan."
         }
       },
       "required": [
@@ -776,6 +797,18 @@
           },
           "type": "array"
         },
+        "rebuild_verify": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RebuildVerifyRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Pending/complete independent rebuild-verification comparison state."
+        },
         "status": {
           "$ref": "#/$defs/BuildStepStatus",
           "description": "Current monotonic status."
@@ -1055,6 +1088,11 @@
         "usage": {
           "$ref": "#/$defs/BuildUsage",
           "description": "Campaign usage counters."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "default": "trusted-builder",
+          "description": "Verification policy bound to the campaign."
         }
       },
       "required": [
@@ -1076,6 +1114,25 @@
     "CanonicalDigest": {
       "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
       "type": "string"
+    },
+    "CanonicalOutputDigest": {
+      "additionalProperties": false,
+      "description": "Canonical content/NAR digest for one declared output.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/CanonicalDigest",
+          "description": "Canonical content/NAR digest."
+        },
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Output name."
+        }
+      },
+      "required": [
+        "output",
+        "digest"
+      ],
+      "type": "object"
     },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
@@ -1301,6 +1358,108 @@
     "OutputName": {
       "description": "Open validated output name identifier.",
       "type": "string"
+    },
+    "RebuildVerifyPhase": {
+      "description": "Phase of an independent rebuild verification record.",
+      "oneOf": [
+        {
+          "const": "awaiting_second",
+          "description": "First result accepted provisionally; awaiting an independent second\nbuilder attempt.",
+          "type": "string"
+        },
+        {
+          "const": "matched",
+          "description": "Independent second rebuild matched the first canonical digests.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Independent second rebuild failed comparison/quarantine.",
+          "type": "string"
+        }
+      ]
+    },
+    "RebuildVerifyRecord": {
+      "additionalProperties": false,
+      "description": "Persisted rebuild-verify comparison state for one step.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Bounded detail (never secrets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "first_attempt": {
+          "description": "Attempt number of the first accepted output.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first_builder_node_id": {
+          "description": "Builder that produced the first accepted output.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "first_digests": {
+          "description": "Canonical content/NAR digests verified for the first output.",
+          "items": {
+            "$ref": "#/$defs/CanonicalOutputDigest"
+          },
+          "type": "array"
+        },
+        "first_fencing_token": {
+          "default": null,
+          "description": "Fencing token of the first accepted output, when leased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_lease_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lease id of the first accepted output, when leased."
+        },
+        "first_outputs": {
+          "description": "First accepted output evidence.",
+          "items": {
+            "$ref": "#/$defs/BuildOutputEvidence"
+          },
+          "type": "array"
+        },
+        "phase": {
+          "$ref": "#/$defs/RebuildVerifyPhase",
+          "description": "Current phase."
+        },
+        "second_builder_node_id": {
+          "default": null,
+          "description": "Independent second builder that confirmed the rebuild, when completed.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "first_builder_node_id",
+        "first_attempt",
+        "first_outputs",
+        "first_digests",
+        "phase"
+      ],
+      "type": "object"
     },
     "SourcePin": {
       "additionalProperties": false,

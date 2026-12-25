@@ -86,8 +86,18 @@ impl LocalBuildArtifactTransfer {
             size_bytes: bytes.len() as u64,
             artifact_id: None,
             native_locator: None,
+            manifest_hash: None,
+            source_ticket: None,
             signatures: Vec::new(),
         })
+    }
+
+    /// Whether the attached local Nix store already contains `path`.
+    pub async fn has_store_path(&self, path: &str) -> Result<bool, NodError> {
+        match &self.store {
+            Some(store) => store.has_store_path(path).await,
+            None => Ok(false),
+        }
     }
 
     /// Reads and verifies a stored blob by content hash.
@@ -199,6 +209,8 @@ impl BuildArtifactTransferPort for LocalBuildArtifactTransfer {
                     .collect::<String>()
             )),
             native_locator: None,
+            manifest_hash: None,
+            source_ticket: None,
             signatures: Vec::new(),
         })
     }

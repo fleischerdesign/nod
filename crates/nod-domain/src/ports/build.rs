@@ -465,12 +465,33 @@ pub trait BuildArtifactTransferPort: Send + Sync {
     /// Fetches/materializes an input artifact and returns bytes transferred.
     async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError>;
 
+    /// Fetches and verifies an artifact's remote payload/manifest without
+    /// trusting an already-present local store path, returning its canonical
+    /// adapter digest when the transport can verify it (used for independent
+    /// rebuild verification). Returns `None` when unavailable.
+    async fn verify_artifact_digest(
+        &self,
+        artifact: &ArtifactRef,
+    ) -> Result<Option<crate::build::model::CanonicalDigest>, NodError> {
+        let _ = artifact;
+        Ok(None)
+    }
+
     /// Publishes one produced output artifact for coordinator/target transfer,
     /// returning bytes published.
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError>;
 
     /// Stores a content-addressed graph document, returning its artifact ref.
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError>;
+
+    /// Publishes/prepares one external adapter input locator (for example a
+    /// Nix store path) as a transferable artifact when the runtime supports
+    /// artifact-plane transfer. Returns `None` when the input is local-only or
+    /// not preparable.
+    async fn prepare_external_input(&self, locator: &str) -> Result<Option<ArtifactRef>, NodError> {
+        let _ = locator;
+        Ok(None)
+    }
 
     /// Fetches a graph document by digest/reference.
     async fn fetch_graph(

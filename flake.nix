@@ -148,6 +148,136 @@
         };
         nod.node.providers.reconcile = true;
       });
+      moduleBuilder = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          artifacts.enabled = true;
+          store.serve = {
+            enabled = true;
+            namespaces = [ "default" ];
+          };
+          build = {
+            adapters = [ "nix" ];
+            slots = 2;
+            leaseTtlSecs = 90;
+            leaseRenewIntervalSecs = 30;
+            maxParallel = 6;
+            maxRetries = 3;
+            stepTimeoutSecs = 900;
+            minFreeBytes = 0;
+            campaignRetentionSecs = 3600;
+            pullMode = false;
+            defaultVerification = "content-addressed";
+            batching = {
+              enabled = true;
+              maxStepsPerBatch = 4;
+              maxTotalSlots = 8;
+            };
+            coordinatorQuotas = { "node:coordinator" = 2; };
+            platforms = [ "x86_64-linux" ];
+            features = [ "kvm" ];
+            adapterSettings = { rebuild_verify_names = "leaf"; };
+          };
+        };
+      });
+      moduleDistributedGitops = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+        };
+        nod.node = {
+          artifacts.enabled = true;
+          store.serve = {
+            enabled = true;
+            namespaces = [ "default" ];
+          };
+          build = {
+            adapters = [ "nix" ];
+            slots = 1;
+            leaseTtlSecs = 60;
+            leaseRenewIntervalSecs = 20;
+            maxParallel = 4;
+            maxRetries = 2;
+            stepTimeoutSecs = 1800;
+            minFreeBytes = 0;
+            campaignRetentionSecs = 604800;
+            pullMode = false;
+            defaultVerification = "trusted-builder";
+            platforms = [ "x86_64-linux" ];
+          };
+          gitops = {
+            targets = [ "target" ];
+            build = {
+              pool = [ "tag:builder" ];
+              allowSelfBuild = false;
+              allowLocalFallback = false;
+              maxParallel = 2;
+              distributed = "required";
+              verification = "content-addressed";
+            };
+          };
+        };
+      });
+      moduleNonParticipating = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node.capabilities.enabled = [ "exec.status" ];
+      });
+      moduleBuildNoAdapters = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          artifacts.enabled = true;
+          store.serve = {
+            enabled = true;
+            namespaces = [ "default" ];
+          };
+          build.adapters = [ ];
+        };
+      });
+      moduleBuildNoArtifacts = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          store.serve = {
+            enabled = true;
+            namespaces = [ "default" ];
+          };
+          build.adapters = [ "nix" ];
+        };
+      });
+      moduleGitopsDistributedNoBuild = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+        };
+        nod.node.gitops = {
+          targets = [ "target" ];
+          build.distributed = "auto";
+        };
+      });
+      moduleGitopsVerifyWithoutDistributed = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+          flakePath = "/srv/nod";
+        };
+        nod.node.gitops = {
+          targets = [ "target" ];
+          build.verification = "content-addressed";
+        };
+      });
       moduleNode = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -535,6 +665,21 @@
         assert builtins.length (builtins.filter (a: !a.assertion) moduleGitopsNoFlake.config.assertions) > 0;
         assert builtins.length (builtins.filter (a: !a.assertion) modulePullNoAuthority.config.assertions) > 0;
         assert builtins.length (builtins.filter (a: !a.assertion) moduleProviderNoPath.config.assertions) > 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleBuilder.config.assertions) == 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleDistributedGitops.config.assertions) == 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleNonParticipating.config.assertions) == 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleBuildNoAdapters.config.assertions) > 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleBuildNoArtifacts.config.assertions) > 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleGitopsDistributedNoBuild.config.assertions) > 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleGitopsVerifyWithoutDistributed.config.assertions) > 0;
+        assert moduleBuilder.config.nod.node.capabilities.enabled == [ ];
+        assert moduleDistributedGitops.config.nod.node.capabilities.enabled == [ ];
+        assert moduleNonParticipating.config.nod.node.capabilities.enabled == [ "exec.status" ];
+        assert moduleNonParticipating.config.nod.node.build == null;
+        assert moduleBuilder.config.nod.node.build.adapters == [ "nix" ];
+        assert moduleDistributedGitops.config.nod.node.gitops.build.distributed == "required";
+        assert moduleDistributedGitops.config.nod.node.gitops.build.verification == "content-addressed";
+        assert !(moduleNonParticipating.config.systemd.services ? nod-other);
         assert
           builtins.length
             (builtins.filter (a: !a.assertion) moduleMissing.config.assertions)
@@ -565,13 +710,16 @@
           ! grep -qF -- '--fail-fast' ${moduleExecStart}
           ! grep -qF -- '--canary-hold-secs' ${moduleExecStart}
           ! grep -qF -- '--reconcile-providers' ${moduleExecStart}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); g=d["gitops"]; assert g["remote"] == "upstream"; assert g["branch"] == "prod"; assert g["flake_path"] == "/srv/nod"; assert g["interval_secs"] == 30; assert g["gate_interval_secs"] == 10; assert g["offline_backoff_secs"] == 20; assert g["offline_backoff_max_secs"] == 600; assert g["gone_after_secs"] == 3600; assert g["jitter_percent"] == 5; assert g["targets"] == ["target"]; assert g["all"] is False; assert g["tag"] == "prod"; assert g["role"] == "server"; assert g["strategy"] == "canary"; assert g["batch_size"] == 2; assert g["concurrency"] == 3; assert g["fail_fast"] is True; assert g["auto_rollback"] is False; assert g["canary_hold_secs"] == 45; assert g["require_canary_healthy"] is True; assert g["allow_downgrade"] is True; assert g["require_signature"] is True; assert g["last_hosts"] == ["target"]; assert g["build"] == {"pool":["tag:builder","role:gpu-builder","local","target"],"allow_self_build":False,"allow_local_fallback":False,"max_parallel":2}; assert g["pull"] == {"enabled":False,"actions":["switch"]}; assert d["providers"]["reconcile"] is True; assert "desired.gitops" in d["capabilities"]["enabled"]' ${moduleEnabled.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); g=d["gitops"]; assert g["remote"] == "upstream"; assert g["branch"] == "prod"; assert g["flake_path"] == "/srv/nod"; assert g["interval_secs"] == 30; assert g["gate_interval_secs"] == 10; assert g["offline_backoff_secs"] == 20; assert g["offline_backoff_max_secs"] == 600; assert g["gone_after_secs"] == 3600; assert g["jitter_percent"] == 5; assert g["targets"] == ["target"]; assert g["all"] is False; assert g["tag"] == "prod"; assert g["role"] == "server"; assert g["strategy"] == "canary"; assert g["batch_size"] == 2; assert g["concurrency"] == 3; assert g["fail_fast"] is True; assert g["auto_rollback"] is False; assert g["canary_hold_secs"] == 45; assert g["require_canary_healthy"] is True; assert g["allow_downgrade"] is True; assert g["require_signature"] is True; assert g["last_hosts"] == ["target"]; assert g["build"] == {"pool":["tag:builder","role:gpu-builder","local","target"],"allow_self_build":False,"allow_local_fallback":False,"max_parallel":2,"distributed":"off","verification":"trusted-builder"}; assert g["pull"] == {"enabled":False,"actions":["switch"]}; assert d["providers"]["reconcile"] is True; assert "desired.gitops" in d["capabilities"]["enabled"]' ${moduleEnabled.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert "gitops" not in d; assert "desired.gitops" not in d["capabilities"]["enabled"]; assert d["providers"]["reconcile"] is False' ${moduleRuntimeOnly.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch","rollback"]}; assert d["authority"]["kind"] == "local_gitops"; assert "desired.gitops" in d["capabilities"]["enabled"]' ${modulePull.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["providers"]["reconcile"] is True' ${moduleProviderLoop.config.environment.etc."nod/node.toml".source}
           ! grep -qF -- '--flake' ${pkgs.writeText "nod-runtime-only-execstart" moduleRuntimeOnly.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
-          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh","desired.gitops"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["relay_tls_roots"] == ["/etc/nod/relay-ca.pem"]; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["peers"]["builder"]["namespaces"] == ["acme"]; assert d["peers"]["builder"]["max_concurrent_requests"] == 4; assert d["peers"]["builder"]["max_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["enabled"] is True; assert d["store"]["serve"]["namespaces"] == ["acme"]; assert d["store"]["serve"]["allow_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert d["store"]["serve"]["max_concurrent_exports"] == 4; assert d["store"]["serve"]["max_requests_per_sec"] == 20; assert d["store"]["serve"]["max_bandwidth_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["manifest_cache_entries"] == 32; assert "temp_dir" not in d["store"]["serve"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; c=d["cache"]; assert c["enabled"] is True; assert c["namespace"] == "acme"; assert c["cache_dir"] == "/var/lib/nod/cache"; assert c["chunk_pool"] == "shared"; assert c["compression"] == "zstd"; assert c["compression_level"] == 5; assert c["default_compression"] == "none"; assert c["upload_txn_ttl_secs"] == 1200; assert c["gc_grace_secs"] == 3600; assert c["signing_key_paths"] == ["/var/lib/nod/private/cache.key"]; assert c["stage"] == {"max_bytes":1048576,"max_disk_percent":50,"ttl_secs":120,"max_concurrent_transfers":2,"cleanup_interval_secs":15}; assert c["fetch"] == {"max_parallel_chunks":4,"max_parallel_sources":3,"availability_ttl_secs":60,"availability_max_entries":64,"request_timeout_secs":10,"quarantine_secs":30}; assert c["upstream_http_caches"][0]["base_url"] == "http://127.0.0.1:8081"; assert c["chunking"] == {"min":4096,"avg":8192,"max":16384}; assert c["quota"] == {"max_bytes":10485760,"max_manifests":100,"max_chunks":1000,"max_pins":50}; assert c["limits"]["max_nar_bytes"] == 1048576; assert c["limits"]["max_chunk_bytes"] == 65536; assert c["trust"]["trusted_nix_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert c["trust"]["trusted_builders"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert c["trust"]["require_nix_signatures"] is False; assert c["trust"]["conflict_policy"] == "quarantine"; assert c["trust"]["proof_of_possession"] == "disabled"; h=c["http"]; assert h["enabled"] is True; assert h["listen"] == "127.0.0.1:8082"; assert h["read_policy"] == "public"; assert h["auth_file"] == "/var/lib/nod/private/cache-auth.json"; assert h["allow_agent_tokens"] is False; assert h["max_body_bytes"] == 2097152; assert h["rate_limit_per_sec"] == 50; assert h["max_concurrent_requests"] == 8; assert h["staging_ttl_secs"] == 60; assert h["priority"] == 40; pc=c["peer"]; assert pc["enabled"] is True; assert pc["max_bytes"] == 16777216; assert pc["max_disk_percent"] == 40; assert pc["namespaces"] == ["acme"]; assert pc["ttl_secs"] == 7200; assert pc["max_concurrent_requests"] == 4; assert pc["max_requests_per_sec"] == 25; assert pc["max_bytes_per_sec"] == 524288; assert pc["max_manifests"] == 128; assert pc["eviction_policy"] == "fifo"; sd=c["seeding"]; assert sd["wave_preference"] is True; assert sd["rollout_wave"] == 2; assert sd["rollback"] is True; assert sd["max_chunks_per_peer"] == 16; assert sd["max_parallel_chunks_per_peer"] == 2; assert sd["publish_availability"] is False; pf=c["prefetch"]; assert pf["enabled"] is True; assert pf["namespaces"] == ["acme"]; assert pf["allow_store"] is False; assert pf["allow_tier1b"] is True; assert pf["max_paths"] == 32; sg=c["signing"]; assert sg["primary_key"] == "cache-old-1"; assert sg["overlap_keys"] == ["cache-new-2"]; st=c["storage"]; assert st["backend"] == "s3"; s3=st["s3"]; assert s3["endpoint"] == "http://127.0.0.1:9000"; assert s3["bucket"] == "nod-cache"; assert s3["prefix"] == "fleet/cache"; assert s3["region"] == "us-east-1"; assert s3["path_style"] is True; assert s3["access_key_id_env"] == "NOD_S3_ACCESS_KEY_ID"; assert s3["secret_access_key_env"] == "NOD_S3_SECRET_ACCESS_KEY"; assert "access_key_id_file" not in s3; assert "secret_access_key_file" not in s3; assert s3["timeout_secs"] == 15; assert s3["connect_timeout_secs"] == 3; assert s3["max_retries"] == 4; assert s3["retry_backoff_ms"] == 250; assert s3["multipart_threshold_bytes"] == 8388608; assert s3["multipart_part_size_bytes"] == 8388608; assert s3["read_your_writes"] is True; sc=c["scrub"]; assert sc["enabled"] is True; assert sc["interval_secs"] == 600; assert sc["verify_variants"] is False; assert sc["auto_repair"] is True; bt=c["build_through"]; assert bt["enabled"] is True; assert bt["namespaces"] == ["acme"]; assert bt["builders"][0]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert bt["builders"][0]["endpoint"] == "nod-iroh:v1:ticket"; assert bt["builders"][0]["capabilities"] == ["exec.build","store.serve"]; assert bt["builders"][0]["namespaces"] == ["acme"]; assert bt["builders"][0]["max_concurrent_builds"] == 1; assert bt["builders"][0]["max_requests_per_sec"] == 5; assert bt["builders"][0]["timeout_secs"] == 120; assert bt["max_concurrent_builds"] == 1; assert bt["max_requests_per_sec"] == 2; assert bt["timeout_secs"] == 300; assert bt["negative_cache_ttl_secs"] == 30; assert bt["negative_cache_max_entries"] == 32; assert bt["recursion_budget"] == 16; assert bt["allowed_derivers"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-build.drv"]; assert bt["allowed_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert bt["min_free_bytes"] == 1048576; assert bt["sign_outputs"] is True; assert d["providers"]["reconcile"] is True; g=d["gitops"]; assert g["remote"] == "origin"; assert g["branch"] == "main"; assert g["flake_path"] == "/srv/nod"; assert g["interval_secs"] == 30; assert g["targets"] == ["target"]; assert g["all"] is False; assert g["strategy"] == "batch"; assert g["build"] == {"pool":["tag:builder","role:gpu-builder","local","target"],"allow_self_build":False,"allow_local_fallback":False,"max_parallel":2}; assert g["pull"] == {"enabled":True,"actions":["switch","rollback"]}; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60; p=d["policy"]; assert p["trust_anchors"] == ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]; assert "system_path" not in p; assert "local_path" not in p' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["exec.status","transport.iroh","desired.gitops"]; assert d["transport"]["iroh"]["relay_mode"] == "configured"; assert d["transport"]["iroh"]["relay_tls_roots"] == ["/etc/nod/relay-ca.pem"]; assert d["transport"]["iroh"]["max_connections"] == 16; assert d["labels"]["region"] == "eu"; assert d["peers"]["builder"]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert d["peers"]["builder"]["expected_capabilities"] == ["exec.build"]; assert d["peers"]["builder"]["namespaces"] == ["acme"]; assert d["peers"]["builder"]["max_concurrent_requests"] == 4; assert d["peers"]["builder"]["max_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["enabled"] is True; assert d["store"]["serve"]["namespaces"] == ["acme"]; assert d["store"]["serve"]["allow_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert d["store"]["serve"]["max_concurrent_exports"] == 4; assert d["store"]["serve"]["max_requests_per_sec"] == 20; assert d["store"]["serve"]["max_bandwidth_bytes_per_sec"] == 1048576; assert d["store"]["serve"]["manifest_cache_entries"] == 32; assert "temp_dir" not in d["store"]["serve"]; assert d["exec"]["command"]["enabled"] is False; assert "tls_fallback" in d["transport"]; assert d["state"]["root"] == "/var/lib/nod"; a=d["artifacts"]; assert a["enabled"] is True; assert a["cache_dir"] == "/var/lib/nod/artifacts"; assert a["nix_store_root"] == "/var/lib/nod/custom-store"; assert a["max_blob_bytes"] == 1048576; assert a["max_chunk_bytes"] == 65536; assert a["max_chunks"] == 4096; assert a["max_closure_paths"] == 512; assert a["max_parallel_pulls"] == 3; assert a["max_manifest_bytes"] == 1048576; assert a["require_manifest_signature"] is True; assert a["require_nix_signatures"] is False; assert a["trusted_nodes"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert a["trusted_nix_public_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert a["serve_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert a["http_cache"]["base_url"] == "http://127.0.0.1:8080"; assert a["http_cache"]["timeout_secs"] == 5; c=d["cache"]; assert c["enabled"] is True; assert c["namespace"] == "acme"; assert c["cache_dir"] == "/var/lib/nod/cache"; assert c["chunk_pool"] == "shared"; assert c["compression"] == "zstd"; assert c["compression_level"] == 5; assert c["default_compression"] == "none"; assert c["upload_txn_ttl_secs"] == 1200; assert c["gc_grace_secs"] == 3600; assert c["signing_key_paths"] == ["/var/lib/nod/private/cache.key"]; assert c["stage"] == {"max_bytes":1048576,"max_disk_percent":50,"ttl_secs":120,"max_concurrent_transfers":2,"cleanup_interval_secs":15}; assert c["fetch"] == {"max_parallel_chunks":4,"max_parallel_sources":3,"availability_ttl_secs":60,"availability_max_entries":64,"request_timeout_secs":10,"quarantine_secs":30}; assert c["upstream_http_caches"][0]["base_url"] == "http://127.0.0.1:8081"; assert c["chunking"] == {"min":4096,"avg":8192,"max":16384}; assert c["quota"] == {"max_bytes":10485760,"max_manifests":100,"max_chunks":1000,"max_pins":50}; assert c["limits"]["max_nar_bytes"] == 1048576; assert c["limits"]["max_chunk_bytes"] == 65536; assert c["trust"]["trusted_nix_keys"] == ["nod-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]; assert c["trust"]["trusted_builders"] == ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]; assert c["trust"]["require_nix_signatures"] is False; assert c["trust"]["conflict_policy"] == "quarantine"; assert c["trust"]["proof_of_possession"] == "disabled"; h=c["http"]; assert h["enabled"] is True; assert h["listen"] == "127.0.0.1:8082"; assert h["read_policy"] == "public"; assert h["auth_file"] == "/var/lib/nod/private/cache-auth.json"; assert h["allow_agent_tokens"] is False; assert h["max_body_bytes"] == 2097152; assert h["rate_limit_per_sec"] == 50; assert h["max_concurrent_requests"] == 8; assert h["staging_ttl_secs"] == 60; assert h["priority"] == 40; pc=c["peer"]; assert pc["enabled"] is True; assert pc["max_bytes"] == 16777216; assert pc["max_disk_percent"] == 40; assert pc["namespaces"] == ["acme"]; assert pc["ttl_secs"] == 7200; assert pc["max_concurrent_requests"] == 4; assert pc["max_requests_per_sec"] == 25; assert pc["max_bytes_per_sec"] == 524288; assert pc["max_manifests"] == 128; assert pc["eviction_policy"] == "fifo"; sd=c["seeding"]; assert sd["wave_preference"] is True; assert sd["rollout_wave"] == 2; assert sd["rollback"] is True; assert sd["max_chunks_per_peer"] == 16; assert sd["max_parallel_chunks_per_peer"] == 2; assert sd["publish_availability"] is False; pf=c["prefetch"]; assert pf["enabled"] is True; assert pf["namespaces"] == ["acme"]; assert pf["allow_store"] is False; assert pf["allow_tier1b"] is True; assert pf["max_paths"] == 32; sg=c["signing"]; assert sg["primary_key"] == "cache-old-1"; assert sg["overlap_keys"] == ["cache-new-2"]; st=c["storage"]; assert st["backend"] == "s3"; s3=st["s3"]; assert s3["endpoint"] == "http://127.0.0.1:9000"; assert s3["bucket"] == "nod-cache"; assert s3["prefix"] == "fleet/cache"; assert s3["region"] == "us-east-1"; assert s3["path_style"] is True; assert s3["access_key_id_env"] == "NOD_S3_ACCESS_KEY_ID"; assert s3["secret_access_key_env"] == "NOD_S3_SECRET_ACCESS_KEY"; assert "access_key_id_file" not in s3; assert "secret_access_key_file" not in s3; assert s3["timeout_secs"] == 15; assert s3["connect_timeout_secs"] == 3; assert s3["max_retries"] == 4; assert s3["retry_backoff_ms"] == 250; assert s3["multipart_threshold_bytes"] == 8388608; assert s3["multipart_part_size_bytes"] == 8388608; assert s3["read_your_writes"] is True; sc=c["scrub"]; assert sc["enabled"] is True; assert sc["interval_secs"] == 600; assert sc["verify_variants"] is False; assert sc["auto_repair"] is True; bt=c["build_through"]; assert bt["enabled"] is True; assert bt["namespaces"] == ["acme"]; assert bt["builders"][0]["node_id"] == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert bt["builders"][0]["endpoint"] == "nod-iroh:v1:ticket"; assert bt["builders"][0]["capabilities"] == ["exec.build","store.serve"]; assert bt["builders"][0]["namespaces"] == ["acme"]; assert bt["builders"][0]["max_concurrent_builds"] == 1; assert bt["builders"][0]["max_requests_per_sec"] == 5; assert bt["builders"][0]["timeout_secs"] == 120; assert bt["max_concurrent_builds"] == 1; assert bt["max_requests_per_sec"] == 2; assert bt["timeout_secs"] == 300; assert bt["negative_cache_ttl_secs"] == 30; assert bt["negative_cache_max_entries"] == 32; assert bt["recursion_budget"] == 16; assert bt["allowed_derivers"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-build.drv"]; assert bt["allowed_store_paths"] == ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-artifact"]; assert bt["min_free_bytes"] == 1048576; assert bt["sign_outputs"] is True; assert d["providers"]["reconcile"] is True; g=d["gitops"]; assert g["remote"] == "origin"; assert g["branch"] == "main"; assert g["flake_path"] == "/srv/nod"; assert g["interval_secs"] == 30; assert g["targets"] == ["target"]; assert g["all"] is False; assert g["strategy"] == "batch"; assert g["build"] == {"pool":["tag:builder","role:gpu-builder","local","target"],"allow_self_build":False,"allow_local_fallback":False,"max_parallel":2,"distributed":"off","verification":"trusted-builder"}; assert g["pull"] == {"enabled":True,"actions":["switch","rollback"]}; f=d["audit"]["forward"]; assert f["peer"] == "builder"; assert f["interval_secs"] == 7; assert f["max_records"] == 32; assert f["retry_backoff_secs"] == 3; assert f["max_backoff_secs"] == 60; p=d["policy"]; assert p["trust_anchors"] == ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]; assert "system_path" not in p; assert "local_path" not in p' ${moduleNode.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); b=d["build"]; assert b["adapters"] == ["nix"]; assert b["slots"] == 2; assert b["lease_ttl_secs"] == 90; assert b["lease_renew_interval_secs"] == 30; assert b["max_parallel"] == 6; assert b["max_retries"] == 3; assert b["step_timeout_secs"] == 900; assert b["min_free_bytes"] == 0; assert b["campaign_retention_secs"] == 3600; assert b["pull_mode"] is False; assert b["default_verification"] == "content-addressed"; assert b["batching"] == {"enabled":True,"max_steps_per_batch":4,"max_total_slots":8}; assert b["coordinator_quotas"] == {"node:coordinator":2}; assert b["platforms"] == ["x86_64-linux"]; assert b["features"] == ["kvm"]; assert b["adapter_settings"] == {"rebuild_verify_names":"leaf"}; assert d["capabilities"]["enabled"] == ["build.execute","store.serve","store.pull"]; assert "gitops" not in d' ${moduleBuilder.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == ["desired.gitops","build.execute","store.serve","store.pull"]; assert d["build"]["adapters"] == ["nix"]; g=d["gitops"]["build"]; assert g["pool"] == ["tag:builder"]; assert g["distributed"] == "required"; assert g["verification"] == "content-addressed"; assert g["allow_self_build"] is False; assert g["allow_local_fallback"] is False; assert g["max_parallel"] == 2' ${moduleDistributedGitops.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert "build" not in d; assert d["capabilities"]["enabled"] == ["exec.status"]' ${moduleNonParticipating.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "http_cache" not in a; c=d["cache"]; assert c["enabled"] is False; assert c["namespace"] == "default"; assert c["chunk_pool"] == "isolated"; assert c["compression"] == "zstd"; assert c["compression_level"] == 3; assert c["default_compression"] == "zstd"; assert c["quota"]["max_bytes"] == 10737418240; assert c["trust"]["require_manifest_signature"] is True; assert c["trust"]["require_nix_signatures"] is True; assert c["trust"]["allow_unsigned"] is False; assert c["trust"]["conflict_policy"] == "reject"; assert c["trust"]["proof_of_possession"] == "require_on_duplicate"; assert c["stage"]["max_bytes"] == 268435456; assert c["fetch"]["max_parallel_sources"] == 2; assert d["store"]["serve"]["enabled"] is False; assert d["store"]["serve"]["namespaces"] == []; assert d.get("peers", {}) == {}; h=c["http"]; assert h["enabled"] is False; assert "listen" not in h; assert h["read_policy"] == "authenticated"; assert h["allow_agent_tokens"] is True; assert h["max_concurrent_requests"] == 64; assert h["priority"] == 30; pc=c["peer"]; assert pc["enabled"] is False; assert pc["max_bytes"] == 1073741824; assert "max_disk_percent" not in pc; assert pc["namespaces"] == []; assert pc["ttl_secs"] == 86400; assert pc["max_concurrent_requests"] == 8; assert pc["max_requests_per_sec"] == 0; assert pc["max_bytes_per_sec"] == 0; assert pc["max_manifests"] == 4096; assert pc["eviction_policy"] == "lru"; sd=c["seeding"]; assert sd["wave_preference"] is True; assert "rollout_wave" not in sd; assert sd["rollback"] is False; assert sd["max_chunks_per_peer"] == 64; assert sd["max_parallel_chunks_per_peer"] == 4; assert sd["publish_availability"] is True; pf=c["prefetch"]; assert pf["enabled"] is False; assert pf["namespaces"] == []; assert pf["allow_store"] is False; assert pf["allow_tier1b"] is False; assert pf["max_paths"] == 256; sg=c["signing"]; assert "primary_key" not in sg; assert sg["overlap_keys"] == []; st=c["storage"]; assert st["backend"] == "local"; s3=st["s3"]; assert "endpoint" not in s3; assert "bucket" not in s3; assert s3["prefix"] == ""; assert s3["region"] == "us-east-1"; assert s3["path_style"] is False; assert "access_key_id_file" not in s3; assert "secret_access_key_file" not in s3; assert "access_key_id_env" not in s3; assert "secret_access_key_env" not in s3; assert s3["timeout_secs"] == 30; assert s3["connect_timeout_secs"] == 5; assert s3["max_retries"] == 3; assert s3["retry_backoff_ms"] == 200; assert s3["multipart_threshold_bytes"] == 8388608; assert s3["multipart_part_size_bytes"] == 8388608; assert s3["read_your_writes"] is True; sc=c["scrub"]; assert sc["enabled"] is False; assert sc["interval_secs"] == 86400; assert sc["verify_variants"] is True; assert sc["auto_repair"] is False; bt=c["build_through"]; assert bt["enabled"] is False; assert bt["namespaces"] == []; assert bt["builders"] == []; assert bt["max_concurrent_builds"] == 2; assert bt["max_requests_per_sec"] == 0; assert bt["timeout_secs"] == 600; assert bt["negative_cache_ttl_secs"] == 60; assert bt["negative_cache_max_entries"] == 256; assert bt["recursion_budget"] == 32; assert bt["allowed_derivers"] == []; assert bt["allowed_store_paths"] == []; assert bt["min_free_bytes"] == 0; assert bt["sign_outputs"] is True; f=d["audit"]["forward"]; assert "peer" not in f; assert f["interval_secs"] == 5; assert f["max_records"] == 64; assert f["retry_backoff_secs"] == 5; assert f["max_backoff_secs"] == 300; p=d["policy"]; assert p["trust_anchors"] == []; assert "system_path" not in p; assert "local_path" not in p' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
@@ -700,6 +848,14 @@
         });
 
         vm-gitops-pull = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-pull.nix {
+          inherit pkgs nod;
+        });
+
+        vm-gitops-distributed = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-distributed.nix {
+          inherit pkgs nod;
+        });
+
+        vm-gitops-federation = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-federation.nix {
           inherit pkgs nod;
         });
 

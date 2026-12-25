@@ -150,6 +150,15 @@ impl NodeConfig {
         self.store.validate()?;
         self.build.validate()?;
         self.validate_build_role()?;
+        if let Some(gitops) = &self.gitops {
+            if gitops.build.distributed != crate::build::plan::DistributedBuildMode::Off
+                && self.build.adapters.is_empty()
+            {
+                return Err(NodError::config(
+                    "gitops.build.distributed requires at least one adapter in [build].adapters",
+                ));
+            }
+        }
         self.audit.validate(&self.peers)?;
 
         if let Some(gitops) = &self.gitops {
@@ -1486,9 +1495,18 @@ pub struct GitOpsBuildConfig {
     /// Allow the executor to build locally as a final fallback.
     #[serde(default = "default_true")]
     pub allow_local_fallback: bool,
-    /// Maximum concurrent builder groups.
+    /// Maximum concurrent builder groups (also bounds distributed campaign
+    /// parallelism).
     #[serde(default = "default_gitops_build_parallel")]
     pub max_parallel: usize,
+    /// Distributed build mode: `off` keeps the existing single-builder
+    /// closure path unchanged; `auto` tries a distributed graph build and
+    /// falls back deterministically before building; `required` fails typed.
+    #[serde(default)]
+    pub distributed: crate::build::plan::DistributedBuildMode,
+    /// Required output verification policy for distributed builds.
+    #[serde(default)]
+    pub verification: crate::build::descriptor::VerificationMode,
 }
 
 fn default_gitops_build_parallel() -> usize {
@@ -1502,6 +1520,8 @@ impl Default for GitOpsBuildConfig {
             allow_self_build: true,
             allow_local_fallback: true,
             max_parallel: default_gitops_build_parallel(),
+            distributed: crate::build::plan::DistributedBuildMode::Off,
+            verification: crate::build::descriptor::VerificationMode::TrustedBuilder,
         }
     }
 }
@@ -1539,6 +1559,13 @@ impl GitOpsBuildConfig {
         if self.max_parallel == 0 {
             return Err(NodError::config(
                 "gitops.build.max_parallel must be at least 1",
+            ));
+        }
+        if self.distributed == crate::build::plan::DistributedBuildMode::Off
+            && self.verification != crate::build::descriptor::VerificationMode::TrustedBuilder
+        {
+            return Err(NodError::config(
+                "gitops.build.verification requires gitops.build.distributed = auto or required",
             ));
         }
         Ok(())
@@ -2809,5 +2836,79 @@ lease_renew_interval_secs = 30
             "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\nlease_ttl_secs = 30\nlease_renew_interval_secs = 30\n"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod d3_gitops_distributed_config_tests {
+    use super::*;
+
+    #[test]
+    fn gitops_distributed_and_verification_config_is_strict() {
+        // Default off/trusted-builder remains valid and unchanged.
+        let default = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"t\"]\n[gitops.build]\npool = [\"tag:builder\"]\n",
+        )
+        .unwrap();
+        let build = default.gitops.unwrap().build;
+        assert_eq!(
+            build.distributed,
+            crate::build::plan::DistributedBuildMode::Off
+        );
+        assert_eq!(
+            build.verification,
+            crate::build::descriptor::VerificationMode::TrustedBuilder
+        );
+
+        // Verification without distributed build is a no-op and rejected.
+        assert!(NodeConfig::parse(
+            "[gitops]\ntargets = [\"t\"]\n[gitops.build]\ndistributed = \"off\"\nverification = \"content-addressed\"\n"
+        )
+        .is_err());
+        // Distributed build requires configured adapters.
+        assert!(NodeConfig::parse(
+            "[gitops]\ntargets = [\"t\"]\n[gitops.build]\ndistributed = \"auto\"\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[gitops]\ntargets = [\"t\"]\n[gitops.build]\ndistributed = \"required\"\nverification = \"rebuild-verify\"\n[build]\nadapters = [\"nix\"]\n"
+        )
+        .is_err());
+        let valid = NodeConfig::parse(
+            "[gitops]\ntargets = [\"t\"]\n[gitops.build]\ndistributed = \"required\"\nverification = \"rebuild-verify\"\n[build]\nadapters = [\"nix\"]\n"
+        );
+        // Scope requires desired.gitops capability as today.
+        assert!(valid.is_err());
+        let valid = NodeConfig::parse(
+            "[capabilities]\nenabled = [\"desired.gitops\"]\n[gitops]\ntargets = [\"t\"]\n[gitops.build]\ndistributed = \"required\"\nverification = \"rebuild-verify\"\n[build]\nadapters = [\"nix\"]\n"
+        )
+        .unwrap();
+        let build = valid.gitops.unwrap().build;
+        assert_eq!(
+            build.distributed,
+            crate::build::plan::DistributedBuildMode::Required
+        );
+        assert_eq!(
+            build.verification,
+            crate::build::descriptor::VerificationMode::RebuildVerify
+        );
+
+        // Adapter settings and platform/feature declarations validate strictly.
+        assert!(NodeConfig::parse(
+            "[build]\nadapters = [\"nix\"]\n[build.adapter_settings]\nsecret_token = \"x\"\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[build]\nadapters = [\"nix\"]\n[build.adapter_settings]\nrebuild_verify_names = \"leaf parent\"\n"
+        )
+        .is_ok());
+        assert!(NodeConfig::parse(
+            "[build]\nadapters = [\"nix\"]\nplatforms = [\"linux\", \"linux\"]\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[build]\nadapters = [\"nix\"]\nplatforms = [\"x86_64-linux\"]\nfeatures = [\"kvm\"]\n"
+        )
+        .is_ok());
     }
 }

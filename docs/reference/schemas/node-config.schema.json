@@ -257,6 +257,14 @@
       "additionalProperties": false,
       "description": "Generic distributed build configuration under `[build]`.",
       "properties": {
+        "adapter_settings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open adapter-local planner settings (for example the Nix adapter's\nexplicit `rebuild_verify_names` opt-in list). Validated as bounded\nopen metadata with no secret-like keys.",
+          "type": "object"
+        },
         "adapters": {
           "default": [],
           "description": "Enabled build-system adapter ids (open ids such as `nix`); empty keeps\ndistributed build disabled and preserves the existing build path.",
@@ -296,6 +304,14 @@
           "default": "trusted-builder",
           "description": "Default verification policy mode."
         },
+        "features": {
+          "default": [],
+          "description": "Open feature labels this builder advertises (for example\n`big-parallel`, `kvm`).",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
         "lease_renew_interval_secs": {
           "default": 20,
           "description": "Build lease renew interval in seconds (must be less than TTL).",
@@ -330,6 +346,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "platforms": {
+          "default": [],
+          "description": "Open platform/system labels this builder can execute. Empty uses the\nlocal runtime platform for self candidates; remote candidates must\ndeclare their platforms explicitly.",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
         },
         "pull_mode": {
           "default": false,
@@ -1878,6 +1902,26 @@
       },
       "type": "object"
     },
+    "DistributedBuildMode": {
+      "description": "Distributed build execution mode.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Distributed build disabled; keep the existing single-builder path.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Try distributed graph build; deterministically fall back before build\nwhen the graph/policy/candidates cannot be distributed.",
+          "type": "string"
+        },
+        {
+          "const": "required",
+          "description": "Require distributed graph build; fail typed instead of falling back.",
+          "type": "string"
+        }
+      ]
+    },
     "EnrollmentConfig": {
       "additionalProperties": false,
       "description": "Coordinator enrollment settings.",
@@ -1954,6 +1998,10 @@
       },
       "type": "object"
     },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
+    },
     "GitOpsBuildConfig": {
       "additionalProperties": false,
       "description": "Build pool placement settings under `[gitops.build]`.",
@@ -1968,9 +2016,14 @@
           "description": "Allow a target to build its own closure when no other candidate applies.",
           "type": "boolean"
         },
+        "distributed": {
+          "$ref": "#/$defs/DistributedBuildMode",
+          "default": "off",
+          "description": "Distributed build mode: `off` keeps the existing single-builder\nclosure path unchanged; `auto` tries a distributed graph build and\nfalls back deterministically before building; `required` fails typed."
+        },
         "max_parallel": {
           "default": 4,
-          "description": "Maximum concurrent builder groups.",
+          "description": "Maximum concurrent builder groups (also bounds distributed campaign\nparallelism).",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1982,6 +2035,11 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "default": "trusted-builder",
+          "description": "Required output verification policy for distributed builds."
         }
       },
       "type": "object"
@@ -2022,8 +2080,10 @@
           "default": {
             "allow_local_fallback": true,
             "allow_self_build": true,
+            "distributed": "off",
             "max_parallel": 4,
-            "pool": []
+            "pool": [],
+            "verification": "trusted-builder"
           },
           "description": "Build placement pool and bounds."
         },
@@ -2498,6 +2558,10 @@
       ],
       "type": "object"
     },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
     "PolicyConfig": {
       "additionalProperties": false,
       "description": "Policy trust anchors.",
@@ -2939,6 +3003,7 @@
     "build": {
       "$ref": "#/$defs/BuildConfig",
       "default": {
+        "adapter_settings": {},
         "adapters": [],
         "batching": {
           "enabled": false,
@@ -2948,11 +3013,13 @@
         "campaign_retention_secs": 604800,
         "coordinator_quotas": {},
         "default_verification": "trusted-builder",
+        "features": [],
         "lease_renew_interval_secs": 20,
         "lease_ttl_secs": 60,
         "max_parallel": 4,
         "max_retries": 2,
         "min_free_bytes": 268435456,
+        "platforms": [],
         "pull_mode": false,
         "slots": 1,
         "step_timeout_secs": 1800

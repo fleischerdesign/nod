@@ -54,10 +54,17 @@ let
   node = config.nod.node;
   gitopsHasScope = node.gitops != null
     && (node.gitops.all || node.gitops.targets != [ ] || node.gitops.tag != null || node.gitops.role != null);
+  appendCapabilities = current: extra: current ++ lib.filter (capability: !(builtins.elem capability current)) extra;
   nodeCapabilitiesEnabled =
-    if node.gitops != null && !(builtins.elem "desired.gitops" node.capabilities.enabled)
-    then node.capabilities.enabled ++ [ "desired.gitops" ]
-    else node.capabilities.enabled;
+    let
+      withGitops = appendCapabilities node.capabilities.enabled (
+        lib.optional (node.gitops != null) "desired.gitops"
+      );
+      withBuild = appendCapabilities withGitops (
+        lib.optionals (node.build != null) [ "build.execute" "store.serve" "store.pull" ]
+      );
+    in
+    withBuild;
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
   nodeIdType = lib.types.strMatching "^[0-9a-f]{64}$";
 
@@ -349,6 +356,29 @@ let
         timeout_secs = node.exec.command.timeoutSecs;
       };
     };
+  } // lib.optionalAttrs (node.build != null) {
+    build = {
+      adapters = node.build.adapters;
+      slots = node.build.slots;
+      lease_ttl_secs = node.build.leaseTtlSecs;
+      lease_renew_interval_secs = node.build.leaseRenewIntervalSecs;
+      max_parallel = node.build.maxParallel;
+      max_retries = node.build.maxRetries;
+      step_timeout_secs = node.build.stepTimeoutSecs;
+      min_free_bytes = node.build.minFreeBytes;
+      campaign_retention_secs = node.build.campaignRetentionSecs;
+      pull_mode = node.build.pullMode;
+      default_verification = node.build.defaultVerification;
+      batching = {
+        enabled = node.build.batching.enabled;
+        max_steps_per_batch = node.build.batching.maxStepsPerBatch;
+        max_total_slots = node.build.batching.maxTotalSlots;
+      };
+      coordinator_quotas = node.build.coordinatorQuotas;
+      platforms = node.build.platforms;
+      features = node.build.features;
+      adapter_settings = node.build.adapterSettings;
+    };
   } // lib.optionalAttrs (node.gitops != null) {
     gitops = {
       remote = node.gitops.remote;
@@ -379,6 +409,8 @@ let
         allow_self_build = node.gitops.build.allowSelfBuild;
         allow_local_fallback = node.gitops.build.allowLocalFallback;
         max_parallel = node.gitops.build.maxParallel;
+        distributed = node.gitops.build.distributed;
+        verification = node.gitops.build.verification;
       };
       pull = {
         enabled = node.gitops.pull.enabled;
@@ -2496,6 +2528,172 @@ in
               Provider runner configuration.
             '';
           };
+          build = lib.mkOption {
+            type = lib.types.nullOr (
+              lib.types.submodule {
+                options = {
+                  adapters = lib.mkOption {
+                    type = lib.types.listOf (lib.types.strMatching "^[a-z0-9][a-z0-9._-]*$");
+                    default = [ ];
+                    description = ''
+                      Enabled build-system adapter ids (open ids such as `nix`).
+                      Required when runtime builder config is rendered; unknown
+                      adapters fail closed at runtime.
+                    '';
+                  };
+                  slots = lib.mkOption {
+                    type = lib.types.ints.between 1 1024;
+                    default = 1;
+                    description = ''
+                      Maximum concurrent build steps on this builder.
+                    '';
+                  };
+                  leaseTtlSecs = lib.mkOption {
+                    type = lib.types.ints.between 1 604800;
+                    default = 60;
+                    description = ''
+                      Distributed build lease lifetime in seconds.
+                    '';
+                  };
+                  leaseRenewIntervalSecs = lib.mkOption {
+                    type = lib.types.ints.between 1 604799;
+                    default = 20;
+                    description = ''
+                      Build lease renewal interval in seconds (less than TTL).
+                    '';
+                  };
+                  maxParallel = lib.mkOption {
+                    type = lib.types.ints.between 1 1024;
+                    default = 4;
+                    description = ''
+                      Default scheduler maximum parallel build steps.
+                    '';
+                  };
+                  maxRetries = lib.mkOption {
+                    type = lib.types.ints.between 0 64;
+                    default = 2;
+                    description = ''
+                      Default retry budget per build step.
+                    '';
+                  };
+                  stepTimeoutSecs = lib.mkOption {
+                    type = lib.types.ints.between 1 604800;
+                    default = 1800;
+                    description = ''
+                      Default per-step timeout in seconds.
+                    '';
+                  };
+                  minFreeBytes = lib.mkOption {
+                    type = lib.types.ints.unsigned;
+                    default = 268435456;
+                    description = ''
+                      Minimum free local store bytes before accepting work.
+                    '';
+                  };
+                  campaignRetentionSecs = lib.mkOption {
+                    type = lib.types.ints.between 1 31536000;
+                    default = 604800;
+                    description = ''
+                      Campaign state retention in seconds.
+                    '';
+                  };
+                  pullMode = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Enable outbound pull/claim mode for this builder (no
+                      inbound listener required).
+                    '';
+                  };
+                  defaultVerification = lib.mkOption {
+                    type = lib.types.enum [
+                      "trusted-builder"
+                      "content-addressed"
+                      "rebuild-verify"
+                    ];
+                    default = "trusted-builder";
+                    description = ''
+                      Default distributed build verification policy.
+                    '';
+                  };
+                  batching = lib.mkOption {
+                    type = lib.types.submodule {
+                      options = {
+                        enabled = lib.mkOption {
+                          type = lib.types.bool;
+                          default = false;
+                          description = ''
+                            Enable batching of small ready build steps.
+                          '';
+                        };
+                        maxStepsPerBatch = lib.mkOption {
+                          type = lib.types.ints.between 1 1024;
+                          default = 16;
+                          description = ''
+                            Maximum steps per batch lease.
+                          '';
+                        };
+                        maxTotalSlots = lib.mkOption {
+                          type = lib.types.ints.between 1 1024;
+                          default = 8;
+                          description = ''
+                            Maximum total slots consumed by one batch.
+                          '';
+                        };
+                      };
+                    };
+                    default = { };
+                    description = ''
+                      Scheduler step batching policy.
+                    '';
+                  };
+                  coordinatorQuotas = lib.mkOption {
+                    type = lib.types.attrsOf (lib.types.ints.between 1 1024);
+                    default = { };
+                    description = ''
+                      Explicit per-coordinator slot grants/quotas keyed by
+                      coordinator actor/authority id (`node:<hex>` or authority
+                      id) for federated shared builders.
+                    '';
+                  };
+                  platforms = lib.mkOption {
+                    type = lib.types.listOf (lib.types.strMatching "^[a-z0-9][a-z0-9._+-]*$");
+                    default = [ pkgs.stdenv.hostPlatform.system ];
+                    description = ''
+                      Open platform/system labels this builder executes.
+                    '';
+                  };
+                  features = lib.mkOption {
+                    type = lib.types.listOf (lib.types.strMatching "^[a-z0-9][a-z0-9._+-]*$");
+                    default = [ ];
+                    description = ''
+                      Open feature labels this builder advertises (for example
+                      `big-parallel`, `kvm`).
+                    '';
+                  };
+                  adapterSettings = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.str;
+                    default = { };
+                    description = ''
+                      Open adapter-local planner settings (for example
+                      `rebuild_verify_names = "leaf parent"` for Nix explicit
+                      rebuild-verifiability opt-in). Secret-like keys are
+                      rejected by strict validation.
+                    '';
+                  };
+                };
+              }
+            );
+            default = null;
+            description = ''
+              Runtime distributed builder configuration (`[build]`, distinct
+              from the flake per-host `options.nod.build`). When set, the
+              module appends `build.execute`, `store.serve` and `store.pull`
+              capabilities and renders the full strict `[build]` table into
+              `node.toml`. Non-participating runtime nodes leave this null and
+              receive no build capabilities.
+            '';
+          };
           gitops = lib.mkOption {
             type = lib.types.nullOr (
               lib.types.submodule {
@@ -2690,14 +2888,38 @@ in
                           type = lib.types.ints.positive;
                           default = 4;
                           description = ''
-                            Maximum concurrent builder groups.
+                            Maximum concurrent builder groups (also bounds
+                            distributed campaign parallelism).
+                          '';
+                        };
+                        distributed = lib.mkOption {
+                          type = lib.types.enum [ "off" "auto" "required" ];
+                          default = "off";
+                          description = ''
+                            Distributed graph build mode: `off` keeps the
+                            existing single-builder closure path unchanged;
+                            `auto` falls back deterministically before building;
+                            `required` fails typed instead of falling back.
+                          '';
+                        };
+                        verification = lib.mkOption {
+                          type = lib.types.enum [
+                            "trusted-builder"
+                            "content-addressed"
+                            "rebuild-verify"
+                          ];
+                          default = "trusted-builder";
+                          description = ''
+                            Required verification policy for distributed builds.
+                            Non-default verification without distributed build
+                            is rejected.
                           '';
                         };
                       };
                     };
                     default = { };
                     description = ''
-                      Builder pool placement settings.
+                      Builder pool placement and distributed build settings.
                     '';
                   };
                   pull = lib.mkOption {
@@ -2994,6 +3216,30 @@ in
       {
         assertion = lib.all (builder: builtins.elem "exec.build" builder.capabilities && builtins.elem "store.serve" builder.capabilities) node.cache.buildThrough.builders;
         message = "options.nod.node.cache.buildThrough.builders capabilities must include exec.build and store.serve";
+      }
+      {
+        assertion = node.build == null || node.build.adapters != [ ];
+        message = "options.nod.node.build requires at least one adapter in node.build.adapters";
+      }
+      {
+        assertion = node.build == null || node.artifacts.enabled;
+        message = "options.nod.node.build requires node.artifacts.enabled = true";
+      }
+      {
+        assertion = node.build == null || node.store.serve.enabled;
+        message = "options.nod.node.build requires node.store.serve.enabled = true";
+      }
+      {
+        assertion = node.gitops == null || node.gitops.build.distributed == "off" || node.build != null;
+        message = "options.nod.node.gitops.build.distributed requires options.nod.node.build";
+      }
+      {
+        assertion = node.gitops == null || node.gitops.build.distributed != "off" || node.gitops.build.verification == "trusted-builder";
+        message = "options.nod.node.gitops.build.verification requires distributed = auto or required";
+      }
+      {
+        assertion = node.gitops == null || node.gitops.build.distributed != "required" || node.build != null;
+        message = "options.nod.node.gitops.build.distributed = required requires a configured build adapter";
       }
     ];
 

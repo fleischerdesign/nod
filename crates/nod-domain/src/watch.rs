@@ -178,6 +178,7 @@ impl SyncOptions {
             allow_self_build: self.allow_self_build,
             allow_local_fallback: self.allow_local_fallback,
             max_parallel: self.build_max_parallel,
+            ..crate::node_config::GitOpsBuildConfig::default()
         }
     }
 

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -17,10 +18,18 @@ use nod_domain::identity::NodeId;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::build::BuildTransportPort;
 
+/// Bounded wait for build control RPCs (lease, claim, progress, cancel).
+///
+/// These are short admission/control exchanges; bounded latency lets offline
+/// or partitioned peers fail over to another candidate instead of parking the
+/// coordinator or builder loop until a stale QUIC connection times out.
+const BUILD_CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Signed build-graph message transport over the existing node protocol.
 pub struct NodeProtocolBuildTransport {
     client: Arc<IrohRemoteNodePort>,
     peers: BTreeMap<NodeId, NodePeer>,
+    result_timeout: Duration,
 }
 
 impl NodeProtocolBuildTransport {
@@ -39,7 +48,26 @@ impl NodeProtocolBuildTransport {
                 },
             );
         }
-        Ok(Self { client, peers })
+        let result_timeout = Duration::from_secs(config.build.step_timeout_secs.max(1));
+        Ok(Self {
+            client,
+            peers,
+            result_timeout,
+        })
+    }
+
+    async fn control_rpc<T>(
+        label: &str,
+        future: impl std::future::Future<Output = Result<T, NodError>>,
+    ) -> Result<T, NodError> {
+        tokio::time::timeout(BUILD_CONTROL_RPC_TIMEOUT, future)
+            .await
+            .map_err(|_| {
+                NodError::transport(
+                    "transport.unavailable",
+                    format!("build {label} request timed out"),
+                )
+            })?
     }
 
     fn peer(&self, node_id: NodeId) -> Result<&NodePeer, NodError> {
@@ -60,7 +88,7 @@ impl BuildTransportPort for NodeProtocolBuildTransport {
         lease: &BuildLease,
     ) -> Result<BuildLeaseAck, NodError> {
         let peer = self.peer(builder_node_id)?;
-        self.client.send_build_lease(peer, lease).await
+        Self::control_rpc("lease", self.client.send_build_lease(peer, lease)).await
     }
 
     async fn send_cancel(
@@ -69,7 +97,7 @@ impl BuildTransportPort for NodeProtocolBuildTransport {
         cancel: &BuildCancel,
     ) -> Result<(), NodError> {
         let peer = self.peer(builder_node_id)?;
-        self.client.send_build_cancel(peer, cancel).await
+        Self::control_rpc("cancel", self.client.send_build_cancel(peer, cancel)).await
     }
 
     async fn send_progress(
@@ -78,7 +106,7 @@ impl BuildTransportPort for NodeProtocolBuildTransport {
         progress: &BuildProgress,
     ) -> Result<(), NodError> {
         let peer = self.peer(peer_node_id)?;
-        self.client.send_build_progress(peer, progress).await
+        Self::control_rpc("progress", self.client.send_build_progress(peer, progress)).await
     }
 
     async fn send_step_result(
@@ -87,7 +115,17 @@ impl BuildTransportPort for NodeProtocolBuildTransport {
         result: &BuildStepResult,
     ) -> Result<BuildStepResultAck, NodError> {
         let peer = self.peer(coordinator_node_id)?;
-        self.client.send_build_step_result(peer, result).await
+        tokio::time::timeout(
+            self.result_timeout,
+            self.client.send_build_step_result(peer, result),
+        )
+        .await
+        .map_err(|_| {
+            NodError::transport(
+                "transport.unavailable",
+                "build step result request timed out",
+            )
+        })?
     }
 
     async fn send_claim(
@@ -96,6 +134,6 @@ impl BuildTransportPort for NodeProtocolBuildTransport {
         claim: &BuildClaim,
     ) -> Result<Option<BuildLease>, NodError> {
         let peer = self.peer(coordinator_node_id)?;
-        self.client.send_build_claim(peer, claim).await
+        Self::control_rpc("claim", self.client.send_build_claim(peer, claim)).await
     }
 }

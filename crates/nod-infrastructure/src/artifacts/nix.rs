@@ -12,6 +12,7 @@ use std::io::{BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -172,7 +173,80 @@ impl LocalNixStoreAdapter {
         Ok(paths)
     }
 
+    /// Queries whether `path` is already valid in the local store without
+    /// building or substituting it.
+    async fn store_path_is_valid(&self, path: &str) -> Result<bool, NodError> {
+        let stdout = self
+            .run_nix_store(
+                &[
+                    "--check-validity".into(),
+                    "--print-invalid".into(),
+                    path.to_string(),
+                ],
+                None,
+            )
+            .await?;
+        Ok(!stdout.lines().any(|line| line.trim() == path))
+    }
+
+    /// Creates a tiny valid non-derivation store path used only as the target
+    /// of `nix-store --add-root` when rooting a `.drv` path without realising
+    /// (and therefore building) that derivation.
+    async fn create_gc_root_anchor(&self) -> Result<String, NodError> {
+        let seq = GC_ROOT_ANCHOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = self
+            .gc_roots_dir
+            .join(format!(".anchor-{}-{seq}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+            NodError::artifact(
+                "artifact.gc_root",
+                format!(
+                    "cannot create GC root anchor directory {}: {error}",
+                    dir.display()
+                ),
+            )
+        })?;
+        let file = dir.join("nod-gc-root-anchor");
+        let write_result = tokio::fs::write(&file, b"nod-gc-root-anchor\n").await;
+        if let Err(error) = write_result {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                format!("cannot write GC root anchor {}: {error}", file.display()),
+            ));
+        }
+        let output = self
+            .run_nix_store(&["--add".into(), file.display().to_string()], None)
+            .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let stdout = output?;
+        let anchor = stdout
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        validate_nix_store_path(&anchor)?;
+        Ok(anchor)
+    }
+
     async fn register_gc_root(&self, root: &str, label: &str) -> Result<String, NodError> {
+        self.register_gc_root_with_anchor(root, label, None).await
+    }
+
+    async fn register_gc_root_with_anchor(
+        &self,
+        root: &str,
+        label: &str,
+        anchor: Option<&str>,
+    ) -> Result<String, NodError> {
+        validate_nix_store_path(root)?;
+        if !self.store_path_is_valid(root).await? {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                format!("cannot register GC root for invalid store path `{root}`"),
+            ));
+        }
         tokio::fs::create_dir_all(&self.gc_roots_dir)
             .await
             .map_err(|error| {
@@ -196,12 +270,30 @@ impl LocalNixStoreAdapter {
                 ))
             }
         }
+        // `nix-store --add-root ... --realise` realises derivations, so
+        // passing a `.drv` path would build it locally. Root derivation paths
+        // through an already-valid non-derivation anchor and then repoint the
+        // root link at the derivation; Nix's indirect GC root refers to the
+        // link path and follows the repointed symlink.
+        let realise_target = if root.ends_with(".drv") {
+            match anchor {
+                Some(candidate)
+                    if !candidate.ends_with(".drv")
+                        && self.store_path_is_valid(candidate).await? =>
+                {
+                    candidate.to_string()
+                }
+                _ => self.create_gc_root_anchor().await?,
+            }
+        } else {
+            root.to_string()
+        };
         self.run_nix_store(
             &[
                 "--add-root".into(),
                 link.display().to_string(),
                 "-r".into(),
-                root.to_string(),
+                realise_target.clone(),
             ],
             None,
         )
@@ -210,9 +302,31 @@ impl LocalNixStoreAdapter {
             NodError::Artifact { detail, .. } => NodError::artifact("artifact.gc_root", detail),
             other => other,
         })?;
+        if realise_target != root {
+            let seq = GC_ROOT_ANCHOR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp = self
+                .gc_roots_dir
+                .join(format!(".{label}-{}-{seq}.tmp", std::process::id()));
+            let _ = tokio::fs::remove_file(&temp).await;
+            tokio::fs::symlink(root, &temp).await.map_err(|error| {
+                NodError::artifact(
+                    "artifact.gc_root",
+                    format!("cannot create GC root symlink {}: {error}", temp.display()),
+                )
+            })?;
+            if let Err(error) = tokio::fs::rename(&temp, &link).await {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(NodError::artifact(
+                    "artifact.gc_root",
+                    format!("cannot repoint GC root {}: {error}", link.display()),
+                ));
+            }
+        }
         Ok(link.display().to_string())
     }
 }
+
+static GC_ROOT_ANCHOR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn normalize_store_path(raw: &str, store_dir: &str) -> String {
     if raw.starts_with('/') {
@@ -638,6 +752,42 @@ impl NixStorePort for LocalNixStoreAdapter {
                 NodError::artifact("artifact.io", format!("verify task failed: {error}"))
             })??;
         let already_present = self.has_store_path(&nix.root).await?;
+        if already_present {
+            let expected = nix
+                .path(&nix.root)
+                .and_then(|entry| entry.nar_hash.clone())
+                .unwrap_or_default();
+            let current = self.query_path_info(&nix.root).await?;
+            let actual = current
+                .path(&nix.root)
+                .and_then(|entry| entry.nar_hash.clone())
+                .unwrap_or_default();
+            if actual != expected {
+                return Err(ArtifactError::HashMismatch { expected, actual }.into());
+            }
+            self.verify_closure_complete(&nix.root, &nix.closure_paths())
+                .await?;
+            let gc_root = self
+                .register_gc_root(&nix.root, &manifest.content_hash.to_hex())
+                .await?;
+            emit(
+                &progress,
+                ArtifactProgress {
+                    phase: "gc-root".into(),
+                    chunk_index: None,
+                    chunks_total: manifest.chunks.len() as u32,
+                    bytes_done: manifest.size_bytes,
+                    bytes_total: manifest.size_bytes,
+                    message: Some(gc_root.clone()),
+                },
+            );
+            return Ok(ArtifactImportReport {
+                root: nix.root.clone(),
+                imported_paths: nix.closure_paths(),
+                gc_root: Some(gc_root),
+                already_present: true,
+            });
+        }
         emit(
             &progress,
             ArtifactProgress {
@@ -673,6 +823,30 @@ impl NixStorePort for LocalNixStoreAdapter {
             gc_root: Some(gc_root),
             already_present,
         })
+    }
+
+    async fn verify_closure_export(
+        &self,
+        payload: &Path,
+        manifest: &ArtifactManifest,
+        trust: &ArtifactTrustPolicy,
+        limits: &ArtifactLimits,
+    ) -> Result<(), NodError> {
+        manifest.validate_with_limits(limits)?;
+        let nix = manifest.nix.as_ref().ok_or_else(|| {
+            ArtifactError::ClosureIncomplete("manifest has no Nix closure metadata".into())
+        })?;
+        validate_nix_metadata(nix, limits)?;
+        trust.verify_manifest(manifest)?;
+        trust.verify_nix_metadata(manifest)?;
+        let payload_path = payload.to_path_buf();
+        let manifest_clone = manifest.clone();
+        tokio::task::spawn_blocking(move || verify_export_stream(&payload_path, &manifest_clone))
+            .await
+            .map_err(|error| {
+                NodError::artifact("artifact.io", format!("verify task failed: {error}"))
+            })??;
+        Ok(())
     }
 
     async fn has_store_path(&self, path: &str) -> Result<bool, NodError> {
@@ -825,6 +999,16 @@ impl GcRootLeasePort for LocalNixStoreAdapter {
         for path in &sorted_paths {
             validate_nix_store_path(path)?;
         }
+        for path in &sorted_paths {
+            if !self.store_path_is_valid(path).await? {
+                return Err(NodError::artifact(
+                    "artifact.gc_root",
+                    format!(
+                        "GC root lease requires valid local store paths; `{path}` is not valid"
+                    ),
+                ));
+            }
+        }
         tokio::fs::create_dir_all(&self.gc_roots_dir)
             .await
             .map_err(|error| {
@@ -836,10 +1020,17 @@ impl GcRootLeasePort for LocalNixStoreAdapter {
                     ),
                 )
             })?;
+        let anchor = sorted_paths
+            .iter()
+            .find(|path| !path.ends_with(".drv"))
+            .cloned();
         let mut entries = Vec::with_capacity(sorted_paths.len());
         for (index, store_path) in sorted_paths.iter().enumerate() {
             let label = gc_root_lease_label(lease_id, index, store_path);
-            match self.register_gc_root(store_path, &label).await {
+            match self
+                .register_gc_root_with_anchor(store_path, &label, anchor.as_deref())
+                .await
+            {
                 Ok(root_link) => entries.push(GcRootLeaseEntry {
                     store_path: store_path.clone(),
                     root_link,
