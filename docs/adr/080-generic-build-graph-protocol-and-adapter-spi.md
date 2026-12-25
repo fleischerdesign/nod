@@ -284,8 +284,15 @@ D0–D4 are complete at the documented baseline:
   compatibility and fixtures remain a CI constraint.
 - Campaign GC-root release is best-effort during cleanup; failures are logged
   and can require manual root release. `[build].campaign_retention_secs` is
-  validated configuration, but automatic retention pruning is not enforced by
-  the campaign state store.
+  enforced on new campaign creation in `start_campaign` (not resume/load,
+  status reads or every tick): persisted terminal campaigns
+  (`completed`/`failed`/`cancelled`) whose `updated_at.or(started_at)` is
+  strictly older than the retention window are deleted under per-campaign
+  locks; active phases, recent/at-boundary terminal campaigns, missing/future
+  timestamps, the campaign id being created and busy-locked campaigns are
+  retained fail-closed, already-deleted documents are ignored, and cleanup
+  errors are logged via `warn` without blocking creation. There is no
+  periodic background pruner.
 - No consensus, leader election, distributed work-queue consensus or shared
   rollout authority; each campaign has one coordinator authority (ADR-081/083).
 

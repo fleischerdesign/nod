@@ -134,6 +134,17 @@ The coordinator:
   activation;
 - records and releases campaign GC-root leases on completion, failure and
   cancellation (release is best-effort with logged failures);
+- prunes expired terminal campaign state on new campaign creation in
+  `start_campaign` (not resume/load, status reads or every tick): terminal
+  campaigns (`completed`/`failed`/`cancelled`) whose
+  `updated_at.or(started_at)` is strictly older than
+  `[build].campaign_retention_secs` are deleted under per-campaign locks where
+  configured; active campaign phases, recent/at-boundary terminal campaigns,
+  missing timestamps, future timestamps, the campaign id being created and
+  campaigns whose lock is busy are retained fail-closed; already-deleted
+  documents are ignored; the public prune call returns the deleted count and
+  cleanup errors during automatic creation cleanup are logged via `warn`
+  without blocking the new campaign; there is no periodic background pruner;
 - resumes matching incomplete campaigns after restart under the same authority
   (verifying persisted/available outputs, re-dispatching missing steps with new
   leases/fencing, skipping completed/verified steps); changed plan/source/
@@ -222,7 +233,14 @@ Catalog operations (single source in `nod-application/src/catalog.rs`):
   (see [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md)
   and
   [build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md)).
-- Last recorded full gate at baseline `f2c056e`: 1459 tests passed, 0 failed,
+- Campaign retention pruning: `campaign_retention_prunes_only_expired_terminal_states`,
+  `campaign_retention_skips_locked_campaigns` and
+  `campaign_retention_runs_automatically_on_new_campaign_creation_only` in
+  `crates/nod-infrastructure/tests/build_distributed_d2.rs` cover terminal
+  age/boundary/active/missing/future/locked retention, idempotent re-run,
+  automatic new-campaign-only pruning, exclusion of resume/load and the
+  current campaign id, and cleanup failure logged without blocking creation.
+- Last recorded full gate at baseline `796e195`: 1462 tests passed, 0 failed,
   13 ignored; 5 ignored release benchmarks passed separately. Acceptance gate
   commands, `doCheck = false` package nuance and flake check list are in
   [verification-matrix.md](../verification-matrix.md).

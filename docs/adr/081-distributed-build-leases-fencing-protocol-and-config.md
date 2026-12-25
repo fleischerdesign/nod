@@ -75,7 +75,10 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   bounded lease history 512, nonce history 4096, result history 512). Local
   content-addressed build graphs/blobs use
   `<state>/shared/build-artifacts/{graphs,blobs}`. These follow the existing
-  `state/shared.rs` helpers and `PrivatePullPermitStore` pattern.
+  `state/shared.rs` helpers and `PrivatePullPermitStore` pattern. On creation
+  of a new campaign in `start_campaign` (not resume/load), the coordinator
+  prunes expired terminal campaign documents per `[build].campaign_retention_secs`
+  under per-campaign locks where configured (see Known limits).
 - **Existing authority primitive is not reused as a multi-lease store.**
   `AuthorityState`/`DesiredStateLease` in `nod-domain/src/authority.rs`
   models one active desired-state lease with epoch/sequence checks, renew
@@ -318,9 +321,17 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   per-output artifact/evidence packaging and GC-root lease release; D4
   hardening tests cover the observed failure/crash windows and benchmark
   numbers document orchestration overhead.
-- Known limits: GC-root release is best-effort; `campaign_retention_secs` is
-  validated but automatic state pruning is not enforced; external/global
-  consensus and Nix remote-store protocol are deliberately absent.
+- Known limits: GC-root release is best-effort; campaign retention pruning is
+  enforced only when a new campaign is created in `start_campaign` (terminal
+  states `completed`/`failed`/`cancelled` whose `updated_at.or(started_at)` is
+  strictly older than `campaign_retention_secs` are deleted under per-campaign
+  locks where configured; active phases, recent/at-boundary terminal
+  campaigns, missing/future timestamps, the campaign id being created and
+  busy-locked campaigns are retained fail-closed; already-deleted documents
+  are ignored; cleanup errors are logged via `warn` without blocking creation;
+  no pruning runs on resume/load, status reads or every tick, and there is no
+  periodic background pruner); external/global consensus and Nix remote-store
+  protocol are deliberately absent.
 
 ## Rejected alternatives
 

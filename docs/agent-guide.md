@@ -968,7 +968,12 @@ authority; builders enforce local slots/quotas.
   (1..=1024, default 4), `max_retries` (0..=64, default 2),
   `step_timeout_secs` (1..=604800, default 1800), `min_free_bytes` (default
   256 MiB, <=2^60), `campaign_retention_secs` (1..=31536000, default 604800;
-  validated, automatic pruning is not enforced);
+  on new campaign creation, terminal campaigns whose
+  `updated_at.or(started_at)` is strictly older than this window are pruned
+  fail-closed under per-campaign locks; active/recent/boundary/missing/future/
+  locked campaigns and the campaign id being created are retained; no pruning
+  on resume/load, status reads or every tick, and no periodic background
+  pruner);
 - `pull_mode` (default false; outbound builder claim loop),
   `default_verification` (`trusted-builder` default | `content-addressed` |
   `rebuild-verify`), `batching { enabled = false, max_steps_per_batch = 16,
@@ -1004,6 +1009,15 @@ with rollback on save failure. Content-addressed build graphs/blobs live in
 state fails typed (`build.state_inconsistent`); changed plan/source/
 verification on resume fails `build.resume_mismatch`. Campaign GC-root leases
 are released on completion/failure/cancel, best-effort with logged failures.
+When a new campaign is created (`start_campaign`, not resume/load, status read
+or tick), the coordinator prunes persisted terminal campaigns
+(`completed`/`failed`/`cancelled`) whose `updated_at.or(started_at)` is
+strictly older than `[build].campaign_retention_secs` under per-campaign locks
+where configured; active phases, recent/at-boundary terminal campaigns,
+missing/future timestamps, the campaign id being created and busy-locked
+campaigns are retained fail-closed; already-deleted documents are ignored;
+the public prune call returns the deleted count and cleanup errors are logged
+via `warn` without blocking creation. There is no periodic background pruner.
 
 **CLI, catalog and MCP.** `nod build` accepts `--distributed`, `--plan`,
 `--status`, `--cancel`, `--campaign ID`, `--node-config PATH`,
@@ -1164,7 +1178,10 @@ Limits: no per-step splitting across machines, no Nix remote-store wire
 protocol, no speculative duplicate execution, no consensus/leader election or
 shared rollout authority, Lix CA/dynamic/impure derivations unsupported
 (CppNix remains a CI constraint), campaign GC-root release best-effort,
-`campaign_retention_secs` not auto-pruned, and `rebuild-verify` requires an
+campaign retention pruning only on new campaign creation (terminal campaigns
+older than `campaign_retention_secs` pruned under per-campaign locks;
+active/recent/boundary/missing/future/locked retained fail-closed; no
+periodic background pruner), and `rebuild-verify` requires an
 explicit adapter marker plus two independent eligible builders. Verification
 evidence and numbers: D4 tests (`build_hardening`, `build_adapter_agnosticism`,
 `build_protocol_hardening`, domain properties), VM checks

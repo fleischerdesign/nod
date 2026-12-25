@@ -95,14 +95,16 @@
   adapter end-to-end proof plus vendor-isolation guard, ignored release
   benchmark baseline (`docs/performance/distributed-build-benchmark.md`),
   full VM checks `vm-gitops-distributed` and `vm-gitops-federation`; full gate
-  recorded 1459 passed / 0 failed / 13 ignored at baseline `f2c056e` (package
+  recorded 1462 passed / 0 failed / 13 ignored at baseline `796e195` (package
   `doCheck = false`; full suite via `cargo test --no-fail-fast --offline`).
 - Limits: no splitting one atomic step/derivation across machines, no Nix
   remote-store wire protocol, no straggler speculation, no consensus/global
   fair-share scheduler, Lix CA/dynamic/impure unsupported (CppNix CI
   constraint), RebuildVerify needs explicit metadata + two eligible builders,
-  GC-root release best-effort, `campaign_retention_secs` validated but not
-  auto-pruned.
+  GC-root release best-effort, campaign retention pruning on new campaign
+  creation only (terminal states older than `campaign_retention_secs` pruned
+  under per-campaign locks; active/recent/boundary/missing/future/locked
+  retained; no periodic background pruner).
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,
@@ -231,7 +233,7 @@
   artifact transfer, TLS fallback, coordinator/gateway desired-state authority,
   cache HTTP/peer/rollout/build-through/fleet flows, policy/approvals/agent
   auth/audit and no-SSH package checks. Last recorded full gate at baseline
-  `f2c056e`: 1459 passed, 0 failed, 13 ignored (`doCheck = false` package; full
+  `796e195`: 1462 passed, 0 failed, 13 ignored (`doCheck = false` package; full
   suite via `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,
   coordinator operations, audit/policy overhead, large `iroh-blobs` transfer,
@@ -268,8 +270,10 @@
   counters are rendered in JSON and Prometheus).
 - **Distributed Build follow-ups (explicit limits)**: CppNix fixtures/
   compatibility for CA/dynamic/impure derivations (Lix rejects them typed),
-  automatic campaign-state retention pruning (`campaign_retention_secs` is
-  validated but not enforced), optional future Nix remote-store-over-Iroh
+  periodic/background campaign retention pruning (current pruning runs only
+  on new campaign creation, never on resume/status/tick; active/recent/
+  boundary/missing/future/locked campaigns are retained fail-closed), optional
+  future Nix remote-store-over-Iroh
   adapter as a separate non-core adapter, and federated capacity policy beyond
   local grants/one-slot reservation (no consensus/global fair-share scheduler
   is claimed).

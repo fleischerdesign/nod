@@ -138,7 +138,12 @@ operations are added.
   RebuildVerify second-builder requirement.
 - `crates/nod-infrastructure/tests/build_distributed_d2.rs`: D2/D3 campaign,
   lease/admission, failover, rebuild verification, federation and catalog plan
-  preview tests (see the peer specs).
+  preview tests, plus enforced campaign-retention pruning tests
+  (`campaign_retention_prunes_only_expired_terminal_states`,
+  `campaign_retention_skips_locked_campaigns`,
+  `campaign_retention_runs_automatically_on_new_campaign_creation_only`) covering
+  terminal age/boundary/active/missing/future/locked retention, idempotent
+  re-run and non-blocking cleanup failure (see the peer specs).
 - `crates/nod-infrastructure/tests/build_artifact_transfer.rs`: local Iroh
   artifact-plane graph transfer between nodes.
 - `crates/nod-infrastructure/tests/build_hardening.rs`,
@@ -172,7 +177,15 @@ operations are added.
   (ADR-082).
 - Campaign GC-root release is best-effort during cleanup; failed releases are
   logged and may require manual cleanup. `[build].campaign_retention_secs` is
-  validated config but automatic campaign pruning is not enforced.
+  enforced on new campaign creation in `start_campaign` (not resume/load,
+  status reads or every tick): terminal `completed`/`failed`/`cancelled`
+  campaigns whose `updated_at.or(started_at)` is strictly older than the
+  window are deleted under per-campaign locks where configured; active
+  phases, recent/at-boundary terminal campaigns, missing/future timestamps,
+  the campaign id being created and busy-locked campaigns are retained
+  fail-closed; already-deleted documents are ignored; cleanup errors are
+  logged via `warn` without blocking the new campaign; there is no periodic
+  background pruner.
 - Gate note: `nix build .#default` builds the release binary with
   `doCheck = false`; the full test suite runs through
   `cargo test --no-fail-fast --offline`, and `nix flake check` runs the 14

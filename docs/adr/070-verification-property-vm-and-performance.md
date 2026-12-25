@@ -13,8 +13,9 @@
 > and `nix flake check`, which now runs 14 checks adding `vm-gitops-distributed`
 > and `vm-gitops-federation` plus the cache/tree checks. Distributed build
 > tests and the D4 benchmark baseline (ADR-080–083) are mapped in
-> [verification-matrix.md](../verification-matrix.md); the 2026-12-25 baseline
-> recorded 1459 passed, 0 failed, 13 ignored.
+> [verification-matrix.md](../verification-matrix.md); the latest recorded
+> full gate at baseline `796e195` passed 1462 tests, 0 failed, 13 ignored
+> (including enforced campaign-retention pruning tests).
 
 ## Context
 

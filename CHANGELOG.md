@@ -85,7 +85,10 @@ through the single `nod` CLI/catalog/MCP and node config/module.
   matrices (corrupt/cross-schema state, coordinator crash/resume/takeover,
   builder restart/save-failure rollback, duplicate/lost results, cancel
   races, policy reload denial, input/output/verifier corruption, disk/quota/
-  GC-root/transport failures, wrong-peer/wrong-target admission), domain
+  GC-root/transport failures, wrong-peer/wrong-target admission), campaign
+  retention pruning on new campaign creation (terminal age/boundary,
+  active/recent/missing-timestamp/future/locked retention, idempotent re-run
+  and cleanup failure logged without blocking start), domain
   property/model tests, protocol codec/fuzz/feature-hardening tests, second
   non-Nix adapter proof, ignored release benchmark baseline
   (`docs/performance/distributed-build-benchmark.md`), and real-Nix VM checks
@@ -95,8 +98,12 @@ through the single `nod` CLI/catalog/MCP and node config/module.
 
 - `[build]`: `adapters`, `slots`, `lease_ttl_secs`,
   `lease_renew_interval_secs`, `max_parallel`, `max_retries`,
-  `step_timeout_secs`, `min_free_bytes`, `campaign_retention_secs`,
-  `pull_mode`, `default_verification`, `batching`, `coordinator_quotas`,
+  `step_timeout_secs`, `min_free_bytes`, `campaign_retention_secs` (on new
+  campaign creation, terminal campaigns whose `updated_at.or(started_at)` is
+  strictly older than this window are pruned fail-closed; active/recent/
+  boundary/missing/future/locked campaigns and the id being created are
+  retained; no periodic background pruner), `pull_mode`,
+  `default_verification`, `batching`, `coordinator_quotas`,
   `platforms`, `features`, `adapter_settings`; builder role validation requires
   `build.execute`, adapters, artifacts and `store.serve`.
 - `[gitops.build]`: `distributed`, `verification`.
@@ -107,14 +114,24 @@ through the single `nod` CLI/catalog/MCP and node config/module.
   `docs/reference/schemas/protocol/` and operation schemas under
   `docs/reference/schemas/`.
 
+- **Campaign retention**: creating a new campaign in `start_campaign` prunes
+  persisted terminal campaigns (`completed`/`failed`/`cancelled`) whose
+  `updated_at.or(started_at)` is strictly older than `[build].campaign_retention_secs`
+  using per-campaign locks where configured; active phases, recent/at-boundary
+  terminal campaigns, missing/future timestamps, the campaign id being created
+  and busy-locked campaigns are retained fail-closed; already-deleted
+  documents are ignored; cleanup errors are logged via `warn` without blocking
+  creation. No pruning runs on resume/load, status reads or every tick; there
+  is no periodic background pruner.
+
 ### Verification
 
 Coverage is tracked in [docs/verification-matrix.md](docs/verification-matrix.md).
-The D4 baseline gate recorded 1459 passed, 0 failed, 13 ignored (`cargo test
---no-fail-fast --offline`), the 5 ignored release benchmarks passing
-separately, `nix build .#default` proving the release binary with
-`doCheck = false`, and `nix flake check` covering 14 checks including
-`vm-gitops-distributed` and `vm-gitops-federation`.
+The current D4 gate recorded 1462 passed, 0 failed, 13 ignored (`cargo test
+--no-fail-fast --offline` at baseline `796e195`), the 5 ignored release
+benchmarks passing separately, `nix build .#default` proving the release
+binary with `doCheck = false`, and `nix flake check` covering 14 checks
+including `vm-gitops-distributed` and `vm-gitops-federation`.
 
 ### Breaking changes and migration
 
@@ -148,9 +165,15 @@ separately, `nix build .#default` proving the release binary with
   CI/future constraint and unsupported shapes fail typed. `RebuildVerify`
   requires explicit adapter/step metadata and two distinct eligible builders.
 - Campaign GC-root release is best-effort (logged failure; roots may remain
-  for manual cleanup). `[build].campaign_retention_secs` is validated config
-  but automatic pruning is not enforced.
-- Release benchmarks are single-host loopback baselines using a mock/non-Nix
+  for manual cleanup). `[build].campaign_retention_secs` pruning is enforced
+  only when a new campaign is created: persisted terminal campaigns
+  (`completed`/`failed`/`cancelled`) strictly older than the window are
+  deleted under per-campaign locks; active/recent/at-boundary/missing-timestamp/
+  future/locked campaigns and the id being created are retained fail-closed,
+  already-deleted documents are ignored, and cleanup errors are logged without
+  blocking creation. No pruning runs on resume/load, status reads or ticks,
+  and there is no periodic background pruner. Release benchmarks are
+  single-host loopback baselines using a mock/non-Nix
   campaign and trivial Nix fixtures; batched comparison used larger slot/
   max_parallel capacity as documented, so only lease counts isolate batching.
   No WAN/public relay, real cloud S3, production SaaS/gateway or public DHT

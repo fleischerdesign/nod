@@ -261,8 +261,10 @@ read-only catalog operations and the CLI.
   D4 release benchmark baseline in
   `docs/performance/distributed-build-benchmark.md` (single-host loopback,
   documented methodology/limits); limits include Lix CA/dynamic/impure
-  unsupported, no Nix remote-store wire protocol or consensus, best-effort
-  GC-root release and validated-but-not-auto-pruned campaign retention.
+  unsupported, no Nix remote-store wire protocol or consensus, GC-root
+  release is best-effort; campaign retention pruning runs only on new
+  campaign creation (terminal states older than the window; active/recent/
+  boundary/missing/future/locked retained; no periodic background pruner).
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
   implemented in this repository.
