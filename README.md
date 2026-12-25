@@ -1,6 +1,6 @@
 # nod — Universal Nix Orchestration & Deployment Engine
 
-`nod` is a single-binary NixOS orchestration, deployment and fleet-control engine written in Rust. It discovers `nixosConfigurations` from a flake, evaluates and builds closures through node capabilities, transfers content-addressed artifacts, activates and rolls back configurations under a target-side lock, and exposes one typed operation catalog to the CLI, MCP server and daemon control socket.
+`nod` is a single-binary NixOS orchestration, deployment and fleet-control engine written in Rust. It discovers `nixosConfigurations` from a flake, evaluates and builds closures through node capabilities, can split one closure's build graph across a configured builder pool, transfers content-addressed artifacts, activates and rolls back configurations under a target-side lock, and exposes one typed operation catalog to the CLI, MCP server and daemon control socket.
 
 Remote node communication uses the transport-neutral **nod node protocol over Iroh** (QUIC, NodeId identity, self-hosted or configured relays, direct/LAN connections) with an optional outbound **TLS fallback gateway**. SSH is not a nod transport or dependency, and nod opens no inbound TCP listener by default; the only opt-in inbound listener is the plain-HTTP Nix binary-cache compatibility frontend (`[cache.http]`, off by default) intended behind a TLS-terminating reverse proxy. Bootstrap, enrollment-token delivery and operator rescue remain out-of-band. The core is vendor- and SaaS-agnostic: self-hosted use has full policy, approvals, audit, authority and coordinator parity without license gates or phone-home; hosted multi-tenant products are outside this repository.
 
@@ -52,19 +52,20 @@ Add nod as a flake input and import its NixOS module; full options are documente
 
 ## Key features
 
-- **Unified node runtime**: one `nod` binary provides the CLI, `nod mcp`, `nod daemon`, capability presets, coordinator observation and a coordinator worker library; nodes are equal in software and differ by enabled capabilities, runtime preconditions and local policy. `nod daemon` always runs the node runtime; GitOps (`[gitops]` scope), provider reconciliation (`[providers].reconcile`) and target pull execution (`[gitops.pull]`) are independently configured optional workers, and runtime-only nodes need no flake checkout, GitOps scope or writer lock.
+- **Unified node runtime**: one `nod` binary provides the CLI, `nod mcp`, `nod daemon`, capability presets, coordinator observation and a coordinator worker library; nodes are equal in software and differ by enabled capabilities, runtime preconditions and local policy. `nod daemon` always runs the node runtime; GitOps (`[gitops]` scope), provider reconciliation (`[providers].reconcile`), target pull execution (`[gitops.pull]`) and the distributed build builder/coordinator workers (`[build]`) are independently configured optional workers, and runtime-only nodes need no flake checkout, GitOps scope or writer lock.
 - **Open capability model**: validated capability descriptors and explicit enablement; plugin/provider capability descriptors; open roles/labels/tags, secret-backend descriptors (built-in `sops`/`agenix` as data), topology/inventory format registry, init templates and artifact kinds/transports; strict current config schemas with no legacy aliases.
-- **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
+- **Capability-routed execution**: `exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`, `exec.status`, `exec.generations`, `exec.store`, `exec.events`, `build.execute`, optional `exec.command`, `git.sync`, `source.import`, `store.pull`, `store.serve`, `cache.serve`, `provider.run` and `coordinate.*` capabilities are advertised, routed and enforced through one catalog.
 - **Iroh data plane**: `iroh-blobs` content-addressed artifact transfer with BLAKE3 verification, signed manifests, chunking, bounded parallel pulls, resume after partial failure, Nix store export/import, signature/trust checks and disk-space preflight.
 - **Namespace cache and peer mesh**: FastCDC/BLAKE3 content-addressed cache engine with zstd/none variants, embedded redb index, Nix-compatible opt-in HTTP read/write frontend, server-side signing/trust/conflict/proof-of-possession handling, signing-key rotation/retirement/revocation, pins/closure-aware GC/export/delete/index rebuild, Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1 staging, optional Tier 1b bounded peer cache, Tier 2 cache nodes and rollout-aware prefetch/fetch/source selection, policy-gated `exec.build` build-through, optional S3-compatible object storage (single-writer index semantics), and non-destructive `cache scrub` with policy/approval-gated `cache repair`. Limits: no xz/bzip2, no built-in TLS, no public discovery/DHT, no fleet-wide replication, no multi-writer S3 guarantee.
-- **GitOps 2.0**: deterministic `GitOpsPlan` with pinned source snapshot (revision/source path/digest), canonical `plan_hash` bound to approvals and shared by `nod plan`/`nod sync`/deploy; `[gitops.build]` builder pool with deterministic fan-out, ordered fallbacks, pinned source provisioning and verified artifact distribution (direct trusted builder→target or executor-mediated); persisted rollout state with semantic resume, changed-plan/corrupt-state refusal, authority epochs and federated disjoint-scope validation/cross-scope dependency rejection; signed `gitops-permit-v1` pull permits with target-side verification, policy/trust, activation lock, health polling, rollback and offline retry (`nod sync pull-status`). No consensus/leader election or split-closure multi-builder Nix store protocol is claimed.
+- **GitOps 2.0**: deterministic `GitOpsPlan` with pinned source snapshot (revision/source path/digest), canonical `plan_hash` bound to approvals and shared by `nod plan`/`nod sync`/deploy; `[gitops.build]` builder pool with deterministic fan-out, ordered fallbacks, pinned source provisioning and verified artifact distribution (direct trusted builder→target or executor-mediated); persisted rollout state with semantic resume, changed-plan/corrupt-state refusal, authority epochs and federated disjoint-scope validation/cross-scope dependency rejection; signed `gitops-permit-v1` pull permits with target-side verification, policy/trust, activation lock, health polling, rollback and offline retry (`nod sync pull-status`). `[gitops.build].distributed` (`off|auto|required`) and `verification` integrate distributed build plans/campaigns into the deterministic GitOps plan/hash and pre-activation trust path; no consensus/leader election is claimed for rollouts.
+- **Distributed build (D0–D4)**: a generic, build-system-agnostic `BuildGraph`/adapter SPI (Nix adapter first; a second non-Nix test adapter proves the boundary) schedules one pinned closure's independent steps across builders with signed `build-graph-v1` leases/fencing, deterministic planning and `plan_hash`, concurrency/batching, verified-cache skipping, candidate failover and typed errors (`build.*`). Output verification modes are `trusted-builder` (explicit trust), `content-addressed` (expected content/NAR identity) and `rebuild-verify` (explicit adapter metadata + independent second builder comparing canonical content/NAR digests, never timestamped manifest hashes), with quarantine/no activation on mismatch. A coordinator worker/daemon campaign host and runtime-only builder worker persist campaign state (`shared/build-campaigns/`) and private lease/fencing state (`private/build/state.json`), support crash resume and epoch takeover, explicit per-coordinator quotas/fairness for federated shared builders, and pull/claim mode without an inbound listener. Exposed through `nod build --distributed|--plan|--status|--cancel`, six catalog/MCP operations (`build_plan`, `build_status`, `build_cancel`, `build_builders`, `build_queue`, `build_leases`), NixOS `nod.node.build`/`nod.node.gitops.build.distributed|verification`, events/audit/usage/metrics and VM checks `vm-gitops-distributed`/`vm-gitops-federation`. Limits: no splitting one atomic step across machines, no Nix remote-store wire protocol, no speculative duplicate execution, no consensus, Lix CA/dynamic/impure derivations remain unsupported, GC-root release is best-effort and `campaign_retention_secs` is validated but not auto-pruned.
 - **Fleet lifecycle**: `switch`, `test`, `boot`, `build`, `plan`, `diff`, `drift`, `rollback`, canary/batch rollouts, DAG dependency waves, maintenance windows and health verdicts, serialized on the target by `/run/nod/deploy.lock`. Build placement honors `--builder` (where offered) > `.nod.toml` `build_host` > flake `config.nod.build.buildHost` > `[gitops.build].pool` (ordered fallbacks) > the target's `exec.build` (`allow_self_build`) > local fallback (`allow_local_fallback`); inspection resolves closures without building and deployments realize only the drift set per builder group.
 - **Remote security**: Ed25519 node identity, enrollment/rotation/revocation, trust anchors, tenant/trust-domain binding, signed requests/delegation grants/approval assertions, replay protection, authority/lease epochs, signed desired-state updates and strict policy conjunction across mandatory system, local and signed platform layers with atomic fail-closed reload.
 - **Agent credentials**: per-agent `nod agent add|list|revoke|rotate` tokens (hashed in daemon-private state, optional owner binding), `agent:` actors and `NOD_AGENT_TOKEN` authentication for CLI/MCP through the daemon.
 - **Governance and audit**: single-use daemon-mediated approvals and pending requests, private/shared state layout, node-signed Ed25519 SHA-256 hash-chained audit log with head anchor, offline forwarding buffer with acknowledged batches, and `nod audit --verify`.
 - **Coordinator worker library**: node registry/presence, offline desired-state queue, lease/conflict tracking, fleet capability routing, audit collection and artifact/secret test ports; `nod coordinator status|nodes|queue|leases` observes a persisted snapshot. This is a generic library/harness, not a SaaS product.
 - **Providers**: manifest-driven provider protocol with JSON Schema 2020-12 settings validation, generic optional operations and a generic HTTP provider (`nod-provider-http`).
-- **Machine interface**: one capability catalog (52 operations) for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
+- **Machine interface**: one capability catalog (58 operations; 57 MCP tools, 29 read-only, 17 streaming including `build_plan`) for CLI/MCP schemas and annotations, one JSON envelope contract, deterministic exit codes 0–4, and committed schema snapshots under `docs/reference/schemas/`.
 - **Offline/self-hosted**: no license gate, phone-home or mandatory SaaS connection; local UDS control, local/Iroh direct or self-hosted relay operation, and deterministic loopback/local-relay tests. Cache storage backends, endpoint tiers, scrub/repair and multi-node VM/benchmark verification are implemented; cache TLS termination remains expected at a reverse proxy.
 
 ## CLI overview
@@ -78,8 +79,12 @@ nod capabilities --json
 nod switch [TARGET/GLOB] [--tag TAG] [--role ROLE] [--all] [--strategy batch|canary]
 nod test   [TARGET/GLOB] [--all]
 nod boot   [TARGET/GLOB] [--all]
-# Build on the configured buildHost/pool (--builder overrides this run)
-nod build  [TARGET] [--builder HOST] [--out-link PATH]
+# Build on the configured buildHost/pool (--builder overrides this run),
+# or run a distributed graph build/campaign with plan/status/cancel
+nod build  [TARGET/GLOB] [--tag TAG] [--role ROLE] [--all] [--builder HOST] [--out-link PATH]
+nod build  [TARGET] [--distributed] [--plan] [--status] [--cancel --campaign ID]
+           [--campaign ID] [--verification MODE] [--adapter ID] [--pool SELECTOR]...
+           [--node-config PATH] [--approval-id ID] [--reason TEXT]
 nod plan   [TARGET/GLOB] [--all]
 nod diff   [TARGET/GLOB] [--all]
 nod drift  [TARGET/GLOB] [--all]
@@ -123,9 +128,9 @@ Global output flags: `--json` emits exactly one envelope on stdout; `--json-stre
 
 ## Node configuration and transport
 
-Node config TOML (`--node-config`) and the generated NixOS module options cover identity/enrollment, tenant/trust-domain and anchors, enabled capabilities and plugin descriptors, open labels/tags/roles, peers, `[transport.iroh]`, optional `[transport.tls_fallback]`, policy, state dirs, providers (including `reconcile`), complete `[gitops]` worker/build/pull settings, `[coordinator]`, `[authority]`, `[lease]`, artifacts and `[audit.forward]`. `.nod.toml` is the only project config filename; legacy `nod.toml`, SSH fields, fixed host roles and snake_case aliases are rejected. The NixOS module splits runtime service options (`options.nod.daemon`) from strict node config (`options.nod.node`, including `node.gitops` and `node.providers.reconcile`) and renders one `nod-daemon` unit with `--node-config /etc/nod/node.toml`; runtime-only hosts need no GitOps scope or flake path. See `docs/reference/configuration.md` for the schema summary.
+Node config TOML (`--node-config`) and the generated NixOS module options cover identity/enrollment, tenant/trust-domain and anchors, enabled capabilities and plugin descriptors, open labels/tags/roles, peers, `[transport.iroh]`, optional `[transport.tls_fallback]`, policy, state dirs, providers (including `reconcile`), complete `[gitops]` worker/build/pull settings (`distributed`/`verification` included), `[coordinator]`, `[authority]`, `[lease]`, `[build]` distributed builder/coordinator settings, artifacts and `[audit.forward]`. `.nod.toml` is the only project config filename; legacy `nod.toml`, SSH fields, fixed host roles and snake_case aliases are rejected. The NixOS module splits runtime service options (`options.nod.daemon`) from strict node config (`options.nod.node`, including `node.build`, `node.gitops` and `node.providers.reconcile`) and renders one `nod-daemon` unit with `--node-config /etc/nod/node.toml`; `nod.node.build` mirrors `[build]` and appends `build.execute`/`store.serve`/`store.pull` when set, while runtime-only hosts need no GitOps scope or flake path. See `docs/reference/configuration.md` for the schema summary.
 
-The state directory uses one current layout: root `0750`, daemon-private `private/` `0700` (`0600` files: node key, identity state, operation journal, `approvals.json` v3, `agents.json` v1, signed `audit.jsonl`/key/head, authority state, platform policy, target `pull-permits.json`), public `audit.pub` `0644`, and shared `shared/` `2770` (`0660` files: `state.json`, `gitops-rollout.json`, `sync.lock`, `runtime.lock`, `events.jsonl` with rotation, `providers/`, `coordinator-state.json`, artifact cache, and namespace cache under `shared/cache/` with `chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral `stage/`, optional `peer-cache/`, public-only `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, and scratch `tmp/`/`staging/`; with S3 storage immutable objects stay in the bucket while index/staging/keys stay local). Legacy root-level state/approval files are rejected.
+The state directory uses one current layout: root `0750`, daemon-private `private/` `0700` (`0600` files: node key, identity state, operation journal, `approvals.json` v3, `agents.json` v1, signed `audit.jsonl`/key/head, authority state, platform policy, target `pull-permits.json`, builder lease/fencing/result state `build/state.json`), public `audit.pub` `0644`, and shared `shared/` `2770` (`0660` files: `state.json`, `gitops-rollout.json`, `sync.lock`, `runtime.lock`, `events.jsonl` with rotation, `providers/`, `coordinator-state.json`, artifact cache, content-addressed build graph/blob store under `build-artifacts/`, campaign documents/locks under `build-campaigns/`, and namespace cache under `shared/cache/` with `chunks/`, `manifests/`, `variants/`, `metadata.redb`, ephemeral `stage/`, optional `peer-cache/`, public-only `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, and scratch `tmp/`/`staging/`; with S3 storage immutable objects stay in the bucket while index/staging/keys stay local). Legacy root-level state/approval files are rejected.
 
 `[transport.iroh]` selects `relay_mode = "direct_only" | "disabled" | "configured" | "default"`, explicit `relay_urls`, optional `relay_tls_roots` for self-hosted relay CAs, discovery settings, bind address/IPv4/IPv6/port, connection/stream limits and timeouts. Public n0 relays are never used unless `relay_mode = "default"` is explicitly set. Network requirements are outbound UDP/QUIC to relays/peers and optional inbound UDP for direct connectivity; the transport opens no inbound TCP listener (the opt-in HTTP cache frontend is separate).
 
@@ -139,27 +144,49 @@ The NixOS module renders one `nod-daemon` systemd unit with private/shared state
 nod mcp [--flake PATH] [--read-only]
 ```
 
-Catalog-driven stdio MCP server: 51 tools (all catalog operations except `capabilities_list`), 24 read-only tools with `--read-only` (including `pull_status`), resources `nod://guide` and `nod://capabilities`, progress notifications for supplied progress tokens, and no shell/exec/SSH tools, HTTP/SSE transport or MCP Tasks.
+Catalog-driven stdio MCP server: 57 tools (all 58 catalog operations except `capabilities_list`), 29 read-only tools with `--read-only` (including `pull_status` and the read-only `build_plan`/`build_status`/`build_builders`/`build_queue`/`build_leases` operations), resources `nod://guide` and `nod://capabilities`, progress notifications for supplied progress tokens, and no shell/exec/SSH tools, HTTP/SSE transport or MCP Tasks.
 
 ## Quality gate and verification
 
 ```bash
 nix develop -c cargo fmt --all -- --check
-nix develop -c cargo clippy --all-targets -- -D warnings
-nix develop -c cargo test --no-fail-fast
-nix build .#default --no-link
+nix develop -c cargo clippy --all-targets --offline -- -D warnings
+nix develop -c cargo test --no-fail-fast --offline
+nix build .#default --no-link --print-out-paths
 nix flake check
 ```
 
-`nix flake check` runs provider checks, `module-eval` and the deterministic offline `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests (`pkgs.testers.nixosTest`). VM tests use loopback/local self-hosted relays only and exercise systemd/state/identity, direct/local-relay Iroh fleet deployment/rollback/lock, GitOps pool fan-out/fallback/source provisioning/artifact distribution, signed pull-permit delivery/policy/offline retry/persisted rollout state, artifact transfer, TLS fallback, coordinator/gateway topology, cache HTTP/peer/build-through/rollout/fleet flows, policy/approvals/audit and no-SSH package checks. S3-compatible storage is covered by offline conformance/integration tests (no real cloud service). Performance baseline methodology and numbers live in `docs/performance/iroh-baseline.md` and `docs/performance/cache-benchmark.md`; verification matrix coverage and deferrals are tracked in `docs/verification-matrix.md`.
+`nix build .#default` builds the release `nod` binary with `doCheck = false`
+(the full test suite runs through `cargo test --no-fail-fast --offline`; the
+package avoids recompiling every test binary in the Nix sandbox). At baseline
+`f2c056e` the last full gate recorded 1459 passed, 0 failed, 13 ignored (5
+ignored release benchmarks pass separately). `nix flake check` runs the 14
+checks: `providers`, `module-eval` and the deterministic offline `vm-daemon`,
+`vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
+`vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
+`vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests
+(`pkgs.testers.nixosTest`). VM tests use loopback/local self-hosted relays
+only and exercise systemd/state/identity, direct/local-relay Iroh fleet
+deployment/rollback/lock, GitOps pool fan-out/fallback/source
+provisioning/artifact distribution, signed pull-permit delivery/policy/offline
+retry/persisted rollout state, distributed graph campaigns across builders
+with `RebuildVerify`/federation quotas, artifact transfer, TLS fallback,
+coordinator/gateway topology, cache HTTP/peer/build-through/rollout/fleet
+flows, policy/approvals/audit and no-SSH package checks. S3-compatible storage
+is covered by offline conformance/integration tests (no real cloud service).
+Performance baseline methodology and numbers live in
+`docs/performance/iroh-baseline.md`, `docs/performance/cache-benchmark.md` and
+`docs/performance/distributed-build-benchmark.md` (plus the D0 spike
+`docs/performance/distributed-build-d0-spike.md`); verification matrix
+coverage and deferrals are tracked in `docs/verification-matrix.md`.
 
 ## Architecture
 
 Hexagonal architecture in workspace crates:
 
-- `crates/nod-domain`: pure entities, value objects, state machines, policy/trust/authority/artifact models and port traits; no I/O.
-- `crates/nod-application`: use cases, typed operations, capability catalog, governance, remote security, audit forwarding and execution routing.
-- `crates/nod-infrastructure`: Nix, deployment, control, state, provider, identity, artifact, Iroh/TLS/transport and health adapters.
+- `crates/nod-domain`: pure entities, value objects, state machines, policy/trust/authority/artifact/build-graph/plan/lease/campaign/builder state models and port traits; no I/O.
+- `crates/nod-application`: use cases, typed operations, capability catalog, build plan/campaign coordinator/builder worker/protocol handlers, GitOps distributed integration, governance, remote security, audit forwarding and execution routing.
+- `crates/nod-infrastructure`: Nix (including the build graph planner/executor/verifier), deployment, control, state (campaign/builder state and locks), provider, identity, artifact/remote build transfer, Iroh/TLS/transport and health adapters.
 - `crates/nod-protocol`: transport-neutral framing, handshake, messages, semantics and JSON schemas.
 - `crates/nod-node`: node runtime/daemon, local capabilities, control socket, event journal and transports.
 - `crates/nod-engine`: composition root wiring (`wiring.rs`).
@@ -176,9 +203,11 @@ Hexagonal architecture in workspace crates:
 - [Cache comparison and limits](docs/architecture/cache-positioning.md)
 - [Configuration and contract reference](docs/reference/configuration.md)
 - [GitOps 2.0 model and plan spec](docs/spec/gitops-v2-model-and-plan.spec.md), [builder placement/distribution](docs/spec/gitops-builder-placement-and-distribution.spec.md), [rollout state/authority](docs/spec/gitops-rollout-state-and-authority.spec.md) and [pull permits](docs/spec/gitops-pull-permits.spec.md)
+- [Distributed build spec](docs/spec/distributed-build-core.spec.md), [adapter contract](docs/spec/build-system-adapter-contract.spec.md), [GitOps integration](docs/spec/gitops-distributed-build.spec.md), [RebuildVerify](docs/spec/build-rebuild-verification.spec.md) and [federation/shared builders](docs/spec/build-federation-and-shared-builders.spec.md)
+- [Distributed build D0 spike](docs/performance/distributed-build-d0-spike.md) and [D4 benchmark baseline](docs/performance/distributed-build-benchmark.md)
 - [Verification matrix](docs/verification-matrix.md)
 - [Iroh performance baseline](docs/performance/iroh-baseline.md) and [cache benchmark baseline](docs/performance/cache-benchmark.md)
-- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded) and [specifications](docs/spec/)
+- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded; distributed build ADRs 080–083) and [specifications](docs/spec/)
 - [Provider authoring](docs/provider-authoring.md)
 
 ## License

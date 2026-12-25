@@ -27,7 +27,7 @@ capabilities plus local preconditions and policy.
 A node's capabilities are validated namespaced ids (for example `exec.eval`,
 `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`, `exec.probe`,
 `exec.status`, `exec.generations`, `exec.store`, `exec.events`, `exec.command`,
-`store.pull`, `store.push`, `store.serve`, `git.sync`, `source.import`,
+`build.execute`, `store.pull`, `store.push`, `store.serve`, `git.sync`, `source.import`,
 `provider.run`, `coordinate.plan`, `coordinate.apply`, `coordinate.sync`,
 `coordinate.provider`, `peer.connect`, `transport.tls`, `transport.iroh`,
 `sign.audit`, `approvals.mediate`, `desired.gitops`, `cache.serve`, `cache.status`,
@@ -102,7 +102,9 @@ rejected:
   `enabled` runners with `name`, `command`, `settings_file`, `capabilities`,
   `capability_descriptors`); optional `[gitops]` (complete worker/build/pull
   settings with strict scope validation; see the GitOps section below),
-  `[coordinator]`, `[authority]`, `[lease]`; `[exec.command]` (`enabled`
+  `[coordinator]`, `[authority]`, `[lease]`; optional `[build]` (distributed
+  builder/coordinator config; see the Distributed build section below);
+  `[exec.command]` (`enabled`
   default false, `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
   disabled by default; `namespace` default `default`, `cache_dir`,
   `chunk_pool` isolated|shared, `compression` zstd|none and level 1..=22,
@@ -142,17 +144,21 @@ rejected:
   `socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
   `eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
   `timeoutStopSec`, `extraArgs`); GitOps worker settings live under
-  `options.nod.node.gitops` (1:1 with `NodeConfig.gitops`, camelCase) and the
-  provider loop under `options.nod.node.providers.reconcile`; the module
-  appends `desired.gitops` when `node.gitops` is set and emits no GitOps sync
-  flags on the unit. It renders one `nod-daemon` systemd unit with
+  `options.nod.node.gitops` (1:1 with `NodeConfig.gitops`, camelCase),
+  distributed builder config under `options.nod.node.build` (distinct from
+  the flake per-host `options.nod.build`) and the provider loop under
+  `options.nod.node.providers.reconcile`; the module appends `desired.gitops`
+  when `node.gitops` is set, appends `build.execute`/`store.serve`/`store.pull`
+  when `node.build` is set and emits no GitOps sync flags on the unit. It
+  renders one `nod-daemon` systemd unit with
   `--node-config /etc/nod/node.toml`, optional `--flake`/`--config`/`--policy`/
   `--event-notify`, private/shared state permissions, `UMask 0007`, a PATH
   containing bash/coreutils/gawk/git/nix (no SSH packages), installs the node
   config (0644) and system policy (0644 when configured), and creates the
   `nod` service account by default. Runtime-only hosts need no flake path or
   GitOps scope; assertions cover package, state-dir match, GitOps/provider
-  paths, pull authority and cache/S3 invariants.
+  paths, pull authority, builder adapter/artifacts/store requirements and
+  cache/S3 invariants.
 
 ### Transport, network and out-of-band boundaries
 
@@ -254,6 +260,7 @@ root are rejected.
 | `private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
 | `private/platform-policy.json` | `0600` | signed platform policy layer |
 | `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v1) |
+| `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v1, bounded histories) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (internal memory) |
@@ -264,6 +271,8 @@ root are rejected.
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default content-addressed artifact cache |
+| `shared/build-artifacts/{graphs,blobs}` | shared | content-addressed build graph documents and build artifact blobs |
+| `shared/build-campaigns/` | `2770` dirs / `0660` files | distributed build campaign documents `<campaign-id>.json` (schema v1) and per-campaign `<campaign-id>.lock` |
 | `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded `chunks/`, `manifests/`, lazy `variants/`, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/<namespace>.json` public key lifecycle/revocation state (0660), `gc-roots/` persistent import GC roots, scratch `tmp/`/`staging/` (cleaned on startup) and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
 
 ## Discovery
@@ -281,7 +290,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **52 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **58 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -293,7 +302,10 @@ The v1 catalog contains **52 operations**: `capabilities_list`, `fleet_status`,
 `cache_gc`, `cache_pin`, `cache_unpin`, `cache_export`, `cache_delete`,
 `cache_rebuild_index`, `cache_peers`, `cache_fetch`, `cache_prefetch`,
 `cache_keys`, `cache_key_rotate`, `cache_key_retire`, `cache_key_revoke`,
-`cache_scrub` and `cache_repair`. They are also the MCP tool names.
+`cache_scrub`, `cache_repair`, `build_plan`, `build_status`, `build_cancel`,
+`build_builders`, `build_queue` and `build_leases`. They are also the MCP tool
+names except `capabilities_list` (57 MCP tools; 29 read-only with
+`--read-only`; 17 declare `streaming_events: true` including `build_plan`).
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -354,6 +366,18 @@ optional `details`. `code` defaults to the kind string; specific codes include
 `gitops.permit_target_mismatch`, `gitops.permit_duplicate`,
 `gitops.permit_stale_epoch`, `gitops.permit_stale_sequence`,
 `gitops.permit_action_not_allowed` and `gitops.permit_rejected`.
+Distributed build failures use stable `build.*` codes
+(`build.graph_invalid`, `build.adapter_unsupported`, `build.not_distributable`,
+`build.verification_unsupported`, `build.feature_unsupported`,
+`build.no_eligible_builder`, `build.plan_mismatch`, `build.input_unavailable`,
+`build.input_untrusted`, `build.output_mismatch`, `build.output_conflict`,
+`build.output_corrupt`, `build.verification_failed`, `build.execution_failed`,
+`build.disk_full`, `build.lease_expired`, `build.lease_conflict`,
+`build.stale_fencing`, `build.slot_exhausted`, `build.quota_exceeded`,
+`build.cancelled`, `build.timeout`, `build.builder_untrusted`,
+`build.builder_offline`, `build.state_inconsistent`, `build.resume_mismatch`,
+`build.authority_lost`, `build.policy_denied`, `build.approval_required`).
+
 `daemon.subscription_lagged` is the error form of a lagged follow-stream
 close, not a unary operation error. Invalid input failures use kind
 `invalid_input` and its default code `invalid_input` (exit 2).
@@ -398,12 +422,12 @@ not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the sixteen streaming operations
+- `--json-stream` prints NDJSON for the seventeen streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
   `rollback_apply`, `sync_plan`, `sync_apply`, `provider_plan`,
   `provider_apply`, `store_pull`, `store_serve`, `cache_push`, `cache_verify`,
-  `cache_gc`, `cache_fetch`, `cache_prefetch`) and for the CLI-only
-  `nod daemon events --follow` mode; `daemon_events` itself has
+  `cache_gc`, `cache_fetch`, `cache_prefetch`, `build_plan`) and for the
+  CLI-only `nod daemon events --follow` mode; `daemon_events` itself has
   `streaming_events: false` and MCP never follows. Event lines are
   `{"type":"event","record":<EventRecord>}` and normally the final line is
   `{"type":"result", ...envelope fields...}`. With `nod daemon events
@@ -614,16 +638,19 @@ observation contract; deleting it costs one drift check.
 
 1. **Observe**: `fleet_status`, `sync_status`, `provider_status`,
    `daemon_status`, `daemon_metrics`, `daemon_ownership`, `audit_list`,
-   `coordinator_status`.
+   `coordinator_status`, `build_status`, `build_builders`, `build_queue`,
+   `build_leases`.
 2. **Plan, diff or drift** (read-only, no activation):
    `fleet_plan`, `fleet_diff`, `fleet_drift`, `pull_status` (`nod sync
    pull-status`), `sync_plan` (`nod sync --once --dry-run` / `--plan`),
-   `provider_plan` (`nod reconcile <provider>`).
+   `provider_plan` (`nod reconcile <provider>`), `build_plan` (`nod build
+   --plan`).
 3. **Apply** only after the preview matches intent:
    `deploy_apply` (`nod switch|test|boot`), `rollback_apply` (`nod rollback`),
    `sync_apply` (`nod sync --once`), `provider_apply` (`nod reconcile
    <provider> --apply`), `provider_rollback` (`nod reconcile --rollback`),
-   `approval_request` (request an approval).
+   `approval_request` (request an approval), `build_cancel` (`nod build
+   --cancel --campaign ID`, destructive, approval-bound when policy requires).
 
 Effects are explicit: `read_only`, `state_changing` or `destructive`;
 idempotency is `pure`, `idempotent` or `non_idempotent`. `rollback_apply`
@@ -647,7 +674,10 @@ balanced round-robin over sorted targets; each group carries ordered
 fallback candidates and a failed builder retries only failed targets on the
 next candidate. `max_parallel` (default 4) bounds concurrent builder groups.
 A bad per-host builder fails only that target; a bad explicit `--builder`
-fails `nod build`.
+fails `nod build`. With `[gitops.build].distributed = "auto"|"required"`, the
+GitOps plan/hash and apply path additionally embed and execute per-target
+distributed build plans/campaigns as described in the Distributed build
+section below; `off` keeps the G2 single-builder closure path unchanged.
 
 Inspection, `sync status --drift`, `sync --plan`/`--dry-run` and `nod plan`
 resolve declared closures without building or activating. Preview returns a
@@ -915,6 +945,233 @@ test server only (no real cloud tests), no public discovery/relays required,
 no SSH, no fleet-wide replication, no cargo-fuzz/soak workspace and no
 automatic background rechunk/refetch.
 
+## Distributed build
+
+Distributed build evaluates one pinned source into a deterministic,
+build-system-agnostic `BuildGraph` and spreads its independent steps across a
+configured builder pool using signed leases/fencing, verified artifact
+transfer, policy/trust/verification and crash-safe campaign state. The Nix
+adapter is first; the SPI also has a non-Nix test adapter proving the boundary.
+One atomic step is built by one builder at a time (no per-step splitting across
+machines), there is no Nix remote-store wire protocol, no straggler
+speculation, and no consensus/leader election. A campaign has one coordinator
+authority; builders enforce local slots/quotas.
+
+**Configuration.** `[build]` is a strict node-config section (top-level
+`[lease]` remains the desired-state authority lease config):
+
+- `adapters` (open ids such as `nix`; empty disables distributed build and
+  keeps the existing path; unknown runtime adapters fail closed; max 64 unique
+  ids);
+- `slots` (1..=1024, default 1), `lease_ttl_secs` (1..=604800, default 60),
+  `lease_renew_interval_secs` (default 20, >0 and < TTL), `max_parallel`
+  (1..=1024, default 4), `max_retries` (0..=64, default 2),
+  `step_timeout_secs` (1..=604800, default 1800), `min_free_bytes` (default
+  256 MiB, <=2^60), `campaign_retention_secs` (1..=31536000, default 604800;
+  validated, automatic pruning is not enforced);
+- `pull_mode` (default false; outbound builder claim loop),
+  `default_verification` (`trusted-builder` default | `content-addressed` |
+  `rebuild-verify`), `batching { enabled = false, max_steps_per_batch = 16,
+  max_total_slots = 8 }` (bounds 1..=1024);
+- `coordinator_quotas` (explicit coordinator key -> 1..=1024 slot grant, max
+  1024 entries), `platforms` (open labels, max 16 unique; remote candidates
+  must declare platforms explicitly), `features` (open labels, max 64 unique),
+  `adapter_settings` (open bounded metadata max 64 entries; secret-like keys
+  rejected; Nix uses `rebuild_verify_names` for explicit RebuildVerify opt-in).
+
+A builder node (`build.execute` in `capabilities.enabled` or `pull_mode`) must
+also configure `build.execute`, a non-empty `adapters`, `[artifacts] enabled =
+true`, `store.serve` capability and `[store.serve].enabled = true`; validation
+fails closed otherwise. Coordinator-only nodes need no builder capability.
+`[gitops.build]` adds `distributed = "off"` (`off|auto|required`) and
+`verification = "trusted-builder"` (`trusted-builder|content-addressed|
+rebuild-verify`); non-default verification with `distributed = "off"` is
+rejected, `auto`/`required` require non-empty `[build].adapters` and a runtime
+adapter registry, and `auto` fallback is limited to trusted-builder
+verification (never silently downgraded). The NixOS module renders
+`options.nod.node.build` (camelCase mirror; distinct from the per-host flake
+`options.nod.build`) and `nod.node.gitops.build.distributed`/`verification`;
+setting `node.build` appends `build.execute`, `store.serve` and `store.pull`
+and asserts non-empty adapters, artifacts and store serving.
+
+**State.** Coordinator campaigns and locks live in
+`<state>/shared/build-campaigns/<campaign-id>.json` and `<id>.lock` (0660,
+schema v1, atomic, per-campaign exclusive lock). Builder lease/fencing/nonce/
+result state lives in `<state>/private/build/state.json` (0600, schema v1,
+bounded lease/nonce/result history), persisted write-ahead before ack/build
+with rollback on save failure. Content-addressed build graphs/blobs live in
+`<state>/shared/build-artifacts/{graphs,blobs}`. Corrupt/unknown/wrong-schema
+state fails typed (`build.state_inconsistent`); changed plan/source/
+verification on resume fails `build.resume_mismatch`. Campaign GC-root leases
+are released on completion/failure/cancel, best-effort with logged failures.
+
+**CLI, catalog and MCP.** `nod build` accepts `--distributed`, `--plan`,
+`--status`, `--cancel`, `--campaign ID`, `--node-config PATH`,
+`--verification MODE`, `--adapter ID`, repeatable `--pool SELECTOR`,
+`--approval-id ID` and `--reason TEXT` (plus existing target selection and
+global flags):
+
+- `nod build --plan` / catalog `build_plan`: deterministic plan preview
+  (source pin, adapter, graph summary/steps, verification, pool/candidates,
+  limits, graph digest, `plan_hash`) without building or activating. In
+  `auto` mode it may select a deterministic fallback marker before build; with
+  `--distributed --plan` mode is `required` and non-distributable graphs fail
+  typed.
+- `nod build --distributed`: runs a coordinator campaign under CLI-only
+  `cli_build` policy (mode `required`; campaign id defaults to the derived
+  plan id). Requires a bound adapter registry, node keypair, build artifact/
+  transport/state adapters and `[build].adapters` or `--adapter`.
+- `nod build --status` / `build_status`: read persisted campaign summaries
+  (all campaigns, or one `--campaign` ID with the full campaign state).
+- `nod build --cancel --campaign ID` / `build_cancel`: destructive,
+  approval-bound when policy requires (approval binds the campaign
+  `plan_hash`), broadcasts signed cancels and releases GC roots; `--reason`
+  is bounded and secret-free.
+- Catalog/MCP read-only inspection: `build_plan`, `build_status`,
+  `build_builders`, `build_queue`, `build_leases` (no duplicate CLI leaf for
+  the last three; `build_builders`/`build_queue`/`build_leases` are MCP-only
+  read-only tools). `build_cancel` is destructive/open approval. Catalog is 58
+  operations, 57 MCP tools, 29 read-only tools, 17 streaming operations
+  (`build_plan`). `--node-config` binds the configured `state.root` for
+  build/artifact CLI paths rather than relying on the ambient default state.
+
+Plan `plan_hash` is canonical `sha256:<hex>` over deterministic fields only
+(source pin, adapter/version/descriptor schema, graph digest, target refs,
+verification mode, normalized pool selectors, ordered candidates, trust,
+authority, limits, bounded metadata), excluding timestamps, measured
+durations, live load, cache hits and dynamic leases/assignments. Any
+source/graph/adapter/policy/pool/trust/verification change changes the hash;
+GitOps approval binds the composite GitOps plan hash including embedded
+per-target build plans. Planning/preview never invokes an executor/verifier.
+
+**Protocol and workers.** The optional `nod-node/1` feature
+`build-graph-v1` is advertised alongside `cache-peer-v1`/`gitops-permit-v1`;
+`capabilities-v1` remains the only required feature. Messages are canonical
+signed JSON with tenant/trust-domain, nonce, expiry and clock-skew checks,
+distinct from legacy `build_request`/`build_result`: `build_lease`
+(`BuildLease`), `build_lease_ack`, `build_claim`, `build_progress` (heartbeat
+and lease renewal), `build_cancel`, `build_step_result` and
+`build_step_result_ack`. Peers that did not negotiate `build-graph-v1` are
+refused with typed `capability.version_mismatch` and no silent downgrade.
+Large graphs/evidence/logs are referenced by digest through the artifact
+plane. Remote transport is Iroh only (optional outbound TLS fallback), no SSH
+or new inbound listener; `pull_mode` builders claim work outbound.
+
+Builder workers advertise `build.execute`, admit leases under local
+slots/quotas/policy, persist write-ahead state, execute one step (or a bounded
+batch) through the adapter executor, publish signed per-output artifacts/
+evidence and idempotently resend unacknowledged signed results after restart.
+Coordinator campaigns deterministically select ready candidates by adapter/
+platform/feature/isolation/network/slot support and trust, batch small ready
+steps by requirement group within `[build.batching]` and `max_parallel`,
+prefer candidates with free capacity, skip verified cached outputs, retry
+rejected/failed/offline steps on untried candidates within retry budget,
+resume matching incomplete campaigns, and reject duplicate/stale/fencing-
+mismatched results. Authority takeover increments epoch and invalidates old
+leases/fencing tokens.
+
+**Verification modes.** Policy may strengthen a mode, never weaken it;
+unsupported adapter/step/mode combinations fail typed
+(`build.verification_unsupported`/`build.verification_failed`):
+
+1. `trusted-builder`: builder node ids must be explicitly trusted
+   (`[artifacts].trusted_nodes` / plan trust policy; local executor when
+   `trust_local`), with verified lease/fencing/provenance/evidence/artifact
+   signatures and declared output paths/identities. Untrusted builders are
+   rejected before dispatch.
+2. `content-addressed`: the adapter supplies an expected content identity per
+   output (FOD content hashes on Lix; CA derivations are unsupported on
+   Lix 2.95.x and rejected typed) and the coordinator verifies exported
+   artifact content/NAR identity; allowed untrusted verified builders only
+   under this mode/rebuild mode with explicit trust-policy opt-in.
+3. `rebuild-verify`: explicit adapter/step metadata only (Nix fixed outputs
+   are `ContentAddressed`; normal derivations only when named in
+   `[build.adapter_settings].rebuild_verify_names`; never inferred from
+   derivation JSON). The coordinator needs at least two distinct eligible
+   builders per step, runs the second attempt alone excluding the first/earlier
+   builders, fetches/verifies the second remote artifact (never reusing a
+   same-path local store entry), and compares canonical NAR/content digests
+   (`sha256:<hex>`, never timestamped artifact `manifest_hash`) for exact
+   output-set and digest equality. Mismatch/tamper/missing metadata/missing
+   second builder fails typed, quarantines outputs and never activates; the
+   only intentional duplicate execution is this second rebuild.
+
+**Federation and shared builders.** Deployment scopes/rollout authority stay
+disjoint (G3 rules unchanged); a builder pool may be shared across independent
+coordinators only through explicit builder config/policy:
+`[build].coordinator_quotas` keys are `node:<hex>`, `authority:<id>`,
+authority id or coordinator hex; when grants are configured, an unlisted
+coordinator is rejected `build.quota_exceeded`. Admission is local and
+authoritative in order: signature/peer/trust/fencing checks, optional
+allowlist/policy, disk preflight (`build.disk_full`), duplicate/replay state
+check, global slots (`build.slot_exhausted`), per-coordinator quota
+(`build.quota_exceeded`), then a one-slot fairness reservation for an idle
+granted coordinator when at least two grants and enough global slots exist
+(without consensus/global scheduler). Write-ahead persistence precedes ack.
+Each coordinator has its own campaign state/authority; shared capacity never
+grants rollout authority. Policy hooks use open actions `build.plan`,
+`build.lease`, `build.claim`, `build.execute`, `build.verify`, `build.result`,
+`build.cancel`, `build.status`; policy capability mappings are explicit and
+approvals bind plan hash. Catalog capability mappings include
+`build.execute`, `build.plan`, `build.status`, `build.cancel`.
+
+**Observability and errors.** Events cover plan preview/fallback, campaign
+planned/started/resumed/completed/failed/cancelled, lease issued/accepted/
+rejected/expired/cancelled, step queued/ready/assigned/running/cached/verified/
+failed/retried/completed, verification failure, policy denial and revocation.
+Signed audit entries use operation `build` with bounded detail; usage counters
+track bytes in/out, output size/count, wall time, attempts and cache hits per
+campaign/step/builder/lease/attempt; daemon JSON/Prometheus exposes
+`nod_build_*` counters and gauges plus `RuntimeSnapshot.build`/`workers.build`.
+Errors use stable `build.*` codes: `graph_invalid` (invalid_input, exit 2);
+`plan_mismatch`/`resume_mismatch`/`state_inconsistent`/`lease_expired`/
+`lease_conflict`/`stale_fencing`/`output_conflict` (conflict, exit 4);
+`adapter_unsupported`/`not_distributable`/`verification_unsupported`/
+`feature_unsupported`/`no_eligible_builder`/`policy_denied`/
+`approval_required`/`cancelled` (refused, exit 3); `input_untrusted`/
+`builder_untrusted`/`authority_lost` (auth, exit 1); `input_unavailable`/
+`builder_offline`/`slot_exhausted`/`quota_exceeded`/`disk_full` (unavailable,
+exit 4); `timeout` (timeout, exit 4); remaining execution/verification/output
+failures map to deployment (exit 1). Unknown `build.*` codes fail closed.
+
+Minimal builder config example (replace node ids/paths with your own; no
+secrets):
+
+```toml
+[capabilities]
+enabled = ["build.execute", "store.serve", "store.pull", "transport.iroh"]
+
+[artifacts]
+enabled = true
+trusted_nodes = ["<coordinator-node-id>"]
+
+[store.serve]
+enabled = true
+namespaces = ["default"]
+
+[build]
+adapters = ["nix"]
+slots = 2
+max_parallel = 4
+default_verification = "trusted-builder"
+platforms = ["x86_64-linux"]
+features = ["kvm"]
+[build.coordinator_quotas]
+"node:<coordinator-node-id>" = 2
+```
+
+Limits: no per-step splitting across machines, no Nix remote-store wire
+protocol, no speculative duplicate execution, no consensus/leader election or
+shared rollout authority, Lix CA/dynamic/impure derivations unsupported
+(CppNix remains a CI constraint), campaign GC-root release best-effort,
+`campaign_retention_secs` not auto-pruned, and `rebuild-verify` requires an
+explicit adapter marker plus two independent eligible builders. Verification
+evidence and numbers: D4 tests (`build_hardening`, `build_adapter_agnosticism`,
+`build_protocol_hardening`, domain properties), VM checks
+`vm-gitops-distributed`/`vm-gitops-federation` in `nix flake check`, and
+`docs/performance/distributed-build-benchmark.md` (single-host loopback
+baseline, not WAN/real-build throughput).
+
 ## Providers and settings
 
 Provider settings are validated by the core against the handshake
@@ -960,8 +1217,11 @@ provider runners). Optional workers come from node configuration or explicit
 CLI scope: a GitOps scope (`[gitops]` targets/all/tag/role or CLI sync scope)
 enables the GitOps worker; `[providers].reconcile = true` (or
 `--reconcile-providers`) enables the provider loop; `[gitops.pull].enabled`
-configures the pull worker. A runtime-only node needs no flake path, checkout,
-scope, ownership preflight or GitOps lock. `--node-config` loads the strict
+configures the pull worker; `[build].adapters` binds the build coordinator
+and a builder node (`build.execute` or `pull_mode`) runs the build worker
+(plus the outbound claim loop when `pull_mode = true`). A runtime-only node
+needs no flake path, checkout, scope, ownership preflight or GitOps lock.
+`--node-config` loads the strict
 node config (defaults: `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when
 present); CLI sync flags override node-config `[gitops]` values and unset CLI
 values fall back to node config then defaults. `nod sync` accepts
@@ -987,7 +1247,12 @@ true`, `canary_hold_secs = 0`, `require_canary_healthy = false`,
 `[gitops.build]`: `pool = []` (ordered selectors exact host, `tag:<tag>`,
 `role:<role>`, `local`, `target`; globs/empty/duplicates rejected),
 `allow_self_build = true`, `allow_local_fallback = true`, `max_parallel = 4`
-(>= 1). `[gitops.pull]`: `enabled = false`, `actions = ["switch"]` (non-empty
+(>= 1), `distributed = "off"` (`off|auto|required`), `verification =
+"trusted-builder"` (`trusted-builder|content-addressed|rebuild-verify`).
+Non-default `verification` with `distributed = "off"` is rejected; `auto`
+falls back before build only for trusted-builder verification, and
+`required`/`auto` require non-empty `[build].adapters` and a runtime adapter
+registry. `[gitops.pull]`: `enabled = false`, `actions = ["switch"]` (non-empty
 unique subset of `switch`/`test`/`boot`/`rollback`). A scope or enabled pull
 requires `desired.gitops` in `[capabilities].enabled`; enabled pull also
 requires `[authority]`, `[artifacts] enabled = true`, `store.pull`,
@@ -998,13 +1263,17 @@ scope nor enabled pull is invalid; manual node config must include
 
 **Module split.** `nod.daemon.enable = true` renders the runtime unit and
 strict node config only; it does not declare a GitOps scope. Configure a
-GitOps coordinator via `nod.node.gitops` (1:1 with `NodeConfig.gitops`) and
-the provider loop via `nod.node.providers.reconcile`; assertions require
-`package`, matching `node.state.root`/`daemon.stateDir`, a flake path for a
-GitOps scope/provider loop (from `node.gitops.flakePath` or
-`daemon.flakePath`), a scope or enabled pull for `node.gitops`, and
-`node.authority` for enabled pull. Builders are runtime-only nodes advertising
-`exec.build` with artifacts enabled and `store.serve`; pull targets use the
+GitOps coordinator via `nod.node.gitops` (1:1 with `NodeConfig.gitops`),
+distributed builders via `nod.node.build` (mirrors `[build]`, distinct from
+the per-host flake `options.nod.build`) and the provider loop via
+`nod.node.providers.reconcile`; assertions require `package`, matching
+`node.state.root`/`daemon.stateDir`, a flake path for a GitOps scope/provider
+loop (from `node.gitops.flakePath` or `daemon.flakePath`), a scope or enabled
+pull for `node.gitops`, and `node.authority` for enabled pull. Builders are
+runtime-only nodes configured with `nod.node.build` (or manual
+`build.execute` + `[build]` + artifacts + `store.serve`); the module appends
+`build.execute`/`store.serve`/`store.pull` when `node.build` is set and
+asserts non-empty adapters, artifacts and store serving; pull targets use the
 pull config; runtime-only nodes need neither flake nor scope.
 
 Startup order: validate options, acquire `shared/runtime.lock` (every daemon)
@@ -1027,12 +1296,15 @@ state dir is refused.
   `{ "snapshot": RuntimeSnapshot }` with instance id, pid, version, lifecycle
   (`starting|running|draining`), `paused`, current `activity`, `schedule`,
   `providers`, `last_cycle`, `pending_trigger`, `last_gate`, `metrics`,
-  `state_dir`, `workers` (`gitops`, `providers`, `pull`), `rollout` summary,
-  optional `pull` worker snapshot (queue/last result/processed count) and
-  `node_descriptor` (node id, labels/tags/roles, effective capabilities,
-  limits, transport readiness/tickets/relay state). GitOps fields (`schedule`,
-  `scope`, `repo`, `branch`, `flake_path`, `last_cycle`, `last_gate`) are
-  nullable/absent on runtime-only nodes.
+  `state_dir`, `workers` (`gitops`, `providers`, `pull`, `build`), `rollout`
+  summary, optional `pull` worker snapshot (queue/last result/processed
+  count), optional `build` snapshot (builder worker slots/active
+  slots/active leases/unacked results, active campaigns/leases/steps/queue/
+  active slots/total slots, latest campaign id/plan hash/graph digest/
+  verification/phase) and `node_descriptor` (node id, labels/tags/roles,
+  effective capabilities, limits, transport readiness/tickets/relay state).
+  GitOps fields (`schedule`, `scope`, `repo`, `branch`, `flake_path`,
+  `last_cycle`, `last_gate`) are nullable/absent on runtime-only nodes.
 - **Metrics**: `nod daemon metrics [--host HOST] [--socket PATH] [--format
   prometheus|json]` returns `{ "metrics": RuntimeMetrics }`. Metrics include
   cycle, host, provider, gate and event counters plus
@@ -1045,8 +1317,15 @@ state dir is refused.
   `nod_permits_executed_total`, `nod_permits_failed_total`,
   `nod_rollout_resumes_total` and `nod_rollout_resets_total`) plus gauges
   `nod_last_cycle_duration_ms` and `nod_uptime_seconds`; the JSON snapshot and
-  `--format json`/`--json` envelope carry the same values. `--format json` or
-  global `--json` emits the envelope.
+  `--format json`/`--json` envelope carry the same values. Build counters and
+  gauges are included: `nod_build_campaigns_{planned,started,resumed,completed,
+  failed,cancelled}_total`, `nod_build_leases_{issued,accepted,rejected,
+  expired,cancelled}_total`, `nod_build_steps_{completed,failed,cached,
+  verified}_total`, `nod_build_{retries,fallbacks,verification_failures,
+  bytes_in,bytes_out}_total` and gauges `nod_build_active_leases`,
+  `nod_build_active_steps`, `nod_build_queue_depth`, `nod_build_active_slots`
+  and `nod_build_total_slots`. `--format json` or global `--json` emits the
+  envelope.
 - **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
   runtime endpoint (host, enable, socket, optional GitOps scope, is_self) in
   sorted host order and pairwise conservative overlap conflicts among enabled
@@ -1061,7 +1340,12 @@ state dir is refused.
   `gate_head_changed`, `gate_evaluated`, `deployment_*`, `host_state_changed`,
   `provider_*`, `gitops_permit_sent`, `gitops_permit_accepted`,
   `gitops_permit_rejected`, `gitops_permit_executed`, `rollout_resumed`,
-  `rollout_reset`, `operation_started`, `operation_progress` and
+  `rollout_reset`, `build_plan_previewed`, `build_plan_fallback`,
+  `build_campaign_{planned,started,resumed,completed,failed,cancelled}`,
+  `build_lease_{issued,accepted,rejected,expired,cancelled}`,
+  `build_step_{queued,ready,assigned,running,cached,verified,failed,retried,
+  completed}`, `build_verification_failed`, `build_policy_denied`,
+  `build_revoked`, `operation_started`, `operation_progress` and
   `operation_finished`. `--follow` is CLI-only and is not an MCP tool; the
   catalog operation `daemon_events` has `streaming_events: false` and MCP never
   follows. `--json` and `--tail`/`--limit` with `--follow` are rejected as
@@ -1074,8 +1358,10 @@ state dir is refused.
   one behind the active activity); with only provider reconciliation enabled it
   starts a provider pass; with no worker it returns `invalid_input`. It fails
   with `daemon.paused`, `daemon.draining` or `daemon.starting` otherwise.
-  Pause/resume pause GitOps sweeps and provider schedules; pull permits keep
-  their own authority/expiry/policy. `reload` returns `{ "providers": N }`,
+  Pause/resume pause GitOps sweeps and provider schedules; pull permits and
+  the build worker/coordinator keep their own lease/authority/expiry/policy
+  handling (campaign pause is a campaign-state phase, not the daemon flag).
+  `reload` returns `{ "providers": N }`,
   reloads providers/policy fail-closed and fails with `daemon.busy` while an
   activity runs; runtime/scope/identity/transport changes require a restart
   (SIGHUP defers a reload until
@@ -1157,22 +1443,24 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (51 tools; 24
+- **Tools**: all catalog operations except `capabilities_list` (57 tools; 29
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
   the catalog; `outputSchema` is the envelope schema (root `type: object`).
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,
   `destructiveHint` for `destructive`, `idempotentHint` for pure or idempotent,
-  `openWorldHint` from `open_world` (true for host, build, provider, store and
-  daemon tools, `cache_serve`, `cache_push`, `cache_fetch` and
-  `cache_prefetch`; false for `audit_list`, `approval_request`, `pull_status`,
-  the `coordinator_*` tools and the local cache admin/verify/key/scrub tools
-  among the exposed tools). Descriptions state scope
-  requirements and side effects. Read-only tools include `daemon_metrics`,
-  `daemon_ownership`, `pull_status`, the `coordinator_*` tools and the cache
-  read-only tools `cache_status`, `cache_verify`, `cache_peers`, `cache_keys`
-  and `cache_scrub`.
+  `openWorldHint` from `open_world` (true for host, build plan/cancel,
+  provider, store and daemon tools, `cache_serve`, `cache_push`, `cache_fetch`
+  and `cache_prefetch`; false for `audit_list`, `approval_request`,
+  `pull_status`, `build_status`/`build_builders`/`build_queue`/
+  `build_leases`, the
+  `coordinator_*` tools and the local cache admin/verify/key/scrub tools among
+  the exposed tools). Descriptions state scope requirements and side effects.
+  Read-only tools include `daemon_metrics`, `daemon_ownership`, `pull_status`,
+  `build_plan`, `build_status`, `build_builders`, `build_queue`, `build_leases`,
+  the `coordinator_*` tools and the cache read-only tools `cache_status`,
+  `cache_verify`, `cache_peers`, `cache_keys` and `cache_scrub`.
 - **Calls**: success returns `isError: false`, `structuredContent` set to the
   envelope object, and a text block with the pretty JSON envelope. Invalid
   input or an operation error returns `isError: true` with the error envelope
@@ -1235,6 +1523,16 @@ nod sync --node-config /etc/nod/node.toml --once --builder builder-a --json
 nod sync status --drift --node-config /etc/nod/node.toml --json
 nod sync pull-status --node-config /etc/nod/node.toml --json
 nod daemon --node-config /etc/nod/node.toml --flake /srv/fleet --json
+```
+
+Preview, run and inspect a distributed build (node config enables `[build]`):
+
+```text
+nod build target-a --plan --node-config /etc/nod/node.toml --json
+nod build target-a --distributed --verification trusted-builder --node-config /etc/nod/node.toml --json
+nod build --status --campaign <campaign-id> --node-config /etc/nod/node.toml --json
+nod build --status --node-config /etc/nod/node.toml --json
+nod build --cancel --campaign <campaign-id> --reason superseded --node-config /etc/nod/node.toml --json
 ```
 
 Use a governance policy, plan binding and an approval:
@@ -1338,9 +1636,13 @@ operations: `approve`, `approvals`, `agent add|list|revoke|rotate`, `audit
 `gc`, `generations`, `graph`, `info`, `init`, `inputs`, `iso`, `metadata`,
 `provider list|inspect|schema|test|adopt`, `reboot`, `secrets check|rekey`,
 `store optimize`, `store push`, `update`, `watch`, `config` and `daemon` run.
-(`nod mcp` itself and the daemon control subcommands are CLI-only; the
-read-only catalog operations behind status/metrics/ownership/events/control
-are exposed through MCP subject to policy and read-only filtering.) There is
+(`nod build --plan|--status|--cancel` map to the catalog operations
+`build_plan`/`build_status`/`build_cancel`; the `build` leaf itself, including
+`--distributed`, is CLI-only `cli_build`, while `build_builders`/`build_queue`/
+`build_leases` are catalog/MCP-only read-only operations. `nod mcp` itself and
+the daemon control subcommands are CLI-only; the read-only catalog operations
+behind status/metrics/ownership/events/control and build inspection are
+exposed through MCP subject to policy and read-only filtering.) There is
 no generic shell, interactive PTY or MCP-exposed command tool; the optional
 node `exec.command` capability is argv-only, disabled by default and
 policy/approval gated. There is no default inbound TCP listener; the only
