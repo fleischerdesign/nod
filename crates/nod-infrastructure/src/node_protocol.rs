@@ -42,12 +42,13 @@ use nod_protocol::handshake::{
     SessionParameters,
 };
 use nod_protocol::messages::{
-    AuditAck, CacheChunkData as ProtocolCacheChunkData, CacheChunkEnd as ProtocolCacheChunkEnd,
-    CacheManifestResponse, DesiredStateAck, DesiredStateUpdate, Envelope, LeaseAck, LeaseRenew,
-    LeaseRevoke, Message, OperationAccepted, OperationError, OperationProgress, OperationRequest,
-    OperationResult,
+    AuditAck, BuildCancel, BuildClaim, BuildLease, BuildLeaseAck, BuildProgress,
+    BuildStepResultAck, BuildStepResultMessage, CacheChunkData as ProtocolCacheChunkData,
+    CacheChunkEnd as ProtocolCacheChunkEnd, CacheManifestResponse, DesiredStateAck,
+    DesiredStateUpdate, Envelope, LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted,
+    OperationError, OperationProgress, OperationRequest, OperationResult,
 };
-use nod_protocol::GIT_OPS_PERMIT_FEATURE;
+use nod_protocol::{BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -60,7 +61,11 @@ pub const CACHE_PEER_FEATURE: &str = "cache-peer-v1";
 /// Baseline features every `nod-node/1` peer must negotiate.
 const NODE_REQUIRED_FEATURES: &[&str] = &["capabilities-v1"];
 /// Optional features advertised by this implementation.
-const NODE_OPTIONAL_FEATURES: &[&str] = &[CACHE_PEER_FEATURE, GIT_OPS_PERMIT_FEATURE];
+const NODE_OPTIONAL_FEATURES: &[&str] = &[
+    CACHE_PEER_FEATURE,
+    GIT_OPS_PERMIT_FEATURE,
+    BUILD_GRAPH_FEATURE,
+];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
 const OPERATION_DEADLINE_SECS: u64 = 300;
 
@@ -89,6 +94,19 @@ fn require_gitops_permit_feature(features: &[String], peer_host: &str) -> Result
     Err(NodError::capability(
         "capability.version_mismatch",
         format!("peer `{peer_host}` did not negotiate protocol feature `{GIT_OPS_PERMIT_FEATURE}`"),
+    ))
+}
+
+fn require_build_graph_feature(features: &[String], peer_host: &str) -> Result<(), NodError> {
+    if features
+        .iter()
+        .any(|feature| feature == BUILD_GRAPH_FEATURE)
+    {
+        return Ok(());
+    }
+    Err(NodError::capability(
+        "capability.version_mismatch",
+        format!("peer `{peer_host}` did not negotiate protocol feature `{BUILD_GRAPH_FEATURE}`"),
     ))
 }
 
@@ -796,6 +814,310 @@ async fn handle_server_stream(
                     }
                 }
             }
+            Message::BuildLease(lease) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.lease",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                let Some(handler) = security.build_handler.clone() else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.lease",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+                match handler
+                    .handle_build_lease(*lease, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(ack) => {
+                        send_message(&mut stream, Message::BuildLeaseAck(ack), None).await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "build.lease", error).await;
+                    }
+                }
+            }
+            Message::BuildLeaseAck(_ack) => {
+                if let Some(sink) = &security.event_sink {
+                    let _ = sink;
+                }
+                send_operation_error(
+                    &mut stream,
+                    "build.lease_ack",
+                    NodError::capability(
+                        "capability.unavailable",
+                        "unexpected build lease acknowledgement on server stream",
+                    ),
+                )
+                .await;
+            }
+            Message::BuildClaim(claim) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.claim",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                let Some(handler) = security.build_handler.clone() else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.claim",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+                match handler
+                    .handle_build_claim(*claim, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(Some(lease)) => {
+                        send_message(&mut stream, Message::BuildLease(Box::new(lease)), None)
+                            .await?;
+                    }
+                    Ok(None) => {
+                        send_operation_error(
+                            &mut stream,
+                            "build.claim",
+                            NodError::build(nod_domain::build::BuildError::NoEligibleBuilder(
+                                "no lease available for claim".into(),
+                            )),
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "build.claim", error).await;
+                    }
+                }
+            }
+            Message::BuildProgress(progress) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.progress",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                let Some(handler) = security.build_handler.clone() else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.progress",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+                match handler
+                    .handle_build_progress(*progress, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(()) => {
+                        send_message(
+                            &mut stream,
+                            Message::OperationResult(OperationResult {
+                                operation_id: "build.progress".into(),
+                                idempotency_key: "build.progress".into(),
+                                completed_at: now(),
+                                result: serde_json::json!({}),
+                                duration_ms: None,
+                            }),
+                            None,
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "build.progress", error).await;
+                    }
+                }
+            }
+            Message::BuildCancel(cancel) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.cancel",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                let Some(handler) = security.build_handler.clone() else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.cancel",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+                match handler
+                    .handle_build_cancel(*cancel, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(()) => {
+                        send_message(
+                            &mut stream,
+                            Message::OperationResult(OperationResult {
+                                operation_id: "build.cancel".into(),
+                                idempotency_key: "build.cancel".into(),
+                                completed_at: now(),
+                                result: serde_json::json!({}),
+                                duration_ms: None,
+                            }),
+                            None,
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "build.cancel", error).await;
+                    }
+                }
+            }
+            Message::BuildStepResult(result) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.result",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                let Some(handler) = security.build_handler.clone() else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.result",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+                match handler
+                    .handle_build_step_result(*result, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(ack) => {
+                        send_message(&mut stream, Message::BuildStepResultAck(ack), None).await?;
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, "build.result", error).await;
+                    }
+                }
+            }
+            Message::BuildStepResultAck(ack) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == BUILD_GRAPH_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "build.result_ack",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!("protocol feature `{BUILD_GRAPH_FEATURE}` was not negotiated"),
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                if let Some(handler) = security.build_handler.clone() {
+                    match handler
+                        .handle_build_step_result_ack(ack, session.peer_node_id, now())
+                        .await
+                    {
+                        Ok(()) => {
+                            send_message(
+                                &mut stream,
+                                Message::OperationResult(OperationResult {
+                                    operation_id: "build.result_ack".into(),
+                                    idempotency_key: "build.result_ack".into(),
+                                    completed_at: now(),
+                                    result: serde_json::json!({}),
+                                    duration_ms: None,
+                                }),
+                                None,
+                            )
+                            .await?;
+                        }
+                        Err(error) => {
+                            send_operation_error(&mut stream, "build.result_ack", error).await;
+                        }
+                    }
+                } else {
+                    send_operation_error(
+                        &mut stream,
+                        "build.result_ack",
+                        NodError::capability(
+                            "capability.unavailable",
+                            "distributed build handler is not configured on this node",
+                        ),
+                    )
+                    .await;
+                }
+            }
             Message::CacheManifestRequest(request) => {
                 let Some(handler) = &peer_cache else {
                     send_cache_capability_error(&mut stream, &request.request_id).await;
@@ -1457,6 +1779,185 @@ impl IrohRemoteNodePort {
             _ => Err(NodError::transport(
                 "transport.protocol",
                 "unexpected protocol message during permit acknowledgement",
+            )),
+        }
+    }
+
+    /// Sends a signed build lease and waits for the builder acknowledgement.
+    pub async fn send_build_lease(
+        &self,
+        peer: &NodePeer,
+        lease: &BuildLease,
+    ) -> Result<BuildLeaseAck, NodError> {
+        let (mut stream, handshake_ack) = self.open_session(peer).await?;
+        if let Err(error) = require_build_graph_feature(&handshake_ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::BuildLease(Box::new(lease.clone())),
+            Some(lease.lease_id.to_string()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the build-lease stream before acknowledgement",
+            ));
+        };
+        match message {
+            Message::BuildLeaseAck(ack) => {
+                if ack.lease_id != lease.lease_id {
+                    return Err(NodError::transport(
+                        "transport.protocol",
+                        "build lease acknowledgement id mismatch",
+                    ));
+                }
+                Ok(ack)
+            }
+            Message::OperationError(error) => Err(protocol_error_to_nod(&error.error)),
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during build lease acknowledgement",
+            )),
+        }
+    }
+
+    /// Sends a signed build cancellation and waits for best-effort handling.
+    pub async fn send_build_cancel(
+        &self,
+        peer: &NodePeer,
+        cancel: &BuildCancel,
+    ) -> Result<(), NodError> {
+        let (mut stream, handshake_ack) = self.open_session(peer).await?;
+        if let Err(error) = require_build_graph_feature(&handshake_ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::BuildCancel(Box::new(cancel.clone())),
+            Some(cancel.lease_id.to_string()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Ok(());
+        };
+        match message {
+            Message::OperationResult(_) => Ok(()),
+            Message::OperationError(error) => Err(protocol_error_to_nod(&error.error)),
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during build cancellation",
+            )),
+        }
+    }
+
+    /// Sends builder progress/renewal and waits for coordinator handling.
+    pub async fn send_build_progress(
+        &self,
+        peer: &NodePeer,
+        progress: &BuildProgress,
+    ) -> Result<(), NodError> {
+        let (mut stream, handshake_ack) = self.open_session(peer).await?;
+        if let Err(error) = require_build_graph_feature(&handshake_ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::BuildProgress(Box::new(progress.clone())),
+            Some(progress.lease_id.to_string()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the build-progress stream before acknowledgement",
+            ));
+        };
+        match message {
+            Message::OperationResult(_) => Ok(()),
+            Message::OperationError(error) => Err(protocol_error_to_nod(&error.error)),
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during build progress",
+            )),
+        }
+    }
+
+    /// Sends a signed terminal step result and waits for coordinator ack.
+    pub async fn send_build_step_result(
+        &self,
+        peer: &NodePeer,
+        result: &BuildStepResultMessage,
+    ) -> Result<BuildStepResultAck, NodError> {
+        let (mut stream, handshake_ack) = self.open_session(peer).await?;
+        if let Err(error) = require_build_graph_feature(&handshake_ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::BuildStepResult(Box::new(result.clone())),
+            Some(result.step_id.to_string()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the build-result stream before acknowledgement",
+            ));
+        };
+        match message {
+            Message::BuildStepResultAck(ack) => Ok(ack),
+            Message::OperationError(error) => Err(protocol_error_to_nod(&error.error)),
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during build result acknowledgement",
+            )),
+        }
+    }
+
+    /// Sends a builder pull-mode claim returning an offered lease when one is
+    /// available, or `None` for a typed no-work refusal.
+    pub async fn send_build_claim(
+        &self,
+        peer: &NodePeer,
+        claim: &BuildClaim,
+    ) -> Result<Option<BuildLease>, NodError> {
+        let (mut stream, handshake_ack) = self.open_session(peer).await?;
+        if let Err(error) = require_build_graph_feature(&handshake_ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::BuildClaim(Box::new(claim.clone())),
+            Some(claim.claim_id.clone()),
+        )
+        .await?;
+        let Some(message) = recv_message(&mut stream).await? else {
+            return Ok(None);
+        };
+        match message {
+            Message::BuildLease(lease) => Ok(Some(*lease)),
+            Message::OperationError(error) => {
+                let mapped = protocol_error_to_nod(&error.error);
+                if matches!(
+                    &mapped,
+                    NodError::Build(nod_domain::build::BuildError::NoEligibleBuilder(_))
+                ) || error.error.code == "build.no_eligible_builder"
+                {
+                    Ok(None)
+                } else {
+                    Err(mapped)
+                }
+            }
+            _ => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected protocol message during build claim",
             )),
         }
     }
@@ -2426,6 +2927,371 @@ mod tests {
         }
         server.shutdown().await;
         let _ = client_transport.close().await;
+        transport.close().await.unwrap();
+    }
+    #[test]
+    fn build_graph_feature_negotiation_is_explicit_and_compatible() {
+        let old_peer = vec!["capabilities-v1".to_string()];
+        let error = require_build_graph_feature(&old_peer, "builder").unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::Capability { ref code, .. } if code == "capability.version_mismatch"
+        ));
+        assert!(error.to_string().contains(BUILD_GRAPH_FEATURE));
+        let new_peer = vec![
+            "capabilities-v1".to_string(),
+            BUILD_GRAPH_FEATURE.to_string(),
+        ];
+        require_build_graph_feature(&new_peer, "builder").unwrap();
+        assert!(node_features().iter().any(|f| f == BUILD_GRAPH_FEATURE));
+        assert!(node_features().iter().any(|f| f == GIT_OPS_PERMIT_FEATURE));
+        assert!(required_node_features()
+            .iter()
+            .all(|f| f == "capabilities-v1"));
+    }
+    struct TestBuildHandler {
+        builder_key: Arc<NodeKeypair>,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn make_build_ack(lease: &nod_domain::build::BuildLease, key: &NodeKeypair) -> BuildLeaseAck {
+        let now_ts = now();
+        let mut ack = BuildLeaseAck {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            campaign_id: lease.campaign_id.clone(),
+            lease_id: lease.lease_id.clone(),
+            builder_node_id: key.node_id(),
+            fencing_token: lease.fencing_token,
+            authority_id: lease.authority_id.clone(),
+            authority_epoch: lease.authority_epoch,
+            authority_sequence: lease.authority_sequence,
+            accepted: true,
+            queued: true,
+            reason_code: None,
+            reason: None,
+            renewed_expires_at: None,
+            tenant: lease.tenant.clone(),
+            trust_domain: lease.trust_domain.clone(),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: nod_domain::identity::Nonce::from_bytes([88; 32]),
+            signature: None,
+        };
+        ack.sign(key).unwrap();
+        ack
+    }
+
+    #[async_trait]
+    impl nod_domain::ports::build::BuildProtocolHandlerPort for TestBuildHandler {
+        async fn handle_build_lease(
+            &self,
+            lease: nod_domain::build::BuildLease,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<BuildLeaseAck, NodError> {
+            lease.verify(now_ts)?;
+            self.seen.lock().unwrap().push("lease".into());
+            Ok(make_build_ack(&lease, &self.builder_key))
+        }
+        async fn handle_build_claim(
+            &self,
+            claim: nod_domain::build::BuildClaim,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<Option<nod_domain::build::BuildLease>, NodError> {
+            claim.verify(now_ts)?;
+            self.seen.lock().unwrap().push("claim".into());
+            Ok(None)
+        }
+        async fn handle_build_progress(
+            &self,
+            progress: nod_domain::build::BuildProgress,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<(), NodError> {
+            progress.verify(now_ts)?;
+            self.seen.lock().unwrap().push("progress".into());
+            Ok(())
+        }
+        async fn handle_build_cancel(
+            &self,
+            cancel: BuildCancel,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<(), NodError> {
+            cancel.verify(now_ts)?;
+            self.seen.lock().unwrap().push("cancel".into());
+            Ok(())
+        }
+        async fn handle_build_step_result(
+            &self,
+            result: nod_domain::build::BuildStepResult,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<BuildStepResultAck, NodError> {
+            result.verify_signature()?;
+            result.verify_expiry(now_ts)?;
+            self.seen.lock().unwrap().push("result".into());
+            let campaign_id = result.campaign_id.clone().unwrap();
+            let mut ack = BuildStepResultAck {
+                schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+                campaign_id,
+                step_id: result.step_id.clone(),
+                attempt: result.attempt,
+                lease_id: result.lease_id.clone(),
+                fencing_token: result.fencing_token,
+                accepted: true,
+                duplicate: false,
+                code: None,
+                message: None,
+                tenant: result.tenant.clone(),
+                trust_domain: result.trust_domain.clone(),
+                issued_at: now_ts,
+                expires_at: now_ts + chrono::Duration::seconds(60),
+                nonce: nod_domain::identity::Nonce::from_bytes([89; 32]),
+                coordinator_node_id: self.builder_key.node_id(),
+                signature: None,
+            };
+            ack.sign(&self.builder_key)?;
+            Ok(ack)
+        }
+        async fn handle_build_step_result_ack(
+            &self,
+            ack: BuildStepResultAck,
+            _peer_node_id: NodeId,
+            now_ts: nod_domain::time::Timestamp,
+        ) -> Result<(), NodError> {
+            ack.verify(now_ts)?;
+            self.seen.lock().unwrap().push("result_ack".into());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn iroh_build_graph_messages_negotiate_feature_sign_verify_and_ack() {
+        use nod_domain::build::descriptor::{
+            AuthorityId, BuildRequirements, CampaignId, LeaseId, StepId, VerificationMode,
+        };
+        use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
+        use nod_domain::build::message::{
+            BuildCancel, BuildClaim, BuildProgress, BuildProgressPhase,
+        };
+        use nod_domain::build::model::{
+            BuildPlanHash, BuildStepResult, BuildStepResultStatus, BuildUsage, GraphDigest,
+        };
+        use nod_domain::build::BuildError;
+        use nod_domain::identity::Nonce;
+
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([91; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([92; 32]));
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![client_key.node_id().to_hex()];
+        server_config.trust.tenant = Some("acme".into());
+        server_config.trust.trust_domain = Some("default".into());
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        client_config.trust.tenant = Some("acme".into());
+        client_config.trust.trust_domain = Some("default".into());
+        let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let server_descriptor = descriptor(&server_config, &server_key);
+        let executor = Arc::new(EchoExecutor {
+            descriptor: server_descriptor.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            dir.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([client_key.node_id()]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(dir.path()));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(dir.path()));
+        let policy_slot = Arc::new(std::sync::RwLock::new(
+            None::<Arc<nod_domain::governance::PolicySet>>,
+        ));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform,
+                None,
+                &server_config,
+            )
+            .unwrap(),
+        );
+        let handler = Arc::new(TestBuildHandler {
+            builder_key: server_key.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context_with_build_handler(
+            service,
+            policy_slot,
+            None,
+            None,
+            None,
+            Some(handler.clone()),
+        );
+        let server = NodeProtocolServer::start(
+            transport.clone(),
+            server_config,
+            server_key.clone(),
+            server_descriptor,
+            executor,
+            security,
+            None,
+        )
+        .await
+        .unwrap();
+        let client = IrohRemoteNodePort::new(client_config, client_key.clone());
+        let peer = NodePeer {
+            host: "builder".into(),
+            node_id: Some(server_key.node_id()),
+            endpoint: Some(ticket),
+            expected_capabilities: Vec::new(),
+        };
+        let now_ts = now();
+        let mut lease = BuildLease {
+            schema_version: nod_domain::build::BUILD_LEASE_SCHEMA_VERSION,
+            lease_id: LeaseId::parse("lease-iroh").unwrap(),
+            campaign_id: CampaignId::parse("campaign-iroh").unwrap(),
+            plan_hash: BuildPlanHash::from_hex(&"a".repeat(64)).unwrap(),
+            graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
+            steps: vec![BuildLeaseStep {
+                step_id: StepId::parse("leaf").unwrap(),
+                attempt: 1,
+                action_digest: nod_domain::artifact::ArtifactHash::of_bytes(b"action"),
+                input_digests: Vec::new(),
+                requirements: BuildRequirements::default(),
+            }],
+            input_refs: Vec::new(),
+            verification: VerificationMode::TrustedBuilder,
+            coordinator_node_id: client_key.node_id(),
+            builder_node_id: server_key.node_id(),
+            authority_id: AuthorityId::parse("authority-1").unwrap(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            fencing_token: 1,
+            nonce: Nonce::from_bytes([1; 32]),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            policy_constraints: Default::default(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            graph_ref: None,
+            signature: None,
+        };
+        lease.sign(&client_key).unwrap();
+        let ack = client.send_build_lease(&peer, &lease).await.unwrap();
+        assert!(ack.accepted && ack.queued);
+        assert_eq!(ack.lease_id, lease.lease_id);
+        let mut claim = BuildClaim {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            claim_id: "claim-iroh".into(),
+            builder_node_id: client_key.node_id(),
+            available_slots: 1,
+            adapters: vec![nod_domain::build::BuildSystemId::parse("test").unwrap()],
+            platforms: Vec::new(),
+            features: Vec::new(),
+            verification_modes: vec![VerificationMode::TrustedBuilder],
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: Nonce::from_bytes([2; 32]),
+            signature: None,
+        };
+        claim.sign(&client_key).unwrap();
+        assert!(client
+            .send_build_claim(&peer, &claim)
+            .await
+            .unwrap()
+            .is_none());
+        let mut progress = BuildProgress {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            lease_id: lease.lease_id.clone(),
+            campaign_id: lease.campaign_id.clone(),
+            builder_node_id: client_key.node_id(),
+            authority_id: lease.authority_id.clone(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            fencing_token: 1,
+            progress_seq: 1,
+            phase: BuildProgressPhase::Heartbeat,
+            percent: Some(10),
+            renew_requested: false,
+            requested_expires_at: None,
+            detail: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: Nonce::from_bytes([3; 32]),
+            signature: None,
+        };
+        progress.sign(&client_key).unwrap();
+        client.send_build_progress(&peer, &progress).await.unwrap();
+        let mut cancel = BuildCancel {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            lease_id: lease.lease_id.clone(),
+            campaign_id: lease.campaign_id.clone(),
+            step_ids: vec![StepId::parse("leaf").unwrap()],
+            coordinator_node_id: client_key.node_id(),
+            authority_id: lease.authority_id.clone(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            fencing_token: 1,
+            reason: "cancel".into(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: Nonce::from_bytes([4; 32]),
+            signature: None,
+        };
+        cancel.sign(&client_key).unwrap();
+        client.send_build_cancel(&peer, &cancel).await.unwrap();
+        let mut result = BuildStepResult::failed(
+            lease.graph_digest.clone(),
+            StepId::parse("leaf").unwrap(),
+            1,
+            client_key.node_id(),
+            BuildStepResultStatus::Failed,
+            &BuildError::ExecutionFailed("x".into()),
+            BuildUsage::default(),
+        );
+        result.campaign_id = Some(lease.campaign_id.clone());
+        result.plan_hash = Some(lease.plan_hash.clone());
+        result.lease_id = Some(lease.lease_id.clone());
+        result.fencing_token = Some(1);
+        result.authority_id = Some(lease.authority_id.clone());
+        result.authority_epoch = Some(1);
+        result.authority_sequence = Some(1);
+        result.tenant = Some("acme".into());
+        result.trust_domain = Some("default".into());
+        result.completed_at = now_ts;
+        result.nonce = Some(Nonce::from_bytes([5; 32]));
+        result.expires_at = Some(now_ts + chrono::Duration::seconds(60));
+        result.sign(&client_key).unwrap();
+        let result_ack = client.send_build_step_result(&peer, &result).await.unwrap();
+        assert!(result_ack.accepted);
+        assert_eq!(
+            handler.seen.lock().unwrap().as_slice(),
+            &["lease", "claim", "progress", "cancel", "result"]
+        );
+        server.shutdown().await;
         transport.close().await.unwrap();
     }
 }

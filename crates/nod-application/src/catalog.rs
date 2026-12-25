@@ -12,6 +12,11 @@ use serde_json::Value;
 use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
+use crate::operations::build::{
+    BuildBuildersInput, BuildBuildersOutput, BuildCancelInput, BuildCancelOutput, BuildLeasesInput,
+    BuildLeasesOutput, BuildPlanPreviewInput, BuildPlanPreviewOutput, BuildQueueInput,
+    BuildQueueOutput, BuildStatusInput, BuildStatusOutput,
+};
 use crate::operations::cache::{
     CacheDeleteInput, CacheExportInput, CacheFetchInput, CacheGcInput, CacheKeyRetireInput,
     CacheKeyRevokeInput, CacheKeyRotateInput, CacheKeysInput, CachePeersInput, CachePinInput,
@@ -969,6 +974,103 @@ define_catalog! {
         input_schema: || schema_of::<CacheRepairInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::scrub::CacheRepairReport>(),
     }, handler: crate::operations::cache::cache_repair, input: CacheRepairInput, output: nod_domain::cache::scrub::CacheRepairReport;
+    BuildPlan => "build_plan", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Build plan",
+        description:
+        "Preview a deterministic distributed build plan, graph summary and plan hash without building or activating.",
+        group: CapabilityGroup::Build,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval", "exec.build"],
+        input_schema: || schema_of::<BuildPlanPreviewInput>(),
+        output_schema: || envelope_schema::<BuildPlanPreviewOutput>(),
+    }, handler: crate::operations::build::build_plan, input: BuildPlanPreviewInput, output: BuildPlanPreviewOutput;
+    BuildStatus => "build_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Build status",
+        description: "Read persisted distributed build campaign status and step counts.",
+        group: CapabilityGroup::Build,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<BuildStatusInput>(),
+        output_schema: || envelope_schema::<BuildStatusOutput>(),
+    }, handler: crate::operations::build::build_status, input: BuildStatusInput, output: BuildStatusOutput;
+    BuildCancel => "build_cancel", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Build cancel",
+        description: "Cancel an active distributed build campaign, broadcast signed cancels and release GC roots.",
+        group: CapabilityGroup::Build,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        input_schema: || schema_of::<BuildCancelInput>(),
+        output_schema: || envelope_schema::<BuildCancelOutput>(),
+    }, handler: crate::operations::build::build_cancel, input: BuildCancelInput, output: BuildCancelOutput;
+    BuildBuilders => "build_builders", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Build builders",
+        description: "List configured builder nodes, slots, capabilities and lease activity.",
+        group: CapabilityGroup::Build,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<BuildBuildersInput>(),
+        output_schema: || envelope_schema::<BuildBuildersOutput>(),
+    }, handler: crate::operations::build::build_builders, input: BuildBuildersInput, output: BuildBuildersOutput;
+    BuildQueue => "build_queue", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Build queue",
+        description: "Show distributed build campaign step queues and status counts.",
+        group: CapabilityGroup::Build,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<BuildQueueInput>(),
+        output_schema: || envelope_schema::<BuildQueueOutput>(),
+    }, handler: crate::operations::build::build_queue, input: BuildQueueInput, output: BuildQueueOutput;
+    BuildLeases => "build_leases", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Build leases",
+        description: "List distributed build lease ledger records and fencing tokens.",
+        group: CapabilityGroup::Build,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        input_schema: || schema_of::<BuildLeasesInput>(),
+        output_schema: || envelope_schema::<BuildLeasesOutput>(),
+    }, handler: crate::operations::build::build_leases, input: BuildLeasesInput, output: BuildLeasesOutput;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1036,6 +1138,7 @@ pub enum CapabilityGroup {
     Approval,
     Store,
     Cache,
+    Build,
     /// CLI-only utility command or control-plane client operation.
     Cli,
 }
@@ -1671,14 +1774,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 52);
+        assert_eq!(entries.len(), 58);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 52);
+        assert_eq!(unique.len(), 58);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1714,7 +1817,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            51
+            57
         );
     }
 
@@ -1777,6 +1880,10 @@ mod tests {
             CapabilityId::CacheScrub,
             CapabilityId::CacheRepair,
             CapabilityId::PullStatus,
+            CapabilityId::BuildStatus,
+            CapabilityId::BuildBuilders,
+            CapabilityId::BuildQueue,
+            CapabilityId::BuildLeases,
         ]
         .into_iter()
         .collect();
@@ -1817,6 +1924,7 @@ mod tests {
                 CapabilityId::CacheGc,
                 CapabilityId::CacheFetch,
                 CapabilityId::CachePrefetch,
+                CapabilityId::BuildPlan,
             ]
             .into_iter()
             .collect()

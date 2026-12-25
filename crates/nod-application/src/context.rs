@@ -20,6 +20,10 @@ use nod_domain::node_config::{GitOpsBuildConfig, NodeConfig};
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::build::{
+    BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildCampaignLockPort,
+    BuildCampaignStatePort, BuildTransportPort,
+};
 use nod_domain::ports::capability_executor::CapabilityExecutorPort;
 use nod_domain::ports::capability_executor::CapabilityProgressCallback;
 use nod_domain::ports::closure_diff::ClosureDiffPort;
@@ -89,6 +93,12 @@ pub struct AppContext {
     state_dir: Option<std::path::PathBuf>,
     build_config: Option<GitOpsBuildConfig>,
     node_config: Option<NodeConfig>,
+    build_state_store: Option<Arc<dyn BuildCampaignStatePort>>,
+    build_lock: Option<Arc<dyn BuildCampaignLockPort>>,
+    build_artifacts: Option<Arc<dyn BuildArtifactTransferPort>>,
+    build_transport: Option<Arc<dyn BuildTransportPort>>,
+    build_registry: Option<Arc<dyn BuildAdapterRegistryPort>>,
+    node_keypair: Option<Arc<nod_domain::identity::NodeKeypair>>,
 }
 
 impl AppContext {
@@ -140,6 +150,12 @@ impl AppContext {
             state_dir: None,
             build_config: None,
             node_config: None,
+            build_state_store: None,
+            build_lock: None,
+            build_artifacts: None,
+            build_transport: None,
+            build_registry: None,
+            node_keypair: None,
         }
     }
 
@@ -786,6 +802,72 @@ impl AppContext {
     /// The bound node configuration, when one was loaded.
     pub fn node_config(&self) -> Option<&NodeConfig> {
         self.node_config.as_ref()
+    }
+
+    /// Binds the shared build campaign state store.
+    pub fn with_build_state_store(mut self, store: Arc<dyn BuildCampaignStatePort>) -> Self {
+        self.build_state_store = Some(store);
+        self
+    }
+
+    /// Resolves the bound build campaign state store.
+    pub fn build_state_store(&self) -> Option<Arc<dyn BuildCampaignStatePort>> {
+        self.build_state_store.clone()
+    }
+
+    /// Binds the per-campaign shared lock adapter.
+    pub fn with_build_lock(mut self, lock: Arc<dyn BuildCampaignLockPort>) -> Self {
+        self.build_lock = Some(lock);
+        self
+    }
+
+    /// Resolves the bound build campaign lock adapter.
+    pub fn build_lock(&self) -> Option<Arc<dyn BuildCampaignLockPort>> {
+        self.build_lock.clone()
+    }
+
+    /// Binds the build artifact/GC-root transfer adapter.
+    pub fn with_build_artifacts(mut self, artifacts: Arc<dyn BuildArtifactTransferPort>) -> Self {
+        self.build_artifacts = Some(artifacts);
+        self
+    }
+
+    /// Resolves the bound build artifact transfer adapter.
+    pub fn build_artifacts(&self) -> Option<Arc<dyn BuildArtifactTransferPort>> {
+        self.build_artifacts.clone()
+    }
+
+    /// Binds the signed build message transport adapter.
+    pub fn with_build_transport(mut self, transport: Arc<dyn BuildTransportPort>) -> Self {
+        self.build_transport = Some(transport);
+        self
+    }
+
+    /// Resolves the bound build transport adapter.
+    pub fn build_transport(&self) -> Option<Arc<dyn BuildTransportPort>> {
+        self.build_transport.clone()
+    }
+
+    /// Binds the build adapter registry.
+    pub fn with_build_registry(mut self, registry: Arc<dyn BuildAdapterRegistryPort>) -> Self {
+        self.build_registry = Some(registry);
+        self
+    }
+
+    /// Resolves the bound build adapter registry.
+    pub fn build_registry(&self) -> Option<Arc<dyn BuildAdapterRegistryPort>> {
+        self.build_registry.clone()
+    }
+
+    /// Binds the node identity keypair for signed build messages/campaigns.
+    pub fn with_node_keypair(mut self, keypair: Arc<nod_domain::identity::NodeKeypair>) -> Self {
+        self.node_keypair = Some(keypair);
+        self
+    }
+
+    /// Resolves the bound node identity keypair.
+    pub fn node_keypair(&self) -> Option<Arc<nod_domain::identity::NodeKeypair>> {
+        self.node_keypair.clone()
     }
 
     /// Binds the shared governance/state directory.

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nod_application::artifacts::ArtifactService;
+use nod_application::build::InMemoryBuildAdapterRegistry;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
@@ -22,13 +23,18 @@ use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::build::BuildAdapterRegistryPort;
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
-use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
+use nod_infrastructure::build::{
+    build_artifacts_root, FileBuildCampaignLock, JsonBuildCampaignStore,
+    LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter, NodeProtocolBuildTransport,
+};
 use nod_infrastructure::capabilities::detect_runtime_environment;
 use nod_infrastructure::config::policy::FilePolicyLoader;
 use nod_infrastructure::config::provider_declarations::FleetProviderDeclarations;
@@ -227,6 +233,42 @@ fn production_with_config(
             keypair.clone(),
         )),
     };
+    let build_state_store = Arc::new(JsonBuildCampaignStore::new(&state_dir));
+    let build_lock = Arc::new(FileBuildCampaignLock::new(&state_dir));
+    let build_gc_roots = node_config
+        .artifacts
+        .resolved_cache_dir(&node_config.state)
+        .join("gcroots");
+    let nix_store = Arc::new(LocalNixStoreAdapter::new(
+        node_config.artifacts.nix_store_root.clone(),
+        &build_gc_roots,
+    ));
+    let build_artifacts = Arc::new(
+        LocalBuildArtifactTransfer::new(build_artifacts_root(&state_dir)).with_nix_store(nix_store),
+    );
+    let build_transport = Arc::new(NodeProtocolBuildTransport::new(
+        remote_client.clone(),
+        node_config,
+    )?);
+    let build_registry = InMemoryBuildAdapterRegistry::new();
+    for adapter_id in &node_config.build.adapters {
+        if adapter_id.as_str() == nod_infrastructure::build::NIX_ADAPTER_ID {
+            let mut nix_config = NixAdapterConfig::new(build_gc_roots.clone())
+                .with_store_root(node_config.artifacts.nix_store_root.clone());
+            let mut adapter = NixBuildAdapter::new(nix_config.clone());
+            if let Some(service) = &artifact_service {
+                adapter = adapter.with_execution(service.clone(), keypair.clone());
+            }
+            build_registry
+                .register(Arc::new(adapter))
+                .map_err(|error| {
+                    NodError::config(format!("build adapter registration: {error}"))
+                })?;
+            let _ = &mut nix_config;
+        }
+    }
+    let build_registry: Arc<dyn nod_domain::ports::build::BuildAdapterRegistryPort> =
+        Arc::new(build_registry);
     let router = Arc::new(
         ExecutionRouter::new(local_handler.clone(), remote_client)
             .with_actor_chain(vec![Principal::from_actor(&actor)])
@@ -258,6 +300,12 @@ fn production_with_config(
         .with_gitops_rollout(rollout_store.clone())
         .with_pull_permit_state(pull_permit_store.clone())
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
+        .with_build_state_store(build_state_store)
+        .with_build_lock(build_lock)
+        .with_build_artifacts(build_artifacts)
+        .with_build_transport(build_transport)
+        .with_build_registry(build_registry)
+        .with_node_keypair(keypair)
         .with_capability_executor(local_handler)
         .with_execution_router(router)
         .with_build_config(
@@ -350,6 +398,16 @@ impl Governance {
         ));
         next.audit_store = Some(default_audit_store(next.policy.as_ref(), &next.state_dir));
         Ok(next)
+    }
+
+    /// Returns governance rebound to an explicit state directory, rebuilding
+    /// approval and audit stores against that directory.
+    pub fn with_state_dir(&self, state_dir: std::path::PathBuf) -> Self {
+        let mut next = self.clone();
+        next.state_dir = state_dir.clone();
+        next.approvals = Some(default_approval_store(next.policy.as_ref(), &state_dir));
+        next.audit_store = Some(default_audit_store(next.policy.as_ref(), &state_dir));
+        next
     }
 
     /// Applies this governance state to an application context.

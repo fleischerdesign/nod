@@ -201,6 +201,16 @@ pub fn policy_capability_for_node(capability: &str) -> &'static str {
             crate::catalog::CapabilityId::SyncApply.as_str()
         }
         builtin::EXEC_COMMAND => builtin::EXEC_COMMAND,
+        // Distributed build actions have explicit mappings; they never fall
+        // back to fleet_status.
+        "build.plan" => crate::catalog::CapabilityId::BuildPlan.as_str(),
+        "build.cancel" => crate::catalog::CapabilityId::BuildCancel.as_str(),
+        "build.status" => crate::catalog::CapabilityId::BuildStatus.as_str(),
+        builtin::BUILD_EXECUTE => builtin::BUILD_EXECUTE,
+        "build.lease" => "build.lease",
+        "build.claim" => "build.claim",
+        "build.verify" => "build.verify",
+        "build.result" => "build.result",
         _ => crate::catalog::CapabilityId::FleetStatus.as_str(),
     }
 }
@@ -680,5 +690,42 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.reason.as_deref(), Some("used"));
+    }
+    #[test]
+    fn build_actions_have_explicit_policy_mappings() {
+        for action in [
+            "build.plan",
+            "build.lease",
+            "build.claim",
+            builtin::BUILD_EXECUTE,
+            "build.verify",
+            "build.result",
+            "build.cancel",
+            "build.status",
+        ] {
+            let mapped = policy_capability_for_node(action);
+            assert_ne!(
+                mapped,
+                crate::catalog::CapabilityId::FleetStatus.as_str(),
+                "{action}"
+            );
+            assert!(!mapped.is_empty());
+        }
+        assert_eq!(
+            policy_capability_for_node("build.cancel"),
+            crate::catalog::CapabilityId::BuildCancel.as_str()
+        );
+        assert_eq!(
+            policy_capability_for_node("build.status"),
+            crate::catalog::CapabilityId::BuildStatus.as_str()
+        );
+        assert_eq!(
+            policy_capability_for_node("build.plan"),
+            crate::catalog::CapabilityId::BuildPlan.as_str()
+        );
+        assert_eq!(
+            policy_capability_for_node(builtin::BUILD_EXECUTE),
+            builtin::BUILD_EXECUTE
+        );
     }
 }

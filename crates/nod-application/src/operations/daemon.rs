@@ -746,6 +746,7 @@ mod operation_tests {
             workers: Default::default(),
             rollout: None,
             pull: None,
+            build: None,
             node_descriptor: Default::default(),
         }
     }

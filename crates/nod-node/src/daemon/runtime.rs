@@ -19,10 +19,14 @@ use crate::daemon::EventSubscription;
 use nod_application::agent::AgentService;
 use nod_application::approval::ApprovalService;
 use nod_application::audit::AuditService;
+use nod_application::build_worker::{
+    BuildBuilderWorker, BuildBuilderWorkerConfig, BuildNodeBinding,
+};
 use nod_application::catalog::CapabilityId;
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::governance::evaluate_policy;
+use nod_application::observability::BuildLifecycleEventBridge;
 use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
 use nod_application::remote_security::{
     run_audit_forward_loop, AuditForwardService, AuditForwarder, RemoteSecurityService,
@@ -34,11 +38,13 @@ use nod_application::use_cases::sync_cycle;
 use nod_domain::actor::Actor;
 use nod_domain::agent::{AgentAuthError, AgentCredentialMetadata, IssuedAgentCredential};
 use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::build::builder_state::BuilderLeaseStatus;
 use nod_domain::capability::{CapabilityEnvironment, NodeCapabilitySet};
 use nod_domain::control::{
-    Activity, GateSnapshot, Lifecycle, ProviderRunOutcome, ProviderRuntimeSnapshot,
-    PullWorkerSnapshot, RolloutSummary, RuntimeSnapshot, RuntimeWorkersSnapshot, ScheduleSnapshot,
-    ScopeSummary, TriggerKind, TriggerOutcome, SNAPSHOT_SCHEMA_VERSION,
+    Activity, BuildRuntimeSnapshot, BuildWorkerStatus, GateSnapshot, Lifecycle, ProviderRunOutcome,
+    ProviderRuntimeSnapshot, PullWorkerSnapshot, RolloutSummary, RuntimeSnapshot,
+    RuntimeWorkersSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind, TriggerOutcome,
+    SNAPSHOT_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
@@ -51,7 +57,10 @@ use nod_domain::policy::Policy;
 use nod_domain::ports::approval_store::{
     Approval, ApprovalError, ApprovalRequest, ApprovalSnapshot,
 };
-use nod_domain::ports::audit_store::{AuditInfo, AuditVerifyResult};
+use nod_domain::ports::audit_store::{AuditInfo, AuditStorePort, AuditVerifyResult};
+use nod_domain::ports::build::{
+    BuildBuilderStatePort, BuildEventSinkPort, BuildProtocolHandlerPort, BuildTransportPort,
+};
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     NodeEventQueryPort,
@@ -66,6 +75,7 @@ use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
 use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::build::{NodeProtocolBuildTransport, PrivateBuildBuilderStateStore};
 use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
@@ -851,6 +861,26 @@ impl DaemonRuntime {
             node_descriptor.node_id = node_id.to_hex();
         }
         let node_descriptor_for_runtime = node_descriptor.clone();
+        let build_total_slots = u64::from(config.node_config.build.slots);
+        let build_enabled =
+            config.node_config.is_build_builder() || !config.node_config.build.adapters.is_empty();
+        let build_snapshot = build_enabled.then(|| BuildRuntimeSnapshot {
+            worker: config
+                .node_config
+                .is_build_builder()
+                .then_some(BuildWorkerStatus {
+                    slots: config.node_config.build.slots,
+                    active_slots: 0,
+                    active_leases: 0,
+                    unacked_results: 0,
+                }),
+            active_campaigns: 0,
+            active_leases: 0,
+            active_steps: 0,
+            queue_depth: 0,
+            active_slots: 0,
+            total_slots: build_total_slots,
+        });
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             instance_id: instance_id.clone(),
@@ -872,7 +902,10 @@ impl DaemonRuntime {
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
-            metrics: nod_domain::control::RuntimeMetrics::default(),
+            metrics: nod_domain::control::RuntimeMetrics {
+                build_total_slots,
+                ..nod_domain::control::RuntimeMetrics::default()
+            },
             scope: normalized_scope,
             repo: gitops_enabled
                 .then(|| format!("{}/{}", config.options.remote, config.options.branch)),
@@ -884,9 +917,12 @@ impl DaemonRuntime {
                 gitops: gitops_enabled,
                 providers: providers_enabled,
                 pull: pull_enabled,
+                build: config.node_config.is_build_builder()
+                    || !config.node_config.build.adapters.is_empty(),
             },
             rollout: None,
             pull: None,
+            build: build_snapshot,
             node_descriptor,
         }));
         let event_bus = EventBus::new(instance_id, event_log, event_broadcast, snapshot.clone());
@@ -1239,6 +1275,54 @@ impl DaemonRuntime {
                 router.set_node_keypair(keypair.clone());
             }
         }
+        let build_worker = if config.node_config.is_build_builder() {
+            let registry = ctx.build_registry().ok_or_else(|| {
+                NodError::config("builder node requires a distributed build adapter registry")
+            })?;
+            let artifacts = ctx.build_artifacts().ok_or_else(|| {
+                NodError::config("builder node requires a build artifact transfer adapter")
+            })?;
+            let state_store: Arc<dyn BuildBuilderStatePort> = Arc::new(
+                PrivateBuildBuilderStateStore::new(&config.options.state_dir),
+            );
+            let keypair = config
+                .node_keypair
+                .clone()
+                .ok_or_else(|| NodError::config("builder node requires a node identity keypair"))?;
+            let events: Arc<dyn BuildEventSinkPort> = Arc::new(BuildLifecycleEventBridge::new(
+                event_bus.clone() as Arc<dyn EventSink>,
+            ));
+            let audit = config
+                .audit_service
+                .clone()
+                .map(|service| service as Arc<dyn AuditStorePort>);
+            let worker = Arc::new(
+                BuildBuilderWorker::new(BuildBuilderWorkerConfig {
+                    keypair,
+                    config: config.node_config.build.clone(),
+                    binding: BuildNodeBinding {
+                        tenant: config.node_config.trust.tenant.clone(),
+                        trust_domain: config.node_config.trust.trust_domain.clone(),
+                    },
+                    coordinator_allowlist: build_coordinator_allowlist(&config.node_config)?,
+                    registry,
+                    artifacts,
+                    state_store,
+                    policy: None,
+                    events: Some(events),
+                    usage: None,
+                    audit,
+                })
+                .await?,
+            );
+            worker.recover_after_restart(now()).await?;
+            Some(worker)
+        } else {
+            None
+        };
+        let build_handler: Option<Arc<dyn BuildProtocolHandlerPort>> = build_worker
+            .clone()
+            .map(|worker| worker as Arc<dyn BuildProtocolHandlerPort>);
         let protocol_server = match (transports.iroh(), config.node_keypair.as_ref()) {
             (Some(iroh), Some(keypair)) => {
                 let Some(remote_security) = config.remote_security.clone() else {
@@ -1257,12 +1341,13 @@ impl DaemonRuntime {
                         "remote security service is required when Iroh node protocol is enabled",
                     ));
                 };
-                let security = RemoteSecurityService::protocol_context_with_events(
+                let security = RemoteSecurityService::protocol_context_with_build_handler(
                     remote_security,
                     policy_slot.clone(),
                     config.audit_service.clone(),
                     config.audit_forwarder.clone(),
                     Some(event_bus.clone() as Arc<dyn EventSink>),
+                    build_handler.clone(),
                 );
                 let cache_peer = cache_runtime.as_ref().map(|cache| {
                     cache.peer_service()
@@ -1299,6 +1384,100 @@ impl DaemonRuntime {
                 }
             }
             _ => None,
+        };
+        let mut build_worker_task = if let Some(worker) = build_worker {
+            match (transports.iroh(), config.node_keypair.clone()) {
+                (Some(iroh), Some(keypair)) => {
+                    let client = Arc::new(IrohRemoteNodePort::new_with_transport(
+                        config.node_config.clone(),
+                        keypair,
+                        iroh.clone(),
+                    ));
+                    let transport = Arc::new(NodeProtocolBuildTransport::new(
+                        client,
+                        &config.node_config,
+                    )?);
+                    let worker_slots = config.node_config.build.slots;
+                    let (shutdown, mut shutdown_rx) = watch::channel(false);
+                    let snapshot_for_worker = snapshot.clone();
+                    let join = tokio::spawn(async move {
+                        let _ = worker.resend_unacked(transport.as_ref(), now()).await;
+                        loop {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            let state = worker.state_snapshot().await;
+                            for entry in &state.leases {
+                                if entry.status != BuilderLeaseStatus::Queued {
+                                    continue;
+                                }
+                                match worker.execute_lease(&entry.lease.lease_id, now()).await {
+                                    Ok(results) => {
+                                        for result in results {
+                                            let coordinator = entry.lease.coordinator_node_id;
+                                            match transport
+                                                .send_step_result(coordinator, &result)
+                                                .await
+                                            {
+                                                Ok(ack) => {
+                                                    let _ = worker
+                                                        .handle_result_ack(&ack, coordinator, now())
+                                                        .await;
+                                                }
+                                                Err(error) => {
+                                                    tracing::debug!(%error, "build result delivery failed");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "build step execution failed");
+                                    }
+                                }
+                            }
+                            if let Err(error) =
+                                worker.resend_unacked(transport.as_ref(), now()).await
+                            {
+                                tracing::debug!(%error, "build result resend failed");
+                            }
+                            let state = worker.state_snapshot().await;
+                            let active_slots = state.active_slots();
+                            let active_leases = state.active_lease_count() as u32;
+                            let unacked = state.unacked_results().len() as u32;
+                            update_snapshot_runtime(&snapshot_for_worker, |current| {
+                                let previous = current.build.clone().unwrap_or_default();
+                                current.build = Some(BuildRuntimeSnapshot {
+                                    worker: Some(BuildWorkerStatus {
+                                        slots: worker_slots,
+                                        active_slots,
+                                        active_leases,
+                                        unacked_results: unacked,
+                                    }),
+                                    active_leases: previous.active_leases,
+                                    ..previous
+                                });
+                                current.metrics.build_active_slots = u64::from(active_slots);
+                                current.metrics.build_total_slots = u64::from(worker_slots);
+                            });
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                        }
+                    });
+                    Some(PullWorkerTask { shutdown, join })
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
         let mut pull_worker_task = if config.pull_enabled() {
             match config.pull_runtime.clone() {
@@ -1373,7 +1552,7 @@ impl DaemonRuntime {
                     Arc::new(IrohRemoteNodePort::new_with_transport(
                         config.node_config.clone(),
                         keypair,
-                        iroh,
+                        iroh.clone(),
                     ));
                 let forwarder = Arc::new(AuditForwarder::new(
                     forwarder_service,
@@ -1405,6 +1584,9 @@ impl DaemonRuntime {
             if draining && active.is_none() {
                 event_bus.emit(Event::DaemonStopped {});
                 let flush_result = event_bus.flush();
+                if let Some(task) = build_worker_task.take() {
+                    task.shutdown().await;
+                }
                 if let Some(task) = pull_worker_task.take() {
                     task.shutdown().await;
                 }
@@ -2025,6 +2207,9 @@ impl DaemonRuntime {
                 }
             }
         }
+        if let Some(task) = build_worker_task.take() {
+            task.shutdown().await;
+        }
         if let Some(task) = pull_worker_task.take() {
             task.shutdown().await;
         }
@@ -2040,6 +2225,24 @@ impl DaemonRuntime {
         transports.shutdown().await;
         Ok(())
     }
+}
+
+fn build_coordinator_allowlist(config: &NodeConfig) -> Result<Vec<NodeId>, NodError> {
+    let mut ids = Vec::new();
+    for key in config.build.coordinator_quotas.keys() {
+        let raw = key.strip_prefix("node:").unwrap_or(key);
+        if let Ok(id) = NodeId::parse_hex(raw) {
+            ids.push(id);
+        }
+    }
+    for anchor in &config.trust.trust_anchors {
+        if let Ok(id) = NodeId::parse_hex(anchor) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn configured_audit_peer(config: &NodeConfig, name: &str) -> Result<NodePeer, NodError> {

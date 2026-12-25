@@ -429,6 +429,105 @@ impl EventBus {
             Event::RolloutReset { .. } => {
                 snapshot.metrics.rollout_resets = snapshot.metrics.rollout_resets.saturating_add(1);
             }
+            Event::BuildCampaignPlanned { .. } => {
+                snapshot.metrics.build_campaigns_planned =
+                    snapshot.metrics.build_campaigns_planned.saturating_add(1);
+            }
+            Event::BuildCampaignStarted { .. } => {
+                snapshot.metrics.build_campaigns_started =
+                    snapshot.metrics.build_campaigns_started.saturating_add(1);
+            }
+            Event::BuildCampaignResumed { .. } => {
+                snapshot.metrics.build_campaigns_resumed =
+                    snapshot.metrics.build_campaigns_resumed.saturating_add(1);
+            }
+            Event::BuildCampaignCompleted { .. } => {
+                snapshot.metrics.build_campaigns_completed =
+                    snapshot.metrics.build_campaigns_completed.saturating_add(1);
+            }
+            Event::BuildCampaignFailed { .. } => {
+                snapshot.metrics.build_campaigns_failed =
+                    snapshot.metrics.build_campaigns_failed.saturating_add(1);
+            }
+            Event::BuildCampaignCancelled { .. } => {
+                snapshot.metrics.build_campaigns_cancelled =
+                    snapshot.metrics.build_campaigns_cancelled.saturating_add(1);
+            }
+            Event::BuildLeaseIssued { .. } => {
+                snapshot.metrics.build_leases_issued =
+                    snapshot.metrics.build_leases_issued.saturating_add(1);
+                if let Some(build) = &mut snapshot.build {
+                    build.active_leases = build.active_leases.saturating_add(1);
+                    snapshot.metrics.build_active_leases = build.active_leases;
+                }
+            }
+            Event::BuildLeaseAccepted { .. } => {
+                snapshot.metrics.build_leases_accepted =
+                    snapshot.metrics.build_leases_accepted.saturating_add(1);
+            }
+            Event::BuildLeaseRejected { .. } => {
+                snapshot.metrics.build_leases_rejected =
+                    snapshot.metrics.build_leases_rejected.saturating_add(1);
+            }
+            Event::BuildLeaseExpired { .. } => {
+                snapshot.metrics.build_leases_expired =
+                    snapshot.metrics.build_leases_expired.saturating_add(1);
+                if let Some(build) = &mut snapshot.build {
+                    build.active_leases = build.active_leases.saturating_sub(1);
+                    snapshot.metrics.build_active_leases = build.active_leases;
+                }
+            }
+            Event::BuildLeaseCancelled { .. } => {
+                snapshot.metrics.build_leases_cancelled =
+                    snapshot.metrics.build_leases_cancelled.saturating_add(1);
+            }
+            Event::BuildStepAssigned { .. }
+            | Event::BuildStepReady { .. }
+            | Event::BuildStepQueued { .. } => {
+                snapshot.metrics.build_queue_depth =
+                    snapshot.metrics.build_queue_depth.saturating_add(1);
+            }
+            Event::BuildStepRunning { .. } => {
+                snapshot.metrics.build_active_steps =
+                    snapshot.metrics.build_active_steps.saturating_add(1);
+            }
+            Event::BuildStepCached { .. } => {
+                snapshot.metrics.build_steps_cached =
+                    snapshot.metrics.build_steps_cached.saturating_add(1);
+            }
+            Event::BuildStepVerified { verified, .. } => {
+                if *verified {
+                    snapshot.metrics.build_steps_verified =
+                        snapshot.metrics.build_steps_verified.saturating_add(1);
+                }
+            }
+            Event::BuildStepCompleted { .. } => {
+                snapshot.metrics.build_steps_completed =
+                    snapshot.metrics.build_steps_completed.saturating_add(1);
+                snapshot.metrics.build_active_steps =
+                    snapshot.metrics.build_active_steps.saturating_sub(1);
+                snapshot.metrics.build_queue_depth =
+                    snapshot.metrics.build_queue_depth.saturating_sub(1);
+            }
+            Event::BuildStepFailed { .. } => {
+                snapshot.metrics.build_steps_failed =
+                    snapshot.metrics.build_steps_failed.saturating_add(1);
+                snapshot.metrics.build_active_steps =
+                    snapshot.metrics.build_active_steps.saturating_sub(1);
+            }
+            Event::BuildStepRetried { .. } => {
+                snapshot.metrics.build_retries = snapshot.metrics.build_retries.saturating_add(1);
+            }
+            Event::BuildPlanFallback { .. } => {
+                snapshot.metrics.build_fallbacks =
+                    snapshot.metrics.build_fallbacks.saturating_add(1);
+            }
+            Event::BuildVerificationFailed { .. } => {
+                snapshot.metrics.build_verification_failures = snapshot
+                    .metrics
+                    .build_verification_failures
+                    .saturating_add(1);
+            }
             _ => {}
         }
     }
@@ -697,6 +796,7 @@ mod tests {
             workers: Default::default(),
             rollout: None,
             pull: None,
+            build: None,
             node_descriptor: Default::default(),
         }))
     }

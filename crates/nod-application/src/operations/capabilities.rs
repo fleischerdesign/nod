@@ -41,7 +41,7 @@ mod tests {
         let output = capabilities_list(&OperationsContext::bare("."), CapabilitiesListInput {})
             .await
             .unwrap();
-        assert_eq!(output.operations.len(), 52);
+        assert_eq!(output.operations.len(), 58);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);
         assert_eq!(output.operations[8].id, CapabilityId::PullStatus);
         assert_eq!(output.operations[28].id, CapabilityId::ProviderRollback);

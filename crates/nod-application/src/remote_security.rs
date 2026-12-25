@@ -24,6 +24,7 @@ use nod_domain::ports::approval_store::{
     ApprovalAssertionPort, ApprovalError, AssertionConsumption,
 };
 use nod_domain::ports::authority::AuthorityStateStorePort;
+use nod_domain::ports::build::BuildProtocolHandlerPort;
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PlatformPolicyStorePort;
@@ -53,6 +54,8 @@ pub struct NodeProtocolSecurity {
     pub audit_forwarder: Option<Arc<AuditForwardService>>,
     /// Optional daemon event sink for permit lifecycle events.
     pub event_sink: Option<Arc<dyn EventSink>>,
+    /// Optional distributed build protocol handler (builder worker/coordinator).
+    pub build_handler: Option<Arc<dyn BuildProtocolHandlerPort>>,
 }
 
 impl std::fmt::Debug for NodeProtocolSecurity {
@@ -151,12 +154,33 @@ impl RemoteSecurityService {
         audit_forwarder: Option<Arc<AuditForwardService>>,
         event_sink: Option<Arc<dyn EventSink>>,
     ) -> Arc<NodeProtocolSecurity> {
+        Self::protocol_context_with_build_handler(
+            service,
+            policy_slot,
+            audit,
+            audit_forwarder,
+            event_sink,
+            None,
+        )
+    }
+
+    /// Builds the protocol security context including the distributed build
+    /// protocol handler.
+    pub fn protocol_context_with_build_handler(
+        service: Arc<Self>,
+        policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+        audit: Option<Arc<AuditService>>,
+        audit_forwarder: Option<Arc<AuditForwardService>>,
+        event_sink: Option<Arc<dyn EventSink>>,
+        build_handler: Option<Arc<dyn BuildProtocolHandlerPort>>,
+    ) -> Arc<NodeProtocolSecurity> {
         Arc::new(NodeProtocolSecurity {
             service,
             policy_slot,
             audit,
             audit_forwarder,
             event_sink,
+            build_handler,
         })
     }
 

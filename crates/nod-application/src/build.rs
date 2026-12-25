@@ -24,6 +24,8 @@ use nod_domain::ports::build::{
     BuildSystemAdapter, BuildUsageRecord,
 };
 use nod_domain::time::now;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// In-memory runtime registry of registered build-system adapters.
 #[derive(Default)]
@@ -144,10 +146,19 @@ impl BuildAdapterRegistryPort for InMemoryBuildAdapterRegistry {
             )))
         })
     }
+
+    fn verifier_optional(&self, id: &BuildSystemId) -> Option<Arc<dyn BuildStepVerifierPort>> {
+        self.adapters
+            .lock()
+            .ok()
+            .and_then(|adapters| adapters.get(id).cloned())
+            .and_then(|adapter| adapter.verifier())
+    }
 }
 
 /// Inputs for distributed plan assembly/preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DistributedBuildPlanRequest {
     /// Build request passed to the adapter planner.
     pub request: BuildRequest,
