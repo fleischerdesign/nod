@@ -8,16 +8,24 @@
 //! adapters must explicitly declare rebuild verifiability rather than the core
 //! inferring it from graph shape.
 
+pub mod builder_state;
 pub mod config;
 pub mod descriptor;
 pub mod error;
 pub mod lease;
+pub mod message;
 pub mod model;
 pub mod plan;
 pub mod scheduler;
 pub mod state;
 pub mod verify;
 
+pub use builder_state::{
+    BuildBuilderState, BuilderAuthorityCursor, BuilderLeaseEntry, BuilderLeaseStatus,
+    BuilderNonceEntry, BuilderResultRecord, CompletedResultDigest, LeaseAcceptOutcome,
+    BUILD_BUILDER_STATE_SCHEMA_VERSION, MAX_BUILDER_LEASE_HISTORY, MAX_BUILDER_NONCE_HISTORY,
+    MAX_BUILDER_RESULT_HISTORY,
+};
 pub use config::BuildConfig;
 pub use descriptor::{
     ActionKind, ActionSchema, AuthorityId, BuildRebuildSupport, BuildRequirements,
@@ -29,6 +37,10 @@ pub use error::{BuildError, BuildFailure};
 pub use lease::{
     check_lease_supersedes, check_result_fencing, lease_validity, BuildLease, BuildLeaseIdentity,
     BuildLeaseStep, LeaseValidity, BUILD_LEASE_SCHEMA_VERSION,
+};
+pub use message::{
+    BuildCancel, BuildClaim, BuildClaimStatus, BuildLeaseAck, BuildProgress, BuildProgressPhase,
+    BuildStepResultAck, BUILD_MESSAGE_SCHEMA_VERSION, MAX_CANCEL_STEPS, MAX_CLAIM_LABELS,
 };
 pub use model::{
     ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildFallback, BuildGraph, BuildInput,

@@ -24,6 +24,7 @@ use crate::build::descriptor::{
 use crate::build::error::{BuildError, BuildFailure};
 use crate::canonical::canonical_json;
 use crate::identity::{NodeId, Signature};
+use crate::trust::MAX_CLOCK_SKEW_SECS;
 
 /// Supported build graph schema version.
 pub const BUILD_GRAPH_SCHEMA_VERSION: u32 = 1;
@@ -1370,6 +1371,21 @@ pub struct BuildStepResult {
     /// Lease fencing token, when executed under a lease.
     #[serde(default)]
     pub fencing_token: Option<u64>,
+    /// Campaign authority identity echoed from the lease, when any.
+    #[serde(default)]
+    pub authority_id: Option<AuthorityId>,
+    /// Campaign authority epoch echoed from the lease, when any.
+    #[serde(default)]
+    pub authority_epoch: Option<u64>,
+    /// Campaign authority sequence echoed from the lease, when any.
+    #[serde(default)]
+    pub authority_sequence: Option<u64>,
+    /// Tenant binding, when configured.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding, when configured.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
     /// Builder node identity.
     pub builder_node_id: NodeId,
     /// Terminal status.
@@ -1389,6 +1405,13 @@ pub struct BuildStepResult {
     pub gc_root_leases: Vec<crate::ports::artifact::GcRootLease>,
     /// Completion time.
     pub completed_at: crate::time::Timestamp,
+    /// Replay-protection nonce assigned by the builder, when signed as a
+    /// transport message.
+    #[serde(default)]
+    pub nonce: Option<crate::identity::Nonce>,
+    /// Result message expiry, when signed as a transport message.
+    #[serde(default)]
+    pub expires_at: Option<crate::time::Timestamp>,
     /// Builder signature over canonical JSON without this field.
     #[serde(default)]
     pub builder_signature: Option<Signature>,
@@ -1421,6 +1444,11 @@ impl BuildStepResult {
             attempt,
             lease_id: None,
             fencing_token: None,
+            authority_id: None,
+            authority_epoch: None,
+            authority_sequence: None,
+            tenant: None,
+            trust_domain: None,
             builder_node_id,
             status: BuildStepResultStatus::Succeeded,
             outputs,
@@ -1428,6 +1456,8 @@ impl BuildStepResult {
             usage,
             gc_root_leases: Vec::new(),
             completed_at: crate::time::now(),
+            nonce: None,
+            expires_at: None,
             builder_signature: None,
         }
     }
@@ -1451,6 +1481,11 @@ impl BuildStepResult {
             attempt,
             lease_id: None,
             fencing_token: None,
+            authority_id: None,
+            authority_epoch: None,
+            authority_sequence: None,
+            tenant: None,
+            trust_domain: None,
             builder_node_id,
             status,
             outputs: Vec::new(),
@@ -1458,6 +1493,8 @@ impl BuildStepResult {
             usage,
             gc_root_leases: Vec::new(),
             completed_at: crate::time::now(),
+            nonce: None,
+            expires_at: None,
             builder_signature: None,
         }
     }
@@ -1543,6 +1580,65 @@ impl BuildStepResult {
             lease
                 .validate()
                 .map_err(|error| BuildError::StateInconsistent(error.to_string()))?;
+        }
+        if self.authority_id.is_some() != self.authority_epoch.is_some()
+            || self.authority_epoch.is_some() != self.authority_sequence.is_some()
+        {
+            return Err(BuildError::StateInconsistent(
+                "step result authority identity/epoch/sequence must be set together".into(),
+            ));
+        }
+        if let Some(epoch) = self.authority_epoch {
+            if epoch == 0 {
+                return Err(BuildError::StateInconsistent(
+                    "step result authority_epoch must be greater than zero".into(),
+                ));
+            }
+        }
+        if let Some(sequence) = self.authority_sequence {
+            if sequence == 0 {
+                return Err(BuildError::StateInconsistent(
+                    "step result authority_sequence must be greater than zero".into(),
+                ));
+            }
+        }
+        if let Some(tenant) = &self.tenant {
+            validate_text("result tenant", tenant, 256)?;
+        }
+        if let Some(domain) = &self.trust_domain {
+            validate_text("result trust_domain", domain, 256)?;
+        }
+        if let Some(expires_at) = self.expires_at {
+            if expires_at <= self.completed_at {
+                return Err(BuildError::StateInconsistent(
+                    "step result expires_at must be after completed_at".into(),
+                ));
+            }
+            if self.nonce.is_none() {
+                return Err(BuildError::StateInconsistent(
+                    "step result with expires_at must carry a nonce".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies the result message expiry window at `now` with bounded skew.
+    pub fn verify_expiry(&self, now: crate::time::Timestamp) -> Result<(), BuildError> {
+        let Some(expires_at) = self.expires_at else {
+            return Ok(());
+        };
+        self.validate()?;
+        let skew = chrono::Duration::seconds(MAX_CLOCK_SKEW_SECS);
+        if now > expires_at + skew {
+            return Err(BuildError::LeaseExpired(
+                "step result message validity window elapsed".into(),
+            ));
+        }
+        if now < self.completed_at - skew {
+            return Err(BuildError::LeaseConflict(
+                "step result completion time is in the future".into(),
+            ));
         }
         Ok(())
     }

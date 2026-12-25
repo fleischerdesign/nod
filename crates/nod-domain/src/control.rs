@@ -333,6 +333,81 @@ pub struct RuntimeMetrics {
     /// Interrupted rollouts reset/aborted because state or plan changed.
     #[serde(default)]
     pub rollout_resets: u64,
+    /// Distributed build campaigns planned.
+    #[serde(default)]
+    pub build_campaigns_planned: u64,
+    /// Distributed build campaigns started/running.
+    #[serde(default)]
+    pub build_campaigns_started: u64,
+    /// Distributed build campaigns resumed.
+    #[serde(default)]
+    pub build_campaigns_resumed: u64,
+    /// Distributed build campaigns completed.
+    #[serde(default)]
+    pub build_campaigns_completed: u64,
+    /// Distributed build campaigns failed.
+    #[serde(default)]
+    pub build_campaigns_failed: u64,
+    /// Distributed build campaigns cancelled.
+    #[serde(default)]
+    pub build_campaigns_cancelled: u64,
+    /// Build leases issued.
+    #[serde(default)]
+    pub build_leases_issued: u64,
+    /// Build leases accepted by builders.
+    #[serde(default)]
+    pub build_leases_accepted: u64,
+    /// Build leases rejected by builders/coordinators.
+    #[serde(default)]
+    pub build_leases_rejected: u64,
+    /// Build leases expired.
+    #[serde(default)]
+    pub build_leases_expired: u64,
+    /// Build leases cancelled.
+    #[serde(default)]
+    pub build_leases_cancelled: u64,
+    /// Build steps completed.
+    #[serde(default)]
+    pub build_steps_completed: u64,
+    /// Build steps failed.
+    #[serde(default)]
+    pub build_steps_failed: u64,
+    /// Build steps served from verified cache/presence.
+    #[serde(default)]
+    pub build_steps_cached: u64,
+    /// Build step results verified.
+    #[serde(default)]
+    pub build_steps_verified: u64,
+    /// Build step retries scheduled.
+    #[serde(default)]
+    pub build_retries: u64,
+    /// Build fallbacks to single-builder closure path.
+    #[serde(default)]
+    pub build_fallbacks: u64,
+    /// Build verification failures.
+    #[serde(default)]
+    pub build_verification_failures: u64,
+    /// Bytes transferred into build steps.
+    #[serde(default)]
+    pub build_bytes_in: u64,
+    /// Bytes transferred out of build steps.
+    #[serde(default)]
+    pub build_bytes_out: u64,
+    /// Active build leases gauge.
+    #[serde(default)]
+    pub build_active_leases: u64,
+    /// Active build steps gauge.
+    #[serde(default)]
+    pub build_active_steps: u64,
+    /// Build queue depth gauge.
+    #[serde(default)]
+    pub build_queue_depth: u64,
+    /// Active builder slots gauge.
+    #[serde(default)]
+    pub build_active_slots: u64,
+    /// Configured builder slots gauge.
+    #[serde(default)]
+    pub build_total_slots: u64,
     /// Daemon uptime in seconds, computed when the snapshot is read.
     #[serde(default)]
     pub uptime_secs: u64,
@@ -350,6 +425,52 @@ pub struct RuntimeWorkersSnapshot {
     /// Whether the pull permit executor is enabled.
     #[serde(default)]
     pub pull: bool,
+    /// Whether the distributed build worker/coordinator is enabled.
+    #[serde(default)]
+    pub build: bool,
+}
+
+/// Builder worker status in the daemon snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BuildWorkerStatus {
+    /// Configured global slots.
+    #[serde(default)]
+    pub slots: u32,
+    /// Currently reserved/active slots.
+    #[serde(default)]
+    pub active_slots: u32,
+    /// Active builder leases.
+    #[serde(default)]
+    pub active_leases: u32,
+    /// Unacknowledged retained results awaiting resend.
+    #[serde(default)]
+    pub unacked_results: u32,
+}
+
+/// Distributed build runtime status in the daemon snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BuildRuntimeSnapshot {
+    /// Builder worker view, when this node is a builder.
+    #[serde(default)]
+    pub worker: Option<BuildWorkerStatus>,
+    /// Active campaign documents.
+    #[serde(default)]
+    pub active_campaigns: u32,
+    /// Active leases across campaigns/builders.
+    #[serde(default)]
+    pub active_leases: u64,
+    /// Active steps across campaigns.
+    #[serde(default)]
+    pub active_steps: u64,
+    /// Queue depth (pending/ready/retrying steps).
+    #[serde(default)]
+    pub queue_depth: u64,
+    /// Active builder slots.
+    #[serde(default)]
+    pub active_slots: u64,
+    /// Configured builder slots.
+    #[serde(default)]
+    pub total_slots: u64,
 }
 
 /// Summary of the latest GitOps rollout cycle.
@@ -459,6 +580,9 @@ pub struct RuntimeSnapshot {
     /// Target-side pull executor status, when configured.
     #[serde(default)]
     pub pull: Option<PullWorkerSnapshot>,
+    /// Distributed build worker/coordinator status, when configured.
+    #[serde(default)]
+    pub build: Option<BuildRuntimeSnapshot>,
     /// Secret-free node descriptor with effective capabilities.
     #[serde(default)]
     pub node_descriptor: NodeDescriptor,

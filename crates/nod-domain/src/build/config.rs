@@ -6,7 +6,7 @@
 //! ids; runtime adapter availability/feature validation is enforced by the
 //! adapter registry and builder/coordinator validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,11 @@ pub struct BuildConfig {
     /// Scheduler batching policy.
     #[serde(default)]
     pub batching: BuildBatchingPolicy,
+    /// Explicit per-coordinator builder slot quotas/grants keyed by coordinator
+    /// actor id (for example `node:<hex>` or an authority id). Empty denies
+    /// remote/federated coordinator leases unless explicitly granted.
+    #[serde(default)]
+    pub coordinator_quotas: BTreeMap<String, u32>,
 }
 
 impl Default for BuildConfig {
@@ -106,6 +111,7 @@ impl Default for BuildConfig {
             pull_mode: false,
             default_verification: VerificationMode::TrustedBuilder,
             batching: BuildBatchingPolicy::default(),
+            coordinator_quotas: BTreeMap::new(),
         }
     }
 }
@@ -174,7 +180,35 @@ impl BuildConfig {
         self.batching
             .validate()
             .map_err(|error| NodError::config(format!("build.batching: {error}")))?;
+        if self.coordinator_quotas.len() > 1024 {
+            return Err(NodError::config(
+                "build.coordinator_quotas must contain at most 1024 grants",
+            ));
+        }
+        for (coordinator, slots) in &self.coordinator_quotas {
+            if coordinator.trim().is_empty()
+                || coordinator.trim() != coordinator
+                || coordinator.len() > 256
+                || coordinator
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(NodError::config(format!(
+                    "build.coordinator_quotas key `{coordinator}` is invalid"
+                )));
+            }
+            if *slots == 0 || *slots > 1024 {
+                return Err(NodError::config(format!(
+                    "build.coordinator_quotas[{coordinator}] must be 1..=1024"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Explicitly granted slot quota for a coordinator actor/authority id.
+    pub fn coordinator_quota(&self, coordinator: &str) -> Option<u32> {
+        self.coordinator_quotas.get(coordinator).copied()
     }
 }
 
@@ -212,6 +246,7 @@ mod tests {
                 max_steps_per_batch: 4,
                 max_total_slots: 4,
             },
+            coordinator_quotas: [("node:coordinator".to_string(), 2)].into_iter().collect(),
         };
         parsed.validate().unwrap();
         assert!(parsed.is_enabled());

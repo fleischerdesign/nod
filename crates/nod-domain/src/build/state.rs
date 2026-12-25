@@ -22,6 +22,7 @@ use crate::build::model::{
 };
 use crate::build::plan::BuildPlan;
 use crate::identity::NodeId;
+use crate::ports::artifact::GcRootLease;
 use crate::time::Timestamp;
 
 /// Supported persisted campaign schema version.
@@ -486,6 +487,10 @@ pub struct BuildCampaignState {
     /// Resume metadata.
     #[serde(default)]
     pub resume: BuildResumeMetadata,
+    /// Campaign GC-root leases acquired for inputs/outputs (released on
+    /// completion, failure or cancellation).
+    #[serde(default)]
+    pub gc_root_leases: Vec<GcRootLease>,
 }
 
 /// Result of applying a state transition event.
@@ -580,6 +585,19 @@ pub enum BuildStateEvent {
         lease_id: LeaseId,
         /// Fencing token.
         fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Builder rejected the lease before execution (admission/policy/offline).
+    LeaseRejected {
+        /// Step identifier.
+        step_id: StepId,
+        /// Lease identifier.
+        lease_id: LeaseId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Typed rejection failure.
+        failure: BuildFailure,
         /// Event time.
         at: Timestamp,
     },
@@ -741,6 +759,7 @@ impl BuildCampaignState {
             started_at: None,
             updated_at: Some(at),
             resume: BuildResumeMetadata::default(),
+            gc_root_leases: Vec::new(),
         };
         state.validate()?;
         Ok(state)
@@ -827,6 +846,16 @@ impl BuildCampaignState {
                     )));
                 }
             }
+        }
+        if self.gc_root_leases.len() > 4096 {
+            return Err(BuildError::StateInconsistent(
+                "campaign state exceeds 4096 GC-root leases".into(),
+            ));
+        }
+        for lease in &self.gc_root_leases {
+            lease
+                .validate()
+                .map_err(|error| BuildError::StateInconsistent(error.to_string()))?;
         }
         if let Some(failure) = &self.failure {
             failure.validate()?;
@@ -1146,6 +1175,60 @@ impl BuildCampaignState {
                     ))),
                 }
             }
+            BuildStateEvent::LeaseRejected {
+                step_id,
+                lease_id,
+                fencing_token,
+                failure,
+                ..
+            } => {
+                failure.validate()?;
+                let record = self.lease_record(&lease_id).cloned().ok_or_else(|| {
+                    BuildError::LeaseConflict(format!("unknown lease `{lease_id}`"))
+                })?;
+                if record.fencing_token != fencing_token {
+                    return Err(BuildError::StaleFencing(format!(
+                        "lease `{lease_id}` rejected with stale fencing token"
+                    )));
+                }
+                if !record.covers(&step_id) {
+                    return Err(BuildError::LeaseConflict(format!(
+                        "lease `{lease_id}` does not cover step `{step_id}`"
+                    )));
+                }
+                if record.status == BuildLeaseRecordStatus::Rejected {
+                    return Ok(BuildEventOutcome::Duplicate);
+                }
+                if !record.status.is_active() {
+                    return Err(BuildError::LeaseConflict(format!(
+                        "lease `{lease_id}` is not active"
+                    )));
+                }
+                let step = self.step_mut(&step_id)?;
+                if !step.active_lease.as_ref().is_some_and(|active| {
+                    active.lease_id == lease_id && active.fencing_token == fencing_token
+                }) {
+                    return Err(BuildError::StaleFencing(format!(
+                        "lease rejection for step `{step_id}` does not match active lease"
+                    )));
+                }
+                if let Some(record) = self.lease_record_mut(&lease_id)? {
+                    record.status = BuildLeaseRecordStatus::Rejected;
+                    record.detail = Some(failure.detail.clone());
+                    record.updated_at = Some(at);
+                }
+                let step = self.step_mut(&step_id)?;
+                step.status = BuildStepStatus::Retrying;
+                step.active_lease = None;
+                step.failure = Some(failure.clone());
+                step.updated_at = Some(at);
+                if let Some(attempt) = step.attempts.last_mut() {
+                    attempt.status = BuildAttemptStatus::Rejected;
+                    attempt.failure = Some(failure);
+                    attempt.finished_at = Some(at);
+                }
+                Ok(BuildEventOutcome::Applied)
+            }
             BuildStateEvent::LeaseExpired {
                 step_id,
                 lease_id,
@@ -1294,10 +1377,10 @@ impl BuildCampaignState {
                     )));
                 }
                 self.check_active_lease_record(&lease_id, fencing_token)?;
-                if let Some(record) = self.lease_record_mut(&lease_id)? {
-                    record.status = BuildLeaseRecordStatus::Completed;
-                    record.updated_at = Some(at);
-                }
+                let covered_steps = self
+                    .lease_record(&lease_id)
+                    .map(|record| record.step_ids.clone())
+                    .unwrap_or_default();
                 let step = self.step_mut(&step_id)?;
                 step.status = BuildStepStatus::OutputAvailable;
                 step.outputs = outputs;
@@ -1306,6 +1389,24 @@ impl BuildCampaignState {
                 if let Some(attempt) = step.attempts.last_mut() {
                     attempt.status = BuildAttemptStatus::Succeeded;
                     attempt.finished_at = Some(at);
+                }
+                let all_recorded = covered_steps.iter().all(|covered| {
+                    self.steps.get(covered).is_some_and(|step| {
+                        matches!(
+                            step.status,
+                            BuildStepStatus::OutputAvailable
+                                | BuildStepStatus::Verified
+                                | BuildStepStatus::Consumed
+                                | BuildStepStatus::Done
+                                | BuildStepStatus::SkippedCached
+                        )
+                    })
+                });
+                if all_recorded {
+                    if let Some(record) = self.lease_record_mut(&lease_id)? {
+                        record.status = BuildLeaseRecordStatus::Completed;
+                        record.updated_at = Some(at);
+                    }
                 }
                 Ok(BuildEventOutcome::Applied)
             }
@@ -1599,6 +1700,222 @@ impl BuildCampaignState {
         }
     }
 
+    /// Records one lease covering a batch of steps atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_lease_batch(
+        &mut self,
+        lease_id: LeaseId,
+        step_ids: Vec<StepId>,
+        coordinator_node_id: NodeId,
+        builder_node_id: NodeId,
+        authority_epoch: u64,
+        authority_sequence: u64,
+        fencing_token: u64,
+        expires_at: Timestamp,
+        at: Timestamp,
+    ) -> Result<BuildEventOutcome, BuildError> {
+        if step_ids.is_empty() {
+            return Err(BuildError::LeaseConflict(
+                "lease batch must reference at least one step".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for step in &step_ids {
+            if !seen.insert(step.as_str()) {
+                return Err(BuildError::LeaseConflict(format!(
+                    "lease batch references duplicate step `{step}`"
+                )));
+            }
+        }
+        if authority_epoch < self.authority_epoch {
+            return Err(BuildError::AuthorityLost(format!(
+                "lease `{lease_id}` has stale authority epoch {authority_epoch}"
+            )));
+        }
+        if self.phase.is_terminal() || !self.phase.accepts_new_leases() {
+            return Err(BuildError::StateInconsistent(format!(
+                "cannot issue lease in campaign phase {}",
+                self.phase.as_str()
+            )));
+        }
+        if authority_epoch == self.authority_epoch
+            && (authority_sequence <= self.authority_sequence
+                || fencing_token <= self.resume.last_fencing_token)
+        {
+            return Err(BuildError::StaleFencing(format!(
+                "lease `{lease_id}` does not advance sequence/fencing token"
+            )));
+        }
+        if let Some(existing) = self
+            .leases
+            .iter()
+            .find(|record| record.lease_id == lease_id)
+        {
+            let same = existing.fencing_token == fencing_token
+                && existing.authority_epoch == authority_epoch
+                && existing.authority_sequence == authority_sequence
+                && existing.step_ids.len() == step_ids.len()
+                && step_ids.iter().all(|id| existing.step_ids.contains(id));
+            return if same {
+                Ok(BuildEventOutcome::Duplicate)
+            } else {
+                Err(BuildError::LeaseConflict(format!(
+                    "lease id `{lease_id}` already exists with different fields"
+                )))
+            };
+        }
+        if self.leases.len() >= MAX_CAMPAIGN_LEASE_RECORDS {
+            return Err(BuildError::StateInconsistent(
+                "campaign lease ledger is full".into(),
+            ));
+        }
+        if expires_at <= at {
+            return Err(BuildError::LeaseConflict(
+                "lease expires_at must be after issue time".into(),
+            ));
+        }
+        let mut attempts = Vec::with_capacity(step_ids.len());
+        for step_id in &step_ids {
+            let step = self.steps.get(step_id).ok_or_else(|| {
+                BuildError::StateInconsistent(format!("unknown campaign step `{step_id}`"))
+            })?;
+            if step.status.has_active_lease() {
+                return Err(BuildError::LeaseConflict(format!(
+                    "step `{step_id}` already has an active lease"
+                )));
+            }
+            if !matches!(
+                step.status,
+                BuildStepStatus::Pending
+                    | BuildStepStatus::Ready
+                    | BuildStepStatus::Retrying
+                    | BuildStepStatus::Blocked
+            ) {
+                return Err(BuildError::StateInconsistent(format!(
+                    "cannot lease step `{step_id}` from status {}",
+                    step.status.as_str()
+                )));
+            }
+            attempts.push(step.attempt.saturating_add(1));
+        }
+        if authority_epoch > self.authority_epoch {
+            self.authority_epoch = authority_epoch;
+            self.authority_sequence = 0;
+            self.resume.last_authority_sequence = 0;
+        }
+        self.authority_sequence = authority_sequence;
+        self.resume.last_fencing_token = fencing_token;
+        self.resume.last_authority_sequence = authority_sequence;
+        self.leases.push(BuildLeaseRecord {
+            lease_id: lease_id.clone(),
+            step_ids: step_ids.clone(),
+            coordinator_node_id,
+            builder_node_id,
+            authority_id: self.authority_id.clone(),
+            authority_epoch,
+            authority_sequence,
+            fencing_token,
+            status: BuildLeaseRecordStatus::Issued,
+            issued_at: at,
+            expires_at,
+            updated_at: Some(at),
+            detail: None,
+        });
+        self.updated_at = Some(at);
+        for (index, step_id) in step_ids.into_iter().enumerate() {
+            let identity = BuildLeaseIdentity {
+                lease_id: lease_id.clone(),
+                authority_id: self.authority_id.clone(),
+                authority_epoch,
+                authority_sequence,
+                fencing_token,
+                builder_node_id,
+            };
+            let attempt_number = attempts[index];
+            let step = self.step_mut(&step_id)?;
+            step.attempt = attempt_number;
+            step.status = BuildStepStatus::Leased;
+            step.active_lease = Some(identity);
+            step.detail = None;
+            step.updated_at = Some(at);
+            step.attempts.push(BuildAttemptRecord {
+                attempt: attempt_number,
+                lease_id: Some(lease_id.clone()),
+                fencing_token: Some(fencing_token),
+                builder_node_id: Some(builder_node_id),
+                status: BuildAttemptStatus::Running,
+                started_at: None,
+                finished_at: None,
+                failure: None,
+            });
+        }
+        Ok(BuildEventOutcome::Applied)
+    }
+
+    /// Extends an active lease expiry within the maximum lifetime bound.
+    pub fn extend_lease(
+        &mut self,
+        lease_id: &LeaseId,
+        fencing_token: u64,
+        new_expires_at: Timestamp,
+        max_ttl_secs: u64,
+        now: Timestamp,
+    ) -> Result<Timestamp, BuildError> {
+        let max_ttl = i64::try_from(max_ttl_secs).unwrap_or(i64::MAX);
+        let record = self
+            .leases
+            .iter_mut()
+            .find(|record| &record.lease_id == lease_id)
+            .ok_or_else(|| BuildError::LeaseConflict(format!("unknown lease `{lease_id}`")))?;
+        if record.fencing_token != fencing_token {
+            return Err(BuildError::StaleFencing(format!(
+                "lease `{lease_id}` fencing token mismatch"
+            )));
+        }
+        if !record.status.is_active() {
+            return Err(BuildError::LeaseConflict(format!(
+                "lease `{lease_id}` is not active"
+            )));
+        }
+        let max_expiry = record.issued_at + chrono::Duration::seconds(max_ttl);
+        if new_expires_at > max_expiry {
+            return Err(BuildError::LeaseConflict(format!(
+                "lease `{lease_id}` extension exceeds maximum ttl {max_ttl_secs}s"
+            )));
+        }
+        if new_expires_at <= record.expires_at {
+            return Err(BuildError::LeaseConflict(
+                "lease extension must extend expiry".into(),
+            ));
+        }
+        record.expires_at = new_expires_at;
+        record.updated_at = Some(now);
+        self.updated_at = Some(now);
+        Ok(new_expires_at)
+    }
+
+    /// Records a GC-root lease for campaign cleanup (idempotent by lease id).
+    pub fn record_gc_root_lease(&mut self, lease: GcRootLease) -> Result<(), BuildError> {
+        lease
+            .validate()
+            .map_err(|error| BuildError::StateInconsistent(error.to_string()))?;
+        if let Some(existing) = self
+            .gc_root_leases
+            .iter()
+            .find(|existing| existing.lease_id == lease.lease_id)
+        {
+            if existing == &lease {
+                return Ok(());
+            }
+            return Err(BuildError::StateInconsistent(format!(
+                "conflicting GC-root lease `{}`",
+                lease.lease_id
+            )));
+        }
+        self.gc_root_leases.push(lease);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lease_issued(
         &mut self,
@@ -1776,7 +2093,7 @@ impl BuildCampaignState {
         {
             return Ok(BuildEventOutcome::Duplicate);
         }
-        if !record.status.is_active() {
+        if !record.status.is_active() && record.status != record_status {
             return Err(BuildError::LeaseConflict(format!(
                 "lease `{lease_id}` is not active"
             )));
@@ -1786,10 +2103,12 @@ impl BuildCampaignState {
                 "step `{step_id}` has no active lease to expire/cancel"
             )));
         }
-        if let Some(record) = self.lease_record_mut(lease_id)? {
-            record.status = record_status;
-            record.detail = Some(error.detail().to_string());
-            record.updated_at = Some(at);
+        if record.status.is_active() {
+            if let Some(record) = self.lease_record_mut(lease_id)? {
+                record.status = record_status;
+                record.detail = Some(error.detail().to_string());
+                record.updated_at = Some(at);
+            }
         }
         let step = self.step_mut(step_id)?;
         if !step.status.is_terminal() {
@@ -1875,12 +2194,70 @@ impl BuildCampaignState {
                 ));
             }
         }
+        if let Some(authority) = &result.authority_id {
+            if authority != &self.authority_id {
+                return Err(BuildError::AuthorityLost(format!(
+                    "step result authority `{authority}` does not match campaign authority `{}`",
+                    self.authority_id
+                )));
+            }
+        }
+        if let Some(epoch) = result.authority_epoch {
+            if epoch < self.authority_epoch {
+                return Err(BuildError::StaleFencing(format!(
+                    "step result carries stale authority epoch {epoch} (campaign epoch {})",
+                    self.authority_epoch
+                )));
+            }
+            if epoch > self.authority_epoch {
+                return Err(BuildError::AuthorityLost(format!(
+                    "step result authority epoch {epoch} is ahead of campaign epoch {}",
+                    self.authority_epoch
+                )));
+            }
+        }
         let step_id = result.step_id.clone();
         let step = self
             .steps
             .get(&step_id)
             .ok_or_else(|| BuildError::StateInconsistent(format!("unknown step `{step_id}`")))?
             .clone();
+        if let Some(active) = &step.active_lease {
+            if result.builder_node_id != active.builder_node_id {
+                return Err(BuildError::LeaseConflict(format!(
+                    "step result builder does not match active lease builder for step `{step_id}`"
+                )));
+            }
+            if let Some(authority) = &result.authority_id {
+                if authority != &active.authority_id {
+                    return Err(BuildError::AuthorityLost(format!(
+                        "step result authority `{authority}` does not match active authority `{}`",
+                        active.authority_id
+                    )));
+                }
+            }
+            if let Some(epoch) = result.authority_epoch {
+                if epoch < active.authority_epoch {
+                    return Err(BuildError::StaleFencing(format!(
+                        "step result carries stale authority epoch {epoch}"
+                    )));
+                }
+                if epoch > active.authority_epoch {
+                    return Err(BuildError::AuthorityLost(format!(
+                        "step result authority epoch {epoch} differs from active epoch {}",
+                        active.authority_epoch
+                    )));
+                }
+            }
+            if let Some(sequence) = result.authority_sequence {
+                if sequence != active.authority_sequence {
+                    return Err(BuildError::StaleFencing(format!(
+                        "step result authority sequence {sequence} does not match active sequence {}",
+                        active.authority_sequence
+                    )));
+                }
+            }
+        }
         match result.status {
             BuildStepResultStatus::Succeeded => {
                 let lease_id = result.lease_id.clone().ok_or_else(|| {
@@ -2069,6 +2446,7 @@ fn event_at(event: &BuildStateEvent) -> Result<Timestamp, BuildError> {
         | BuildStateEvent::StepBlocked { at, .. }
         | BuildStateEvent::LeaseIssued { at, .. }
         | BuildStateEvent::LeaseAccepted { at, .. }
+        | BuildStateEvent::LeaseRejected { at, .. }
         | BuildStateEvent::LeaseExpired { at, .. }
         | BuildStateEvent::LeaseCancelled { at, .. }
         | BuildStateEvent::StepRunning { at, .. }

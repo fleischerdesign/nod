@@ -12,20 +12,26 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::{ArtifactCancellation, ArtifactHash, ArtifactManifest, ArtifactSource};
+use crate::build::builder_state::BuildBuilderState;
 use crate::build::descriptor::{
     validate_open_metadata, ActionKind, AuthorityId, BuildSystemDescriptor, BuildSystemId,
     CampaignId, LeaseId, OutputName, StepId, VerificationMode,
 };
 use crate::build::error::{BuildError, BuildFailure};
-use crate::build::lease::BuildLeaseIdentity;
-use crate::build::model::{
-    validate_text, ArtifactRef, BuildGraph, BuildPlanHash, BuildRequest, BuildStep,
-    BuildStepResult, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
+use crate::build::lease::{BuildLease, BuildLeaseIdentity};
+use crate::build::message::{
+    BuildCancel, BuildClaim, BuildLeaseAck, BuildProgress, BuildStepResultAck,
 };
+use crate::build::model::{
+    validate_text, ArtifactRef, BuildGraph, BuildOutputEvidence, BuildPlanHash, BuildRequest,
+    BuildStep, BuildStepResult, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
+};
+use crate::build::scheduler::CachedOutputPresence;
 use crate::build::state::BuildCampaignState;
 use crate::build::verify::{compare_rebuild_digests, CanonicalOutputDigest};
 use crate::errors::NodError;
 use crate::identity::NodeId;
+use crate::ports::artifact::GcRootLease;
 use crate::time::Timestamp;
 
 /// Open policy action ids used by build policy hooks.
@@ -396,6 +402,13 @@ pub trait BuildAdapterRegistryPort: Send + Sync {
 
     /// Looks up a verifier by adapter id.
     fn verifier(&self, id: &BuildSystemId) -> Result<Arc<dyn BuildStepVerifierPort>, NodError>;
+
+    /// Looks up an optional adapter verifier, returning `None` when the
+    /// adapter does not supply one (core verification still applies).
+    fn verifier_optional(&self, id: &BuildSystemId) -> Option<Arc<dyn BuildStepVerifierPort>> {
+        let _ = id;
+        None
+    }
 }
 
 /// Campaign state persistence port (schema-versioned, atomic).
@@ -412,6 +425,207 @@ pub trait BuildCampaignStatePort: Send + Sync {
 
     /// Lists persisted campaign ids deterministically.
     async fn list(&self) -> Result<Vec<CampaignId>, NodError>;
+}
+
+/// Builder private lease/fencing/result-replay state persistence port.
+#[async_trait]
+pub trait BuildBuilderStatePort: Send + Sync {
+    /// Loads persisted builder state, or `None` when absent.
+    async fn load(&self) -> Result<Option<BuildBuilderState>, NodError>;
+
+    /// Atomically persists validated builder state write-ahead.
+    async fn save(&self, state: &BuildBuilderState) -> Result<(), NodError>;
+}
+
+/// Opaque held per-campaign lock guard; dropping it releases the lock.
+pub trait BuildCampaignLockGuard: Send + Sync {}
+
+/// Per-campaign coordinator lock port (shared state).
+#[async_trait]
+pub trait BuildCampaignLockPort: Send + Sync {
+    /// Acquires the exclusive per-campaign lock, failing typed when held.
+    async fn lock_campaign(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Box<dyn BuildCampaignLockGuard>, NodError>;
+}
+
+/// Artifact-plane transfer/presence and GC-root lifecycle port used by build
+/// workers and coordinators. Large graphs/evidence stay content-addressed.
+#[async_trait]
+pub trait BuildArtifactTransferPort: Send + Sync {
+    /// Free bytes available for build storage preflight.
+    async fn available_bytes(&self) -> Result<u64, NodError> {
+        Ok(u64::MAX)
+    }
+
+    /// Whether content for `artifact` is already present and verifiable.
+    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError>;
+
+    /// Fetches/materializes an input artifact and returns bytes transferred.
+    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError>;
+
+    /// Publishes one produced output artifact for coordinator/target transfer,
+    /// returning bytes published.
+    async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError>;
+
+    /// Stores a content-addressed graph document, returning its artifact ref.
+    async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError>;
+
+    /// Fetches a graph document by digest/reference.
+    async fn fetch_graph(
+        &self,
+        digest: &GraphDigest,
+        reference: Option<&ArtifactRef>,
+    ) -> Result<BuildGraph, NodError>;
+
+    /// Acquires GC-root links for campaign inputs/outputs.
+    async fn acquire_gc_roots(
+        &self,
+        lease_id: &str,
+        store_paths: &[String],
+    ) -> Result<GcRootLease, NodError>;
+
+    /// Releases GC-root links idempotently.
+    async fn release_gc_roots(&self, lease: &GcRootLease) -> Result<(), NodError>;
+
+    /// Whether every root link in `lease` still exists.
+    async fn has_gc_roots(&self, lease: &GcRootLease) -> Result<bool, NodError>;
+
+    /// Cache/presence query for one step's declared outputs.
+    async fn cached_outputs(
+        &self,
+        step: &BuildStep,
+        verification: VerificationMode,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        let _ = (step, verification);
+        Ok(Vec::new())
+    }
+}
+
+/// Signed build-graph-v1 message transport port (node protocol adapter).
+///
+/// Implementations resolve the remote node identity to its transport
+/// connection and require negotiated `build-graph-v1`; no transport-specific
+/// types leak into application code.
+#[async_trait]
+pub trait BuildTransportPort: Send + Sync {
+    /// Pushes a signed lease and waits for the builder acknowledgement.
+    async fn send_lease(
+        &self,
+        builder_node_id: NodeId,
+        lease: &BuildLease,
+    ) -> Result<BuildLeaseAck, NodError>;
+
+    /// Sends coordinator cancellation (best-effort; no acknowledgement).
+    async fn send_cancel(
+        &self,
+        builder_node_id: NodeId,
+        cancel: &BuildCancel,
+    ) -> Result<(), NodError>;
+
+    /// Sends progress/heartbeat or lease renewal (best effort; the coordinator
+    /// persists any granted expiry extension in campaign/lease state).
+    async fn send_progress(
+        &self,
+        peer_node_id: NodeId,
+        progress: &BuildProgress,
+    ) -> Result<(), NodError>;
+
+    /// Sends a signed terminal step result and waits for the coordinator ack.
+    async fn send_step_result(
+        &self,
+        coordinator_node_id: NodeId,
+        result: &BuildStepResult,
+    ) -> Result<BuildStepResultAck, NodError>;
+
+    /// Sends a builder pull-mode claim and returns an offered lease, if any.
+    async fn send_claim(
+        &self,
+        coordinator_node_id: NodeId,
+        claim: &BuildClaim,
+    ) -> Result<Option<BuildLease>, NodError>;
+
+    /// Drains signed step results received by an in-process/test transport.
+    /// Network transports deliver results through the protocol handler; the
+    /// default returns no queued results.
+    async fn take_step_results(
+        &self,
+        coordinator_node_id: NodeId,
+    ) -> Result<Vec<BuildStepResult>, NodError> {
+        let _ = coordinator_node_id;
+        Ok(Vec::new())
+    }
+
+    /// Delivers a coordinator result acknowledgement back to the builder
+    /// worker (in-process/test transports); network transports return the ack
+    /// on the result stream directly.
+    async fn deliver_result_ack(
+        &self,
+        builder_node_id: NodeId,
+        ack: &BuildStepResultAck,
+    ) -> Result<(), NodError> {
+        let _ = (builder_node_id, ack);
+        Ok(())
+    }
+}
+
+/// Node-protocol handler port for incoming `build-graph-v1` messages.
+///
+/// Transport adapters verify framing/feature negotiation and authenticated
+/// peer identity, then invoke these typed handlers. Handlers enforce
+/// signature/binding/nonce/expiry/fencing/policy/state and return signed
+/// acknowledgements or leases.
+#[async_trait]
+pub trait BuildProtocolHandlerPort: Send + Sync {
+    /// Handles an incoming coordinator lease offer (builder side).
+    async fn handle_build_lease(
+        &self,
+        lease: BuildLease,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<BuildLeaseAck, NodError>;
+
+    /// Handles an incoming builder claim (coordinator side), returning an
+    /// offered lease when one is available.
+    async fn handle_build_claim(
+        &self,
+        claim: BuildClaim,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<Option<BuildLease>, NodError>;
+
+    /// Handles builder progress/renewal (coordinator side).
+    async fn handle_build_progress(
+        &self,
+        progress: BuildProgress,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<(), NodError>;
+
+    /// Handles coordinator cancellation (builder side).
+    async fn handle_build_cancel(
+        &self,
+        cancel: BuildCancel,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<(), NodError>;
+
+    /// Handles a signed terminal step result (coordinator side).
+    async fn handle_build_step_result(
+        &self,
+        result: BuildStepResult,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<BuildStepResultAck, NodError>;
+
+    /// Handles coordinator result acknowledgement (builder side).
+    async fn handle_build_step_result_ack(
+        &self,
+        ack: BuildStepResultAck,
+        peer_node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<(), NodError>;
 }
 
 /// Build policy decision for a hook.

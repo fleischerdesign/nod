@@ -415,7 +415,18 @@ pub fn next_retry_attempt(
     if step.status != BuildStepStatus::Retrying {
         return Ok(None);
     }
-    if retry_allowed(step.attempt, limits.max_retries) {
+    let failed_executions = step
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            matches!(
+                attempt.status,
+                crate::build::state::BuildAttemptStatus::Failed
+                    | crate::build::state::BuildAttemptStatus::TimedOut
+            )
+        })
+        .count() as u32;
+    if retry_allowed(failed_executions, limits.max_retries) {
         Ok(Some(step.attempt.saturating_add(1)))
     } else {
         Ok(None)

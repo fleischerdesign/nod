@@ -588,6 +588,239 @@ pub enum Event {
         /// Safe detail.
         detail: String,
     },
+    /// Distributed build plan preview completed.
+    BuildPlanPreviewed {
+        /// Plan hash.
+        plan_hash: String,
+        /// Graph digest.
+        graph_digest: String,
+        /// Adapter id.
+        adapter_id: String,
+    },
+    /// Distributed build fell back deterministically before building.
+    BuildPlanFallback {
+        /// Adapter id.
+        adapter_id: String,
+        /// Bounded reason.
+        reason: String,
+    },
+    /// Build campaign planned.
+    BuildCampaignPlanned {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+        /// Graph digest.
+        graph_digest: String,
+    },
+    /// Build campaign started.
+    BuildCampaignStarted {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+    },
+    /// Build campaign resumed.
+    BuildCampaignResumed {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+        /// Resume count.
+        resume_count: u32,
+    },
+    /// Build campaign completed.
+    BuildCampaignCompleted {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+    },
+    /// Build campaign failed.
+    BuildCampaignFailed {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+        /// Stable failure code.
+        code: String,
+        /// Bounded detail.
+        detail: String,
+    },
+    /// Build campaign cancelled.
+    BuildCampaignCancelled {
+        /// Campaign id.
+        campaign_id: String,
+        /// Plan hash.
+        plan_hash: String,
+        /// Bounded reason.
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// Build lease issued.
+    BuildLeaseIssued {
+        /// Campaign id.
+        campaign_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Covered step ids.
+        step_ids: Vec<String>,
+        /// Builder node id.
+        builder_node_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build lease accepted.
+    BuildLeaseAccepted {
+        /// Campaign id.
+        campaign_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build lease rejected.
+    BuildLeaseRejected {
+        /// Campaign id.
+        campaign_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Bounded detail.
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// Build lease expired.
+    BuildLeaseExpired {
+        /// Campaign id.
+        campaign_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build lease cancelled.
+    BuildLeaseCancelled {
+        /// Campaign id.
+        campaign_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build step queued.
+    BuildStepQueued {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+    },
+    /// Build step ready.
+    BuildStepReady {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+    },
+    /// Build step assigned to a builder lease.
+    BuildStepAssigned {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Builder node id.
+        builder_node_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build step running.
+    BuildStepRunning {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Lease id.
+        lease_id: String,
+        /// Fencing token.
+        fencing_token: u64,
+    },
+    /// Build step served from verified cache.
+    BuildStepCached {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+    },
+    /// Build step outputs verified.
+    BuildStepVerified {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Verification mode.
+        mode: String,
+        /// Whether verification passed.
+        verified: bool,
+    },
+    /// Build step failed.
+    BuildStepFailed {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Stable failure code.
+        code: String,
+        /// Bounded detail.
+        detail: String,
+    },
+    /// Build step retry scheduled.
+    BuildStepRetried {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Next attempt number.
+        attempt: u32,
+        /// Stable failure code.
+        code: String,
+        /// Bounded detail.
+        detail: String,
+    },
+    /// Build step completed.
+    BuildStepCompleted {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+    },
+    /// Build output verification failed/quarantined.
+    BuildVerificationFailed {
+        /// Campaign id.
+        campaign_id: String,
+        /// Step id.
+        step_id: String,
+        /// Bounded detail.
+        detail: String,
+    },
+    /// Build policy denial.
+    BuildPolicyDenied {
+        /// Action id.
+        action: String,
+        /// Bounded detail.
+        detail: String,
+    },
+    /// Build node/authority revocation or loss.
+    BuildRevoked {
+        /// Campaign id, when known.
+        #[serde(default)]
+        campaign_id: Option<String>,
+        /// Node id, when known.
+        #[serde(default)]
+        node_id: Option<String>,
+        /// Bounded detail.
+        detail: String,
+    },
 }
 
 impl Event {
@@ -641,6 +874,31 @@ impl Event {
             Event::GitOpsPermitExecuted { .. } => "gitops_permit_executed",
             Event::RolloutResumed { .. } => "rollout_resumed",
             Event::RolloutReset { .. } => "rollout_reset",
+            Event::BuildPlanPreviewed { .. } => "build_plan_previewed",
+            Event::BuildPlanFallback { .. } => "build_plan_fallback",
+            Event::BuildCampaignPlanned { .. } => "build_campaign_planned",
+            Event::BuildCampaignStarted { .. } => "build_campaign_started",
+            Event::BuildCampaignResumed { .. } => "build_campaign_resumed",
+            Event::BuildCampaignCompleted { .. } => "build_campaign_completed",
+            Event::BuildCampaignFailed { .. } => "build_campaign_failed",
+            Event::BuildCampaignCancelled { .. } => "build_campaign_cancelled",
+            Event::BuildLeaseIssued { .. } => "build_lease_issued",
+            Event::BuildLeaseAccepted { .. } => "build_lease_accepted",
+            Event::BuildLeaseRejected { .. } => "build_lease_rejected",
+            Event::BuildLeaseExpired { .. } => "build_lease_expired",
+            Event::BuildLeaseCancelled { .. } => "build_lease_cancelled",
+            Event::BuildStepQueued { .. } => "build_step_queued",
+            Event::BuildStepReady { .. } => "build_step_ready",
+            Event::BuildStepAssigned { .. } => "build_step_assigned",
+            Event::BuildStepRunning { .. } => "build_step_running",
+            Event::BuildStepCached { .. } => "build_step_cached",
+            Event::BuildStepVerified { .. } => "build_step_verified",
+            Event::BuildStepFailed { .. } => "build_step_failed",
+            Event::BuildStepRetried { .. } => "build_step_retried",
+            Event::BuildStepCompleted { .. } => "build_step_completed",
+            Event::BuildVerificationFailed { .. } => "build_verification_failed",
+            Event::BuildPolicyDenied { .. } => "build_policy_denied",
+            Event::BuildRevoked { .. } => "build_revoked",
         }
     }
 }

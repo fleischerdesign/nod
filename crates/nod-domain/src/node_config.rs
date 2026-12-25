@@ -149,6 +149,7 @@ impl NodeConfig {
         self.cache.validate()?;
         self.store.validate()?;
         self.build.validate()?;
+        self.validate_build_role()?;
         self.audit.validate(&self.peers)?;
 
         if let Some(gitops) = &self.gitops {
@@ -174,6 +175,62 @@ impl NodeConfig {
             }
         }
 
+        Ok(())
+    }
+
+    /// Whether this node is configured as a distributed build worker/builder.
+    pub fn is_build_builder(&self) -> bool {
+        self.build.pull_mode
+            || self
+                .capabilities
+                .enabled
+                .iter()
+                .any(|id| id.as_str() == crate::capability::builtin::BUILD_EXECUTE)
+    }
+
+    /// Role-aware `[build]` validation. A builder node requires `build.execute`,
+    /// at least one configured adapter, `[artifacts].enabled` and Tier 0
+    /// output serving (`store.serve` capability + `[store.serve].enabled`).
+    /// Coordinator-only nodes need no builder capability.
+    fn validate_build_role(&self) -> Result<(), NodError> {
+        if !self.is_build_builder() {
+            return Ok(());
+        }
+        if !self
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == crate::capability::builtin::BUILD_EXECUTE)
+        {
+            return Err(NodError::config(
+                "build.pull_mode requires capabilities.enabled to include build.execute",
+            ));
+        }
+        if self.build.adapters.is_empty() {
+            return Err(NodError::config(
+                "builder nodes require at least one adapter in [build].adapters",
+            ));
+        }
+        if !self.artifacts.enabled {
+            return Err(NodError::config(
+                "builder nodes require [artifacts].enabled = true",
+            ));
+        }
+        if !self
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == crate::capability::builtin::STORE_SERVE)
+        {
+            return Err(NodError::config(
+                "builder nodes require capabilities.enabled to include store.serve",
+            ));
+        }
+        if !self.store.serve.enabled {
+            return Err(NodError::config(
+                "builder output serving requires [store.serve].enabled = true",
+            ));
+        }
         Ok(())
     }
 
@@ -2674,5 +2731,83 @@ actions = ["switch", "rollback"]
         assert!(!NodeConfig::default().providers.reconcile);
         let config = NodeConfig::parse("[providers]\nreconcile = true\n").unwrap();
         assert!(config.providers.reconcile);
+    }
+    #[test]
+    fn build_role_config_validation_requires_builder_capability_artifacts_and_store_serve() {
+        let builder = r#"
+[capabilities]
+enabled = ["build.execute", "store.serve", "exec.status"]
+[artifacts]
+enabled = true
+[store.serve]
+enabled = true
+namespaces = ["default"]
+[build]
+adapters = ["nix"]
+slots = 2
+lease_ttl_secs = 90
+lease_renew_interval_secs = 30
+[build.coordinator_quotas]
+"node:coordinator" = 2
+"#;
+        let config = NodeConfig::parse(builder).unwrap();
+        assert!(config.is_build_builder());
+        assert_eq!(config.build.coordinator_quota("node:coordinator"), Some(2));
+        let mut environment = env();
+        let descriptor = config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        // build.execute declares the artifacts feature precondition.
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("build.execute").unwrap()));
+        environment.features.insert("artifacts".to_string());
+        let descriptor = config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec!["nod-node/1".to_string()],
+            &NodeCapabilitySet::builtin(),
+            &environment,
+        );
+        assert!(descriptor.has_capability(&NodeCapabilityId::parse("build.execute").unwrap()));
+
+        // Missing capability for pull mode.
+        assert!(NodeConfig::parse(
+            "[build]\npull_mode = true\nadapters = [\"nix\"]\n[artifacts]\nenabled = true\n[capabilities]\nenabled = [\"store.serve\"]\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n"
+        )
+        .is_err());
+        // Missing adapters.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n"
+        )
+        .is_err());
+        // Missing artifacts.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+        )
+        .is_err());
+        // Missing store.serve capability.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+        )
+        .is_err());
+        // Missing store.serve.enabled.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+        )
+        .is_err());
+        // Coordinator-only node needs no builder capability.
+        let coordinator = NodeConfig::parse("[build]\nadapters = [\"nix\"]\n").unwrap();
+        assert!(!coordinator.is_build_builder());
+        // Coordinator quota bounds and key validation.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n[build.coordinator_quotas]\n\"node:a\" = 0\n"
+        )
+        .is_err());
+        // Invalid lease renewal timing under [build] fails closed.
+        assert!(NodeConfig::parse(
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\nlease_ttl_secs = 30\nlease_renew_interval_secs = 30\n"
+        )
+        .is_err());
     }
 }

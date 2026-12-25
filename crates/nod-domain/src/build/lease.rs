@@ -25,6 +25,10 @@ use crate::identity::{NodeId, NodeKeypair, Nonce, Signature};
 use crate::time::Timestamp;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 
+fn default_lease_attempt() -> u32 {
+    1
+}
+
 /// Supported build lease schema version.
 pub const BUILD_LEASE_SCHEMA_VERSION: u32 = 1;
 /// Maximum steps in one lease/batch.
@@ -40,6 +44,9 @@ pub const MAX_LEASE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 pub struct BuildLeaseStep {
     /// Step identifier.
     pub step_id: StepId,
+    /// Attempt number for this step (>= 1).
+    #[serde(default = "default_lease_attempt")]
+    pub attempt: u32,
     /// Canonical action digest the builder will execute.
     pub action_digest: ArtifactHash,
     /// Canonical input digests for the step (unordered set, sorted).
@@ -59,6 +66,11 @@ impl BuildLeaseStep {
 
     /// Validates step reference fields.
     pub fn validate(&self) -> Result<(), BuildError> {
+        if self.attempt == 0 {
+            return Err(BuildError::LeaseConflict(
+                "lease step attempt must be greater than zero".into(),
+            ));
+        }
         self.requirements.validate()?;
         if self.input_digests.len() > 4096 {
             return Err(BuildError::LeaseConflict(
@@ -111,6 +123,16 @@ pub struct BuildLease {
     /// Open bounded policy constraints (never secrets).
     #[serde(default)]
     pub policy_constraints: BTreeMap<String, String>,
+    /// Tenant binding, when configured.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Trust-domain binding, when configured.
+    #[serde(default)]
+    pub trust_domain: Option<String>,
+    /// Content-addressed graph document reference, when the graph is stored
+    /// as an artifact instead of being embedded.
+    #[serde(default)]
+    pub graph_ref: Option<ArtifactRef>,
     /// Coordinator Ed25519 signature over canonical fields without this field.
     #[serde(default)]
     pub signature: Option<Signature>,
@@ -195,6 +217,15 @@ impl BuildLease {
             )));
         }
         validate_open_metadata(&self.policy_constraints)?;
+        if let Some(tenant) = &self.tenant {
+            validate_text("tenant", tenant, 256)?;
+        }
+        if let Some(domain) = &self.trust_domain {
+            validate_text("trust_domain", domain, 256)?;
+        }
+        if let Some(graph_ref) = &self.graph_ref {
+            graph_ref.validate()?;
+        }
         Ok(())
     }
 
@@ -485,6 +516,7 @@ mod tests {
             graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
             steps: vec![BuildLeaseStep {
                 step_id: StepId::parse("leaf").unwrap(),
+                attempt: 1,
                 action_digest: ArtifactHash::of_bytes(b"action"),
                 input_digests: vec![
                     CanonicalDigest::sha256_hex(&"c".repeat(64)).unwrap(),
@@ -511,6 +543,9 @@ mod tests {
             issued_at: from_unix_secs(1_700_000_000),
             expires_at: from_unix_secs(1_700_000_060),
             policy_constraints: BTreeMap::new(),
+            tenant: None,
+            trust_domain: None,
+            graph_ref: None,
             signature: None,
         }
     }

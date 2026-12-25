@@ -25,6 +25,8 @@ pub mod builtin {
     pub const EXEC_EVAL: &str = "exec.eval";
     /// Build a NixOS toplevel closure locally.
     pub const EXEC_BUILD: &str = "exec.build";
+    /// Distributed build step execution on a builder node (`build-graph-v1`).
+    pub const BUILD_EXECUTE: &str = "build.execute";
     /// Activate a closure locally.
     pub const EXEC_ACTIVATE: &str = "exec.activate";
     /// Roll back a local generation.
@@ -879,6 +881,20 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             &["operation_progress"],
             "exec-build.schema.json",
             "exec-build-result.schema.json",
+        ),
+        descriptor(
+            builtin::BUILD_EXECUTE,
+            "1",
+            "Accept, execute and prove distributed build-graph steps locally.",
+            CapabilityRequirements {
+                features: vec!["artifacts".to_string()],
+                ..Default::default()
+            },
+            limits(Some(16), None, Some(3600), None),
+            &["progress"],
+            &["operation_progress"],
+            "build-execute.schema.json",
+            "build-execute-result.schema.json",
         ),
         descriptor(
             builtin::EXEC_ACTIVATE,
