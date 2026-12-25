@@ -1663,7 +1663,12 @@ impl BuildCampaignCoordinator {
                     ))
                 })?;
             evidence.validate()?;
-            evidence.verify_signature()?;
+            evidence.verify_signature().map_err(|error| {
+                BuildError::VerificationFailed(format!(
+                    "output `{}` evidence signature is invalid: {error}",
+                    spec.name
+                ))
+            })?;
             if evidence.provenance.builder_node_id != result.builder_node_id
                 || evidence.provenance.graph_digest != graph.digest
                 || evidence.provenance.step_id != result.step_id
@@ -2700,6 +2705,17 @@ fn select_candidate_for_batch(
         .filter_map(|step_id| state.steps.get(step_id))
         .flat_map(|step| step.attempts.iter())
         .filter(|attempt| {
+            // Cancelled attempts (lease loss / authority takeover) do not
+            // disqualify a builder: fencing makes the same builder eligible
+            // again under the new epoch/token. Transient slot/quota
+            // rejections also keep the candidate eligible; other rejections
+            // and execution failures fail over to the next candidate.
+            if matches!(
+                attempt.status,
+                nod_domain::build::BuildAttemptStatus::Cancelled
+            ) {
+                return false;
+            }
             !matches!(
                 attempt.status,
                 nod_domain::build::BuildAttemptStatus::Rejected

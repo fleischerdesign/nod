@@ -163,6 +163,7 @@ impl BuildBuilderWorker {
     /// idempotent resend.
     pub async fn recover_after_restart(&self, now: Timestamp) -> Result<Vec<LeaseId>, NodError> {
         let mut state = self.state.lock().await;
+        let previous = state.clone();
         let _expired = state.expire_leases(now, MAX_CLOCK_SKEW_SECS)?;
         let active: Vec<(LeaseId, Vec<StepId>)> = state
             .leases
@@ -211,7 +212,10 @@ impl BuildBuilderWorker {
             interrupted.push(lease_id);
         }
         state.prune(now);
-        self.state_store.save(&state).await?;
+        if let Err(error) = self.state_store.save(&state).await {
+            *state = previous;
+            return Err(error);
+        }
         Ok(interrupted)
     }
 
@@ -387,10 +391,15 @@ impl BuildBuilderWorker {
             }
         }
 
+        let previous = state.clone();
         let accepted = state.accept_lease(lease.clone(), now)?;
         debug_assert_eq!(accepted, LeaseAcceptOutcome::Applied);
-        // Write-ahead persistence MUST succeed before acknowledging.
-        self.state_store.save(&state).await?;
+        // Write-ahead persistence MUST succeed before acknowledging. A failed
+        // save must not leave the in-memory lease consuming slots/replay state.
+        if let Err(error) = self.state_store.save(&state).await {
+            *state = previous;
+            return Err(error);
+        }
         let cancellation = ArtifactCancellation::new();
         self.cancellations
             .lock()
@@ -603,8 +612,12 @@ impl BuildBuilderWorker {
                         "lease `{lease_id}` is not active"
                     ))));
                 }
+                let previous = state.clone();
                 state.mark_running(lease_id, now)?;
-                self.state_store.save(&state).await?;
+                if let Err(error) = self.state_store.save(&state).await {
+                    *state = previous;
+                    return Err(error);
+                }
             }
             entry.lease
         };
@@ -654,35 +667,46 @@ impl BuildBuilderWorker {
                 }
             }
             let mut bytes_in = 0u64;
+            let mut input_failure: Option<BuildError> = None;
             for artifact in &input_refs {
-                if !self.artifacts.has_artifact(artifact).await? {
-                    tracing::debug!(
-                        content_hash = %artifact.content_hash,
-                        "build input is not materialized locally; fetching before execution"
-                    );
+                match self.artifacts.has_artifact(artifact).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(
+                            content_hash = %artifact.content_hash,
+                            "build input is not materialized locally; fetching before execution"
+                        );
+                    }
+                    Err(error) => {
+                        input_failure = Some(BuildError::InputUnavailable(error.to_string()));
+                        break;
+                    }
                 }
                 match self.artifacts.fetch_input(artifact).await {
                     Ok(bytes) => bytes_in = bytes_in.saturating_add(bytes),
                     Err(error) => {
-                        let build_error = BuildError::InputUnavailable(error.to_string());
-                        let result = self.build_terminal_result(
-                            &lease,
-                            &lease_step.step_id,
-                            lease_step.attempt,
-                            BuildStepResultStatus::Failed,
-                            &build_error,
-                            BuildUsage {
-                                attempts: 1,
-                                bytes_in,
-                                ..BuildUsage::default()
-                            },
-                            now,
-                        )?;
-                        self.persist_result(result.clone(), now).await?;
-                        results.push(result);
-                        continue;
+                        input_failure = Some(BuildError::InputUnavailable(error.to_string()));
+                        break;
                     }
                 }
+            }
+            if let Some(build_error) = input_failure {
+                let result = self.build_terminal_result(
+                    &lease,
+                    &lease_step.step_id,
+                    lease_step.attempt,
+                    BuildStepResultStatus::Failed,
+                    &build_error,
+                    BuildUsage {
+                        attempts: 1,
+                        bytes_in,
+                        ..BuildUsage::default()
+                    },
+                    now,
+                )?;
+                self.persist_result(result.clone(), now).await?;
+                results.push(result);
+                continue;
             }
             let executor = self.registry.executor(&step.action.adapter_id)?;
             let request = BuildStepExecutionRequest {
@@ -816,8 +840,13 @@ impl BuildBuilderWorker {
         now: Timestamp,
     ) -> Result<(), NodError> {
         let mut state = self.state.lock().await;
+        let previous = state.clone();
         state.complete_result(result, now)?;
-        self.state_store.save(&state).await
+        if let Err(error) = self.state_store.save(&state).await {
+            *state = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -924,16 +953,21 @@ impl BuildBuilderWorker {
                 "cancel does not match the active lease fencing tuple".into(),
             )));
         }
-        if let Some(token) = self.cancellations.lock().await.get(&cancel.lease_id) {
-            token.cancel();
-        }
+        let previous = state.clone();
         state.cancel_lease(
             &cancel.lease_id,
             cancel.fencing_token,
             now,
             Some(cancel.reason.clone()),
         )?;
-        self.state_store.save(&state).await?;
+        if let Err(error) = self.state_store.save(&state).await {
+            *state = previous;
+            return Err(error);
+        }
+        drop(state);
+        if let Some(token) = self.cancellations.lock().await.get(&cancel.lease_id) {
+            token.cancel();
+        }
         self.emit(BuildLifecycleEvent::LeaseCancelled {
             campaign_id: cancel.campaign_id.clone(),
             lease_id: cancel.lease_id.clone(),
@@ -980,8 +1014,12 @@ impl BuildBuilderWorker {
             })
             .map(|record| record.result.gc_root_leases.clone());
         if ack.accepted || leases.is_some() {
+            let previous = state.clone();
             state.mark_result_acked(&lease_id, &ack.step_id, ack.attempt, fencing_token, now)?;
-            self.state_store.save(&state).await?;
+            if let Err(error) = self.state_store.save(&state).await {
+                *state = previous;
+                return Err(error);
+            }
         }
         drop(state);
         if let Some(leases) = leases {
@@ -1014,8 +1052,12 @@ impl BuildBuilderWorker {
                 .map(|record| record.result.gc_root_leases.clone())
         });
         if leases.is_some() {
+            let previous = state.clone();
             state.mark_result_acked(lease_id, &ack.step_id, ack.attempt, fencing, now)?;
-            self.state_store.save(&state).await?;
+            if let Err(error) = self.state_store.save(&state).await {
+                *state = previous;
+                return Err(error);
+            }
         }
         drop(state);
         if let Some(leases) = leases {
