@@ -212,6 +212,8 @@ combinations fail typed (`build.verification_unsupported`):
   builder and compares canonical output digests (NAR/content digests, not the
   timestamped artifact manifest hash). Equality is required; mismatch/missing
   capability is a typed verification failure/quarantine with no activation.
+  D3 implements this workflow in `build-rebuild-verification.spec.md` using
+  explicit step metadata and the adapter canonical-digest verifier port.
 
 ### 5. Rejected alternatives
 

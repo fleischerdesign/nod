@@ -314,7 +314,10 @@ schemas, builder worker admission/private state, coordinator campaign
 state/locks/scheduling/verification/artifact-GC-root lifecycle, explicit build
 policy mappings and `build.*` catalog/CLI/MCP operations, CLI node-config
 state binding, role-aware `[build]` validation and build metrics/events
-(`docs/spec/distributed-build-core.spec.md`). D3 still adds GitOps plan/hash
-approval integration, independent-builder `RebuildVerify`, federated shared
-grants and NixOS module/fixtures; planned touch points remain NixOS
-module/options, module-eval fixtures and D3 VM checks.
+(`docs/spec/distributed-build-core.spec.md`). D3 adds GitOps plan/hash
+approval integration and daemon campaigns, independent-builder
+`RebuildVerify`, federated shared grants/fairness, `nod.node.build`/module
+fixtures and the multi-node VM check
+(`gitops-distributed-build.spec.md`,
+`build-rebuild-verification.spec.md`,
+`build-federation-and-shared-builders.spec.md`).

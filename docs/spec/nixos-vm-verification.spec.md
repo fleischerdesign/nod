@@ -59,6 +59,21 @@
   artifact service, local activation under the target deployment lock, health
   polling, persisted rollout and target pull-permit state, and target daemon
   status/worker snapshot.
+- `vm-gitops-distributed`: boots a GitOps controller daemon, two distributed
+  builders (`build.execute`, artifacts, `store.serve`), a capability target
+  and a pull-permit target over direct-only Iroh. It verifies a
+  daemon-managed distributed campaign with real Nix DAG fan-out across both
+  builders, artifact-plane graph/input/output/closure transfer, G2/G3
+  capability and pull-permit distribution/rollout, offline builder failover,
+  controller restart/resume of an incomplete persisted campaign, explicit-
+  opt-in real Nix `RebuildVerify` mismatch refusal without activation,
+  deterministic `auto` fallback preview with typed `required` refusal, and
+  policy denial without activation.
+- `vm-gitops-federation`: boots two independent GitOps controller daemons and
+  one shared distributed builder with explicit per-coordinator grants and
+  two global slots plus two capability targets; both real Nix campaigns
+  complete and roll out while quota rejections/no double booking are observed
+  in builder metrics and state.
 - `vm-cache`: boots cache, builder and target VMs with separate Nix store roots.
   The cache VM runs `nod daemon` with the opt-in HTTP binary-cache listener,
   mapped `[cache]` config, server Nix signing key, hashed basic/bearer auth and

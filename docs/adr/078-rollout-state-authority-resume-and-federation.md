@@ -183,5 +183,8 @@ operations/fleet.rs,operations/sync.rs,use_cases/deploy_fleet.rs}`,
 {ownership.rs,runtime.rs,event_bus.rs}`, schema snapshots for
 `sync_status`/`daemon_status`/`daemon_events`/`daemon_metrics`, and unit/
 integration tests in `rollout.rs`, `sync_reconciler.rs`, `fleet.rs`,
-`operations/sync.rs`, `daemon_ownership.rs` and `event_bus.rs`. See
+`operations/sync.rs`, `daemon_ownership.rs` and `event_bus.rs`. D3 extends
+campaign federation with explicit builder grants/quotas and fair admission
+([build-federation-and-shared-builders.spec.md](../spec/build-federation-and-shared-builders.spec.md))
+while preserving disjoint rollout scope semantics. See
 [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md).

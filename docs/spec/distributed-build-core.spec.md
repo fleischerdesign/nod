@@ -1,6 +1,9 @@
 # Distributed Build Core (D2)
 
-Status: implemented by Phase D2. Related: ADR-080, ADR-081, ADR-053, ADR-064.
+Status: implemented by Phase D2; extended by Phase D3
+(`gitops-distributed-build.spec.md`, `build-rebuild-verification.spec.md`,
+`build-federation-and-shared-builders.spec.md`). Related: ADR-080, ADR-081,
+ADR-053, ADR-064.
 
 ## Protocol `build-graph-v1`
 
@@ -52,19 +55,26 @@ Campaign documents live under
 per-campaign shared lock (`<campaign-id>.lock`). Candidates are selected
 deterministically honoring adapter/platform/feature/isolation/network/slot
 support and trust policy; batching groups ready steps by requirement group
-within `[build.batching]` and slot/campaign `max_parallel` limits. Rejections
-and offline builders are retried on the next untried candidate; execution
-failures consume retry budget; verification/cache presence checks skip
+within `[build.batching]` and slot/campaign `max_parallel` limits. Ready
+candidates with free advertised capacity are preferred so independent parallel
+steps spread deterministically; transient slot/quota rejections keep the
+candidate eligible for retry while offline/other rejections are retried on the
+next untried candidate; execution failures consume retry budget; verification/cache presence checks skip
 verified cached outputs and rebuild untrusted/missing ones. Leases carry
 campaign plan hash/graph digest, monotonic authority epoch/sequence and
 fencing token; builder acknowledgements confirm queueing only. Signed step
 results are accepted only from the active lease/fence and verified for signed
 provenance, expected output identities/digests, artifact presence and trust
-mode (`TrustedBuilder` or `ContentAddressed`; `RebuildVerify` is typed
-unsupported until the independent-builder rebuild workflow is delivered).
-Mismatches quarantine/fail the step without activation. GC-root leases for
-campaign inputs/outputs are recorded and released on completion, failure and
-cancellation.
+mode (`TrustedBuilder`, `ContentAddressed` or D3 `RebuildVerify` independent
+second-builder comparison). Mismatches quarantine/fail the step without
+activation. GC-root leases for campaign inputs/outputs are recorded and
+released on completion, failure and cancellation. D3 adds remote artifact
+graph/input/output transfer over Iroh blobs, `[build].adapter_settings`,
+builder `platforms`/`features`, Pull/claim daemon loops, daemon GitOps
+coordinator wiring, shared daemon transport reuse and federated quota/fairness
+admission. The Nix planner normalizes both the legacy `nix derivation show`
+map output (Lix) and Nix 2.34 format 4 (`derivations` wrapper with relative
+store-path keys/outputs).
 
 Resume verifies plan hash, graph digest, source pin and adapter identity;
 changed/corrupt state fails typed. Authority takeover increments the epoch and

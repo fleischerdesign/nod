@@ -210,5 +210,9 @@ trust path exists.
 `nod-infrastructure/src/{execution.rs,nix/cli_evaluator.rs}`, artifact runtime
 wiring in `nod-engine/src/wiring.rs` and `src/main.rs`, VM check
 `tests/nixos/vm-gitops-build.nix`, and tests in `build_placement.rs`,
-`execution.rs`, `deploy_fleet.rs` and `operations/fleet.rs`. See
-[gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md).
+`execution.rs`, `deploy_fleet.rs` and `operations/fleet.rs`. D3 adds
+distributed graph builds inside GitOps (`[gitops.build].distributed` /
+`verification`) on top of the same pool/trust/distribution semantics while
+keeping single-closure fan-out unchanged; see
+[gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md)
+and [gitops-distributed-build.spec.md](../spec/gitops-distributed-build.spec.md).
