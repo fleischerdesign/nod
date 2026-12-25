@@ -1,9 +1,39 @@
-# Distributed Build Core (D2)
+# Distributed Build Core
 
-Status: implemented by Phase D2; extended by Phase D3
-(`gitops-distributed-build.spec.md`, `build-rebuild-verification.spec.md`,
-`build-federation-and-shared-builders.spec.md`). Related: ADR-080, ADR-081,
-ADR-053, ADR-064.
+Status: implemented (D1–D2, extended D3–D4). Related: ADR-080, ADR-081,
+ADR-082, ADR-083, ADR-053, ADR-064, ADR-077, ADR-078,
+[build-system-adapter-contract.spec.md](build-system-adapter-contract.spec.md),
+[gitops-distributed-build.spec.md](gitops-distributed-build.spec.md),
+[build-rebuild-verification.spec.md](build-rebuild-verification.spec.md),
+[build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md).
+
+## Graph, plan and fallback core
+
+Pure domain types in `crates/nod-domain/src/build/` and
+`ports/build.rs` model open adapter descriptors, pinned source identity,
+content-addressed `BuildGraph`/`BuildStep`/`ActionEnvelope`, canonical graph
+digest and plan hash, typed `build.*` failures, signed `BuildLease`/result
+messages, campaign/builder state and pure scheduler primitives (deterministic
+topological order, ready/blocked steps, requirement grouping/batching,
+cached-output decisions, candidate selection/retries, lease expiry, stable
+seeds). No Nix types, paths, commands or payload semantics live in the core.
+
+`DistributedBuildPlanner` assembles and validates a `BuildPlan` from a
+`BuildRequest` and adapter descriptor. Preview (`nod plan`, `nod sync
+--plan/--dry-run`, `nod build --plan`, `build_plan`) performs
+evaluation/graph extraction only and never invokes an executor/verifier or
+activates. The plan hash is `sha256:<hex>` over canonical deterministic fields
+(source, adapter/descriptor, graph digest, targets, verification, normalized
+pool/candidates, trust, authority, limits, bounded metadata) and excludes
+timestamps, measured durations, live load and dynamic assignments/leases.
+
+`DistributedBuildMode` is `off` (no distributed path), `auto` (try distributed
+and deterministically fall back to the existing single-builder closure path
+before any build for fallback-eligible errors under trusted-builder policy) or
+`required` (typed refusal, never fallback). Core also enforces FOD/network
+policy, sandboxed isolation and per-step verification requirements before any
+step executes. Details of adapter responsibilities are in
+[build-system-adapter-contract.spec.md](build-system-adapter-contract.spec.md).
 
 ## Protocol `build-graph-v1`
 
@@ -22,12 +52,16 @@ silent downgrade. Wire tags are distinct from existing `build_request` /
   (`BuildStepResultAck`)
 
 Every message is strict canonical JSON (`deny_unknown_fields`, bounded
-collections/text), carries tenant/trust-domain binding, nonce, validity window
-and an Ed25519 signature over canonical fields excluding `signature`.
-Verification enforces signature, tenant/trust binding, authenticated peer and
-builder/coordinator identity binding, bounded clock skew
-(`MAX_CLOCK_SKEW_SECS`), nonce replay and active lease fencing/epoch/sequence.
-Schemas are generated under `docs/reference/schemas/protocol/`.
+collections/text, 8 MiB frame limit), carries tenant/trust-domain binding,
+nonce, validity window and an Ed25519 signature over canonical fields excluding
+`signature`. Verification enforces signature, tenant/trust binding,
+authenticated peer and builder/coordinator identity binding, epoch/sequence,
+bounded clock skew (`MAX_CLOCK_SKEW_SECS`), nonce replay and active lease
+fencing. Graph/evidence/log payloads stay content-addressed and are referenced
+by digest rather than embedded in signed frames. Schemas are generated under
+`docs/reference/schemas/protocol/`. D4 codec/fuzz/negotiation hardening lives
+in `crates/nod-protocol/tests/build_protocol_hardening.rs` and
+`crates/nod-infrastructure/src/node_protocol.rs` tests.
 
 ## Builder worker and private state
 
@@ -35,62 +69,160 @@ Builder nodes advertise open node capability `build.execute` with the
 `artifacts` runtime precondition. Role-aware config validation requires
 `build.execute`, at least one `[build].adapters` id, `[artifacts].enabled`,
 `store.serve` capability and `[store.serve].enabled` for builders;
-coordinator-only nodes need no builder capability.
+coordinator-only nodes need no builder capability. The NixOS module appends
+`build.execute`/`store.serve`/`store.pull` when `nod.node.build` is rendered.
 
-The builder worker enforces global slots, disk preflight
-(`[build].min_free_bytes`) and explicit per-coordinator quotas
-(`[build.coordinator_quotas]`, fail-closed when configured), validates leases,
-persists accepted leases write-ahead in `<state>/private/build/state.json`
-(owner-only 0600, bounded history, schema version), records monotonic
-authority/fencing cursors and nonce replay guards, executes steps through the
-D1 `BuildStepExecutorPort`, publishes/signs outputs and retains unacknowledged
-signed results for idempotent resend after restart. Stale epochs/sequences,
-fencing mismatches, duplicate/conflicting results and cancelled leases are
-rejected. Cancellation is best-effort and also cancels the executor token.
+The builder worker:
+
+- validates lease signature/binding, authenticated coordinator peer, target
+  builder id, tenant/trust-domain, epoch/sequence/fencing, nonce replay and
+  optional coordinator allowlist/policy;
+- enforces disk preflight (`[build].min_free_bytes`), global slots
+  (`[build].slots`), explicit per-coordinator quotas
+  (`[build].coordinator_quotas`, fail-closed when configured) and the
+  federated one-slot fairness reservation;
+- persists accepted leases write-ahead in `<state>/private/build/state.json`
+  (owner-only 0600, schema v1, bounded lease/nonce/result history) and rolls
+  back in-memory state if a save fails;
+- executes steps through `BuildStepExecutorPort`, publishes/signs per-output
+  artifacts/evidence and retains unacknowledged signed results for idempotent
+  resend after restart; stale epochs/sequences, fencing mismatches,
+  duplicate/conflicting results and cancelled leases are rejected;
+- marks interrupted active steps failed with signed results during restart
+  recovery and expires out-of-date leases;
+- supports outbound pull/claim mode (`[build].pull_mode` plus configured
+  coordinator claim targets) with `BuildClaim`/`BuildProgress` renewal and
+  best-effort `BuildCancel` propagation, without any inbound TCP listener.
+
+Admission/restart semantics are covered by
+`crates/nod-infrastructure/tests/build_distributed_d2.rs` and the D4
+`build_hardening.rs` matrices described below.
 
 ## Coordinator campaigns
 
 Campaign documents live under
-`<state>/shared/build-campaigns/<campaign-id>.json` (atomic 0660), guarded by a
-per-campaign shared lock (`<campaign-id>.lock`). Candidates are selected
-deterministically honoring adapter/platform/feature/isolation/network/slot
-support and trust policy; batching groups ready steps by requirement group
-within `[build.batching]` and slot/campaign `max_parallel` limits. Ready
-candidates with free advertised capacity are preferred so independent parallel
-steps spread deterministically; transient slot/quota rejections keep the
-candidate eligible for retry while offline/other rejections are retried on the
-next untried candidate; execution failures consume retry budget; verification/cache presence checks skip
-verified cached outputs and rebuild untrusted/missing ones. Leases carry
-campaign plan hash/graph digest, monotonic authority epoch/sequence and
-fencing token; builder acknowledgements confirm queueing only. Signed step
-results are accepted only from the active lease/fence and verified for signed
-provenance, expected output identities/digests, artifact presence and trust
-mode (`TrustedBuilder`, `ContentAddressed` or D3 `RebuildVerify` independent
-second-builder comparison). Mismatches quarantine/fail the step without
-activation. GC-root leases for campaign inputs/outputs are recorded and
-released on completion, failure and cancellation. D3 adds remote artifact
-graph/input/output transfer over Iroh blobs, `[build].adapter_settings`,
-builder `platforms`/`features`, Pull/claim daemon loops, daemon GitOps
-coordinator wiring, shared daemon transport reuse and federated quota/fairness
-admission. The Nix planner normalizes both the legacy `nix derivation show`
-map output (Lix) and Nix 2.34 format 4 (`derivations` wrapper with relative
-store-path keys/outputs).
+`<state>/shared/build-campaigns/<campaign-id>.json` (atomic 0660, schema v1,
+validated on load/save) guarded by a per-campaign shared lock
+(`<campaign-id>.lock`, 0660 exclusive `flock`, typed conflict when held).
+Campaign state carries plan hash/graph digest/source/adapter/verification,
+authority id/epoch/sequence, phase (`planned`/`running`/`paused`/`completed`/
+`failed`/`cancelled`), per-step state (`pending`/`ready`/`leased`/`running`/
+`output_available`/`verified`/`consumed`/`done`/`skipped_cached`/`retrying`/
+`blocked`/`failed`/`cancelled`), bounded lease ledger, attempt records,
+outputs/evidence, verification/rebuild records, usage, failure and GC-root
+leases.
 
-Resume verifies plan hash, graph digest, source pin and adapter identity;
-changed/corrupt state fails typed. Authority takeover increments the epoch and
-invalidates outstanding leases/fencing. Pull/claim mode issues leases on
-authenticated builder claims and progress messages extend lease expiry within
-bounds. Policy hooks bind `plan_hash`; denials and required approvals are
-typed. Events, audit records (hash-chained store), per-step/campaign usage and
-daemon metrics include build lifecycle counters/gauges and Prometheus gauges.
+The coordinator:
+
+- selects candidates deterministically honoring adapter/platform/feature/
+  isolation/network/slot support and trust policy; batches ready steps by
+  requirement group within `[build.batching]` and campaign `max_parallel`;
+- prefers ready candidates with free advertised capacity so independent steps
+  spread deterministically; transient slot/quota rejections keep the
+  candidate eligible for retry while offline/other rejections are retried on
+  the next untried candidate; execution failures consume retry budget;
+- issues signed leases with plan hash/graph digest, monotonic authority
+  epoch/sequence and per-campaign/per-step fencing tokens; acknowledgements
+  confirm queueing only;
+- skips verified cached outputs (or rebuilds untrusted/missing outputs) via
+  artifact presence/cache checks with provenance;
+- accepts signed step results only from the active lease/fence and verifies
+  signed provenance, expected identities/digests, artifact presence, remote
+  payload/manifest verification and the campaign verification mode
+  (`TrustedBuilder`, `ContentAddressed` or `RebuildVerify` independent
+  second-builder comparison); mismatches quarantine/fail the step without
+  activation;
+- records and releases campaign GC-root leases on completion, failure and
+  cancellation (release is best-effort with logged failures);
+- resumes matching incomplete campaigns after restart under the same authority
+  (verifying persisted/available outputs, re-dispatching missing steps with new
+  leases/fencing, skipping completed/verified steps); changed plan/source/
+  verification or corrupt/inconsistent state is refused typed;
+- supports authority takeover (`takeover_campaign`) incrementing the epoch and
+  invalidating active leases/stale fencing, and cancellation
+  (`cancel_campaign`) broadcasting signed cancels and marking state cancelled.
+
+The planner normalizes both the legacy `nix derivation show` map output (Lix)
+and Nix 2.34 format 4 (`derivations` wrapper with relative store-path
+keys/outputs). Remote artifact graph/input/output transfer over Iroh blobs
+uses `RemoteBuildArtifactTransfer` with verified manifests/payloads.
+
+## Policy, events, audit, usage and metrics
+
+Build policy hooks use open action ids (`build.plan`, `build.lease`,
+`build.claim`, `build.execute`, `build.verify`, `build.result`, `build.cancel`,
+`build.status`). Catalog/CLI policy covers build capabilities and operations;
+approvals bind `plan_hash`; denials/required approvals are typed. Events
+include `build_plan_previewed`, `build_plan_fallback`, `build_campaign_*`,
+`build_lease_*`, `build_step_*`, `build_verification_failed`,
+`build_policy_denied` and `build_revoked`. Signed audit records use audit
+operation `build` with bounded detail and no secrets. Usage records per
+campaign/step/builder/lease/attempt track bytes in/out, outputs size/count,
+wall time, attempts and cache hits. Daemon metrics expose build counters/
+gauges in JSON and Prometheus (`nod_build_*_total` and
+`nod_build_active_leases`/`active_steps`/`queue_depth`/`active_slots`/
+`total_slots`), and `RuntimeSnapshot.build` includes worker view, active
+campaign/lease/step/queue/slot counts and latest campaign id/plan hash/graph
+digest/verification/phase.
 
 ## CLI, catalog and MCP
 
 Catalog operations (single source in `nod-application/src/catalog.rs`):
 `build_plan`, `build_status`, `build_cancel`, `build_builders`, `build_queue`,
-`build_leases`. `nod build` adds `--distributed`, `--plan`, `--status`,
-`--cancel`, `--campaign`, `--verification`, `--node-config`, `--adapter`,
-`--pool`, `--approval-id` and `--reason`; `--plan`/`--status` are read-only
-catalog operations, `--cancel` maps to `build_cancel` with plan-hash approval
-binding, and `--distributed` runs coordinator execution. Artifact CLI commands
-bind explicit `--node-config` `state.root` rather than the ambient default.
+`build_leases` (catalog total 58 operations, 57 MCP tools, 29 read-only tools;
+`build_plan` is the 17th streaming catalog operation). `nod build` adds
+`--distributed`, `--plan`, `--status`, `--cancel`, `--campaign`, `--verification`,
+`--node-config`, `--adapter`, `--pool`, `--approval-id` and `--reason`:
+
+- `--plan`/`build_plan` previews a deterministic plan without building or
+  activating;
+- `--status`/`build_status` and `--cancel`/`build_cancel` read/cancel
+  persisted campaigns (`--cancel` requires `--campaign`, enforces destructive
+  policy/approval bound to the campaign plan hash, broadcasts cancels and
+  releases GC roots); `--plan`/`--status`/`--cancel` map to their read-only/
+  destructive catalog operations for policy/audit;
+- `--distributed` runs a coordinator campaign under CLI-only `cli_build`
+  policy; mode is `required` and `--campaign` defaults to a derived campaign
+  id; verification defaults to `[build].default_verification`;
+- `build_builders`, `build_queue` and `build_leases` are read-only
+  catalog/MCP inspection operations (no duplicate CLI leaf);
+- artifact CLI commands bind explicit `--node-config` `state.root` rather
+  than the ambient default; distributed CLI paths bind state/artifacts the
+  same way.
+
+## D4 hardening, agnosticism, benchmarks and coverage
+
+- Failure injection, crash consistency and state corruption:
+  `crates/nod-infrastructure/tests/build_hardening.rs` covers corrupt/
+  truncated/wrong-schema/unknown-field campaign and builder state, coordinator
+  crash/restart resume, builder restart recovery, write-ahead save-failure
+  rollback, duplicate/lost results, cancel/epoch-takeover races, policy
+  reload denial, input/output corruption, publish/fetch failures, verifier
+  failures, disk-full/quota/GC-root/transport failures and wrong-peer/
+  wrong-target lease admission rejection.
+- Domain model properties: `crates/nod-domain/tests/build_hardening_properties.rs`
+  covers dependency/blocking/batching invariants, candidate selection/retry/
+  fairness/fallback, plan-hash/graph-digest normalization and tamper
+  sensitivity, campaign crash boundaries/lease fencing, builder private-state
+  replay/fencing/progress/history and rebuild comparison/quarantine.
+- Protocol hardening: `crates/nod-protocol/tests/build_protocol_hardening.rs`
+  covers signed build message round-trip/tamper/expiry/unknown fields,
+  malformed/truncated/oversized/unknown frames, seeded codec fuzz and
+  feature negotiation without silent downgrade.
+- Second adapter and vendor isolation:
+  `crates/nod-infrastructure/tests/build_adapter_agnosticism.rs`.
+- Release benchmark baseline: `build_benchmark.rs` and
+  [distributed-build-benchmark.md](../performance/distributed-build-benchmark.md)
+  (campaign scaling, batching, cache presence, scheduler/hash primitives,
+  protocol message overhead, local artifact transfer/GC roots, real Nix
+  planner/local step). Numbers are single-host loopback baselines, not WAN/
+  real-build throughput; batched comparison used larger slot/max_parallel as
+  documented.
+- Multi-node VM checks: `vm-gitops-distributed` and `vm-gitops-federation`
+  (see [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md)
+  and
+  [build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md)).
+- Last recorded full gate at baseline `f2c056e`: 1459 tests passed, 0 failed,
+  13 ignored; 5 ignored release benchmarks passed separately. Acceptance gate
+  commands, `doCheck = false` package nuance and flake check list are in
+  [verification-matrix.md](../verification-matrix.md).
