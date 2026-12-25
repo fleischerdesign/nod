@@ -735,6 +735,12 @@
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "nod";
           version = "4.0.0";
+          # The full test suite runs via `cargo test --no-fail-fast --offline`
+          # in the milestone gate. Skipping checkPhase on this package avoids
+          # recompiling every test binary in the release profile inside the
+          # clean Nix sandbox (~25 min); this package only proves the release
+          # binary builds.
+          doCheck = false;
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [
