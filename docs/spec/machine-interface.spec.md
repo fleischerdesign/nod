@@ -287,14 +287,14 @@ Feature: Global output flags replace per-command JSON flags
     And `rollback` is internal/event-only and not accepted by CLI `--action` parsing
     And CLI `--action` accepts only `switch`, `test` and `boot`
 
-  Scenario: streaming operations include query, provider, store and cache operations
+  Scenario: streaming operations include query, provider, store, cache and build operations
     Given the catalog entries `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `deploy_apply`, `rollback_apply`, `sync_plan`, `sync_apply`,
       `provider_plan`, `provider_apply`, `store_pull`, `store_serve`,
-      `cache_push`, `cache_verify`, `cache_gc`, `cache_fetch` and
-      `cache_prefetch`
-    Then all sixteen declare `streaming_events: true`
-    And query/provider/store/cache operations emit operation_started,
+      `cache_push`, `cache_verify`, `cache_gc`, `cache_fetch`,
+      `cache_prefetch` and `build_plan`
+    Then all seventeen declare `streaming_events: true`
+    And query/provider/store/cache/build-plan operations emit operation_started,
       operation_progress and operation_finished events
     And deploy/rollback/sync keep their deployment/cycle events
     And `daemon_events` declares `streaming_events: false`
@@ -317,7 +317,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 52 operations
+    And the data contains 58 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags
@@ -382,6 +382,24 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | cache_key_revoke   | destructive    | none        | idempotent      | false      | false     |
       | cache_scrub        | read_only      | none        | pure            | false      | false     |
       | cache_repair       | destructive    | none        | idempotent      | false      | false     |
+      | build_plan         | read_only      | none        | pure            | true       | true      |
+      | build_status       | read_only      | none        | pure            | false      | false     |
+      | build_cancel       | destructive    | none        | idempotent      | true       | false     |
+      | build_builders     | read_only      | none        | pure            | false      | false     |
+      | build_queue        | read_only      | none        | pure            | false      | false     |
+      | build_leases       | read_only      | none        | pure            | false      | false     |
+
+  Scenario: distributed build operations expose typed outputs and policy bindings
+    Then `build_plan` is read-only, scope `none`, pure, streamable, MCP-exposed
+      and requires node capabilities `exec.eval` and `exec.build`
+    And `build_status`/`build_builders`/`build_queue`/`build_leases` are
+      read-only, scope `none`, pure, non-streaming, MCP-exposed and require
+      `exec.status`
+    And `build_cancel` is destructive, scope `none`, idempotent, open approval,
+      MCP-exposed and requires `coordinate.plan`; cancel approval binds the
+      campaign `plan_hash`
+    And `build_plan`/`build_status`/`build_cancel` schemas are committed under
+      `docs/reference/schemas/`
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
     Given the schema for `SyncRunInput` is generated with `schemars`

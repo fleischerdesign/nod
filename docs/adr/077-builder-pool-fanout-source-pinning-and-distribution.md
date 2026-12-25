@@ -4,7 +4,18 @@
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-005 (fleet concurrency), ADR-066 (artifacts, iroh-blobs and Nix store transfer), ADR-067 (SSH-free execution and capability routing), ADR-071 (evaluate once, realize once)
-- **Related:** ADR-068 (remote trust), ADR-075 (optional GitOps workers), ADR-076 (deterministic plan and hash), ADR-078 (rollout state), ADR-079 (pull permits), [gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md)
+- **Related:** ADR-068 (remote trust), ADR-075 (optional GitOps workers), ADR-076 (deterministic plan and hash), ADR-078 (rollout state), ADR-079 (pull permits), ADR-080 (distributed build graph protocol/adapter SPI), ADR-083 (builder federation), [gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md), [gitops-distributed-build.spec.md](../spec/gitops-distributed-build.spec.md)
+
+> **Amended 2026-12-25 (ADR-080–ADR-083, Distributed Build):** the G2
+> closure-level pool/fan-out/distribution below remains the behavior for
+> `[gitops.build].distributed = "off"`, fallback targets and `exec.build`
+> pool builders. Distributed graph builds (`auto|required`) additionally
+> extract the closure's derivation DAG and schedule independent steps to
+> builders advertising `build.execute` with signed leases, as specified in
+> [gitops-distributed-build.spec.md](../spec/gitops-distributed-build.spec.md)
+> and [distributed-build-core.spec.md](../spec/distributed-build-core.spec.md);
+> a derivation DAG can therefore be built across builders without a Nix
+> remote-store protocol, while one atomic step is not split.
 
 ## Context
 
@@ -187,8 +198,11 @@ trust path exists.
 ## Rejected alternatives
 
 - **Split one Nix derivation closure across multiple builders** — would
-  require a Nix remote-store protocol over Iroh; fan-out is across closures,
-  groups and builders while Nix parallelizes within a closure.
+  require a Nix remote-store protocol over Iroh; in G2, fan-out is across
+  closures, groups and builders while Nix parallelizes within a closure.
+  *Amended by ADR-080/083*: Distributed Build now splits a closure's
+  derivation DAG across builders through the generic graph protocol without a
+  Nix remote-store protocol; one atomic step is still not split.
 - **Let builders fetch arbitrary flake inputs themselves** — breaks source
   pinning and trust; the executor provisions the exact pinned source path
   through the artifact plane.

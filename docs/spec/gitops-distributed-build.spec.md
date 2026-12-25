@@ -102,8 +102,9 @@ the existing `store.serve`/`store.pull` and pull-permit flows. Expected closure
 path and target proof validation stay enforced.
 
 Pull-mode builders additionally run a daemon claim loop for configured
-coordinator peers (`[build].pull_mode`, claim coordinators from
-`coordinator_quotas`/trust anchors) when policy authorizes their claims.
+coordinator peers (`[build].pull_mode`; claim targets are derived from
+configured `[peers.<name>]` node ids matching `coordinator_quotas`,
+`[coordinator]` and `[authority]`) when policy authorizes their claims.
 
 ## Daemon and observability
 

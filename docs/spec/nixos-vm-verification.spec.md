@@ -1,11 +1,15 @@
 # nod — Real NixOS VM Verification Specification
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
-> `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`,
-> `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`.
-> VM checks use
+> `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`,
+> `vm-gitops-distributed`, `vm-gitops-federation`, `vm-artifacts`, `vm-cache`,
+> `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`
+> (14 checks). VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
+> The default package builds with `doCheck = false`; the full Rust suite runs
+> via `cargo test --no-fail-fast --offline` and the detailed gate/recorded
+> counts are in [verification-matrix.md](../verification-matrix.md).
 > Cache contract details live in
 > [cache-engine-and-http.spec.md](cache-engine-and-http.spec.md),
 > [cache-peer-serving-and-tiers.spec.md](cache-peer-serving-and-tiers.spec.md)
@@ -24,9 +28,14 @@
   generated `node.toml` (including `transport.iroh`, `transport.tls_fallback`,
   `artifacts`, `cache` including storage/scrub options, `audit.forward`, relay
   TLS roots, `providers.reconcile` and the complete `[gitops]`/build/pull
-  rendering), runtime-only/pull/provider-loop configurations, `desired.gitops`
+  rendering), runtime-only/pull/provider-loop configurations, builder-node
+  `nod.node.build` mirror and appended `build.execute`/`store.serve`/
+  `store.pull` capabilities, distributed GitOps controller fixture,
+  non-participating runtime node without build fields, `desired.gitops`
   capability append, and default/disabled/assertion cases (package,
-  state-dir match, GitOps/provider flake or config paths, pull authority).
+  state-dir match, GitOps/provider flake or config paths, pull authority,
+  build adapters/artifacts/store serving, distributed requires build,
+  verification requires distributed).
 - `vm-daemon`: boots one NixOS VM with systemd and the module. It verifies the
   service user/group, socket mode 0660, private/shared state modes, node key
   generation with 0600, a ready direct-only Iroh transport, no `openssh`
@@ -122,6 +131,13 @@
   remain covered by in-process tests; cursor expiry uses an unknown cursor.
   `vm-gitops-build` and `vm-gitops-pull` cover real plan/build/distribution and
   permit-target paths over Iroh without a full Git remote sync cycle.
+  `vm-gitops-distributed` and `vm-gitops-federation` cover real Nix
+  distributed graph campaigns/verification/federation over direct-only Iroh;
+  they do not cover public relays/WAN, CppNix CA/dynamic/impure fixtures, real
+  cloud S3 or a production SaaS control plane. D4 hardening/crash/protocol/
+  agnosticism and release benchmark coverage runs outside VMs
+  (`build_hardening`, `build_hardening_properties`,
+  `build_protocol_hardening`, `build_adapter_agnosticism`, `build_benchmark`).
 - Cache TLS/mTLS termination is not in core (plain opt-in HTTP listener behind
   a reverse proxy); xz/bzip2 codecs, real cloud S3 services, public discovery/
   WAN relays and multi-writer S3 coordination are explicit deferrals.

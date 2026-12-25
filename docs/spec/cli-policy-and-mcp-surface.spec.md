@@ -62,6 +62,9 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | cache keys rotate   | catalog_operation  |
       | cache keys retire   | catalog_operation  |
       | cache keys revoke   | catalog_operation  |
+      | build --plan        | catalog_operation  |
+      | build --status      | catalog_operation  |
+      | build --cancel --campaign c1 | catalog_operation  |
       | reconcile           | catalog_operation  |
       | reconcile --apply   | catalog_operation  |
       | reconcile --rollback| catalog_operation  |
@@ -89,6 +92,7 @@ Feature: Every CLI leaf is classified for policy before dispatch
     Examples:
       | args                          | capability    | effect         |
       | build                         | cli_build     | state_changing |
+      | build --distributed           | cli_build     | state_changing |
       | check                         | cli_check     | read_only      |
       | exec -- true                  | cli_exec      | destructive    |
       | dashboard                     | cli_dashboard | read_only      |
@@ -160,15 +164,15 @@ Feature: MCP tools, schemas and annotations derive from the catalog
 
   Scenario: tool list exposes all mcp-exposed catalog operations
     When the MCP client calls `tools/list`
-    Then there are 51 tools in deterministic catalog order
+    Then there are 57 tools in deterministic catalog order
     And every catalog operation except `capabilities_list` is present
     And `capabilities_list` and unknown names are invalid-params errors
 
   Scenario: read-only mode filters to read-only tools
     Given `nod mcp --read-only`
     When the client lists tools
-    Then 24 read-only tools remain
-    And mutating tools are absent
+    Then 29 read-only tools remain
+    And mutating tools (`build_cancel` included) are absent
     When the client calls a mutating tool
     Then the result has `isError: true` and an error envelope with kind
       `refused`, code `mcp.read_only`, retryable false and exit-code mapping 3

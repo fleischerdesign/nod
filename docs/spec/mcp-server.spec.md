@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 51 tools
+    Then there are 57 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -175,14 +175,17 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 24 tools
+    And there are 29 tools
     And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
       `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
       `cache_serve`, `cache_push`, `cache_gc`, `cache_pin`, `cache_unpin`,
       `cache_export`, `cache_delete`, `cache_rebuild_index`, `cache_fetch`,
       `cache_prefetch`, `cache_key_rotate`, `cache_key_retire`,
       `cache_key_revoke`, `cache_repair`, `daemon_trigger`, `daemon_pause`,
-      `daemon_resume`, `daemon_reload` and `daemon_drain` are absent
+      `daemon_resume`, `daemon_reload`, `daemon_drain` and `build_cancel` are
+      absent
+    And read-only build tools `build_plan`, `build_status`, `build_builders`,
+      `build_queue` and `build_leases` remain
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `sync_status`, `pull_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
       `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
@@ -224,7 +227,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 52 catalog operations in deterministic order
+    And it lists the 58 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts

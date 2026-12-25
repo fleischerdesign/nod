@@ -6,6 +6,16 @@
 - **Refines:** ADR-057 (real NixOS VM verification — historical SSH-era matrix)
 - **Related:** ADR-064 (protocol/identity), ADR-065 (Iroh transport), ADR-066 (artifacts), ADR-068 (remote security), [verification-matrix.md](../verification-matrix.md), [docs/performance/iroh-baseline.md](../performance/iroh-baseline.md), [nixos-vm-verification.spec.md](../spec/nixos-vm-verification.spec.md)
 
+> **Amended 2026-12-25 (ADRs 072–083):** the current gate uses
+> `cargo clippy --all-targets --offline -- -D warnings`,
+> `cargo test --no-fail-fast --offline`, `nix build .#default --no-link
+> --print-out-paths` (package has `doCheck = false`; full suite runs via Cargo)
+> and `nix flake check`, which now runs 14 checks adding `vm-gitops-distributed`
+> and `vm-gitops-federation` plus the cache/tree checks. Distributed build
+> tests and the D4 benchmark baseline (ADR-080–083) are mapped in
+> [verification-matrix.md](../verification-matrix.md); the 2026-12-25 baseline
+> recorded 1459 passed, 0 failed, 13 ignored.
+
 ## Context
 
 The Iroh migration replaced the SSH transport/execution path and added a node
@@ -87,8 +97,9 @@ nix flake check
 ```
 
 `nix flake check` runs `providers`, `module-eval`, `vm-daemon`, `vm-fleet`,
-`vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`,
-`vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` on
+`vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
+`vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
+`vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` on
 a KVM-capable Linux host. Schema snapshots under `docs/reference/schemas/`
 (both the main and protocol suites) are regenerated with
 `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` whenever contract DTOs

@@ -130,6 +130,7 @@ Feature: GitOps node configuration is strict and normalized
       `require_signature = false`, `last_hosts = []`, empty scope,
       `build.pool = []`, `build.allow_self_build = true`,
       `build.allow_local_fallback = true`, `build.max_parallel = 4`,
+      `build.distributed = "off"`, `build.verification = "trusted-builder"`,
       `pull.enabled = false`, `pull.actions = ["switch"]`
 
   Scenario: scope normalization and validation
@@ -156,6 +157,11 @@ Feature: GitOps node configuration is strict and normalized
   Scenario: build and pull validation
     Then `build.pool` selectors are exact hosts, `tag:<tag>`, `role:<role>`,
       `local` or `target`; globs, empty selector values and duplicates fail
+    And `build.distributed` is `off|auto|required` and `build.verification`
+      is `trusted-builder|content-addressed|rebuild-verify`
+    And non-default verification with `distributed = "off"` fails validation
+    And `distributed = "auto"|"required"` requires non-empty `[build].adapters`
+      and a runtime adapter registry at plan/apply
     And `pull.actions` must be non-empty, unique and a subset of
       `switch|test|boot|rollback`
     And `[gitops]` with neither a scope nor `pull.enabled = true` fails with
@@ -316,14 +322,20 @@ Feature: Previews produce one deterministic plan with a canonical hash
       (remote/branch/revision/source_path/digest/pinned), normalized scope,
       sorted targets (closure_attr, declared drv/out, current/target closure,
       drifted, status, detail, execution capability|pull, wave, depends_on,
-      ordered candidates), build_groups, distribution, waves, authority and
-      `plan_hash`
+      ordered candidates), build_groups, distribution, waves, authority,
+      optional `distributed_build` and `plan_hash`
     And each build candidate records kind, optional host, pinned node_id,
       local flag and selector
     And each distribution entry records target closure, builder/builder node
       id and ordered sources with kinds, node ids and required trust
     And waves record strategy, batch size, concurrency, fail-fast,
       auto-rollback, canary host/hold/health, last_hosts and ordered waves
+    And when `build.distributed` is `auto|required`, `distributed_build`
+      records mode, verification and sorted per-target entries with host,
+      closure_attr, status `distributed|fallback`, full `BuildPlan` when
+      distributed or bounded fallback reason when fallback
+    And `distributed_build` is omitted from serialization when distributed
+      build is `off`, keeping the `off` plan/hash unchanged
 
   Scenario: normalization and canonical hash
     When the plan is normalized and hashed
@@ -339,6 +351,9 @@ Feature: Previews produce one deterministic plan with a canonical hash
     And changing source/revision/digest, target closure, candidates,
       distribution, scope, waves/rollout options, authority or action changes
       the hash
+    And when distributed build is enabled, changing the embedded
+      `distributed_build` mode/verification/target plans or fallback decision
+      changes the GitOps plan hash and invalidates approvals
     And `verify_hash` rejects a tampered plan
 
   Scenario: shared outputs and approvals
@@ -374,6 +389,11 @@ Feature: GitOps 2.0 state is discoverable through CLI, control and MCP
     And `nod sync status` accepts `--node-config`, scope, `--drift` and
       `--offline`
     And `nod sync pull-status` reads the local target queue/result
+    And `nod build` accepts target selection plus `--plan`, `--status`,
+      `--cancel`/`--campaign`, `--distributed`, `--verification`,
+      `--node-config`, `--adapter`, `--pool`, `--approval-id` and `--reason`
+      (build plan/status/cancel map to catalog `build_plan`/`build_status`/
+      `build_cancel`; see `distributed-build-core.spec.md`)
 
   Scenario: daemon snapshot and metrics surfaces
     When `nod daemon status` reads a snapshot

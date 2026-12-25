@@ -1,6 +1,6 @@
 # ADR-049: MCP Adapter (`nod mcp`)
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. MCP now exposes 51 tools from the 52-operation catalog (24 read-only, including `pull_status`) and resolves policy/agent tokens per call (ADR-058, 059, 062, 075–079).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. MCP now exposes 57 tools from the 58-operation catalog (29 read-only including `pull_status` and read-only build inspection) and resolves policy/agent tokens per call (ADR-058, 059, 062, 075–083).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -66,16 +66,20 @@ MCP annotations derive mechanically from catalog fields:
 | `idempotentHint` | `idempotency != non_idempotent` |
 | `openWorldHint` | `open_world` (true when the operation may interact with external entities such as SSH hosts, Nix builds/store, provider APIs or remote daemon endpoints; false only for purely local metadata, audit or catalog operations) |
 
-All catalog entries are exposed except `capabilities_list` (currently 51
-tools from the 52-operation catalog; originally 23 tools from 24 operations).
+All catalog entries are exposed except `capabilities_list` (currently 57
+tools from the 58-operation catalog; originally 23 tools from 24 operations).
 `capabilities_list` is not a tool; calling it returns an unknown-tool JSON-RPC
 invalid params error. Among the exposed tools, `openWorldHint` is true except
 for purely local operations such as `audit_list`, `approval_request`,
-`coordinator_*`, `pull_status` and local cache admin/verify/key/scrub tools.
-With `--read-only`, the read-only tools remain (currently 24, including
-`daemon_metrics`, `daemon_ownership`, `daemon_fleet_status` and
-`pull_status`; originally 14). `exec`, `ssh`, `repl`, `dashboard` and other
-CLI-only commands are never tools; there is no interactive or shell tool.
+`coordinator_*`, `pull_status`, read-only `build_status`/`build_builders`/
+`build_queue`/`build_leases` and local cache admin/verify/key/scrub tools
+(`build_plan` and `build_cancel` are open-world). With `--read-only`, the
+read-only tools remain (currently 29, including `daemon_metrics`,
+`daemon_ownership`, `daemon_fleet_status`, `pull_status`, `build_plan`,
+`build_status`, `build_builders`, `build_queue` and `build_leases`; originally
+14). `build_cancel` is destructive and filtered out. `exec`, `ssh`, `repl`,
+`dashboard` and other CLI-only commands are never tools; there is no
+interactive or shell tool.
 
 The server info carries short server instructions pointing at `nod://guide`
 and `nod://capabilities` in addition to per-tool descriptions.

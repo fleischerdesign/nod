@@ -187,7 +187,8 @@ Feature: Build graphs are content-addressed, acyclic and adapter-opaque
     Then steps are sorted by step id, step inputs/dependencies/outputs are
       normalized, and targets are sorted/deduplicated
     And a `GraphDigest` is `sha256:<64 lowercase hex>` over canonical JSON of
-      the normalized graph with the digest field cleared
+      the normalized graph with the digest field reset to the zero digest
+      value
     And duplicate step ids, missing step/output references, self/cyclic
       dependencies and digest tampering are rejected `build.graph_invalid`
     And steps are 1..=100000, targets 1..=1024, step inputs <=4096, step

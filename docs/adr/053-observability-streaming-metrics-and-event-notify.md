@@ -1,6 +1,6 @@
 # ADR-053: Observability, Streaming, Metrics, Dashboard and Event Notify
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10/GitOps additions (52 operations, 51 tools, 24 read-only). GitOps 2.0 adds `gitops_permit_sent|accepted|rejected|executed` and `rollout_resumed|reset` events plus permit/rollout metrics (ADR-078/079).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10/GitOps/build additions (currently 58 operations, 57 tools, 29 read-only, 17 streaming including `build_plan`). GitOps 2.0 adds `gitops_permit_sent|accepted|rejected|executed` and `rollout_resumed|reset` events plus permit/rollout metrics (ADR-078/079); Distributed Build adds build lifecycle events, audit operation `build`, build usage and `nod_build_*` metrics (ADR-081/082/083).
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
@@ -58,9 +58,13 @@ events. `sync_plan` and `sync_apply` emit cycle events (and deployment events
 when they activate hosts); `rollback_apply` emits deployment events with the
 internal `rollback` action.
 
-Nine catalog operations declare `streaming_events: true`: `fleet_plan`,
+At the original decision nine catalog operations declared
+`streaming_events: true`: `fleet_plan`,
 `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`, `sync_plan`,
-`sync_apply`, `provider_plan` and `provider_apply`. `--json-stream` writes
+`sync_apply`, `provider_plan` and `provider_apply`; later I10/GitOps/build
+additions bring the current total to 17 (including `store_pull`,
+`store_serve`, cache push/verify/gc/fetch/prefetch and `build_plan`).
+`--json-stream` writes
 NDJSON event lines and a final result line for these operations.
 `daemon_events` remains `streaming_events: false`; `nod daemon events
 --follow --json-stream` is the CLI-only streaming exception from ADR-047/048.

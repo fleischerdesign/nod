@@ -49,7 +49,8 @@ Feature: Capabilities are validated, described and registered
   Scenario: built-in registry lists all core capabilities
     Then `NodeCapabilitySet::builtin()` contains the built-in capability ids
       for exec, store, git/source, provider, coordinate, peer/transport,
-      audit/approval/desired and cache (cache.serve/status/push/verify/gc/pin/
+      audit/approval/desired, build (`build.execute`, requiring artifacts
+      feature precondition) and cache (cache.serve/status/push/verify/gc/pin/
       unpin/export/delete/rebuild/fetch/peers/peer/prefetch/keys/scrub/repair)
     And `validate()` succeeds
 
@@ -101,6 +102,8 @@ Feature: Effective capabilities are configured ∩ runtime preconditions ∩ loc
     Given default node config
     Then the effective capability list is empty
     And `exec.command` requires `[exec.command] enabled = true` and features
+    And `build.execute` requires `[artifacts] enabled = true` and its adapter
+      registry/config preconditions
     And artifact capabilities require `[artifacts] enabled = true`
     And transport capabilities require the corresponding enabled transport
 ```

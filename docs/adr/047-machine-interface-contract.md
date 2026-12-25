@@ -1,6 +1,6 @@
 # ADR-047: Machine Interface Contract
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 52 operations after agent/approval/coordinator/store/cache/GitOps additions, including `pull_status`; 51 MCP tools and 24 read-only), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout` and GitOps refusal codes (ADR-058–062, 075–079).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 58 operations after agent/approval/coordinator/store/cache/GitOps/build additions, including `pull_status` and `build_plan`/`build_status`/`build_cancel`/`build_builders`/`build_queue`/`build_leases`; 57 MCP tools and 29 read-only; 17 streaming), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout`, GitOps refusal codes and `build.*` codes (ADR-058–062, 075–083).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -96,7 +96,7 @@ control codes `scope.required` and `scope.unknown_host`.
 > **Amended 2026-12-22 (ADRs 051–057):** the catalog then contained 24
 > operations.
 >
-> **Amended 2026-12-24 (ADRs 072–079):** the catalog now contains 52
+> **Amended 2026-12-24 (ADRs 072–079):** the catalog then contained 52
 > operations (51 MCP tools, 24 read-only), adding cache operations
 > (`cache_*`), `pull_status` and the GitOps plan/rollout/pull fields on
 > existing sync/fleet/daemon operations; `fleet_plan`/`sync_plan` return
@@ -107,6 +107,16 @@ control codes `scope.required` and `scope.unknown_host`.
 > plan/approval/canary fields (ADR-051, ADR-054); and error codes gained
 > `policy.*`, `plan.*` and `ownership.*`. The table and details below reflect
 > the extended catalog.
+>
+> **Amended 2026-12-25 (ADRs 080–083, Distributed Build):** the catalog now
+> contains 58 operations (57 MCP tools, 29 read-only, 17 streaming), adding
+> `build_plan` (read-only preview, streaming), `build_status`, `build_cancel`
+> (destructive/open approval), `build_builders`, `build_queue` and
+> `build_leases`; `build_plan` requires `exec.eval`+`exec.build`,
+> status/list operations require `exec.status`, `build_cancel` requires
+> `coordinate.plan`, and `build.*` error codes are mapped through the same
+> envelope/exit-code contract. The table below remains the historical
+> 24-operation snapshot.
 
 | # | Operation | Effect | Scope | Idempotency | `open_world` | `long_running` | `streaming_events` | `mcp_exposed` |
 |---|---|---|---|---|---|---|---|---|

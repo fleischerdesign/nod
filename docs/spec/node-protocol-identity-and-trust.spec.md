@@ -3,15 +3,18 @@
 > Gherkin feature specification for ADR-064 and ADR-068
 > (`../adr/064-node-protocol-and-ed25519-identity.md`,
 > `../adr/068-remote-trust-platform-policy-approvals-and-authority.md`),
-> extended by ADR-079 for the optional `gitops-permit-v1` message pair
-> (`../adr/079-signed-pull-permits-and-target-execution.md`):
+> extended by ADR-079 for the optional `gitops-permit-v1` message pair and
+> ADR-081 for the optional `build-graph-v1` distributed build message set
+> (`../adr/081-distributed-build-leases-fencing-protocol-and-config.md`):
 > canonical framing/messages, signed handshake, Ed25519 identity/enrollment/
 > rotation/revocation, principals/signed requests/grants/approval assertions,
 > replay guards and protocol server enforcement. Scenarios are observable
 > against `nod-protocol`, `nod-domain` and in-process transport fixtures; no
 > real network is required. Full permit verification/worker/coordinator
 > behavior is specified in
-> [gitops-pull-permits.spec.md](gitops-pull-permits.spec.md).
+> [gitops-pull-permits.spec.md](gitops-pull-permits.spec.md); distributed
+> build worker/campaign behavior is in
+> [distributed-build-core.spec.md](distributed-build-core.spec.md).
 
 ---
 
@@ -164,6 +167,68 @@ Feature: Optional signed pull-permit messages are negotiated and target-verified
       epoch/sequence, expiry and nonce replay
     And rejected permits never enter the private queue
     And accepted permits are persisted atomically and acknowledged as queued
+```
+
+---
+
+## Feature: Signed distributed build messages (build-graph-v1)
+
+```gherkin
+@protocol @build @adr-081
+Feature: Optional signed build-graph-v1 messages are negotiated and verified
+
+  Scenario: build-graph-v1 is an optional feature
+    Given the protocol advertises capabilities-v1 as required plus
+      cache-peer-v1, gitops-permit-v1 and build-graph-v1 as optional features
+    When an older peer offers only capabilities-v1
+    Then negotiation succeeds with capabilities-v1 only
+    And a newer peer negotiating build-graph-v1 may exchange build messages
+    And the legacy build_request/build_result variants keep their existing wire
+      tags and schemas
+
+  Scenario: unnegotiated build messages are rejected with a typed error
+    Given a session that did not negotiate build-graph-v1
+    When a BuildLease/BuildClaim/BuildProgress/BuildCancel/BuildStepResult is
+      sent over it
+    Then the transport/server rejects it with capability.version_mismatch
+    And the client refuses to send before messaging when its ack lacks the
+      feature (no silent downgrade)
+
+  Scenario: build messages are canonical, signed and validated
+    Then build_lease (BuildLease) carries schema version, lease/campaign ids,
+      plan_hash, graph_digest, ordered step refs with action/input digests and
+      requirements, input refs, verification mode, coordinator/builder ids,
+      authority id/epoch/sequence, fencing token, nonce, issued/expires times,
+      policy constraints, optional graph_ref/tenant/trust_domain and signature
+    And build_lease_ack (BuildLeaseAck) carries acceptance/queueing, typed
+      reason code/detail, echoed fencing/epoch/sequence, optional renewed
+      expiry, binding/nonce/validity and builder signature
+    And build_claim (BuildClaim) carries claim id, builder id, available
+      slots, adapters/platforms/features/verification modes, binding/nonce/
+      validity and signature
+    And build_progress (BuildProgress) carries lease/campaign/builder/
+      authority/fencing, monotonic progress_seq, phase, optional percent/
+      detail, renew_requested/requested_expires_at, nonce/validity and
+      signature
+    And build_cancel (BuildCancel) carries lease/campaign/step ids,
+      coordinator/authority/fencing, bounded reason, nonce/validity and
+      signature
+    And build_step_result (BuildStepResult) carries graph/plan/step/attempt,
+      optional lease/fencing/authority/binding, builder id, terminal status,
+      signed per-output evidence, optional typed failure/usage/GC roots,
+      completion time, nonce/expiry and builder signature
+    And build_step_result_ack (BuildStepResultAck) carries campaign/step/
+      attempt, optional lease/fencing, accepted/duplicate, typed code/message,
+      binding/nonce/validity, coordinator id and signature
+    And every message is strict canonical JSON with bounded collections,
+      deny_unknown_fields, Ed25519 signature over canonical fields excluding
+      signature, tenant/trust-domain, nonce replay and clock-skew validation
+    And tampering, malformed/unknown fields, oversized/truncated frames and
+      stale epochs/fencing are rejected typed
+    And JSON Schemas for every message are included in the protocol
+      envelope/message schema snapshots
+    And large graph/evidence/log payloads are content-addressed references,
+      never inline in signed frames
 ```
 
 ---

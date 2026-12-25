@@ -89,6 +89,14 @@ Feature: Long-running operations emit operation events and stream them over --js
       | sync_apply     |
       | provider_plan  |
       | provider_apply |
+      | store_pull     |
+      | store_serve    |
+      | cache_push     |
+      | cache_verify   |
+      | cache_gc       |
+      | cache_fetch    |
+      | cache_prefetch |
+      | build_plan     |
 
   Scenario: deployments and cycles keep their domain events
     Given `deploy_apply` or `rollback_apply` streams events
@@ -155,7 +163,12 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
       provider_runs, provider_failures, gate_checks, gate_failures,
       events_emitted, last_cycle_duration_ms, permits_sent,
       permits_accepted, permits_rejected, permits_executed, permits_failed,
-      rollout_resumes, rollout_resets and uptime_secs
+      rollout_resumes, rollout_resets, build_campaigns_planned/started/
+      resumed/completed/failed/cancelled, build_leases_issued/accepted/
+      rejected/expired/cancelled, build_steps_completed/failed/cached/
+      verified, build_retries, build_fallbacks, build_verification_failures,
+      build_bytes_in/out, build_active_leases/steps/queue_depth/active_slots/
+      total_slots and uptime_secs
 
   Scenario: events update counters
     Given the event bus emits events
@@ -169,6 +182,8 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
       permits_failed on failed execution
     And rollout_resumed and rollout_reset update rollout_resumes and
       rollout_resets
+    And build campaign/lease/step/verification events update the matching
+      build counters and active lease/step/queue/slot gauges
 
   Scenario: uptime is computed when the snapshot is read
     Given a daemon started at a known time
@@ -190,8 +205,11 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And it renders every `RuntimeMetrics` counter, including
       `nod_permits_sent_total`, `nod_permits_accepted_total`,
       `nod_permits_rejected_total`, `nod_permits_executed_total`,
-      `nod_permits_failed_total`, `nod_rollout_resumes_total` and
-      `nod_rollout_resets_total`
+      `nod_permits_failed_total`, `nod_rollout_resumes_total`,
+      `nod_rollout_resets_total` and the `nod_build_*_total` build counters
+      plus `nod_build_active_leases`, `nod_build_active_steps`,
+      `nod_build_queue_depth`, `nod_build_active_slots` and
+      `nod_build_total_slots` gauges
     And the permit/rollout metrics match the JSON snapshot and `--format json`/
       `--json` envelope values (Prometheus and JSON expose the same counters)
 

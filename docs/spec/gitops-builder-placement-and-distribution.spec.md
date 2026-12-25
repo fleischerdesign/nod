@@ -8,6 +8,14 @@
 > trust-aware artifact distribution before activation. The deterministic plan
 > and hash are in
 > [gitops-v2-model-and-plan.spec.md](gitops-v2-model-and-plan.spec.md).
+> Distributed build (`[gitops.build].distributed`/`verification`, graph plans
+> scheduled to `build.execute` builders) is specified in
+> [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md) and the
+> generic adapter protocol in
+> [distributed-build-core.spec.md](distributed-build-core.spec.md); the G2
+> closure pool behavior below remains for `off`, fallback targets and
+> `exec.build` pool builders. One atomic derivation step is never split and no
+> Nix remote-store wire protocol is used.
 
 ---
 

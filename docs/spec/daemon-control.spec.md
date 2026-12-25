@@ -65,11 +65,12 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `providers` lists each configured provider with `name`, `order`,
       `apply`, `interval_secs`, `next_run_at` and `failures`
     And `scope` has `targets`, `all`, `tag` and `role`
-    And `workers` reports `gitops`, `providers` and `pull` booleans
-    And `metrics` has cycle, host, provider, gate, event, permit and rollout
-      counters and uptime
+    And `workers` reports `gitops`, `providers`, `pull` and `build` booleans
+    And `metrics` has cycle, host, provider, gate, event, permit, rollout and
+      build counters and uptime
     And it has `repo`, `branch`, `flake_path`, optional `rollout` summary,
-      optional `pull` worker snapshot and `state_dir`
+      optional `pull` worker snapshot, optional `build` worker/campaign
+      snapshot and `state_dir`
     And `node_descriptor` carries the secret-free node id, labels/tags/roles,
       protocol versions, effective capabilities, limits and transport
       readiness (Iroh ticket/relay state, optional TLS fallback)
@@ -78,7 +79,9 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     Given a running runtime-only daemon started without a flake path
     When `status` is requested
     Then `schedule`, `scope`, `repo`, `branch`, `flake_path`, `last_cycle`,
-      `last_gate`, `rollout` and `pull` are null/absent
+      `last_gate` and `rollout` are null/absent (and `pull`/`build` are absent
+      unless their workers are configured; a builder node may run the build
+      worker without GitOps scope)
     And `workers` reports only the configured workers
 
   Scenario: snapshot deadlines are wall-clock timestamps
@@ -517,11 +520,13 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     Given a daemon state directory `S`
     Then `S` is `0750`, `S/private` is `0700` (`0600` files for node key,
       identity state, approvals, agents, journal, signed audit/key/head,
-      authority state, platform policy and `pull-permits.json`)
+      authority state, platform policy, `pull-permits.json` and builder
+      `build/state.json`)
     And `S/audit.pub` is `0644`
     And `S/shared` is `2770` with `0660` files (`state.json`,
       `gitops-rollout.json`, `sync.lock`, `runtime.lock`, `events.jsonl`,
-      `providers/`, `coordinator-state.json`)
+      `providers/`, `coordinator-state.json`, `build-artifacts/{graphs,blobs}`
+      and `build-campaigns/<campaign-id>.{json,lock}`)
     And legacy root-level state/layout files are rejected at startup
 
   Scenario: a protocol version mismatch is rejected
@@ -755,6 +760,18 @@ Feature: A pull-only runtime runs the permit worker without GitOps scope
       or `rollout_reset` are emitted
     Then the runtime snapshot metrics update the matching permit/rollout
       counters and event count
+
+  Scenario: builder/coordinator workers run without GitOps scope
+    Given configured `[build].adapters` and a builder node with `build.execute`
+    When the daemon starts
+    Then `workers.build` is true
+    And no GitOps scope, flake path, sync lock or ownership preflight is needed
+    And `build` status exposes the builder worker snapshot and latest campaign
+      summary when campaigns exist
+    And build lifecycle events (`build_plan_previewed`, `build_plan_fallback`,
+      `build_campaign_*`, `build_lease_*`, `build_step_*`,
+      `build_verification_failed`, `build_policy_denied`, `build_revoked`)
+      update the build counters/gauges and event journal
 ```
 
 ---
