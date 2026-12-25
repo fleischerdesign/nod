@@ -829,6 +829,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 let Some(handler) = security.build_handler.clone() else {
@@ -884,6 +885,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 let Some(handler) = security.build_handler.clone() else {
@@ -936,6 +938,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 let Some(handler) = security.build_handler.clone() else {
@@ -988,6 +991,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 let Some(handler) = security.build_handler.clone() else {
@@ -1040,6 +1044,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 let Some(handler) = security.build_handler.clone() else {
@@ -1081,6 +1086,7 @@ async fn handle_server_stream(
                         ),
                     )
                     .await;
+                    let _ = stream.close().await;
                     break;
                 }
                 if let Some(handler) = security.build_handler.clone() {
@@ -2949,6 +2955,175 @@ mod tests {
             .iter()
             .all(|f| f == "capabilities-v1"));
     }
+
+    #[tokio::test]
+    async fn unnegotiated_build_lease_is_rejected_with_typed_protocol_error() {
+        use nod_domain::build::descriptor::{
+            AuthorityId, BuildRequirements, CampaignId, LeaseId, StepId, VerificationMode,
+        };
+        use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
+        use nod_domain::build::model::{BuildPlanHash, GraphDigest};
+        use nod_domain::identity::Nonce;
+        use nod_domain::ports::transport::TransportEndpoint;
+        use nod_protocol::handshake::create_hello;
+
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([93; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([94; 32]));
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![client_key.node_id().to_hex()];
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let server_descriptor = descriptor(&server_config, &server_key);
+        let executor = Arc::new(EchoExecutor {
+            descriptor: server_descriptor.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            dir.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([client_key.node_id()]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(dir.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(dir.path()));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(dir.path()));
+        let policy_slot = Arc::new(std::sync::RwLock::new(None));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform,
+                None,
+                &server_config,
+            )
+            .unwrap(),
+        );
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context(
+            service,
+            policy_slot,
+            None,
+            None,
+        );
+        let server = NodeProtocolServer::start(
+            transport.clone(),
+            server_config,
+            server_key.clone(),
+            server_descriptor,
+            executor,
+            security,
+            None,
+        )
+        .await
+        .unwrap();
+        let client_transport = IrohTransport::bind(&client_config.transport.iroh, &client_key)
+            .await
+            .unwrap();
+        let connection = client_transport
+            .connect(&TransportEndpoint::new(ticket.clone()))
+            .await
+            .unwrap();
+        let mut stream = connection.open_stream().await.unwrap();
+        // An old peer only offers the required baseline feature.
+        let hello = create_hello(
+            &client_key,
+            vec![NODE_PROTOCOL_VERSION],
+            Some("acme".into()),
+            Some("default".into()),
+            BTreeMap::new(),
+            Vec::new(),
+            vec!["capabilities-v1".into()],
+            NodeLimits::default(),
+            crate::crypto::random_nonce().unwrap(),
+            now() + chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        send_message(&mut stream, Message::Hello(hello.clone()), None)
+            .await
+            .unwrap();
+        let ack = match recv_message(&mut stream).await.unwrap().unwrap() {
+            Message::HelloAck(ack) => ack,
+            other => panic!("expected HelloAck, got {other:?}"),
+        };
+        let expectation = HandshakeExpectation {
+            anchors: TrustAnchors::new([server_key.node_id()]),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            required_features: required_node_features(),
+        };
+        ack.verify(&hello, &expectation, now()).unwrap();
+        assert!(
+            !ack.features
+                .iter()
+                .any(|feature| feature == BUILD_GRAPH_FEATURE),
+            "old peer must not negotiate the optional build feature: {:?}",
+            ack.features
+        );
+        let finish = create_finish(&client_key, &hello, &ack).unwrap();
+        send_message(&mut stream, Message::HandshakeFinish(finish), None)
+            .await
+            .unwrap();
+
+        let now_ts = now();
+        let mut lease = BuildLease {
+            schema_version: nod_domain::build::BUILD_LEASE_SCHEMA_VERSION,
+            lease_id: LeaseId::parse("lease-old-peer").unwrap(),
+            campaign_id: CampaignId::parse("campaign-old-peer").unwrap(),
+            plan_hash: BuildPlanHash::from_hex(&"a".repeat(64)).unwrap(),
+            graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
+            steps: vec![BuildLeaseStep {
+                step_id: StepId::parse("leaf").unwrap(),
+                attempt: 1,
+                action_digest: nod_domain::artifact::ArtifactHash::of_bytes(b"action"),
+                input_digests: Vec::new(),
+                requirements: BuildRequirements::default(),
+            }],
+            input_refs: Vec::new(),
+            verification: VerificationMode::TrustedBuilder,
+            coordinator_node_id: client_key.node_id(),
+            builder_node_id: server_key.node_id(),
+            authority_id: AuthorityId::parse("authority-1").unwrap(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            fencing_token: 1,
+            nonce: Nonce::from_bytes([15; 32]),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            policy_constraints: BTreeMap::new(),
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            graph_ref: None,
+            signature: None,
+        };
+        lease.sign(&client_key).unwrap();
+        send_message(&mut stream, Message::BuildLease(Box::new(lease)), None)
+            .await
+            .unwrap();
+        let reply = recv_message(&mut stream).await.unwrap().unwrap();
+        match reply {
+            Message::OperationError(error) => {
+                assert_eq!(error.error.code, "capability.version_mismatch");
+                assert!(error.error.message.contains(BUILD_GRAPH_FEATURE));
+            }
+            other => panic!("expected typed OperationError, got {other:?}"),
+        }
+        server.shutdown().await;
+        let _ = client_transport.close().await;
+        transport.close().await.unwrap();
+    }
+
     struct TestBuildHandler {
         builder_key: Arc<NodeKeypair>,
         seen: std::sync::Mutex<Vec<String>>,
