@@ -515,6 +515,40 @@ async fn builder_write_ahead_save_failure_rolls_back_in_memory_state() {
         at(0),
         at(60),
     );
+    // Wrong authenticated peer and wrong targeted builder are rejected before
+    // any state mutation.
+    let wrong_peer = NodeKeypair::from_secret_bytes([9; 32]);
+    let error = worker
+        .handle_lease(lease.clone(), wrong_peer.node_id(), at(10))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        NodError::Build(BuildError::LeaseConflict(_))
+    ));
+    let other_builder = NodeKeypair::from_secret_bytes([8; 32]);
+    let wrong_target = signed_lease(
+        &coord,
+        &other_builder,
+        "campaign-write-ahead",
+        "lease-wrong-target",
+        &["leaf-a"],
+        1,
+        1,
+        1,
+        42,
+        at(0),
+        at(60),
+    );
+    let error = worker
+        .handle_lease(wrong_target, coord.node_id(), at(10))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        NodError::Build(BuildError::LeaseConflict(_))
+    ));
+    assert_eq!(worker.active_slots().await, 0);
     flaky.fail_next();
     let error = worker
         .handle_lease(lease.clone(), coord.node_id(), at(10))
