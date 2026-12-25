@@ -120,8 +120,8 @@ async fn second_non_nix_adapter_executes_distributed_plan_transfer_status_and_re
     }
     // Both builders ran at least one step; the parent step ran on one of them
     // after its leaves, so total executed steps across both is three.
-    assert!(builder_a.executed.lock().unwrap().len() >= 1);
-    assert!(builder_b.executed.lock().unwrap().len() >= 1);
+    assert!(!builder_a.executed.lock().unwrap().is_empty());
+    assert!(!builder_b.executed.lock().unwrap().is_empty());
     assert_eq!(
         builder_a.executed.lock().unwrap().len() + builder_b.executed.lock().unwrap().len(),
         3

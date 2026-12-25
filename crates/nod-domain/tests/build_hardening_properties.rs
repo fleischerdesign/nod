@@ -43,6 +43,10 @@ use nod_domain::build::verify::{
 use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::time::from_unix_secs;
 
+type PlanMutation<'a> = (&'a str, Box<dyn Fn(&mut BuildPlan)>);
+type GraphMutation<'a> = (&'a str, Box<dyn Fn(&mut BuildGraph)>);
+type ResultMutation = Box<dyn Fn(&mut BuildStepResult)>;
+
 struct Rng(u64);
 
 impl Rng {
@@ -627,7 +631,7 @@ fn plan_hash_and_graph_digest_are_normalized_and_tamper_sensitive() {
 
     // Every deterministic semantic field changes the hash and invalidates the
     // previously stored hash.
-    let mut mutations: Vec<(&str, Box<dyn Fn(&mut BuildPlan)>)> = Vec::new();
+    let mut mutations: Vec<PlanMutation<'_>> = Vec::new();
     mutations.push((
         "source.revision",
         Box::new(|p| p.source.revision = "rev-2".into()),
@@ -758,7 +762,7 @@ fn plan_hash_and_graph_digest_are_normalized_and_tamper_sensitive() {
     assert_eq!(permuted.compute_digest().unwrap(), graph.digest);
     permuted.verify_digest().unwrap();
 
-    let mut graph_mutations: Vec<(&str, Box<dyn Fn(&mut BuildGraph)>)> = Vec::new();
+    let mut graph_mutations: Vec<GraphMutation<'_>> = Vec::new();
     graph_mutations.push((
         "action_payload",
         Box::new(|g| {
@@ -1048,7 +1052,7 @@ fn campaign_state_crash_boundaries_and_lease_fencing_invariants() {
     assert!(applied.apply_step_result(&conflict, at).is_err());
     assert_eq!(applied, before, "rejected result mutated campaign state");
 
-    let stale_mutations: Vec<Box<dyn Fn(&mut BuildStepResult)>> = vec![
+    let stale_mutations: Vec<ResultMutation> = vec![
         Box::new(|r| r.graph_digest = GraphDigest::from_hex(&"9".repeat(64)).unwrap()),
         Box::new(|r| r.builder_node_id = node(9)),
         Box::new(|r| r.fencing_token = Some(99)),

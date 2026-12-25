@@ -398,15 +398,13 @@ fn signed_build_messages_round_trip_and_reject_tampering_expiry_and_unknown_fiel
         let mut foreign = message.clone();
         let other_signature = other.sign(b"not-the-message");
         match &mut foreign {
-            Message::BuildLease(value) => value.signature = Some(other_signature.clone()),
-            Message::BuildLeaseAck(value) => value.signature = Some(other_signature.clone()),
-            Message::BuildClaim(value) => value.signature = Some(other_signature.clone()),
-            Message::BuildProgress(value) => value.signature = Some(other_signature.clone()),
-            Message::BuildCancel(value) => value.signature = Some(other_signature.clone()),
-            Message::BuildStepResult(value) => {
-                value.builder_signature = Some(other_signature.clone())
-            }
-            Message::BuildStepResultAck(value) => value.signature = Some(other_signature.clone()),
+            Message::BuildLease(value) => value.signature = Some(other_signature),
+            Message::BuildLeaseAck(value) => value.signature = Some(other_signature),
+            Message::BuildClaim(value) => value.signature = Some(other_signature),
+            Message::BuildProgress(value) => value.signature = Some(other_signature),
+            Message::BuildCancel(value) => value.signature = Some(other_signature),
+            Message::BuildStepResult(value) => value.builder_signature = Some(other_signature),
+            Message::BuildStepResultAck(value) => value.signature = Some(other_signature),
             _ => unreachable!(),
         }
         assert!(verify_message(&foreign, now).is_err());

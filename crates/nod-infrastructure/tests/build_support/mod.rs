@@ -1326,6 +1326,7 @@ pub fn plan_request(target: &str, candidates: Vec<BuildCandidate>) -> Distribute
 }
 
 /// Creates a signed lease directly for worker/restart tests.
+#[allow(clippy::too_many_arguments)]
 pub fn signed_lease(
     coordinator: &NodeKeypair,
     builder: &NodeKeypair,
