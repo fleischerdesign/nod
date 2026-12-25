@@ -10,6 +10,7 @@ pub mod artifact;
 pub mod audit;
 pub mod audit_forward;
 pub mod authority;
+pub mod build;
 pub mod cache;
 pub mod canonical;
 pub mod capability;

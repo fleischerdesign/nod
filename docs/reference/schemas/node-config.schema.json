@@ -227,6 +227,126 @@
         }
       ]
     },
+    "BuildBatchingPolicy": {
+      "additionalProperties": false,
+      "description": "Batching policy for grouping small ready steps into one lease/builder run.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether batching is enabled.",
+          "type": "boolean"
+        },
+        "max_steps_per_batch": {
+          "default": 16,
+          "description": "Maximum steps in one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_slots": {
+          "default": 8,
+          "description": "Maximum total slots consumed by one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildConfig": {
+      "additionalProperties": false,
+      "description": "Generic distributed build configuration under `[build]`.",
+      "properties": {
+        "adapters": {
+          "default": [],
+          "description": "Enabled build-system adapter ids (open ids such as `nix`); empty keeps\ndistributed build disabled and preserves the existing build path.",
+          "items": {
+            "$ref": "#/$defs/BuildSystemId"
+          },
+          "type": "array"
+        },
+        "batching": {
+          "$ref": "#/$defs/BuildBatchingPolicy",
+          "default": {
+            "enabled": false,
+            "max_steps_per_batch": 16,
+            "max_total_slots": 8
+          },
+          "description": "Scheduler batching policy."
+        },
+        "campaign_retention_secs": {
+          "default": 604800,
+          "description": "Campaign state retention in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "default_verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "default": "trusted-builder",
+          "description": "Default verification policy mode."
+        },
+        "lease_renew_interval_secs": {
+          "default": 20,
+          "description": "Build lease renew interval in seconds (must be less than TTL).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lease_ttl_secs": {
+          "default": 60,
+          "description": "Build lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel": {
+          "default": 4,
+          "description": "Scheduler default maximum parallel steps.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "default": 2,
+          "description": "Scheduler default retry budget per step.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_free_bytes": {
+          "default": 268435456,
+          "description": "Minimum free local store bytes required before accepting/executing work.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pull_mode": {
+          "default": false,
+          "description": "Optional builder pull/claim mode (outbound only; no inbound listener).",
+          "type": "boolean"
+        },
+        "slots": {
+          "default": 1,
+          "description": "Builder slots (max concurrent local build steps).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step_timeout_secs": {
+          "default": 1800,
+          "description": "Default per-step timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
     "CacheBuildBuilderConfig": {
       "additionalProperties": false,
       "description": "One explicitly trusted builder entry for `[cache.build_through]`.",
@@ -2734,6 +2854,26 @@
         }
       },
       "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2785,6 +2925,28 @@
       ],
       "default": null,
       "description": "Optional desired-state authority configuration."
+    },
+    "build": {
+      "$ref": "#/$defs/BuildConfig",
+      "default": {
+        "adapters": [],
+        "batching": {
+          "enabled": false,
+          "max_steps_per_batch": 16,
+          "max_total_slots": 8
+        },
+        "campaign_retention_secs": 604800,
+        "default_verification": "trusted-builder",
+        "lease_renew_interval_secs": 20,
+        "lease_ttl_secs": 60,
+        "max_parallel": 4,
+        "max_retries": 2,
+        "min_free_bytes": 268435456,
+        "pull_mode": false,
+        "slots": 1,
+        "step_timeout_secs": 1800
+      },
+      "description": "Optional distributed build adapter/builder/coordinator configuration."
     },
     "cache": {
       "$ref": "#/$defs/CacheConfig",

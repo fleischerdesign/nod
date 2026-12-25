@@ -93,6 +93,9 @@ pub struct NodeConfig {
     /// Local-store serving policy (Tier 0 peer serving).
     #[serde(default)]
     pub store: StoreConfig,
+    /// Optional distributed build adapter/builder/coordinator configuration.
+    #[serde(default)]
+    pub build: crate::build::config::BuildConfig,
     /// Audit forwarding configuration.
     #[serde(default)]
     pub audit: AuditConfig,
@@ -145,6 +148,7 @@ impl NodeConfig {
         self.artifacts.validate()?;
         self.cache.validate()?;
         self.store.validate()?;
+        self.build.validate()?;
         self.audit.validate(&self.peers)?;
 
         if let Some(gitops) = &self.gitops {

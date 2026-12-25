@@ -141,6 +141,9 @@ pub enum NodError {
         /// Human-readable detail.
         detail: String,
     },
+    /// Strongly typed distributed build failure with stable `build.*` code.
+    #[error("build error: {0}")]
+    Build(crate::build::error::BuildError),
 }
 
 impl NodError {
@@ -224,6 +227,11 @@ impl NodError {
             code: code.into(),
             detail: detail.into(),
         }
+    }
+
+    /// Raises a typed build error with a stable `build.*` code.
+    pub fn build(error: crate::build::error::BuildError) -> Self {
+        NodError::Build(error)
     }
 
     /// Raises a governance refusal with a stable code.

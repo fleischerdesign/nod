@@ -1,0 +1,1097 @@
+//! Distributed build SPI ports: planner, executor, verifier, adapter registry,
+//! campaign state persistence, GC roots and minimal policy/events/usage hooks.
+//!
+//! None of these ports embed build-system specifics: adapters register a
+//! descriptor and supply opaque action payload handling behind these traits.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::artifact::{ArtifactCancellation, ArtifactHash, ArtifactManifest, ArtifactSource};
+use crate::build::descriptor::{
+    validate_open_metadata, ActionKind, AuthorityId, BuildSystemDescriptor, BuildSystemId,
+    CampaignId, LeaseId, OutputName, StepId, VerificationMode,
+};
+use crate::build::error::{BuildError, BuildFailure};
+use crate::build::lease::BuildLeaseIdentity;
+use crate::build::model::{
+    validate_text, ArtifactRef, BuildGraph, BuildPlanHash, BuildRequest, BuildStep,
+    BuildStepResult, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
+};
+use crate::build::state::BuildCampaignState;
+use crate::build::verify::{compare_rebuild_digests, CanonicalOutputDigest};
+use crate::errors::NodError;
+use crate::identity::NodeId;
+use crate::time::Timestamp;
+
+/// Open policy action ids used by build policy hooks.
+pub mod build_action {
+    /// Plan/preview a distributed build graph.
+    pub const PLAN: &str = "build.plan";
+    /// Issue a build lease.
+    pub const LEASE: &str = "build.lease";
+    /// Request/claim a build lease (pull mode).
+    pub const CLAIM: &str = "build.claim";
+    /// Execute a build step locally.
+    pub const EXECUTE: &str = "build.execute";
+    /// Verify build outputs.
+    pub const VERIFY: &str = "build.verify";
+    /// Report a build step result.
+    pub const RESULT: &str = "build.result";
+    /// Cancel a build campaign/step.
+    pub const CANCEL: &str = "build.cancel";
+    /// Read campaign/builder build status.
+    pub const STATUS: &str = "build.status";
+}
+
+/// Open adapter configuration passed to planner/executor/verifier.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildPlannerConfig {
+    /// Open adapter-owned configuration settings (validated by the adapter).
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+impl BuildPlannerConfig {
+    /// Empty settings map.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Builds config with one setting.
+    pub fn with_setting(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.settings.insert(key.into(), value.into());
+        self
+    }
+
+    /// Validates bounded settings metadata.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        validate_open_metadata(&self.settings)
+    }
+}
+
+/// Result of a planner request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildPlannerOutcome {
+    /// Deterministic distributable graph.
+    Distributable(Box<BuildGraph>),
+    /// Graph is not distributable; deterministic single-builder fallback.
+    NotDistributable {
+        /// Bounded machine/human reason (never secrets).
+        reason: String,
+        /// Adapter-declared fallback marker.
+        fallback: Box<crate::build::model::BuildFallback>,
+    },
+}
+
+impl BuildPlannerOutcome {
+    /// Convenience constructor for a distributable graph.
+    pub fn distributable(graph: BuildGraph) -> Self {
+        Self::Distributable(Box::new(graph))
+    }
+
+    /// Convenience constructor for a non-distributable fallback outcome.
+    pub fn not_distributable(
+        reason: impl Into<String>,
+        fallback: crate::build::model::BuildFallback,
+    ) -> Self {
+        Self::NotDistributable {
+            reason: reason.into(),
+            fallback: Box::new(fallback),
+        }
+    }
+}
+
+/// Build-system planner port: deterministic graph extraction without builds.
+#[async_trait]
+pub trait BuildPlannerPort: Send + Sync {
+    /// Plans a pinned source into a build graph or non-distributable fallback.
+    async fn plan(
+        &self,
+        request: &BuildRequest,
+        config: &BuildPlannerConfig,
+    ) -> Result<BuildPlannerOutcome, NodError>;
+}
+
+/// Input artifact materialization descriptor attached to an execution request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildInputArtifactMaterialization {
+    /// Expected artifact reference.
+    pub artifact: ArtifactRef,
+    /// Signed artifact manifest, when already available.
+    pub manifest: Option<ArtifactManifest>,
+    /// Manifest hash to fetch, when no inline manifest is supplied.
+    pub manifest_hash: Option<ArtifactHash>,
+    /// Remote/local artifact source, when fetch is needed.
+    pub source: Option<ArtifactSource>,
+}
+
+impl BuildInputArtifactMaterialization {
+    /// Validates the materialization descriptors.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        self.artifact.validate()?;
+        if let Some(manifest) = &self.manifest {
+            manifest
+                .validate()
+                .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
+            if manifest.content_hash != self.artifact.content_hash {
+                return Err(BuildError::InputUntrusted(format!(
+                    "input manifest content hash {} does not match artifact ref {}",
+                    manifest.content_hash, self.artifact.content_hash
+                )));
+            }
+        }
+        if let Some(source) = &self.source {
+            source
+                .validate()
+                .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Request to execute one build step locally on a builder.
+#[derive(Clone)]
+pub struct BuildStepExecutionRequest {
+    /// Step definition (opaque action payload included).
+    pub step: BuildStep,
+    /// Graph digest the step belongs to.
+    pub graph_digest: GraphDigest,
+    /// Plan hash the execution was authorized under, when any.
+    pub plan_hash: Option<BuildPlanHash>,
+    /// Campaign identifier, when any.
+    pub campaign_id: Option<CampaignId>,
+    /// Pinned source identity.
+    pub source: SourcePin,
+    /// Adapter id that must match the step action adapter.
+    pub adapter_id: BuildSystemId,
+    /// Required verification mode.
+    pub verification: VerificationMode,
+    /// Builder node identity.
+    pub builder_node_id: NodeId,
+    /// Lease identity/fencing tuple, when executed under a lease.
+    pub lease: Option<BuildLeaseIdentity>,
+    /// Attempt number starting at 1.
+    pub attempt: u32,
+    /// Effective timeout override in milliseconds (step requirement wins when set).
+    pub timeout_ms: Option<u64>,
+    /// Cooperative cancellation token.
+    pub cancellation: ArtifactCancellation,
+    /// Open adapter configuration.
+    pub config: BuildPlannerConfig,
+    /// Input artifact materialization descriptors (by content hash).
+    pub input_artifacts: Vec<BuildInputArtifactMaterialization>,
+}
+
+impl std::fmt::Debug for BuildStepExecutionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BuildStepExecutionRequest")
+            .field("step_id", &self.step.id)
+            .field("graph_digest", &self.graph_digest)
+            .field("verification", &self.verification)
+            .field("builder_node_id", &self.builder_node_id)
+            .field("attempt", &self.attempt)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl BuildStepExecutionRequest {
+    /// Validates request structure before any side effects.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        self.step.validate()?;
+        if self.step.action.adapter_id != self.adapter_id {
+            return Err(BuildError::AdapterUnsupported(format!(
+                "step `{}` action adapter `{}` does not match request adapter `{}`",
+                self.step.id, self.step.action.adapter_id, self.adapter_id
+            )));
+        }
+        if self.attempt == 0 {
+            return Err(BuildError::GraphInvalid(
+                "execution attempt must be greater than zero".into(),
+            ));
+        }
+        if self.timeout_ms == Some(0) || self.step.requirements.timeout_ms == Some(0) {
+            return Err(BuildError::GraphInvalid(
+                "execution timeout must be greater than zero".into(),
+            ));
+        }
+        self.source.validate()?;
+        if let Some(lease) = &self.lease {
+            if lease.builder_node_id != self.builder_node_id {
+                return Err(BuildError::LeaseConflict(
+                    "execution builder id does not match lease builder id".into(),
+                ));
+            }
+        }
+        if self.verification == VerificationMode::ContentAddressed
+            && self
+                .step
+                .outputs
+                .iter()
+                .any(|output| output.expected_identity.is_none())
+        {
+            return Err(BuildError::VerificationUnsupported(
+                "content-addressed execution requires expected identities for every output".into(),
+            ));
+        }
+        if self.verification == VerificationMode::RebuildVerify
+            && self.step.requirements.rebuild_verifiability
+                == crate::build::descriptor::RebuildVerifiability::NotSupported
+        {
+            return Err(BuildError::VerificationUnsupported(
+                "rebuild-verify execution requires an explicitly rebuildable step".into(),
+            ));
+        }
+        self.config.validate()?;
+        for materialization in &self.input_artifacts {
+            materialization.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Effective timeout: step requirement overrides request/plan default.
+    pub fn effective_timeout_ms(&self) -> Option<u64> {
+        self.step.requirements.timeout_ms.or(self.timeout_ms)
+    }
+}
+
+/// Build step executor port: executes one step locally and exports outputs.
+#[async_trait]
+pub trait BuildStepExecutorPort: Send + Sync {
+    /// Executes the step locally under the request's verification/timeout
+    /// policy and returns a signed terminal result (success or typed failure).
+    async fn execute(
+        &self,
+        request: &BuildStepExecutionRequest,
+    ) -> Result<BuildStepResult, NodError>;
+}
+
+/// Request to verify a produced step result under a verification mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildVerificationRequest {
+    /// Step definition (action payload included).
+    pub step: BuildStep,
+    /// Graph digest.
+    pub graph_digest: GraphDigest,
+    /// Required verification mode.
+    pub verification: VerificationMode,
+    /// Step result/output evidence to verify.
+    pub result: BuildStepResult,
+    /// Open adapter configuration.
+    pub config: BuildPlannerConfig,
+}
+
+impl BuildVerificationRequest {
+    /// Validates structural request fields.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        self.step.validate()?;
+        self.result.validate()?;
+        if self.result.graph_digest != self.graph_digest {
+            return Err(BuildError::PlanMismatch(
+                "verification result graph digest does not match request".into(),
+            ));
+        }
+        if self.result.step_id != self.step.id {
+            return Err(BuildError::VerificationFailed(
+                "verification result step id does not match step".into(),
+            ));
+        }
+        self.config.validate()
+    }
+}
+
+/// Request to compute canonical comparable output digests for a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCanonicalDigestRequest {
+    /// Step definition (action payload included).
+    pub step: BuildStep,
+    /// Step result/output evidence.
+    pub result: BuildStepResult,
+    /// Open adapter configuration.
+    pub config: BuildPlannerConfig,
+}
+
+/// Result of adapter verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildVerificationOutcome {
+    /// Mode verified.
+    pub mode: VerificationMode,
+    /// Whether verification passed.
+    pub verified: bool,
+    /// Canonical output digests (used for rebuild comparison/storage).
+    pub digests: Vec<CanonicalOutputDigest>,
+    /// Optional bounded detail.
+    pub detail: Option<String>,
+}
+
+/// Build step verifier port.
+#[async_trait]
+pub trait BuildStepVerifierPort: Send + Sync {
+    /// Verifies outputs/evidence under the requested mode.
+    async fn verify(
+        &self,
+        request: &BuildVerificationRequest,
+    ) -> Result<BuildVerificationOutcome, NodError>;
+
+    /// Computes canonical comparable output digests for a result.
+    async fn canonical_digests(
+        &self,
+        request: &BuildCanonicalDigestRequest,
+    ) -> Result<Vec<CanonicalOutputDigest>, NodError>;
+
+    /// Pure local comparison primitive for independent rebuild verification.
+    fn compare_rebuild_outputs(
+        &self,
+        first: &[CanonicalOutputDigest],
+        second: &[CanonicalOutputDigest],
+    ) -> Result<(), NodError> {
+        compare_rebuild_digests(first, second).map_err(Into::into)
+    }
+}
+
+/// Runtime-registered adapter bundle (descriptor + optional SPI ports).
+pub trait BuildSystemAdapter: Send + Sync {
+    /// Adapter descriptor (validated/normalized by the registry).
+    fn descriptor(&self) -> BuildSystemDescriptor;
+
+    /// Planner implementation, when the adapter can plan graphs.
+    fn planner(&self) -> Option<Arc<dyn BuildPlannerPort>> {
+        None
+    }
+
+    /// Local executor implementation, when the adapter can execute steps.
+    fn executor(&self) -> Option<Arc<dyn BuildStepExecutorPort>> {
+        None
+    }
+
+    /// Verifier implementation, when the adapter can verify outputs.
+    fn verifier(&self) -> Option<Arc<dyn BuildStepVerifierPort>> {
+        None
+    }
+}
+
+/// Runtime adapter/descriptor registry port.
+pub trait BuildAdapterRegistryPort: Send + Sync {
+    /// Registers an adapter, refusing duplicates or invalid descriptors.
+    fn register(&self, adapter: Arc<dyn BuildSystemAdapter>) -> Result<(), NodError>;
+
+    /// Looks up a descriptor by adapter id.
+    fn descriptor(&self, id: &BuildSystemId) -> Result<BuildSystemDescriptor, NodError>;
+
+    /// Lists registered descriptors deterministically by adapter id.
+    fn descriptors(&self) -> Result<Vec<BuildSystemDescriptor>, NodError>;
+
+    /// Looks up a planner by adapter id.
+    fn planner(&self, id: &BuildSystemId) -> Result<Arc<dyn BuildPlannerPort>, NodError>;
+
+    /// Looks up a local executor by adapter id.
+    fn executor(&self, id: &BuildSystemId) -> Result<Arc<dyn BuildStepExecutorPort>, NodError>;
+
+    /// Looks up a verifier by adapter id.
+    fn verifier(&self, id: &BuildSystemId) -> Result<Arc<dyn BuildStepVerifierPort>, NodError>;
+}
+
+/// Campaign state persistence port (schema-versioned, atomic).
+#[async_trait]
+pub trait BuildCampaignStatePort: Send + Sync {
+    /// Loads one campaign state, or `None` when absent.
+    async fn load(&self, campaign_id: &CampaignId) -> Result<Option<BuildCampaignState>, NodError>;
+
+    /// Atomically persists one validated campaign state.
+    async fn save(&self, state: &BuildCampaignState) -> Result<(), NodError>;
+
+    /// Deletes one campaign state, returning whether it existed.
+    async fn delete(&self, campaign_id: &CampaignId) -> Result<bool, NodError>;
+
+    /// Lists persisted campaign ids deterministically.
+    async fn list(&self) -> Result<Vec<CampaignId>, NodError>;
+}
+
+/// Build policy decision for a hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildPolicyDecision {
+    /// Allowed.
+    Allow,
+    /// Requires an approval bound to the plan hash.
+    RequireApproval,
+    /// Denied with a bounded detail.
+    Deny {
+        /// Denial detail (never secrets).
+        detail: String,
+    },
+}
+
+/// Context passed to a build policy hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildPolicyContext {
+    /// Open action id (for example `build.plan`).
+    pub action: String,
+    /// Campaign id, when known.
+    #[serde(default)]
+    pub campaign_id: Option<CampaignId>,
+    /// Plan hash, when known.
+    #[serde(default)]
+    pub plan_hash: Option<BuildPlanHash>,
+    /// Adapter id, when known.
+    #[serde(default)]
+    pub adapter_id: Option<BuildSystemId>,
+    /// Verification mode, when known.
+    #[serde(default)]
+    pub verification: Option<VerificationMode>,
+    /// Authority context, when known.
+    #[serde(default)]
+    pub authority: Option<crate::build::model::BuildAuthorityPolicy>,
+    /// Builder node id, when known.
+    #[serde(default)]
+    pub builder_node_id: Option<NodeId>,
+    /// Optional authenticated actor/principal identifier.
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+impl BuildPolicyContext {
+    /// Validates bounded context fields.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        validate_text("policy action", &self.action, 128)?;
+        if self.action.chars().any(|c| c.is_whitespace() || c == '\0') {
+            return Err(BuildError::GraphInvalid(
+                "policy action must not contain whitespace".into(),
+            ));
+        }
+        if let Some(actor) = &self.actor {
+            validate_text("policy actor", actor, 256)?;
+        }
+        if let Some(authority) = &self.authority {
+            authority.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Policy/authorization hook port for build actions.
+#[async_trait]
+pub trait BuildPolicyPort: Send + Sync {
+    /// Authorizes one build action/context.
+    async fn authorize(
+        &self,
+        context: &BuildPolicyContext,
+    ) -> Result<BuildPolicyDecision, NodError>;
+}
+
+/// Usage record for one build campaign/step/builder attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildUsageRecord {
+    /// Campaign id.
+    pub campaign_id: CampaignId,
+    /// Step id, when step-scoped.
+    #[serde(default)]
+    pub step_id: Option<StepId>,
+    /// Builder node id, when builder-scoped.
+    #[serde(default)]
+    pub builder_node_id: Option<NodeId>,
+    /// Lease id, when lease-scoped.
+    #[serde(default)]
+    pub lease_id: Option<LeaseId>,
+    /// Attempt number, when known.
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    /// Usage counters.
+    pub usage: BuildUsage,
+    /// Record time.
+    pub recorded_at: Timestamp,
+}
+
+impl BuildUsageRecord {
+    /// Validates bounded usage record fields.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        if self.attempt == Some(0) {
+            return Err(BuildError::StateInconsistent(
+                "usage attempt must be greater than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Build usage/metering hook port.
+pub trait BuildUsagePort: Send + Sync {
+    /// Records idempotent build usage counters (adapter persistence owns keys).
+    fn record_usage(&self, record: &BuildUsageRecord) -> Result<(), NodError>;
+}
+
+/// Lifecycle event emitted by build planning/execution/coordination hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuildLifecycleEvent {
+    /// Plan preview/assembly completed.
+    PlanPreviewed {
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Graph digest.
+        graph_digest: GraphDigest,
+        /// Adapter id.
+        adapter_id: BuildSystemId,
+        /// Verification mode.
+        verification: VerificationMode,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Deterministic fallback selected before building.
+    PlanFallback {
+        /// Adapter id.
+        adapter_id: BuildSystemId,
+        /// Bounded reason.
+        reason: String,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign planned.
+    CampaignPlanned {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Graph digest.
+        graph_digest: GraphDigest,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign started.
+    CampaignStarted {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign resumed.
+    CampaignResumed {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Resume count.
+        resume_count: u32,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign completed.
+    CampaignCompleted {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign failed.
+    CampaignFailed {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Typed failure.
+        failure: BuildFailure,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Campaign cancelled.
+    CampaignCancelled {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Plan hash.
+        plan_hash: BuildPlanHash,
+        /// Optional bounded detail.
+        #[serde(default)]
+        detail: Option<String>,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Lease issued.
+    LeaseIssued {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Covered step ids.
+        step_ids: Vec<StepId>,
+        /// Builder node id.
+        builder_node_id: NodeId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Lease accepted/queued by builder.
+    LeaseAccepted {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Lease rejected by builder.
+    LeaseRejected {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Optional bounded detail.
+        #[serde(default)]
+        detail: Option<String>,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Lease expired.
+    LeaseExpired {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Lease cancelled.
+    LeaseCancelled {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step queued/pending.
+    StepQueued {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step ready to lease.
+    StepReady {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step assigned to a lease/builder.
+    StepAssigned {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Builder node id.
+        builder_node_id: NodeId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step running.
+    StepRunning {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Lease id.
+        lease_id: LeaseId,
+        /// Fencing token.
+        fencing_token: u64,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step skipped from verified cache.
+    StepCached {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step outputs verified.
+    StepVerified {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Verification record.
+        verification: VerificationRecord,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step failed.
+    StepFailed {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Typed failure.
+        failure: BuildFailure,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step retry scheduled.
+    StepRetried {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Attempt number.
+        attempt: u32,
+        /// Typed failure.
+        failure: BuildFailure,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Step completed/done.
+    StepCompleted {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Verification failure (outputs quarantined/rejected, never activated).
+    VerificationFailed {
+        /// Campaign id.
+        campaign_id: CampaignId,
+        /// Step id.
+        step_id: StepId,
+        /// Bounded detail.
+        detail: String,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Policy denial.
+    PolicyDenied {
+        /// Action id.
+        action: String,
+        /// Bounded detail.
+        detail: String,
+        /// Event time.
+        at: Timestamp,
+    },
+    /// Revocation/authority loss event.
+    Revoked {
+        /// Campaign id, when known.
+        #[serde(default)]
+        campaign_id: Option<CampaignId>,
+        /// Affected node id, when known.
+        #[serde(default)]
+        node_id: Option<NodeId>,
+        /// Bounded detail.
+        detail: String,
+        /// Event time.
+        at: Timestamp,
+    },
+}
+
+impl BuildLifecycleEvent {
+    /// Validates bounded string fields on an event.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        let check = |field: &str, value: &str, max: usize| {
+            if value.len() > max || value.chars().any(char::is_control) {
+                Err(BuildError::StateInconsistent(format!(
+                    "{field} exceeds {max} characters or contains control characters"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            BuildLifecycleEvent::PlanFallback { reason, .. } => check("reason", reason, 4096),
+            BuildLifecycleEvent::CampaignCancelled {
+                detail: Some(d), ..
+            }
+            | BuildLifecycleEvent::LeaseRejected {
+                detail: Some(d), ..
+            } => check("detail", d, 4096),
+            BuildLifecycleEvent::VerificationFailed { detail, .. }
+            | BuildLifecycleEvent::Revoked { detail, .. } => check("detail", detail, 4096),
+            BuildLifecycleEvent::PolicyDenied { action, detail, .. } => {
+                check("detail", detail, 4096)?;
+                check("action", action, 128)
+            }
+            BuildLifecycleEvent::CampaignFailed { failure, .. }
+            | BuildLifecycleEvent::StepFailed { failure, .. }
+            | BuildLifecycleEvent::StepRetried { failure, .. } => failure.validate(),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Build lifecycle event sink hook port.
+pub trait BuildEventSinkPort: Send + Sync {
+    /// Emits one build lifecycle event (sink owns persistence/sequencing).
+    fn emit(&self, event: &BuildLifecycleEvent);
+}
+
+/// No-op event sink for callers that only need typed plumbing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopBuildEventSink;
+
+impl BuildEventSinkPort for NoopBuildEventSink {
+    fn emit(&self, event: &BuildLifecycleEvent) {
+        let _ = event;
+    }
+}
+
+/// Re-exported open action kind helper for adapters.
+pub fn adapter_action_matches(step: &BuildStep, kind: &ActionKind, version: u32) -> bool {
+    &step.action.action_kind == kind && step.action.schema_version == version
+}
+
+/// Temporary helper asserting authority ids are bounded for hook consumers.
+pub fn validate_authority_id(id: &AuthorityId) -> Result<(), BuildError> {
+    validate_text("authority id", id.as_str(), 128)
+}
+
+/// Helper for adapters exporting one canonical digest per output name.
+pub fn canonical_digest_for_output(
+    output: OutputName,
+    digest: crate::build::model::CanonicalDigest,
+) -> CanonicalOutputDigest {
+    CanonicalOutputDigest { output, digest }
+}
+
+/// Placeholder type alias to keep imports explicit; unused outside tests.
+pub type BuildOutputName = OutputName;
+
+#[cfg(test)]
+mod tests {
+    fn test_node_id(seed: u8) -> NodeId {
+        crate::identity::NodeKeypair::from_secret_bytes([seed; 32]).node_id()
+    }
+
+    use super::*;
+    use crate::build::descriptor::{
+        ActionSchema, BuildRebuildSupport, BuildRequirements, OutputName, PlatformLabel,
+    };
+    use crate::build::error::BuildFailure;
+    use crate::build::model::{ActionEnvelope, BuildOutputSpec, BuildStep};
+    use crate::time::from_unix_secs;
+    use std::collections::BTreeMap;
+
+    fn step() -> BuildStep {
+        BuildStep {
+            id: StepId::parse("leaf").unwrap(),
+            action: ActionEnvelope::new(
+                BuildSystemId::parse("test").unwrap(),
+                ActionKind::parse("test.action").unwrap(),
+                1,
+                b"payload".to_vec(),
+            )
+            .unwrap(),
+            inputs: Vec::new(),
+            depends_on: Vec::new(),
+            outputs: vec![BuildOutputSpec {
+                name: OutputName::parse("out").unwrap(),
+                expected_identity: None,
+                verification_hints: BTreeMap::new(),
+            }],
+            requirements: BuildRequirements::for_platform(PlatformLabel::parse("linux").unwrap()),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn planner_config_and_execution_request_validate_modes_and_bounds() {
+        let config = BuildPlannerConfig::empty().with_setting("rebuild_verify_names", "a,b");
+        config.validate().unwrap();
+        let mut bad = BTreeMap::new();
+        bad.insert("secret_key".into(), "x".into());
+        assert!(BuildPlannerConfig { settings: bad }.validate().is_err());
+
+        let request = BuildStepExecutionRequest {
+            step: step(),
+            graph_digest: GraphDigest::from_hex(&"a".repeat(64)).unwrap(),
+            plan_hash: None,
+            campaign_id: None,
+            source: SourcePin::pinned("rev", None, None).unwrap(),
+            adapter_id: BuildSystemId::parse("test").unwrap(),
+            verification: VerificationMode::TrustedBuilder,
+            builder_node_id: test_node_id(1),
+            lease: None,
+            attempt: 1,
+            timeout_ms: Some(1000),
+            cancellation: ArtifactCancellation::new(),
+            config: config.clone(),
+            input_artifacts: Vec::new(),
+        };
+        request.validate().unwrap();
+        assert_eq!(request.effective_timeout_ms(), Some(1000));
+        let mut bad = request.clone();
+        bad.attempt = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = request.clone();
+        bad.adapter_id = BuildSystemId::parse("other").unwrap();
+        assert!(matches!(
+            bad.validate(),
+            Err(BuildError::AdapterUnsupported(_))
+        ));
+        let mut bad = request.clone();
+        bad.verification = VerificationMode::ContentAddressed;
+        assert!(matches!(
+            bad.validate(),
+            Err(BuildError::VerificationUnsupported(_))
+        ));
+        let mut bad = request.clone();
+        bad.verification = VerificationMode::RebuildVerify;
+        assert!(matches!(
+            bad.validate(),
+            Err(BuildError::VerificationUnsupported(_))
+        ));
+
+        let descriptor = BuildSystemDescriptor {
+            adapter_id: BuildSystemId::parse("test").unwrap(),
+            adapter_version: "1".into(),
+            descriptor_schema_version: 1,
+            action_schemas: vec![ActionSchema {
+                action_kind: ActionKind::parse("test.action").unwrap(),
+                schema_version: 1,
+            }],
+            verification_modes: vec![VerificationMode::TrustedBuilder],
+            platforms: vec![PlatformLabel::parse("linux").unwrap()],
+            features: Vec::new(),
+            isolation: vec![crate::build::descriptor::IsolationPolicy::Sandboxed],
+            network_policies: vec![crate::build::descriptor::NetworkPolicy::None],
+            supports_distributed_graph: true,
+            rebuild_support: BuildRebuildSupport::default(),
+            metadata: BTreeMap::new(),
+        };
+        assert!(descriptor.normalized_validated().is_ok());
+        assert!(adapter_action_matches(
+            &step(),
+            &ActionKind::parse("test.action").unwrap(),
+            1
+        ));
+        assert!(!adapter_action_matches(
+            &step(),
+            &ActionKind::parse("test.action").unwrap(),
+            2
+        ));
+    }
+
+    #[test]
+    fn hooks_events_and_usage_records_validate() {
+        let policy = BuildPolicyContext {
+            action: build_action::PLAN.into(),
+            campaign_id: Some(CampaignId::parse("c-1").unwrap()),
+            plan_hash: Some(BuildPlanHash::from_hex(&"a".repeat(64)).unwrap()),
+            adapter_id: Some(BuildSystemId::parse("test").unwrap()),
+            verification: Some(VerificationMode::TrustedBuilder),
+            authority: None,
+            builder_node_id: None,
+            actor: Some("node:abc".into()),
+        };
+        policy.validate().unwrap();
+        let mut bad = policy.clone();
+        bad.action = "build plan".into();
+        assert!(bad.validate().is_err());
+
+        let at = from_unix_secs(1_700_000_000);
+        let events = vec![
+            BuildLifecycleEvent::PlanPreviewed {
+                plan_hash: BuildPlanHash::from_hex(&"a".repeat(64)).unwrap(),
+                graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
+                adapter_id: BuildSystemId::parse("test").unwrap(),
+                verification: VerificationMode::TrustedBuilder,
+                at,
+            },
+            BuildLifecycleEvent::PlanFallback {
+                adapter_id: BuildSystemId::parse("test").unwrap(),
+                reason: "not distributable".into(),
+                at,
+            },
+            BuildLifecycleEvent::CampaignPlanned {
+                campaign_id: CampaignId::parse("c-1").unwrap(),
+                plan_hash: BuildPlanHash::from_hex(&"a".repeat(64)).unwrap(),
+                graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
+                at,
+            },
+            BuildLifecycleEvent::StepFailed {
+                campaign_id: CampaignId::parse("c-1").unwrap(),
+                step_id: StepId::parse("leaf").unwrap(),
+                failure: BuildFailure::from_error(&BuildError::OutputMismatch("x".into())),
+                at,
+            },
+            BuildLifecycleEvent::PolicyDenied {
+                action: build_action::EXECUTE.into(),
+                detail: "denied".into(),
+                at,
+            },
+        ];
+        for event in &events {
+            event.validate().unwrap();
+            let json = serde_json::to_string(event).unwrap();
+            let decoded: BuildLifecycleEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(&decoded, event);
+        }
+        let sink = NoopBuildEventSink;
+        sink.emit(&events[0]);
+
+        let usage = BuildUsageRecord {
+            campaign_id: CampaignId::parse("c-1").unwrap(),
+            step_id: Some(StepId::parse("leaf").unwrap()),
+            builder_node_id: Some(test_node_id(1)),
+            lease_id: Some(LeaseId::parse("lease-1").unwrap()),
+            attempt: Some(1),
+            usage: BuildUsage {
+                bytes_in: 10,
+                bytes_out: 20,
+                outputs_count: 1,
+                ..BuildUsage::default()
+            },
+            recorded_at: at,
+        };
+        usage.validate().unwrap();
+        let mut bad = usage.clone();
+        bad.attempt = Some(0);
+        assert!(bad.validate().is_err());
+        assert!(validate_authority_id(&AuthorityId::parse("authority-1").unwrap()).is_ok());
+        let digest = CanonicalOutputDigest {
+            output: OutputName::parse("out").unwrap(),
+            digest: crate::build::model::CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap(),
+        };
+        assert_eq!(
+            canonical_digest_for_output(OutputName::parse("out").unwrap(), digest.digest.clone()),
+            digest
+        );
+        let _ = BuildVerificationOutcome {
+            mode: VerificationMode::TrustedBuilder,
+            verified: true,
+            digests: vec![digest],
+            detail: None,
+        };
+        let _ = compare_rebuild_digests(&[], &[]);
+        let _ = (
+            OutputName::parse("x").unwrap(),
+            BuildOutputName::parse("y").unwrap(),
+        );
+    }
+}

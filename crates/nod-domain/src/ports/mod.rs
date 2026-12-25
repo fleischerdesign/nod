@@ -8,6 +8,7 @@ pub mod approval_store;
 pub mod artifact;
 pub mod audit_store;
 pub mod authority;
+pub mod build;
 pub mod cache;
 pub mod cache_peer;
 pub mod capability_executor;

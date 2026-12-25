@@ -631,6 +631,40 @@ impl From<NodError> for ApiError {
             }
             NodError::Timeout { detail } => Self::new(ErrorKind::Timeout, "timeout", detail, true),
             NodError::GitOps { code, detail } => Self::new(ErrorKind::Refused, code, detail, false),
+            NodError::Build(error) => {
+                let code = error.code();
+                let detail = error.detail().to_string();
+                let retryable = error.is_retryable();
+                let kind = match code {
+                    "build.graph_invalid" => ErrorKind::InvalidInput,
+                    "build.plan_mismatch"
+                    | "build.resume_mismatch"
+                    | "build.state_inconsistent" => ErrorKind::Conflict,
+                    "build.adapter_unsupported"
+                    | "build.not_distributable"
+                    | "build.verification_unsupported"
+                    | "build.feature_unsupported"
+                    | "build.no_eligible_builder"
+                    | "build.policy_denied"
+                    | "build.approval_required" => ErrorKind::Refused,
+                    "build.input_untrusted"
+                    | "build.builder_untrusted"
+                    | "build.authority_lost" => ErrorKind::Auth,
+                    "build.input_unavailable"
+                    | "build.builder_offline"
+                    | "build.slot_exhausted"
+                    | "build.quota_exceeded"
+                    | "build.disk_full" => ErrorKind::Unavailable,
+                    "build.lease_expired"
+                    | "build.lease_conflict"
+                    | "build.stale_fencing"
+                    | "build.output_conflict" => ErrorKind::Conflict,
+                    "build.timeout" => ErrorKind::Timeout,
+                    "build.cancelled" => ErrorKind::Refused,
+                    _ => ErrorKind::Deployment,
+                };
+                Self::new(kind, code, detail, retryable)
+            }
             NodError::CursorExpired {
                 detail,
                 earliest_cursor,
@@ -1423,5 +1457,44 @@ mod tests {
         });
         assert_eq!(invalid.body.code, "policy.approval_invalid");
         assert_eq!(invalid.body.details.unwrap()["reason"], "used");
+    }
+    #[test]
+    fn build_errors_map_stable_codes_and_exit_codes() {
+        use nod_domain::build::BuildError;
+        let cases = [
+            (
+                BuildError::GraphInvalid("bad graph".into()),
+                ErrorKind::InvalidInput,
+                2,
+            ),
+            (
+                BuildError::PlanMismatch("wrong plan".into()),
+                ErrorKind::Conflict,
+                4,
+            ),
+            (
+                BuildError::NotDistributable("ifd".into()),
+                ErrorKind::Refused,
+                3,
+            ),
+            (
+                BuildError::PolicyDenied("denied".into()),
+                ErrorKind::Refused,
+                3,
+            ),
+            (
+                BuildError::BuilderUntrusted("peer".into()),
+                ErrorKind::Auth,
+                1,
+            ),
+            (BuildError::Timeout("slow".into()), ErrorKind::Timeout, 4),
+        ];
+        for (error, kind, exit) in cases {
+            let code = error.code().to_string();
+            let api: ApiError = NodError::build(error).into();
+            assert_eq!(api.body.code, code);
+            assert_eq!(api.body.kind, kind);
+            assert_eq!(api.exit_code(), exit);
+        }
     }
 }

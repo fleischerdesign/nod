@@ -92,6 +92,11 @@ impl AuditOperation {
     pub fn pull() -> Self {
         Self("pull".into())
     }
+    /// Distributed build planning, leases, execution, verification or campaign
+    /// administration.
+    pub fn build() -> Self {
+        Self("build".into())
+    }
 
     /// Parses and validates an open operation id.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, crate::errors::NodError> {

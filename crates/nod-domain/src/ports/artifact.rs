@@ -125,6 +125,87 @@ pub trait ArtifactSourcePort: Send + Sync {
     ) -> Result<ArtifactFetchReport, NodError>;
 }
 
+/// One GC-root link created for a leased store path.
+#[derive(
+    Debug, Clone, PartialEq, Eq, schemars::JsonSchema, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GcRootLeaseEntry {
+    /// Leased store path.
+    pub store_path: String,
+    /// GC-root link path created for the store path.
+    pub root_link: String,
+}
+
+/// Explicit GC-root lease for build campaign inputs/outputs.
+#[derive(
+    Debug, Clone, PartialEq, Eq, schemars::JsonSchema, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GcRootLease {
+    /// Stable lease identifier (bounded token).
+    pub lease_id: String,
+    /// Root links acquired for the lease.
+    pub entries: Vec<GcRootLeaseEntry>,
+}
+
+impl GcRootLease {
+    /// Validates bounded lease fields.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.lease_id.trim().is_empty()
+            || self.lease_id.trim() != self.lease_id
+            || self.lease_id.len() > 128
+            || self.lease_id.chars().any(char::is_control)
+        {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                "GC root lease_id must be 1..=128 trimmed characters without control characters",
+            ));
+        }
+        if self.entries.len() > 4096 {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                "GC root lease exceeds 4096 entries",
+            ));
+        }
+        for entry in &self.entries {
+            crate::artifact::validate_nix_store_path(&entry.store_path)?;
+            if entry.root_link.trim().is_empty()
+                || entry.root_link.len() > 4096
+                || entry.root_link.chars().any(char::is_control)
+            {
+                return Err(NodError::artifact(
+                    "artifact.gc_root",
+                    "GC root link path is invalid",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Explicit GC-root lease/release port for build inputs/outputs.
+///
+/// Keeps verified store outputs alive for the campaign and releases roots on
+/// success, failure, cancellation or campaign cleanup.
+#[async_trait]
+pub trait GcRootLeasePort: Send + Sync {
+    /// Acquires GC-root links for `store_paths` under `lease_id`; calling it
+    /// again with the same lease/paths is idempotent.
+    async fn acquire_gc_root_lease(
+        &self,
+        lease_id: &str,
+        store_paths: &[String],
+    ) -> Result<GcRootLease, NodError>;
+
+    /// Releases all GC-root links in `lease`; missing links are ignored
+    /// (idempotent).
+    async fn release_gc_root_lease(&self, lease: &GcRootLease) -> Result<(), NodError>;
+
+    /// Whether every root link in `lease` currently exists.
+    async fn has_gc_root_lease(&self, lease: &GcRootLease) -> Result<bool, NodError>;
+}
+
 /// Local Nix store export/import adapter.
 #[async_trait]
 pub trait NixStorePort: Send + Sync {
