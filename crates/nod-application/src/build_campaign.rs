@@ -255,6 +255,23 @@ impl BuildCampaignCoordinator {
                     "no persisted campaign state for `{campaign_id}` to resume"
                 ))));
             }
+            // Automatic retention cleanup runs only for newly created
+            // campaigns; a cleanup failure never blocks campaign start.
+            match self
+                .prune_expired_campaigns_except(now, Some(&campaign_id))
+                .await
+            {
+                Ok(0) => {}
+                Ok(pruned) => {
+                    tracing::info!(pruned, "pruned expired build campaign states");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "build campaign retention pruning failed; starting campaign anyway"
+                    );
+                }
+            }
             let state = BuildCampaignState::from_plan(campaign_id.clone(), plan, graph, 1, now)?;
             self.state_store.save(&state).await?;
             self.emit(BuildLifecycleEvent::CampaignPlanned {
@@ -2196,6 +2213,67 @@ impl BuildCampaignCoordinator {
         campaign_id: &CampaignId,
     ) -> Result<Option<BuildCampaignState>, NodError> {
         self.state_store.load(campaign_id).await
+    }
+
+    /// Deletes terminal campaign documents older than
+    /// `[build].campaign_retention_secs`.
+    ///
+    /// Non-terminal campaigns, recent terminal campaigns, campaigns without a
+    /// usable timestamp, future timestamps and locked campaigns are retained
+    /// (fail-closed). Already-deleted documents are ignored; returns the
+    /// number of campaign documents deleted.
+    pub async fn prune_expired_campaigns(&self, now: Timestamp) -> Result<usize, NodError> {
+        self.prune_expired_campaigns_except(now, None).await
+    }
+
+    async fn prune_expired_campaigns_except(
+        &self,
+        now: Timestamp,
+        exclude: Option<&CampaignId>,
+    ) -> Result<usize, NodError> {
+        let retention_secs = self.config.campaign_retention_secs;
+        let now_secs = nod_domain::time::to_unix_secs(now);
+        let mut pruned = 0usize;
+        for id in self.state_store.list().await? {
+            if exclude.is_some_and(|excluded| excluded == &id) {
+                continue;
+            }
+            // Serialize against active coordinators/readers for shared state;
+            // a busy campaign is skipped rather than deleted mid-operation.
+            let _guard = match &self.lock {
+                Some(lock) => match lock.lock_campaign(&id).await {
+                    Ok(guard) => Some(guard),
+                    Err(NodError::Build(BuildError::LeaseConflict(_))) => {
+                        tracing::debug!(
+                            campaign = %id,
+                            "campaign is locked; skipping retention pruning"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            let Some(state) = self.state_store.load(&id).await? else {
+                // Already deleted by another pass; idempotent.
+                continue;
+            };
+            if !state.phase.is_terminal() {
+                continue;
+            }
+            let Some(last_activity) = state.updated_at.or(state.started_at) else {
+                continue;
+            };
+            let last_secs = nod_domain::time::to_unix_secs(last_activity);
+            let age_secs = now_secs.saturating_sub(last_secs);
+            if last_secs > now_secs || age_secs <= retention_secs {
+                continue;
+            }
+            if self.state_store.delete(&id).await? {
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
     }
 
     /// Lists persisted campaigns deterministically.

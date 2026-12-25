@@ -843,6 +843,16 @@ fn make_coordinator(
     transport: Arc<TestTransport>,
     policy: Option<Arc<dyn BuildPolicyPort>>,
 ) -> CoordinatorHarness {
+    make_coordinator_with_config(state_root, transfer, transport, policy, builder_config(2))
+}
+
+fn make_coordinator_with_config(
+    state_root: &Path,
+    transfer: Arc<TestTransfer>,
+    transport: Arc<TestTransport>,
+    policy: Option<Arc<dyn BuildPolicyPort>>,
+    config: BuildConfig,
+) -> CoordinatorHarness {
     let keypair = Arc::new(NodeKeypair::from_secret_bytes([1; 32]));
     transport.set_coordinator(keypair.node_id());
     let adapter: Arc<dyn BuildSystemAdapter> = Arc::new(TestAdapter {
@@ -857,7 +867,7 @@ fn make_coordinator(
     let coordinator = Arc::new(BuildCampaignCoordinator::new(
         BuildCampaignCoordinatorConfig {
             keypair,
-            config: builder_config(2),
+            config,
             binding: BuildNodeBinding {
                 tenant: Some("acme".into()),
                 trust_domain: Some("default".into()),
@@ -2549,4 +2559,427 @@ async fn d3_federated_shared_builder_enforces_quotas_fairness_and_denial() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].builder_node_id, Some(builder.keypair.node_id()));
     assert_eq!(usage[0].campaign_id, first_a.campaign_id);
+}
+
+fn retention_test_plan(graph: &BuildGraph) -> BuildPlan {
+    build_plan(
+        graph,
+        vec![candidate(
+            "builder-a",
+            NodeKeypair::from_secret_bytes([2; 32]).node_id(),
+            2,
+        )],
+        VerificationMode::TrustedBuilder,
+        BuildBatchingPolicy::default(),
+        0,
+    )
+}
+
+async fn seed_retention_state(
+    store: &JsonBuildCampaignStore,
+    graph: &BuildGraph,
+    plan: &BuildPlan,
+    id: &str,
+    phase: BuildCampaignPhase,
+    updated_at: Option<Timestamp>,
+    started_at: Option<Timestamp>,
+) {
+    let mut state =
+        BuildCampaignState::from_plan(campaign_id(id), plan, graph, 1, from_unix_secs(1_000_000))
+            .unwrap();
+    state.phase = phase;
+    state.updated_at = updated_at;
+    state.started_at = started_at;
+    if phase == BuildCampaignPhase::Failed {
+        state.failure = Some(nod_domain::build::error::BuildFailure::from_error(
+            &BuildError::ExecutionFailed("seeded retention failure".into()),
+        ));
+    }
+    if phase == BuildCampaignPhase::Completed {
+        for step in state.steps.values_mut() {
+            step.status = BuildStepStatus::Done;
+        }
+    }
+    if phase == BuildCampaignPhase::Cancelled {
+        for step in state.steps.values_mut() {
+            step.status = BuildStepStatus::Cancelled;
+        }
+    }
+    store.save(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn campaign_retention_prunes_only_expired_terminal_states() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_root = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let transport = TestTransport::new();
+    let mut config = builder_config(2);
+    config.campaign_retention_secs = 60;
+    let harness = make_coordinator_with_config(&state_root, transfer, transport, None, config);
+    let graph = build_graph();
+    let plan = retention_test_plan(&graph);
+    let store = JsonBuildCampaignStore::new(&state_root);
+    let now = from_unix_secs(2_000_000_000);
+    let expired = now - chrono::Duration::seconds(61);
+    let boundary = now - chrono::Duration::seconds(60);
+    let recent = now - chrono::Duration::seconds(1);
+    let future = now + chrono::Duration::seconds(30);
+    let older_start = now - chrono::Duration::seconds(3_600);
+
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "completed-old",
+        BuildCampaignPhase::Completed,
+        Some(expired),
+        Some(older_start),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "failed-old-started-only",
+        BuildCampaignPhase::Failed,
+        None,
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "cancelled-old",
+        BuildCampaignPhase::Cancelled,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "completed-old-started-only",
+        BuildCampaignPhase::Completed,
+        None,
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "planned-old",
+        BuildCampaignPhase::Planned,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "running-old",
+        BuildCampaignPhase::Running,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "paused-old",
+        BuildCampaignPhase::Paused,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "completed-boundary",
+        BuildCampaignPhase::Completed,
+        Some(boundary),
+        Some(older_start),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "failed-recent",
+        BuildCampaignPhase::Failed,
+        Some(recent),
+        Some(older_start),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "completed-missing-timestamps",
+        BuildCampaignPhase::Completed,
+        None,
+        None,
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "completed-future",
+        BuildCampaignPhase::Completed,
+        Some(future),
+        Some(older_start),
+    )
+    .await;
+
+    let pruned = harness
+        .coordinator
+        .prune_expired_campaigns(now)
+        .await
+        .unwrap();
+    assert_eq!(pruned, 4);
+    for deleted in [
+        "completed-old",
+        "failed-old-started-only",
+        "cancelled-old",
+        "completed-old-started-only",
+    ] {
+        assert!(
+            store.load(&campaign_id(deleted)).await.unwrap().is_none(),
+            "expired terminal campaign `{deleted}` must be pruned"
+        );
+    }
+    for retained in [
+        "planned-old",
+        "running-old",
+        "paused-old",
+        "completed-boundary",
+        "failed-recent",
+        "completed-missing-timestamps",
+        "completed-future",
+    ] {
+        assert!(
+            store.load(&campaign_id(retained)).await.unwrap().is_some(),
+            "campaign `{retained}` must be retained"
+        );
+    }
+    // Second pass is idempotent (already-deleted documents are ignored).
+    assert_eq!(
+        harness
+            .coordinator
+            .prune_expired_campaigns(now)
+            .await
+            .unwrap(),
+        0
+    );
+    // A later timestamp expires the exact-boundary terminal campaign.
+    let later = now + chrono::Duration::seconds(1);
+    assert_eq!(
+        harness
+            .coordinator
+            .prune_expired_campaigns(later)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store
+        .load(&campaign_id("completed-boundary"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn campaign_retention_skips_locked_campaigns() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_root = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let transport = TestTransport::new();
+    let mut config = builder_config(2);
+    config.campaign_retention_secs = 60;
+    let harness = make_coordinator_with_config(&state_root, transfer, transport, None, config);
+    let graph = build_graph();
+    let plan = retention_test_plan(&graph);
+    let store = JsonBuildCampaignStore::new(&state_root);
+    let now = from_unix_secs(2_000_000_000);
+    let expired = now - chrono::Duration::seconds(120);
+    for id in ["stale-unlocked", "stale-locked", "active-campaign"] {
+        let phase = if id == "active-campaign" {
+            BuildCampaignPhase::Running
+        } else {
+            BuildCampaignPhase::Completed
+        };
+        seed_retention_state(
+            &store,
+            &graph,
+            &plan,
+            id,
+            phase,
+            Some(expired),
+            Some(expired),
+        )
+        .await;
+    }
+    let lock = FileBuildCampaignLock::new(&state_root);
+    let held = lock
+        .lock_campaign(&campaign_id("stale-locked"))
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .coordinator
+            .prune_expired_campaigns(now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store
+        .load(&campaign_id("stale-unlocked"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .load(&campaign_id("stale-locked"))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .load(&campaign_id("active-campaign"))
+        .await
+        .unwrap()
+        .is_some());
+    drop(held);
+    assert_eq!(
+        harness
+            .coordinator
+            .prune_expired_campaigns(now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store
+        .load(&campaign_id("stale-locked"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn campaign_retention_runs_automatically_on_new_campaign_creation_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_root = temp.path().join("state");
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let transport = TestTransport::new();
+    let mut config = builder_config(2);
+    config.campaign_retention_secs = 60;
+    let harness = make_coordinator_with_config(
+        &state_root,
+        transfer.clone(),
+        transport.clone(),
+        None,
+        config,
+    );
+    let graph = build_graph();
+    let plan = retention_test_plan(&graph);
+    let store = JsonBuildCampaignStore::new(&state_root);
+    let now = from_unix_secs(2_000_000_000);
+    let expired = now - chrono::Duration::seconds(120);
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "stale-auto",
+        BuildCampaignPhase::Completed,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "existing-active",
+        BuildCampaignPhase::Running,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+
+    // Resuming/loading an existing campaign does not trigger pruning.
+    let resumed = harness
+        .coordinator
+        .start_campaign(
+            Some(&campaign_id("existing-active")),
+            &plan,
+            &graph,
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.phase, BuildCampaignPhase::Running);
+    assert_eq!(resumed.resume.resume_count, 1);
+    assert!(store
+        .load(&campaign_id("stale-auto"))
+        .await
+        .unwrap()
+        .is_some());
+
+    // Creating a new campaign prunes expired terminal states and retains the
+    // newly created current campaign id plus active campaigns.
+    let new_id = campaign_id("new-campaign");
+    let created = harness
+        .coordinator
+        .start_campaign(Some(&new_id), &plan, &graph, false, now)
+        .await
+        .unwrap();
+    assert_eq!(created.phase, BuildCampaignPhase::Planned);
+    assert!(store
+        .load(&campaign_id("stale-auto"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.load(&new_id).await.unwrap().is_some());
+    assert!(store
+        .load(&campaign_id("existing-active"))
+        .await
+        .unwrap()
+        .is_some());
+
+    // A cleanup failure is logged and does not block starting the campaign.
+    seed_retention_state(
+        &store,
+        &graph,
+        &plan,
+        "stale-before-failure",
+        BuildCampaignPhase::Completed,
+        Some(expired),
+        Some(expired),
+    )
+    .await;
+    std::fs::create_dir_all(store.directory()).unwrap();
+    std::fs::write(store.directory().join("000-broken.json"), b"{ broken").unwrap();
+    assert!(matches!(
+        harness.coordinator.prune_expired_campaigns(now).await,
+        Err(NodError::Build(BuildError::StateInconsistent(_)))
+    ));
+    let after_failure_id = campaign_id("after-failure");
+    let after_failure = harness
+        .coordinator
+        .start_campaign(Some(&after_failure_id), &plan, &graph, false, now)
+        .await
+        .unwrap();
+    assert_eq!(after_failure.phase, BuildCampaignPhase::Planned);
+    assert!(store.load(&after_failure_id).await.unwrap().is_some());
+    assert!(store
+        .load(&campaign_id("stale-before-failure"))
+        .await
+        .unwrap()
+        .is_some());
 }

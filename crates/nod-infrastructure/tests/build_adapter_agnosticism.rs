@@ -268,8 +268,22 @@ fn build_core_modules_and_manifests_contain_no_vendor_specific_logic() {
             let code = line.split("//").next().unwrap_or("");
             let lower = code.to_ascii_lowercase();
             for needle in forbidden {
+                // `nix` must not match ordinary words such as `unix`
+                // (for example `to_unix_secs`), but still catches Nix paths,
+                // `nixos`, `nix_store_path`, etc.
+                let matched = if needle == "nix" {
+                    lower.match_indices(needle).any(|(index, _)| {
+                        index == 0
+                            || !lower[..index]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|character| character.is_ascii_alphanumeric())
+                    })
+                } else {
+                    lower.contains(needle)
+                };
                 assert!(
-                    !lower.contains(needle),
+                    !matched,
                     "{}:{} contains forbidden core/vendor reference `{needle}`: {line}",
                     file.display(),
                     line_number + 1
