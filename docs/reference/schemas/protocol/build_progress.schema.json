@@ -1,0 +1,187 @@
+{
+  "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildProgressPhase": {
+      "description": "Coarse builder progress phase carried by `BuildProgress`.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Lease accepted and queued locally.",
+          "type": "string"
+        },
+        {
+          "const": "started",
+          "description": "Step execution started.",
+          "type": "string"
+        },
+        {
+          "const": "heartbeat",
+          "description": "Periodic heartbeat / lease renewal request.",
+          "type": "string"
+        },
+        {
+          "const": "completing",
+          "description": "Step finishing/exporting outputs.",
+          "type": "string"
+        }
+      ]
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Builder progress/heartbeat and lease-renewal request.",
+  "properties": {
+    "authority_epoch": {
+      "description": "Authority epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "authority_id": {
+      "$ref": "#/$defs/AuthorityId",
+      "description": "Campaign authority identity."
+    },
+    "authority_sequence": {
+      "description": "Authority sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "builder_node_id": {
+      "description": "Builder node identity (signer).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "campaign_id": {
+      "$ref": "#/$defs/CampaignId",
+      "description": "Campaign identifier."
+    },
+    "detail": {
+      "default": null,
+      "description": "Optional bounded detail (never secrets).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "fencing_token": {
+      "description": "Lease fencing token.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "$ref": "#/$defs/LeaseId",
+      "description": "Lease identifier."
+    },
+    "nonce": {
+      "description": "Replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "percent": {
+      "default": null,
+      "description": "Optional bounded percent complete.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "phase": {
+      "$ref": "#/$defs/BuildProgressPhase",
+      "description": "Progress phase."
+    },
+    "progress_seq": {
+      "description": "Monotonic per-lease progress sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "renew_requested": {
+      "default": false,
+      "description": "Whether the builder requests lease expiry extension.",
+      "type": "boolean"
+    },
+    "requested_expires_at": {
+      "default": null,
+      "description": "Requested new expiry when `renew_requested` is set.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "description": "Message schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Builder Ed25519 signature over canonical fields excluding `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "lease_id",
+    "campaign_id",
+    "builder_node_id",
+    "authority_id",
+    "authority_epoch",
+    "authority_sequence",
+    "fencing_token",
+    "progress_seq",
+    "phase",
+    "issued_at",
+    "expires_at",
+    "nonce"
+  ],
+  "title": "BuildProgress",
+  "type": "object"
+}

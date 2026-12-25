@@ -1,0 +1,152 @@
+{
+  "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Acknowledgement that confirms queueing/acceptance, never completion.",
+  "properties": {
+    "accepted": {
+      "description": "Whether the lease was accepted.",
+      "type": "boolean"
+    },
+    "authority_epoch": {
+      "description": "Authority epoch echoed from the lease.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "authority_id": {
+      "$ref": "#/$defs/AuthorityId",
+      "description": "Campaign authority identity echoed from the lease."
+    },
+    "authority_sequence": {
+      "description": "Authority sequence echoed from the lease.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "builder_node_id": {
+      "description": "Builder node identity (signer).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "campaign_id": {
+      "$ref": "#/$defs/CampaignId",
+      "description": "Campaign identifier."
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "fencing_token": {
+      "description": "Lease fencing token echoed from the lease.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "$ref": "#/$defs/LeaseId",
+      "description": "Lease identifier."
+    },
+    "nonce": {
+      "description": "Replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "queued": {
+      "description": "Whether the lease is now queued (accepted implies queued).",
+      "type": "boolean"
+    },
+    "reason": {
+      "default": null,
+      "description": "Bounded human-readable rejection detail.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason_code": {
+      "default": null,
+      "description": "Stable typed rejection code, when rejected.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "renewed_expires_at": {
+      "default": null,
+      "description": "Extended expiry when a renewal request was granted.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "description": "Message schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Builder Ed25519 signature over canonical fields excluding `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "campaign_id",
+    "lease_id",
+    "builder_node_id",
+    "fencing_token",
+    "authority_id",
+    "authority_epoch",
+    "authority_sequence",
+    "accepted",
+    "queued",
+    "issued_at",
+    "expires_at",
+    "nonce"
+  ],
+  "title": "BuildLeaseAck",
+  "type": "object"
+}

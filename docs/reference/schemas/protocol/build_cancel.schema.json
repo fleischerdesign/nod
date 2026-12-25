@@ -1,0 +1,134 @@
+{
+  "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Coordinator cancellation of an active lease/campaign step(s).",
+  "properties": {
+    "authority_epoch": {
+      "description": "Authority epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "authority_id": {
+      "$ref": "#/$defs/AuthorityId",
+      "description": "Campaign authority identity."
+    },
+    "authority_sequence": {
+      "description": "Authority sequence.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "campaign_id": {
+      "$ref": "#/$defs/CampaignId",
+      "description": "Campaign identifier."
+    },
+    "coordinator_node_id": {
+      "description": "Coordinator node identity (signer).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "fencing_token": {
+      "description": "Lease fencing token.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "$ref": "#/$defs/LeaseId",
+      "description": "Lease identifier."
+    },
+    "nonce": {
+      "description": "Replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "reason": {
+      "description": "Bounded cancellation reason.",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Message schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Coordinator Ed25519 signature over canonical fields excluding `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "step_ids": {
+      "description": "Covered step ids.",
+      "items": {
+        "$ref": "#/$defs/StepId"
+      },
+      "type": "array"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "lease_id",
+    "campaign_id",
+    "step_ids",
+    "coordinator_node_id",
+    "authority_id",
+    "authority_epoch",
+    "authority_sequence",
+    "fencing_token",
+    "reason",
+    "issued_at",
+    "expires_at",
+    "nonce"
+  ],
+  "title": "BuildCancel",
+  "type": "object"
+}

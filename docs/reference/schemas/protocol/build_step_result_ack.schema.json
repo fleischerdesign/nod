@@ -1,0 +1,146 @@
+{
+  "$defs": {
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Coordinator acknowledgement of a signed step result.",
+  "properties": {
+    "accepted": {
+      "description": "Whether the result was accepted.",
+      "type": "boolean"
+    },
+    "attempt": {
+      "description": "Attempt number.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "campaign_id": {
+      "$ref": "#/$defs/CampaignId",
+      "description": "Campaign identifier."
+    },
+    "code": {
+      "default": null,
+      "description": "Stable rejection code, when rejected.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "coordinator_node_id": {
+      "description": "Coordinator node identity (signer).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "duplicate": {
+      "description": "Whether the result was an idempotent duplicate.",
+      "type": "boolean"
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "fencing_token": {
+      "default": null,
+      "description": "Fencing token, when the result was executed under a lease.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LeaseId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Lease identifier, when the result was executed under a lease."
+    },
+    "message": {
+      "default": null,
+      "description": "Bounded human-readable rejection detail.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nonce": {
+      "description": "Replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Message schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Coordinator Ed25519 signature over canonical fields excluding `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "step_id": {
+      "$ref": "#/$defs/StepId",
+      "description": "Step identifier."
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "campaign_id",
+    "step_id",
+    "attempt",
+    "accepted",
+    "duplicate",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "coordinator_node_id"
+  ],
+  "title": "BuildStepResultAck",
+  "type": "object"
+}

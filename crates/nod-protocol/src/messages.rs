@@ -12,6 +12,11 @@ use serde_json::Value;
 
 use nod_domain::artifact::{validate_nix_store_path, ArtifactHash};
 pub use nod_domain::artifact::{ArtifactChunk, ArtifactManifest};
+pub use nod_domain::build::lease::BuildLease;
+pub use nod_domain::build::message::{
+    BuildCancel, BuildClaim, BuildLeaseAck, BuildProgress, BuildStepResultAck,
+};
+pub use nod_domain::build::model::BuildStepResult as BuildStepResultMessage;
 use nod_domain::cache::model::{CacheLimits, CacheManifest, CacheNamespace};
 use nod_domain::cache::peer::CacheTier;
 use nod_domain::canonical::{canonical_json_without_fields, canonicalize_value};
@@ -151,6 +156,20 @@ pub enum Message {
     BuildRequest(BuildRequest),
     /// Build result.
     BuildResult(BuildResult),
+    /// Signed distributed build lease (`build-graph-v1`).
+    BuildLease(Box<BuildLease>),
+    /// Lease acceptance/queueing acknowledgement.
+    BuildLeaseAck(BuildLeaseAck),
+    /// Builder pull-mode claim request.
+    BuildClaim(Box<BuildClaim>),
+    /// Builder progress/heartbeat and lease-renewal request.
+    BuildProgress(Box<BuildProgress>),
+    /// Coordinator lease/campaign cancellation.
+    BuildCancel(Box<BuildCancel>),
+    /// Signed terminal per-step build result.
+    BuildStepResult(Box<BuildStepResultMessage>),
+    /// Coordinator step-result acknowledgement.
+    BuildStepResultAck(BuildStepResultAck),
     /// Audit record.
     AuditRecord(AuditRecord),
     /// Audit forwarding batch.
@@ -234,6 +253,27 @@ impl Message {
             Message::CacheChunkEnd(value) => value.validate(),
             Message::BuildRequest(value) => value.validate(),
             Message::BuildResult(value) => value.validate(),
+            Message::BuildLease(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildLeaseAck(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildClaim(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildProgress(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildCancel(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildStepResult(value) => value
+                .validate()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::BuildStepResultAck(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
             Message::AuditRecord(value) => value.validate(),
             Message::AuditForward(value) => value.validate(),
             Message::AuditAck(value) => value.validate(),
@@ -2391,5 +2431,83 @@ mod tests {
         let mut tampered_record = record;
         tampered_record.entry["host"] = serde_json::json!("tampered");
         assert!(tampered_record.verify_signature(None).is_err());
+    }
+    #[test]
+    fn build_graph_feature_is_optional_and_messages_validate_canonical_envelopes() {
+        use crate::semantics::negotiate_versions;
+        use crate::{BUILD_GRAPH_FEATURE, SUPPORTED_PROTOCOL_VERSIONS};
+        let available = vec![
+            "capabilities-v1".to_string(),
+            BUILD_GRAPH_FEATURE.to_string(),
+        ];
+        let required = vec!["capabilities-v1".to_string()];
+        let old_peer = vec!["capabilities-v1".to_string()];
+        let negotiated =
+            crate::semantics::negotiate_features(&old_peer, &required, &available).unwrap();
+        assert!(!negotiated
+            .iter()
+            .any(|feature| feature == BUILD_GRAPH_FEATURE));
+        let new_peer = vec![
+            "capabilities-v1".to_string(),
+            BUILD_GRAPH_FEATURE.to_string(),
+        ];
+        let negotiated =
+            crate::semantics::negotiate_features(&new_peer, &required, &available).unwrap();
+        assert!(negotiated
+            .iter()
+            .any(|feature| feature == BUILD_GRAPH_FEATURE));
+        assert_eq!(
+            negotiate_versions(&[1, 2], SUPPORTED_PROTOCOL_VERSIONS).unwrap(),
+            1
+        );
+
+        let signer = key(9);
+        let mut ack = BuildStepResultAck {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            campaign_id: nod_domain::build::CampaignId::parse("campaign-1").unwrap(),
+            step_id: nod_domain::build::StepId::parse("leaf").unwrap(),
+            attempt: 1,
+            lease_id: Some(nod_domain::build::LeaseId::parse("lease-1").unwrap()),
+            fencing_token: Some(1),
+            accepted: true,
+            duplicate: false,
+            code: None,
+            message: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_300),
+            nonce: Nonce::from_bytes([7; 32]),
+            coordinator_node_id: signer.node_id(),
+            signature: None,
+        };
+        ack.sign(&signer).unwrap();
+        let env = envelope(Message::BuildStepResultAck(ack.clone()));
+        let frame = encode_envelope(&env).unwrap();
+        assert_eq!(decode_envelope(&frame).unwrap(), env);
+        let mut invalid = ack;
+        invalid.attempt = 0;
+        assert!(Message::BuildStepResultAck(invalid).validate().is_err());
+        let cancelled = BuildCancel {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            lease_id: nod_domain::build::LeaseId::parse("lease-1").unwrap(),
+            campaign_id: nod_domain::build::CampaignId::parse("campaign-1").unwrap(),
+            step_ids: Vec::new(),
+            coordinator_node_id: signer.node_id(),
+            authority_id: nod_domain::build::AuthorityId::parse("authority-1").unwrap(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            fencing_token: 1,
+            reason: "cancel".into(),
+            tenant: None,
+            trust_domain: None,
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_300),
+            nonce: Nonce::from_bytes([8; 32]),
+            signature: None,
+        };
+        assert!(Message::BuildCancel(Box::new(cancelled))
+            .validate()
+            .is_err());
     }
 }

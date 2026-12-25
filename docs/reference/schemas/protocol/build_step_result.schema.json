@@ -1,0 +1,595 @@
+{
+  "$defs": {
+    "ArtifactRef": {
+      "additionalProperties": false,
+      "description": "Reference to a content-addressed artifact output/input.",
+      "properties": {
+        "artifact_id": {
+          "default": null,
+          "description": "Stable artifact identifier, when assigned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_hash": {
+          "description": "BLAKE3 content hash of the artifact payload.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "native_locator": {
+          "default": null,
+          "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signatures": {
+          "default": [],
+          "description": "Signatures/trust evidence attached to the artifact reference.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "size_bytes": {
+          "description": "Payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildFailure": {
+      "additionalProperties": false,
+      "description": "Serializable stable failure code/detail pair carried in results and state.",
+      "properties": {
+        "code": {
+          "description": "Stable machine code (`build.*`).",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Human-readable detail (never carries secrets).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BuildOutputEvidence": {
+      "additionalProperties": false,
+      "description": "Signed evidence for one produced output artifact.",
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/ArtifactRef",
+          "description": "Content-addressed artifact reference for this output/closure."
+        },
+        "builder_signature": {
+          "default": null,
+          "description": "Builder signature over the canonical evidence, when signed.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "canonical_digest": {
+          "$ref": "#/$defs/CanonicalDigest",
+          "description": "Canonical content/NAR digest of the produced output."
+        },
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Declared output name."
+        },
+        "provenance": {
+          "$ref": "#/$defs/BuildProvenance",
+          "description": "Execution provenance."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationRecord",
+          "description": "Verification result/provenance."
+        }
+      },
+      "required": [
+        "output",
+        "artifact",
+        "canonical_digest",
+        "provenance",
+        "verification"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildProvenance": {
+      "additionalProperties": false,
+      "description": "Provenance recorded for a produced output artifact.",
+      "properties": {
+        "action_digest": {
+          "description": "Canonical digest of the executed action envelope.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Build-system adapter id."
+        },
+        "builder_node_id": {
+          "description": "Builder node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "fencing_token": {
+          "default": null,
+          "description": "Fencing token of the authorizing lease, when any.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Graph digest the step belongs to."
+        },
+        "input_digests": {
+          "default": [],
+          "description": "Canonical digests of input artifacts/outputs (sorted unique).",
+          "items": {
+            "$ref": "#/$defs/CanonicalDigest"
+          },
+          "type": "array"
+        },
+        "lease_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lease id that authorized execution, when any."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Step that produced the output."
+        }
+      },
+      "required": [
+        "step_id",
+        "graph_digest",
+        "builder_node_id",
+        "adapter_id",
+        "action_digest"
+      ],
+      "type": "object"
+    },
+    "BuildStepResultStatus": {
+      "description": "Result status of one step execution/lease.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "Outputs were produced, verified and exported.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Execution or verification failed.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Execution was cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "timed_out",
+          "description": "Execution exceeded its timeout.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "BuildUsage": {
+      "additionalProperties": false,
+      "description": "Usage accounting for one executed step/attempt.",
+      "properties": {
+        "attempts": {
+          "default": 0,
+          "description": "Attempts consumed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_in": {
+          "default": 0,
+          "description": "Input bytes materialized/transferred.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_out": {
+          "default": 0,
+          "description": "Output bytes exported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_hits": {
+          "default": 0,
+          "description": "Cache hits observed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_count": {
+          "default": 0,
+          "description": "Number of outputs produced.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_size_bytes": {
+          "default": 0,
+          "description": "Total output artifact size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wall_time_ms": {
+          "default": 0,
+          "description": "Wall-clock execution time in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
+    "GcRootLease": {
+      "additionalProperties": false,
+      "description": "Explicit GC-root lease for build campaign inputs/outputs.",
+      "properties": {
+        "entries": {
+          "description": "Root links acquired for the lease.",
+          "items": {
+            "$ref": "#/$defs/GcRootLeaseEntry"
+          },
+          "type": "array"
+        },
+        "lease_id": {
+          "description": "Stable lease identifier (bounded token).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "GcRootLeaseEntry": {
+      "additionalProperties": false,
+      "description": "One GC-root link created for a leased store path.",
+      "properties": {
+        "root_link": {
+          "description": "GC-root link path created for the store path.",
+          "type": "string"
+        },
+        "store_path": {
+          "description": "Leased store path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "store_path",
+        "root_link"
+      ],
+      "type": "object"
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    },
+    "OutputName": {
+      "description": "Open validated output name identifier.",
+      "type": "string"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    },
+    "VerificationRecord": {
+      "additionalProperties": false,
+      "description": "Verification result attached to output evidence and step records.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Optional bounded detail (never secrets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Verification mode applied."
+        },
+        "verified": {
+          "description": "Whether verification succeeded/verified the output.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "verified"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Terminal per-step result carried by a builder/result message.",
+  "properties": {
+    "attempt": {
+      "description": "Attempt number starting at 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "authority_epoch": {
+      "default": null,
+      "description": "Campaign authority epoch echoed from the lease, when any.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "authority_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AuthorityId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Campaign authority identity echoed from the lease, when any."
+    },
+    "authority_sequence": {
+      "default": null,
+      "description": "Campaign authority sequence echoed from the lease, when any.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "builder_node_id": {
+      "description": "Builder node identity.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "builder_signature": {
+      "default": null,
+      "description": "Builder signature over canonical JSON without this field.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "campaign_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CampaignId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Campaign identifier, when running in a campaign."
+    },
+    "completed_at": {
+      "description": "Completion time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "expires_at": {
+      "default": null,
+      "description": "Result message expiry, when signed as a transport message.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "failure": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildFailure"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stable typed failure code/detail, when failed/cancelled/timed out."
+    },
+    "fencing_token": {
+      "default": null,
+      "description": "Lease fencing token, when executed under a lease.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "gc_root_leases": {
+      "default": [],
+      "description": "GC-root leases acquired for produced output paths (caller releases on\nsuccess/failure/cancel).",
+      "items": {
+        "$ref": "#/$defs/GcRootLease"
+      },
+      "type": "array"
+    },
+    "graph_digest": {
+      "$ref": "#/$defs/GraphDigest",
+      "description": "Graph digest the step belongs to."
+    },
+    "lease_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LeaseId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Lease identifier, when executed under a lease."
+    },
+    "nonce": {
+      "default": null,
+      "description": "Replay-protection nonce assigned by the builder, when signed as a\ntransport message.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "outputs": {
+      "default": [],
+      "description": "Produced output evidence (one per declared output).",
+      "items": {
+        "$ref": "#/$defs/BuildOutputEvidence"
+      },
+      "type": "array"
+    },
+    "plan_hash": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildPlanHash"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Plan hash the lease was issued under, when any."
+    },
+    "schema_version": {
+      "description": "Result schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "status": {
+      "$ref": "#/$defs/BuildStepResultStatus",
+      "description": "Terminal status."
+    },
+    "step_id": {
+      "$ref": "#/$defs/StepId",
+      "description": "Step identifier."
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding, when configured.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding, when configured.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "usage": {
+      "$ref": "#/$defs/BuildUsage",
+      "default": {
+        "attempts": 0,
+        "bytes_in": 0,
+        "bytes_out": 0,
+        "cache_hits": 0,
+        "outputs_count": 0,
+        "outputs_size_bytes": 0,
+        "wall_time_ms": 0
+      },
+      "description": "Usage accounting for this attempt."
+    }
+  },
+  "required": [
+    "schema_version",
+    "graph_digest",
+    "step_id",
+    "attempt",
+    "builder_node_id",
+    "status",
+    "completed_at"
+  ],
+  "title": "BuildStepResult",
+  "type": "object"
+}

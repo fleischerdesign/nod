@@ -1,0 +1,145 @@
+{
+  "$defs": {
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
+    },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Builder pull-mode claim request.",
+  "properties": {
+    "adapters": {
+      "description": "Enabled adapters.",
+      "items": {
+        "$ref": "#/$defs/BuildSystemId"
+      },
+      "type": "array"
+    },
+    "available_slots": {
+      "description": "Locally available builder slots.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "builder_node_id": {
+      "description": "Claiming builder node identity (signer).",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "claim_id": {
+      "description": "Unique claim id.",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "features": {
+      "default": [],
+      "description": "Supported feature labels.",
+      "items": {
+        "$ref": "#/$defs/FeatureLabel"
+      },
+      "type": "array"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "nonce": {
+      "description": "Replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "platforms": {
+      "default": [],
+      "description": "Supported platform labels.",
+      "items": {
+        "$ref": "#/$defs/PlatformLabel"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "description": "Message schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Builder Ed25519 signature over canonical fields excluding `signature`.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "verification_modes": {
+      "default": [],
+      "description": "Supported verification modes.",
+      "items": {
+        "$ref": "#/$defs/VerificationMode"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "claim_id",
+    "builder_node_id",
+    "available_slots",
+    "adapters",
+    "issued_at",
+    "expires_at",
+    "nonce"
+  ],
+  "title": "BuildClaim",
+  "type": "object"
+}

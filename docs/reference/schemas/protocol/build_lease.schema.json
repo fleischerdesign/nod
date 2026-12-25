@@ -1,0 +1,462 @@
+{
+  "$defs": {
+    "ArtifactRef": {
+      "additionalProperties": false,
+      "description": "Reference to a content-addressed artifact output/input.",
+      "properties": {
+        "artifact_id": {
+          "default": null,
+          "description": "Stable artifact identifier, when assigned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_hash": {
+          "description": "BLAKE3 content hash of the artifact payload.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "native_locator": {
+          "default": null,
+          "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signatures": {
+          "default": [],
+          "description": "Signatures/trust evidence attached to the artifact reference.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "size_bytes": {
+          "description": "Payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildLeaseStep": {
+      "additionalProperties": false,
+      "description": "One step reference carried by a build lease.",
+      "properties": {
+        "action_digest": {
+          "description": "Canonical action digest the builder will execute.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "attempt": {
+          "default": 1,
+          "description": "Attempt number for this step (>= 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_digests": {
+          "default": [],
+          "description": "Canonical input digests for the step (unordered set, sorted).",
+          "items": {
+            "$ref": "#/$defs/CanonicalDigest"
+          },
+          "type": "array"
+        },
+        "requirements": {
+          "$ref": "#/$defs/BuildRequirements",
+          "description": "Semantic requirements for the step."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Step identifier."
+        }
+      },
+      "required": [
+        "step_id",
+        "action_digest",
+        "requirements"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildRequirements": {
+      "additionalProperties": false,
+      "description": "Semantic requirements the core scheduler understands for one build step.",
+      "properties": {
+        "features": {
+          "default": [],
+          "description": "Open feature labels required by the step.",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
+        "isolation": {
+          "$ref": "#/$defs/IsolationPolicy",
+          "default": "sandboxed",
+          "description": "Isolation requirement (sandboxed by default)."
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkPolicy",
+          "default": "none",
+          "description": "Network policy/requirement."
+        },
+        "rebuild_verifiability": {
+          "$ref": "#/$defs/RebuildVerifiability",
+          "default": "not_supported",
+          "description": "Explicit adapter-declared rebuild-verifiability marker."
+        },
+        "resources": {
+          "$ref": "#/$defs/ResourceHints",
+          "default": {
+            "cpu_cores": null,
+            "disk_bytes": null,
+            "memory_bytes": null
+          },
+          "description": "Resource hints/limits."
+        },
+        "slots": {
+          "description": "Builder slots the step occupies (default 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "systems": {
+          "description": "Open platform/system labels required by the step (at least one).",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "default": null,
+          "description": "Per-step timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "systems",
+        "slots"
+      ],
+      "type": "object"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "IsolationPolicy": {
+      "description": "Semantic isolation requirement.",
+      "oneOf": [
+        {
+          "const": "sandboxed",
+          "description": "Build must run inside the adapter's local sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "unsandboxed",
+          "description": "Requested unsandboxed execution; adapters must reject this typed.",
+          "type": "string"
+        }
+      ]
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    },
+    "NetworkPolicy": {
+      "description": "Semantic step network requirement/policy.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network access; sandboxed build only.",
+          "type": "string"
+        },
+        {
+          "const": "fixed_output",
+          "description": "Fixed-output step allowed to fetch network content with hash\nverification; no other network access.",
+          "type": "string"
+        },
+        {
+          "const": "allowed",
+          "description": "Explicitly allowed general network access (still sandboxed).",
+          "type": "string"
+        }
+      ]
+    },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
+    "RebuildVerifiability": {
+      "description": "Explicit step-level rebuild-verifiability marker.\n\nNever inferred from graph shape; the adapter declares it from descriptor\nmetadata/policy (for example fixed outputs or an explicit opt-in list).",
+      "oneOf": [
+        {
+          "const": "not_supported",
+          "description": "Not declared rebuildable/comparable for independent rebuild verification.",
+          "type": "string"
+        },
+        {
+          "const": "comparable",
+          "description": "Adapter declares comparable canonical output digests for rebuilds.",
+          "type": "string"
+        },
+        {
+          "const": "content_addressed",
+          "description": "Outputs have pre-declared content identities (fixed-output/CA).",
+          "type": "string"
+        }
+      ]
+    },
+    "ResourceHints": {
+      "additionalProperties": false,
+      "description": "Resource hints/limits attached to a build step (declared, never live data).",
+      "properties": {
+        "cpu_cores": {
+          "default": null,
+          "description": "CPU cores hint.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "disk_bytes": {
+          "default": null,
+          "description": "Disk space limit hint in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_bytes": {
+          "default": null,
+          "description": "Memory limit hint in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed, time-bounded build assignment/offer for one step or batch.",
+  "properties": {
+    "authority_epoch": {
+      "description": "Monotonic campaign authority epoch (> 0).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "authority_id": {
+      "$ref": "#/$defs/AuthorityId",
+      "description": "Authority identity for the campaign."
+    },
+    "authority_sequence": {
+      "description": "Monotonic authority sequence (> 0).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "builder_node_id": {
+      "description": "Builder node identity receiving the lease.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "campaign_id": {
+      "$ref": "#/$defs/CampaignId",
+      "description": "Campaign identifier."
+    },
+    "coordinator_node_id": {
+      "description": "Coordinator node identity issuing the lease.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Expiry time (must be after `issued_at`).",
+      "format": "date-time",
+      "type": "string"
+    },
+    "fencing_token": {
+      "description": "Monotonic per-campaign/per-step fencing token (> 0).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "graph_digest": {
+      "$ref": "#/$defs/GraphDigest",
+      "description": "Graph digest the referenced steps belong to."
+    },
+    "graph_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Content-addressed graph document reference, when the graph is stored\nas an artifact instead of being embedded."
+    },
+    "input_refs": {
+      "default": [],
+      "description": "Input artifact references required by the step(s) (unordered set).",
+      "items": {
+        "$ref": "#/$defs/ArtifactRef"
+      },
+      "type": "array"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "lease_id": {
+      "$ref": "#/$defs/LeaseId",
+      "description": "Unique lease identifier."
+    },
+    "nonce": {
+      "description": "Fresh replay-protection nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "plan_hash": {
+      "$ref": "#/$defs/BuildPlanHash",
+      "description": "Deterministic plan hash the lease was issued for."
+    },
+    "policy_constraints": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Open bounded policy constraints (never secrets).",
+      "type": "object"
+    },
+    "schema_version": {
+      "description": "Lease schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "default": null,
+      "description": "Coordinator Ed25519 signature over canonical fields without this field.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "steps": {
+      "description": "Ordered step references (batch order preserved; ids unique).",
+      "items": {
+        "$ref": "#/$defs/BuildLeaseStep"
+      },
+      "type": "array"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Tenant binding, when configured.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Trust-domain binding, when configured.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "verification": {
+      "$ref": "#/$defs/VerificationMode",
+      "description": "Verification mode required for outputs."
+    }
+  },
+  "required": [
+    "schema_version",
+    "lease_id",
+    "campaign_id",
+    "plan_hash",
+    "graph_digest",
+    "steps",
+    "verification",
+    "coordinator_node_id",
+    "builder_node_id",
+    "authority_id",
+    "authority_epoch",
+    "authority_sequence",
+    "fencing_token",
+    "nonce",
+    "issued_at",
+    "expires_at"
+  ],
+  "title": "BuildLease",
+  "type": "object"
+}
