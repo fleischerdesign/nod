@@ -63,6 +63,7 @@ use nod_infrastructure::build::{
     FileBuildCampaignLock, JsonBuildCampaignStore, LocalBuildArtifactTransfer,
     PrivateBuildBuilderStateStore,
 };
+use sha2::{Digest, Sha256};
 
 const ADAPTER_ID: &str = "test";
 
@@ -587,12 +588,8 @@ async fn make_builder_with_policy(
     config: BuildConfig,
     policy: Option<Arc<dyn BuildPolicyPort>>,
 ) -> BuilderNode {
-    let seed = state_root
-        .to_string_lossy()
-        .bytes()
-        .fold(7u8, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte))
-        .max(1);
-    let keypair = Arc::new(NodeKeypair::from_secret_bytes([seed; 32]));
+    let seed: [u8; 32] = Sha256::digest(state_root.to_string_lossy().as_bytes()).into();
+    let keypair = Arc::new(NodeKeypair::from_secret_bytes(seed));
     let fail_steps = Arc::new(Mutex::new(BTreeSet::new()));
     let wrong_digest_steps = Arc::new(Mutex::new(BTreeSet::new()));
     let tamper_builders = Arc::new(Mutex::new(BTreeSet::new()));
