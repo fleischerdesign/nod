@@ -26,7 +26,7 @@ use nod_domain::artifact::{
     ArtifactTrustPolicy,
 };
 use nod_domain::errors::NodError;
-use nod_domain::ports::artifact::NixStorePort;
+use nod_domain::ports::artifact::{GcRootLease, GcRootLeaseEntry, GcRootLeasePort, NixStorePort};
 
 /// Local Nix CLI store adapter.
 #[derive(Debug, Clone)]
@@ -51,6 +51,11 @@ impl LocalNixStoreAdapter {
     pub fn with_free_space_override(mut self, bytes: u64) -> Self {
         self.free_space_override = Some(bytes);
         self
+    }
+
+    /// The custom store root, when configured (`--store <root>`).
+    pub(crate) fn store_root_path(&self) -> Option<&Path> {
+        self.store_root.as_deref()
     }
 
     fn nix_store_global_args(&self) -> Vec<String> {
@@ -79,7 +84,10 @@ impl LocalNixStoreAdapter {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
-    async fn query_path_info(&self, root: &str) -> Result<ArtifactNixMetadata, NodError> {
+    pub(crate) async fn query_path_info(
+        &self,
+        root: &str,
+    ) -> Result<ArtifactNixMetadata, NodError> {
         let mut args = vec![
             "path-info".to_string(),
             "--json".into(),
@@ -737,6 +745,158 @@ impl NixStorePort for LocalNixStoreAdapter {
     }
 }
 
+fn validate_gc_lease_id(lease_id: &str) -> Result<(), NodError> {
+    if lease_id.trim().is_empty()
+        || lease_id.trim() != lease_id
+        || lease_id.len() > 128
+        || lease_id
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\' | '\0'))
+    {
+        return Err(NodError::artifact(
+            "artifact.gc_root",
+            "GC root lease_id must be 1..=128 trimmed characters without path separators or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn gc_root_lease_label(lease_id: &str, index: usize, store_path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(lease_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(store_path.as_bytes());
+    hasher.update(index.to_le_bytes());
+    let digest = hasher.finalize();
+    let prefix: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("lease-{prefix}-{index}")
+}
+
+impl LocalNixStoreAdapter {
+    fn validate_lease_link(&self, link: &str) -> Result<PathBuf, NodError> {
+        let path = PathBuf::from(link);
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                "GC root link path has no file name",
+            ));
+        };
+        if !file_name.ends_with(".root") || file_name.contains("..") {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                "GC root link must be a .root file under the configured GC root directory",
+            ));
+        }
+        if path.parent() != Some(self.gc_roots_dir.as_path()) {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                format!(
+                    "GC root link `{}` is outside the configured GC root directory {}",
+                    path.display(),
+                    self.gc_roots_dir.display()
+                ),
+            ));
+        }
+        Ok(path)
+    }
+}
+
+#[async_trait]
+impl GcRootLeasePort for LocalNixStoreAdapter {
+    async fn acquire_gc_root_lease(
+        &self,
+        lease_id: &str,
+        store_paths: &[String],
+    ) -> Result<GcRootLease, NodError> {
+        validate_gc_lease_id(lease_id)?;
+        if store_paths.is_empty() {
+            return Err(NodError::artifact(
+                "artifact.gc_root",
+                "GC root lease requires at least one store path",
+            ));
+        }
+        let mut sorted_paths = store_paths.to_vec();
+        sorted_paths.sort();
+        sorted_paths.dedup();
+        for path in &sorted_paths {
+            validate_nix_store_path(path)?;
+        }
+        tokio::fs::create_dir_all(&self.gc_roots_dir)
+            .await
+            .map_err(|error| {
+                NodError::artifact(
+                    "artifact.gc_root",
+                    format!(
+                        "cannot create GC root directory {}: {error}",
+                        self.gc_roots_dir.display()
+                    ),
+                )
+            })?;
+        let mut entries = Vec::with_capacity(sorted_paths.len());
+        for (index, store_path) in sorted_paths.iter().enumerate() {
+            let label = gc_root_lease_label(lease_id, index, store_path);
+            match self.register_gc_root(store_path, &label).await {
+                Ok(root_link) => entries.push(GcRootLeaseEntry {
+                    store_path: store_path.clone(),
+                    root_link,
+                }),
+                Err(error) => {
+                    for entry in &entries {
+                        let _ = tokio::fs::remove_file(&entry.root_link).await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let lease = GcRootLease {
+            lease_id: lease_id.to_string(),
+            entries,
+        };
+        lease.validate()?;
+        Ok(lease)
+    }
+
+    async fn release_gc_root_lease(&self, lease: &GcRootLease) -> Result<(), NodError> {
+        lease.validate()?;
+        for entry in &lease.entries {
+            let link = self.validate_lease_link(&entry.root_link)?;
+            match tokio::fs::remove_file(&link).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(NodError::artifact(
+                        "artifact.gc_root",
+                        format!("cannot remove GC root link {}: {error}", link.display()),
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn has_gc_root_lease(&self, lease: &GcRootLease) -> Result<bool, NodError> {
+        lease.validate()?;
+        for entry in &lease.entries {
+            let link = self.validate_lease_link(&entry.root_link)?;
+            match tokio::fs::symlink_metadata(&link).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => {
+                    return Err(NodError::artifact(
+                        "artifact.gc_root",
+                        format!("cannot inspect GC root link {}: {error}", link.display()),
+                    ))
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn statvfs_available(path: &Path) -> Result<u64, NodError> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| NodError::artifact("artifact.io", "store path contains NUL bytes"))?;
@@ -1318,5 +1478,42 @@ mod tests {
         assert!(!path_info_contains(&map_missing, ROOT));
         assert!(path_info_contains(&v2_present, ROOT));
         assert!(!path_info_contains(&v2_missing, ROOT));
+    }
+    #[tokio::test]
+    async fn gc_root_lease_validates_ids_paths_and_link_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = LocalNixStoreAdapter::new(None, dir.path().join("gcroots"));
+        let valid_path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-out".to_string();
+        assert!(adapter
+            .acquire_gc_root_lease("../escape", std::slice::from_ref(&valid_path))
+            .await
+            .is_err());
+        assert!(adapter.acquire_gc_root_lease("lease", &[]).await.is_err());
+        assert!(adapter
+            .acquire_gc_root_lease("lease", &["/tmp/not-a-store-path".to_string()])
+            .await
+            .is_err());
+        let lease = GcRootLease {
+            lease_id: "lease".into(),
+            entries: vec![GcRootLeaseEntry {
+                store_path: valid_path,
+                root_link: "/etc/passwd".into(),
+            }],
+        };
+        assert!(adapter.release_gc_root_lease(&lease).await.is_err());
+        assert!(adapter.has_gc_root_lease(&lease).await.is_err());
+        let bad_store = GcRootLease {
+            lease_id: "lease".into(),
+            entries: vec![GcRootLeaseEntry {
+                store_path: "/tmp/not-store".into(),
+                root_link: dir
+                    .path()
+                    .join("gcroots")
+                    .join("lease.root")
+                    .display()
+                    .to_string(),
+            }],
+        };
+        assert!(bad_store.validate().is_err());
     }
 }

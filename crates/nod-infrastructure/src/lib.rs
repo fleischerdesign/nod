@@ -1,6 +1,7 @@
 //! Infrastructure adapters: concrete implementations of the domain ports.
 
 pub mod artifacts;
+pub mod build;
 pub mod cache;
 pub mod capabilities;
 pub mod config;
