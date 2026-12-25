@@ -4,7 +4,12 @@ Measured on **2026-12-25** on `hom-wrk-01` against the `develop` worktree
 implementing the D4 hardening/benchmark baseline (D0–D3 committed). Related:
 [distributed-build-d0-spike.md](distributed-build-d0-spike.md) (Nix evaluation
 API spike and per-step materialization proof), [cache-benchmark.md](cache-benchmark.md)
-(cache engine/storage/HTTP baseline). The D0 spike document is unchanged.
+(cache engine/storage/HTTP baseline), ADR-080/ADR-081/ADR-082/ADR-083 and the
+[verification matrix](../verification-matrix.md) (D0–D4 coverage, gate
+commands and limits). The D0 spike document is unchanged apart from the
+cross-link to this baseline. The measured numbers below are preserved from
+the release benchmark run; the batched case used larger slot/max_parallel
+capacity than unbatched, so only the lease-count comparison isolates batching.
 
 ## Environment
 

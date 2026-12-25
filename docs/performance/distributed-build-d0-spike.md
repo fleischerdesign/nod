@@ -5,10 +5,17 @@ Measured on **2026-12-25** (Europe/Berlin; 2026-12-24 23:xx UTC) on
 `c9c6e311d884e8e5365f68713577bd2b684589eb` (`develop`, clean tree at start).
 This is the D0 evidence behind
 [ADR-080](../adr/080-generic-build-graph-protocol-and-adapter-spi.md) and
-[ADR-081](../adr/081-distributed-build-leases-fencing-protocol-and-config.md).
+[ADR-081](../adr/081-distributed-build-leases-fencing-protocol-and-config.md);
+the D4 release benchmark baseline, measured numbers, methodology and limits
+are in
+[distributed-build-benchmark.md](distributed-build-benchmark.md)
+(implemented result recorded for ADR-082/ADR-083 as well).
 No product code was changed; fixtures, scripts and raw JSON results stayed
 under `/tmp/opencode/d0-spike/` and temporary stores/processes were cleaned
-up.
+up. This spike preserves the D0 measurements and historical observations
+(including catalog/MCP counts at commit `c9c6e31`; the current catalog after
+Distributed Build is 58 operations, 57 MCP tools, 29 read-only tools and 17
+streaming operations).
 
 ## Environment
 
