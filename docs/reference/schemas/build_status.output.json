@@ -1,0 +1,1442 @@
+{
+  "$defs": {
+    "ArtifactRef": {
+      "additionalProperties": false,
+      "description": "Reference to a content-addressed artifact output/input.",
+      "properties": {
+        "artifact_id": {
+          "default": null,
+          "description": "Stable artifact identifier, when assigned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_hash": {
+          "description": "BLAKE3 content hash of the artifact payload.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "native_locator": {
+          "default": null,
+          "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signatures": {
+          "default": [],
+          "description": "Signatures/trust evidence attached to the artifact reference.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "size_bytes": {
+          "description": "Payload size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildAttemptRecord": {
+      "additionalProperties": false,
+      "description": "One execution attempt for a step.",
+      "properties": {
+        "attempt": {
+          "description": "Attempt number starting at 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Assigned builder node, when leased.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed failure for failed/timed-out/rejected attempts."
+        },
+        "fencing_token": {
+          "default": null,
+          "description": "Fencing token for this attempt, when leased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "default": null,
+          "description": "Finish time, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lease id for this attempt, when leased."
+        },
+        "started_at": {
+          "default": null,
+          "description": "Start time, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/BuildAttemptStatus",
+          "description": "Attempt status."
+        }
+      },
+      "required": [
+        "attempt",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BuildAttemptStatus": {
+      "description": "Attempt status in the lease/assignment ledger.",
+      "oneOf": [
+        {
+          "const": "running",
+          "description": "Attempt/lease issued and running.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Attempt produced outputs successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Attempt failed with a typed failure.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Attempt was cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "timed_out",
+          "description": "Attempt timed out.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "Attempt was rejected before execution.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildCampaignPhase": {
+      "description": "Campaign lifecycle phase.",
+      "oneOf": [
+        {
+          "const": "planned",
+          "description": "Plan created, no leases issued/building yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Active scheduling/execution.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "New leasing paused; running leases may drain.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "All required steps completed/verified.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Campaign failed terminally.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Campaign cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildCampaignState": {
+      "additionalProperties": false,
+      "description": "Complete persisted build campaign state.",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter id."
+        },
+        "adapter_version": {
+          "description": "Adapter version label.",
+          "type": "string"
+        },
+        "authority_epoch": {
+          "description": "Current authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identity."
+        },
+        "authority_sequence": {
+          "description": "Current authority sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "campaign_id": {
+          "$ref": "#/$defs/CampaignId",
+          "description": "Campaign identifier."
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Terminal campaign failure, when failed."
+        },
+        "gc_root_leases": {
+          "default": [],
+          "description": "Campaign GC-root leases acquired for inputs/outputs (released on\ncompletion, failure or cancellation).",
+          "items": {
+            "$ref": "#/$defs/GcRootLease"
+          },
+          "type": "array"
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Graph digest bound to the campaign."
+        },
+        "leases": {
+          "default": [],
+          "description": "Lease/assignment ledger.",
+          "items": {
+            "$ref": "#/$defs/BuildLeaseRecord"
+          },
+          "type": "array"
+        },
+        "phase": {
+          "$ref": "#/$defs/BuildCampaignPhase",
+          "description": "Campaign phase."
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Plan hash bound to the campaign."
+        },
+        "resume": {
+          "$ref": "#/$defs/BuildResumeMetadata",
+          "default": {
+            "last_authority_sequence": 0,
+            "last_fencing_token": 0,
+            "resume_count": 0
+          },
+          "description": "Resume metadata."
+        },
+        "schema_version": {
+          "description": "State schema version (must be [`BUILD_CAMPAIGN_SCHEMA_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourcePin",
+          "description": "Pinned source identity."
+        },
+        "started_at": {
+          "default": null,
+          "description": "Campaign start time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/BuildStepState"
+          },
+          "description": "Per-step state keyed by step id.",
+          "type": "object"
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/BuildUsage",
+          "default": {
+            "attempts": 0,
+            "bytes_in": 0,
+            "bytes_out": 0,
+            "cache_hits": 0,
+            "outputs_count": 0,
+            "outputs_size_bytes": 0,
+            "wall_time_ms": 0
+          },
+          "description": "Campaign usage counters."
+        }
+      },
+      "required": [
+        "schema_version",
+        "campaign_id",
+        "plan_hash",
+        "graph_digest",
+        "source",
+        "adapter_id",
+        "adapter_version",
+        "authority_id",
+        "authority_epoch",
+        "authority_sequence",
+        "phase",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "BuildFailure": {
+      "additionalProperties": false,
+      "description": "Serializable stable failure code/detail pair carried in results and state.",
+      "properties": {
+        "code": {
+          "description": "Stable machine code (`build.*`).",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Human-readable detail (never carries secrets).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BuildLeaseIdentity": {
+      "additionalProperties": false,
+      "description": "Active lease identity/fencing tuple used to validate results.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identity."
+        },
+        "authority_sequence": {
+          "description": "Authority sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "builder_node_id": {
+          "description": "Assigned builder node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "fencing_token": {
+          "description": "Fencing token.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        }
+      },
+      "required": [
+        "lease_id",
+        "authority_id",
+        "authority_epoch",
+        "authority_sequence",
+        "fencing_token",
+        "builder_node_id"
+      ],
+      "type": "object"
+    },
+    "BuildLeaseRecord": {
+      "additionalProperties": false,
+      "description": "Lease/assignment ledger record with fencing tokens.",
+      "properties": {
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identity."
+        },
+        "authority_sequence": {
+          "description": "Authority sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "builder_node_id": {
+          "description": "Builder node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "coordinator_node_id": {
+          "description": "Coordinator node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "detail": {
+          "default": null,
+          "description": "Bounded detail/reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "fencing_token": {
+          "description": "Fencing token.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease identifier."
+        },
+        "status": {
+          "$ref": "#/$defs/BuildLeaseRecordStatus",
+          "description": "Ledger status."
+        },
+        "step_ids": {
+          "description": "Step ids covered by the lease (batch order preserved).",
+          "items": {
+            "$ref": "#/$defs/StepId"
+          },
+          "type": "array"
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "lease_id",
+        "step_ids",
+        "coordinator_node_id",
+        "builder_node_id",
+        "authority_id",
+        "authority_epoch",
+        "authority_sequence",
+        "fencing_token",
+        "status",
+        "issued_at",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "BuildLeaseRecordStatus": {
+      "description": "Lease ledger record status.",
+      "oneOf": [
+        {
+          "const": "issued",
+          "description": "Lease offered/issued.",
+          "type": "string"
+        },
+        {
+          "const": "accepted",
+          "description": "Builder acknowledged/queued the lease.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "Lease finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Lease failed with a typed failure.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Lease expired before completion.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Lease was cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "Lease was rejected by the builder.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildOutputEvidence": {
+      "additionalProperties": false,
+      "description": "Signed evidence for one produced output artifact.",
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/ArtifactRef",
+          "description": "Content-addressed artifact reference for this output/closure."
+        },
+        "builder_signature": {
+          "default": null,
+          "description": "Builder signature over the canonical evidence, when signed.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "canonical_digest": {
+          "$ref": "#/$defs/CanonicalDigest",
+          "description": "Canonical content/NAR digest of the produced output."
+        },
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Declared output name."
+        },
+        "provenance": {
+          "$ref": "#/$defs/BuildProvenance",
+          "description": "Execution provenance."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationRecord",
+          "description": "Verification result/provenance."
+        }
+      },
+      "required": [
+        "output",
+        "artifact",
+        "canonical_digest",
+        "provenance",
+        "verification"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildProvenance": {
+      "additionalProperties": false,
+      "description": "Provenance recorded for a produced output artifact.",
+      "properties": {
+        "action_digest": {
+          "description": "Canonical digest of the executed action envelope.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Build-system adapter id."
+        },
+        "builder_node_id": {
+          "description": "Builder node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "fencing_token": {
+          "default": null,
+          "description": "Fencing token of the authorizing lease, when any.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Graph digest the step belongs to."
+        },
+        "input_digests": {
+          "default": [],
+          "description": "Canonical digests of input artifacts/outputs (sorted unique).",
+          "items": {
+            "$ref": "#/$defs/CanonicalDigest"
+          },
+          "type": "array"
+        },
+        "lease_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lease id that authorized execution, when any."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Step that produced the output."
+        }
+      },
+      "required": [
+        "step_id",
+        "graph_digest",
+        "builder_node_id",
+        "adapter_id",
+        "action_digest"
+      ],
+      "type": "object"
+    },
+    "BuildResumeMetadata": {
+      "additionalProperties": false,
+      "description": "Resume metadata for crash/restart tracking.",
+      "properties": {
+        "last_authority_sequence": {
+          "default": 0,
+          "description": "Highest authority sequence issued so far.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_fencing_token": {
+          "default": 0,
+          "description": "Highest fencing token issued so far.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resume_count": {
+          "default": 0,
+          "description": "Number of times the campaign was resumed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildStatusOutput": {
+      "additionalProperties": false,
+      "description": "Output for `build_status`.",
+      "properties": {
+        "campaign": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildCampaignState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Full persisted campaign state when a specific campaign was requested."
+        },
+        "campaigns": {
+          "description": "Summaries of matching campaigns.",
+          "items": {
+            "$ref": "#/$defs/CampaignStatusSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "campaigns"
+      ],
+      "type": "object"
+    },
+    "BuildStepState": {
+      "additionalProperties": false,
+      "description": "Per-step campaign state.",
+      "properties": {
+        "active_lease": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildLeaseIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Active lease identity/fencing tuple, when leased/running."
+        },
+        "attempt": {
+          "default": 0,
+          "description": "Number of attempts issued so far.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "attempts": {
+          "default": [],
+          "description": "Recorded attempts.",
+          "items": {
+            "$ref": "#/$defs/BuildAttemptRecord"
+          },
+          "type": "array"
+        },
+        "detail": {
+          "default": null,
+          "description": "Bounded skip/block detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Latest typed failure, when failed/retrying/blocked."
+        },
+        "outputs": {
+          "default": [],
+          "description": "Verified/produced output evidence (one per output).",
+          "items": {
+            "$ref": "#/$defs/BuildOutputEvidence"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/BuildStepStatus",
+          "description": "Current monotonic status."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Step identifier (must equal the map key)."
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/BuildUsage",
+          "default": {
+            "attempts": 0,
+            "bytes_in": 0,
+            "bytes_out": 0,
+            "cache_hits": 0,
+            "outputs_count": 0,
+            "outputs_size_bytes": 0,
+            "wall_time_ms": 0
+          },
+          "description": "Per-step usage counters."
+        },
+        "verification": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerificationRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Latest verification result."
+        }
+      },
+      "required": [
+        "step_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BuildStepStatus": {
+      "description": "Monotonic state of one step within a campaign.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Waiting for upstream outputs/initial scheduling.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "Upstream outputs ready; eligible to lease.",
+          "type": "string"
+        },
+        {
+          "const": "leased",
+          "description": "A lease was issued; builder has not started yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Builder is executing the step.",
+          "type": "string"
+        },
+        {
+          "const": "output_available",
+          "description": "Outputs were produced/exported and await verification.",
+          "type": "string"
+        },
+        {
+          "const": "verified",
+          "description": "Outputs verified under the campaign verification mode.",
+          "type": "string"
+        },
+        {
+          "const": "consumed",
+          "description": "Verified output consumed by dependents/final distribution.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Step fully finished (consumed/distributed).",
+          "type": "string"
+        },
+        {
+          "const": "skipped_cached",
+          "description": "Step skipped because a verified cached output was present.",
+          "type": "string"
+        },
+        {
+          "const": "retrying",
+          "description": "A failed/expired lease is awaiting a retry attempt.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "Step is blocked by an upstream terminal failure/cancellation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Step terminally failed (retries exhausted or non-retryable).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Step cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "BuildUsage": {
+      "additionalProperties": false,
+      "description": "Usage accounting for one executed step/attempt.",
+      "properties": {
+        "attempts": {
+          "default": 0,
+          "description": "Attempts consumed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_in": {
+          "default": 0,
+          "description": "Input bytes materialized/transferred.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_out": {
+          "default": 0,
+          "description": "Output bytes exported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_hits": {
+          "default": 0,
+          "description": "Cache hits observed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_count": {
+          "default": 0,
+          "description": "Number of outputs produced.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_size_bytes": {
+          "default": 0,
+          "description": "Total output artifact size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wall_time_ms": {
+          "default": 0,
+          "description": "Wall-clock execution time in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "CampaignStatusSummary": {
+      "additionalProperties": false,
+      "description": "Compact campaign status DTO (catalog output).",
+      "properties": {
+        "active_leases": {
+          "description": "Active lease count.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identity."
+        },
+        "authority_sequence": {
+          "description": "Authority sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "campaign_id": {
+          "$ref": "#/$defs/CampaignId",
+          "description": "Campaign identifier."
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Terminal failure, when failed."
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Graph digest."
+        },
+        "phase": {
+          "$ref": "#/$defs/BuildCampaignPhase",
+          "description": "Current campaign phase."
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Plan hash."
+        },
+        "resume_count": {
+          "description": "Resume count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at": {
+          "default": null,
+          "description": "Start time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status_counts": {
+          "additionalProperties": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Counts by step status.",
+          "type": "object"
+        },
+        "steps_total": {
+          "description": "Total step count.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/BuildUsage",
+          "description": "Campaign usage counters."
+        }
+      },
+      "required": [
+        "campaign_id",
+        "plan_hash",
+        "graph_digest",
+        "phase",
+        "authority_id",
+        "authority_epoch",
+        "authority_sequence",
+        "steps_total",
+        "status_counts",
+        "active_leases",
+        "usage",
+        "resume_count"
+      ],
+      "type": "object"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "GcRootLease": {
+      "additionalProperties": false,
+      "description": "Explicit GC-root lease for build campaign inputs/outputs.",
+      "properties": {
+        "entries": {
+          "description": "Root links acquired for the lease.",
+          "items": {
+            "$ref": "#/$defs/GcRootLeaseEntry"
+          },
+          "type": "array"
+        },
+        "lease_id": {
+          "description": "Stable lease identifier (bounded token).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "GcRootLeaseEntry": {
+      "additionalProperties": false,
+      "description": "One GC-root link created for a leased store path.",
+      "properties": {
+        "root_link": {
+          "description": "GC-root link path created for the store path.",
+          "type": "string"
+        },
+        "store_path": {
+          "description": "Leased store path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "store_path",
+        "root_link"
+      ],
+      "type": "object"
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "LeaseId": {
+      "description": "Open validated lease id identifier.",
+      "type": "string"
+    },
+    "OutputName": {
+      "description": "Open validated output name identifier.",
+      "type": "string"
+    },
+    "SourcePin": {
+      "additionalProperties": false,
+      "description": "Pinned source identity used for deterministic planning and resumption.",
+      "properties": {
+        "digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalDigest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical content digest of the pinned source, when available."
+        },
+        "locator": {
+          "default": null,
+          "description": "Opaque adapter-owned pinned source locator (for example a snapshot\nreference); the core never interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source was resolved to an immutable pinned snapshot.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Source revision/commit identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "type": "object"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildStatusOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    },
+    "VerificationRecord": {
+      "additionalProperties": false,
+      "description": "Verification result attached to output evidence and step records.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Optional bounded detail (never secrets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Verification mode applied."
+        },
+        "verified": {
+          "description": "Whether verification succeeded/verified the output.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "verified"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

@@ -281,6 +281,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "coordinator_quotas": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Explicit per-coordinator builder slot quotas/grants keyed by coordinator\nactor id (for example `node:<hex>` or an authority id). Empty denies\nremote/federated coordinator leases unless explicitly granted.",
+          "type": "object"
+        },
         "default_verification": {
           "$ref": "#/$defs/VerificationMode",
           "default": "trusted-builder",
@@ -2936,6 +2946,7 @@
           "max_total_slots": 8
         },
         "campaign_retention_secs": 604800,
+        "coordinator_quotas": {},
         "default_verification": "trusted-builder",
         "lease_renew_interval_secs": 20,
         "lease_ttl_secs": 60,

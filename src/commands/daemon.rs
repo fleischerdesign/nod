@@ -566,9 +566,29 @@ fn render_status(snapshot: &RuntimeSnapshot) {
         snapshot.state_dir
     );
     println!(
-        "  workers: gitops={} providers={} pull={}",
-        snapshot.workers.gitops, snapshot.workers.providers, snapshot.workers.pull
+        "  workers: gitops={} providers={} pull={} build={}",
+        snapshot.workers.gitops,
+        snapshot.workers.providers,
+        snapshot.workers.pull,
+        snapshot.workers.build
     );
+    if let Some(build) = &snapshot.build {
+        println!(
+            "  build: active_campaigns={} active_leases={} active_steps={} queue_depth={} active_slots={}/{}",
+            build.active_campaigns,
+            build.active_leases,
+            build.active_steps,
+            build.queue_depth,
+            build.active_slots,
+            build.total_slots
+        );
+        if let Some(worker) = &build.worker {
+            println!(
+                "    builder: slots={} active_slots={} active_leases={} unacked_results={}",
+                worker.slots, worker.active_slots, worker.active_leases, worker.unacked_results
+            );
+        }
+    }
     let capabilities = if snapshot.node_descriptor.capabilities.is_empty() {
         "-".to_string()
     } else {
@@ -889,6 +909,106 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
             "Interrupted rollouts reset or aborted because state or plan changed.",
             metrics.rollout_resets,
         ),
+        (
+            "nod_build_campaigns_planned_total",
+            "Distributed build campaigns planned.",
+            metrics.build_campaigns_planned,
+        ),
+        (
+            "nod_build_campaigns_started_total",
+            "Distributed build campaigns started.",
+            metrics.build_campaigns_started,
+        ),
+        (
+            "nod_build_campaigns_resumed_total",
+            "Distributed build campaigns resumed.",
+            metrics.build_campaigns_resumed,
+        ),
+        (
+            "nod_build_campaigns_completed_total",
+            "Distributed build campaigns completed.",
+            metrics.build_campaigns_completed,
+        ),
+        (
+            "nod_build_campaigns_failed_total",
+            "Distributed build campaigns failed.",
+            metrics.build_campaigns_failed,
+        ),
+        (
+            "nod_build_campaigns_cancelled_total",
+            "Distributed build campaigns cancelled.",
+            metrics.build_campaigns_cancelled,
+        ),
+        (
+            "nod_build_leases_issued_total",
+            "Distributed build leases issued.",
+            metrics.build_leases_issued,
+        ),
+        (
+            "nod_build_leases_accepted_total",
+            "Distributed build leases accepted.",
+            metrics.build_leases_accepted,
+        ),
+        (
+            "nod_build_leases_rejected_total",
+            "Distributed build leases rejected.",
+            metrics.build_leases_rejected,
+        ),
+        (
+            "nod_build_leases_expired_total",
+            "Distributed build leases expired.",
+            metrics.build_leases_expired,
+        ),
+        (
+            "nod_build_leases_cancelled_total",
+            "Distributed build leases cancelled.",
+            metrics.build_leases_cancelled,
+        ),
+        (
+            "nod_build_steps_completed_total",
+            "Distributed build steps completed.",
+            metrics.build_steps_completed,
+        ),
+        (
+            "nod_build_steps_failed_total",
+            "Distributed build steps failed.",
+            metrics.build_steps_failed,
+        ),
+        (
+            "nod_build_steps_cached_total",
+            "Distributed build steps served from verified cache.",
+            metrics.build_steps_cached,
+        ),
+        (
+            "nod_build_steps_verified_total",
+            "Distributed build steps verified.",
+            metrics.build_steps_verified,
+        ),
+        (
+            "nod_build_retries_total",
+            "Distributed build step retries.",
+            metrics.build_retries,
+        ),
+        (
+            "nod_build_fallbacks_total",
+            "Distributed build deterministic fallbacks.",
+            metrics.build_fallbacks,
+        ),
+        (
+            "nod_build_verification_failures_total",
+            "Distributed build verification failures.",
+            metrics.build_verification_failures,
+        ),
+        (
+            "nod_build_bytes_in_total",
+            "Bytes transferred into build steps.",
+            metrics.build_bytes_in,
+        ),
+        (
+            "nod_build_bytes_out_total",
+            "Bytes transferred out of build steps.",
+            metrics.build_bytes_out,
+        ),
     ];
     for (name, help, value) in counters {
         out.push_str(&format!("# HELP {name} {help}\n"));
@@ -906,5 +1026,104 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
     out.push_str("# HELP nod_uptime_seconds Daemon uptime in seconds.\n");
     out.push_str("# TYPE nod_uptime_seconds gauge\n");
     out.push_str(&format!("nod_uptime_seconds {}\n", metrics.uptime_secs));
+    for (name, help, value) in [
+        (
+            "nod_build_active_leases",
+            "Active distributed build leases.",
+            metrics.build_active_leases,
+        ),
+        (
+            "nod_build_active_steps",
+            "Active distributed build steps.",
+            metrics.build_active_steps,
+        ),
+        (
+            "nod_build_queue_depth",
+            "Distributed build queue depth.",
+            metrics.build_queue_depth,
+        ),
+        (
+            "nod_build_active_slots",
+            "Active builder slots.",
+            metrics.build_active_slots,
+        ),
+        (
+            "nod_build_total_slots",
+            "Configured builder slots.",
+            metrics.build_total_slots,
+        ),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n"));
+        out.push_str(&format!("# TYPE {name} gauge\n"));
+        out.push_str(&format!("{name} {value}\n"));
+    }
     out
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::metrics_prometheus;
+    use crate::domain::control::RuntimeMetrics;
+
+    #[test]
+    fn prometheus_renders_build_counters_and_gauges() {
+        let metrics = RuntimeMetrics {
+            build_campaigns_planned: 1,
+            build_campaigns_started: 2,
+            build_campaigns_resumed: 3,
+            build_campaigns_completed: 4,
+            build_campaigns_failed: 5,
+            build_campaigns_cancelled: 6,
+            build_leases_issued: 7,
+            build_leases_accepted: 8,
+            build_leases_rejected: 9,
+            build_leases_expired: 10,
+            build_leases_cancelled: 11,
+            build_steps_completed: 12,
+            build_steps_failed: 13,
+            build_steps_cached: 14,
+            build_steps_verified: 15,
+            build_retries: 16,
+            build_fallbacks: 17,
+            build_verification_failures: 18,
+            build_bytes_in: 19,
+            build_bytes_out: 20,
+            build_active_leases: 21,
+            build_active_steps: 22,
+            build_queue_depth: 23,
+            build_active_slots: 24,
+            build_total_slots: 25,
+            ..RuntimeMetrics::default()
+        };
+        let text = metrics_prometheus(&metrics);
+        for expected in [
+            "nod_build_campaigns_planned_total 1",
+            "nod_build_campaigns_started_total 2",
+            "nod_build_campaigns_resumed_total 3",
+            "nod_build_campaigns_completed_total 4",
+            "nod_build_campaigns_failed_total 5",
+            "nod_build_campaigns_cancelled_total 6",
+            "nod_build_leases_issued_total 7",
+            "nod_build_leases_accepted_total 8",
+            "nod_build_leases_rejected_total 9",
+            "nod_build_leases_expired_total 10",
+            "nod_build_leases_cancelled_total 11",
+            "nod_build_steps_completed_total 12",
+            "nod_build_steps_failed_total 13",
+            "nod_build_steps_cached_total 14",
+            "nod_build_steps_verified_total 15",
+            "nod_build_retries_total 16",
+            "nod_build_fallbacks_total 17",
+            "nod_build_verification_failures_total 18",
+            "nod_build_bytes_in_total 19",
+            "nod_build_bytes_out_total 20",
+            "# TYPE nod_build_active_leases gauge\nnod_build_active_leases 21",
+            "# TYPE nod_build_active_steps gauge\nnod_build_active_steps 22",
+            "# TYPE nod_build_queue_depth gauge\nnod_build_queue_depth 23",
+            "# TYPE nod_build_active_slots gauge\nnod_build_active_slots 24",
+            "# TYPE nod_build_total_slots gauge\nnod_build_total_slots 25",
+        ] {
+            assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+        }
+    }
 }

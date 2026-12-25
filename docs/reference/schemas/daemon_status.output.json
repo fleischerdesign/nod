@@ -129,6 +129,100 @@
         }
       ]
     },
+    "BuildRuntimeSnapshot": {
+      "description": "Distributed build runtime status in the daemon snapshot.",
+      "properties": {
+        "active_campaigns": {
+          "default": 0,
+          "description": "Active campaign documents.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_leases": {
+          "default": 0,
+          "description": "Active leases across campaigns/builders.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_slots": {
+          "default": 0,
+          "description": "Active builder slots.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_steps": {
+          "default": 0,
+          "description": "Active steps across campaigns.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queue_depth": {
+          "default": 0,
+          "description": "Queue depth (pending/ready/retrying steps).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_slots": {
+          "default": 0,
+          "description": "Configured builder slots.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildWorkerStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Builder worker view, when this node is a builder."
+        }
+      },
+      "type": "object"
+    },
+    "BuildWorkerStatus": {
+      "description": "Builder worker status in the daemon snapshot.",
+      "properties": {
+        "active_leases": {
+          "default": 0,
+          "description": "Active builder leases.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_slots": {
+          "default": 0,
+          "description": "Currently reserved/active slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slots": {
+          "default": 0,
+          "description": "Configured global slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unacked_results": {
+          "default": 0,
+          "description": "Unacknowledged retained results awaiting resend.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "CapabilityLimits": {
       "additionalProperties": false,
       "description": "Resource limits advertised for a capability.",
@@ -1994,6 +2088,181 @@
     "RuntimeMetrics": {
       "description": "Runtime counters updated from daemon events and activities.",
       "properties": {
+        "build_active_leases": {
+          "default": 0,
+          "description": "Active build leases gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_active_slots": {
+          "default": 0,
+          "description": "Active builder slots gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_active_steps": {
+          "default": 0,
+          "description": "Active build steps gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_bytes_in": {
+          "default": 0,
+          "description": "Bytes transferred into build steps.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_bytes_out": {
+          "default": 0,
+          "description": "Bytes transferred out of build steps.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_cancelled": {
+          "default": 0,
+          "description": "Distributed build campaigns cancelled.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_completed": {
+          "default": 0,
+          "description": "Distributed build campaigns completed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_failed": {
+          "default": 0,
+          "description": "Distributed build campaigns failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_planned": {
+          "default": 0,
+          "description": "Distributed build campaigns planned.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_resumed": {
+          "default": 0,
+          "description": "Distributed build campaigns resumed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_campaigns_started": {
+          "default": 0,
+          "description": "Distributed build campaigns started/running.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_fallbacks": {
+          "default": 0,
+          "description": "Build fallbacks to single-builder closure path.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_leases_accepted": {
+          "default": 0,
+          "description": "Build leases accepted by builders.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_leases_cancelled": {
+          "default": 0,
+          "description": "Build leases cancelled.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_leases_expired": {
+          "default": 0,
+          "description": "Build leases expired.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_leases_issued": {
+          "default": 0,
+          "description": "Build leases issued.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_leases_rejected": {
+          "default": 0,
+          "description": "Build leases rejected by builders/coordinators.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_queue_depth": {
+          "default": 0,
+          "description": "Build queue depth gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_retries": {
+          "default": 0,
+          "description": "Build step retries scheduled.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_steps_cached": {
+          "default": 0,
+          "description": "Build steps served from verified cache/presence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_steps_completed": {
+          "default": 0,
+          "description": "Build steps completed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_steps_failed": {
+          "default": 0,
+          "description": "Build steps failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_steps_verified": {
+          "default": 0,
+          "description": "Build step results verified.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_total_slots": {
+          "default": 0,
+          "description": "Configured builder slots gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "build_verification_failures": {
+          "default": 0,
+          "description": "Build verification failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "cycles_failed": {
           "default": 0,
           "description": "Reconciliation cycles that finished with an error or failed host.",
@@ -2162,6 +2431,18 @@
             "null"
           ]
         },
+        "build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildRuntimeSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Distributed build worker/coordinator status, when configured."
+        },
         "flake_path": {
           "default": null,
           "description": "Flake root path, when configured.",
@@ -2205,6 +2486,31 @@
         "metrics": {
           "$ref": "#/$defs/RuntimeMetrics",
           "default": {
+            "build_active_leases": 0,
+            "build_active_slots": 0,
+            "build_active_steps": 0,
+            "build_bytes_in": 0,
+            "build_bytes_out": 0,
+            "build_campaigns_cancelled": 0,
+            "build_campaigns_completed": 0,
+            "build_campaigns_failed": 0,
+            "build_campaigns_planned": 0,
+            "build_campaigns_resumed": 0,
+            "build_campaigns_started": 0,
+            "build_fallbacks": 0,
+            "build_leases_accepted": 0,
+            "build_leases_cancelled": 0,
+            "build_leases_expired": 0,
+            "build_leases_issued": 0,
+            "build_leases_rejected": 0,
+            "build_queue_depth": 0,
+            "build_retries": 0,
+            "build_steps_cached": 0,
+            "build_steps_completed": 0,
+            "build_steps_failed": 0,
+            "build_steps_verified": 0,
+            "build_total_slots": 0,
+            "build_verification_failures": 0,
             "cycles_failed": 0,
             "cycles_finished": 0,
             "cycles_started": 0,
@@ -2357,6 +2663,7 @@
         "workers": {
           "$ref": "#/$defs/RuntimeWorkersSnapshot",
           "default": {
+            "build": false,
             "gitops": false,
             "providers": false,
             "pull": false
@@ -2380,6 +2687,11 @@
     "RuntimeWorkersSnapshot": {
       "description": "Which optional workers are configured on this runtime.",
       "properties": {
+        "build": {
+          "default": false,
+          "description": "Whether the distributed build worker/coordinator is enabled.",
+          "type": "boolean"
+        },
         "gitops": {
           "default": false,
           "description": "Whether the GitOps reconciliation worker is enabled.",

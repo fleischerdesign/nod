@@ -1,0 +1,307 @@
+{
+  "$defs": {
+    "BuildCampaignPhase": {
+      "description": "Campaign lifecycle phase.",
+      "oneOf": [
+        {
+          "const": "planned",
+          "description": "Plan created, no leases issued/building yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Active scheduling/execution.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "New leasing paused; running leases may drain.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "All required steps completed/verified.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Campaign failed terminally.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Campaign cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildQueueEntry": {
+      "additionalProperties": false,
+      "description": "Queue counts for one campaign.",
+      "properties": {
+        "campaign_id": {
+          "$ref": "#/$defs/CampaignId",
+          "description": "Campaign identifier."
+        },
+        "phase": {
+          "$ref": "#/$defs/BuildCampaignPhase",
+          "description": "Campaign phase."
+        },
+        "status_counts": {
+          "additionalProperties": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Step status counts (includes pending/ready/leased/running/retrying/blocked).",
+          "type": "object"
+        }
+      },
+      "required": [
+        "campaign_id",
+        "phase",
+        "status_counts"
+      ],
+      "type": "object"
+    },
+    "BuildQueueOutput": {
+      "additionalProperties": false,
+      "description": "Output for `build_queue`.",
+      "properties": {
+        "campaigns": {
+          "description": "Campaign queue entries.",
+          "items": {
+            "$ref": "#/$defs/BuildQueueEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "campaigns"
+      ],
+      "type": "object"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildQueueOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

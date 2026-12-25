@@ -309,12 +309,12 @@ domain graph/plan/hash/state/lease/scheduler primitives, the strict `[build]`
 config section, application plan assembly/fallback without network, the Nix
 adapter planner/local executor/verifier hooks with per-output artifacts and
 the explicit GC-root lease/release API, and the atomic campaign state
-repository. D2/D3 still add the protocol feature/messages, distributed
-worker/coordinator, capability/catalog/CLI/MCP/policy mapping, runtime config
-validation and module integration; planned touch points remain
-`nod-domain` graph/lease/campaign/config/capability/error types,
-`nod-protocol` feature/messages/schema validation, `nod-application` policy
-mapping/catalog/operations/remote security, `nod-infrastructure` node
-protocol/LocalCapabilityHandler/build worker/state/release APIs,
-`nod-node` runtime/workers/metrics, NixOS module/options and module-eval
-fixtures, and both schema snapshot suites.
+repository. D2 implements the `build-graph-v1` feature/messages, signed canonical
+schemas, builder worker admission/private state, coordinator campaign
+state/locks/scheduling/verification/artifact-GC-root lifecycle, explicit build
+policy mappings and `build.*` catalog/CLI/MCP operations, CLI node-config
+state binding, role-aware `[build]` validation and build metrics/events
+(`docs/spec/distributed-build-core.spec.md`). D3 still adds GitOps plan/hash
+approval integration, independent-builder `RebuildVerify`, federated shared
+grants and NixOS module/fixtures; planned touch points remain NixOS
+module/options, module-eval fixtures and D3 VM checks.

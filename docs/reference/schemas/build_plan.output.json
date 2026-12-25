@@ -1,0 +1,1346 @@
+{
+  "$defs": {
+    "ActionEnvelope": {
+      "additionalProperties": false,
+      "description": "Opaque, content-addressed action payload envelope.\n\nThe core validates the envelope (`adapter_id`, action kind/schema version,\nbounded payload and content digest) but never parses the payload bytes.",
+      "properties": {
+        "action_kind": {
+          "$ref": "#/$defs/ActionKind",
+          "description": "Open action kind (for example `nix.derivation`)."
+        },
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter that owns this action payload."
+        },
+        "payload": {
+          "description": "Opaque action payload bytes (base64 in JSON).",
+          "type": "string"
+        },
+        "payload_digest": {
+          "description": "BLAKE3 digest of `payload`.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Adapter action payload schema version (> 0).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "adapter_id",
+        "action_kind",
+        "schema_version",
+        "payload",
+        "payload_digest"
+      ],
+      "type": "object"
+    },
+    "ActionKind": {
+      "description": "Open validated action kind identifier.",
+      "type": "string"
+    },
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildAuthorityPolicy": {
+      "additionalProperties": false,
+      "description": "Authority identity and scope policy bound into a plan.",
+      "properties": {
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identifier (open token; for example a coordinator node id)."
+        },
+        "scope": {
+          "default": [],
+          "description": "Authority scope labels/selectors (unordered set).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "authority_id"
+      ],
+      "type": "object"
+    },
+    "BuildBatchingPolicy": {
+      "additionalProperties": false,
+      "description": "Batching policy for grouping small ready steps into one lease/builder run.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether batching is enabled.",
+          "type": "boolean"
+        },
+        "max_steps_per_batch": {
+          "default": 16,
+          "description": "Maximum steps in one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_slots": {
+          "default": 8,
+          "description": "Maximum total slots consumed by one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildCandidate": {
+      "additionalProperties": false,
+      "description": "One declared builder candidate and its capability profile.",
+      "properties": {
+        "adapters": {
+          "description": "Adapter ids the candidate can execute.",
+          "items": {
+            "$ref": "#/$defs/BuildSystemId"
+          },
+          "type": "array"
+        },
+        "candidate_id": {
+          "$ref": "#/$defs/CandidateId",
+          "description": "Stable candidate id (host/candidate name)."
+        },
+        "features": {
+          "default": [],
+          "description": "Open feature labels the candidate advertises.",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
+        "isolation": {
+          "description": "Isolation policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/IsolationPolicy"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "default": null,
+          "description": "Open candidate origin label (for example `pool_host`, `configured`,\n`local`, `target`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local": {
+          "default": false,
+          "description": "Whether the candidate runs in the coordinator's local store.",
+          "type": "boolean"
+        },
+        "max_slots": {
+          "description": "Maximum concurrent slots advertised by the builder.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded candidate metadata.",
+          "type": "object"
+        },
+        "network_policies": {
+          "description": "Network policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/NetworkPolicy"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Pinned builder node identity, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platforms": {
+          "description": "Open platform labels the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
+        },
+        "selector": {
+          "default": null,
+          "description": "Open selector that produced this candidate, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verification_modes": {
+          "description": "Verification modes the candidate/builder supports.",
+          "items": {
+            "$ref": "#/$defs/VerificationMode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "adapters",
+        "platforms",
+        "verification_modes",
+        "isolation",
+        "network_policies",
+        "max_slots"
+      ],
+      "type": "object"
+    },
+    "BuildFallback": {
+      "additionalProperties": false,
+      "description": "Adapter-declared fallback marker for non-distributable/single-builder paths.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Human-readable reason/detail (no secrets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Open fallback kind (for example `single-builder-closure`).",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded fallback metadata.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "BuildGraph": {
+      "additionalProperties": false,
+      "description": "Content-addressed build graph produced by a planner.",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter id that owns the graph/actions."
+        },
+        "adapter_version": {
+          "description": "Adapter version label.",
+          "type": "string"
+        },
+        "descriptor_schema_version": {
+          "description": "Descriptor schema version used to produce the graph.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Canonical content digest over the normalised graph excluding itself."
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adapter-declared fallback marker, when any."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded graph metadata.",
+          "type": "object"
+        },
+        "schema_version": {
+          "description": "Graph schema version (must be [`BUILD_GRAPH_SCHEMA_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourcePin",
+          "description": "Pinned source identity."
+        },
+        "steps": {
+          "description": "Canonical steps (sorted by step id after normalisation).",
+          "items": {
+            "$ref": "#/$defs/BuildStep"
+          },
+          "type": "array"
+        },
+        "targets": {
+          "description": "Top-level target outputs (sorted/deduplicated after normalisation).",
+          "items": {
+            "$ref": "#/$defs/OutputRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "source",
+        "adapter_id",
+        "adapter_version",
+        "descriptor_schema_version",
+        "steps",
+        "targets",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "BuildInput": {
+      "description": "One input dependency of a build step.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A content-addressed input artifact.",
+          "properties": {
+            "artifact_id": {
+              "default": null,
+              "description": "Stable artifact identifier, when assigned.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "content_hash": {
+              "description": "BLAKE3 content hash of the artifact payload.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "artifact",
+              "type": "string"
+            },
+            "native_locator": {
+              "default": null,
+              "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "signatures": {
+              "default": [],
+              "description": "Signatures/trust evidence attached to the artifact reference.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "size_bytes": {
+              "description": "Payload size in bytes.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "content_hash",
+            "size_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An upstream step output referenced by step id and output name.",
+          "properties": {
+            "kind": {
+              "const": "step_output",
+              "type": "string"
+            },
+            "output": {
+              "$ref": "#/$defs/OutputName",
+              "description": "Upstream output name."
+            },
+            "step_id": {
+              "$ref": "#/$defs/StepId",
+              "description": "Upstream step id."
+            }
+          },
+          "required": [
+            "kind",
+            "step_id",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An opaque external/native input supplied by the adapter (for example a\npinned source path); adapters resolve and verify it.",
+          "properties": {
+            "digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CanonicalDigest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Optional canonical content digest."
+            },
+            "kind": {
+              "const": "external",
+              "type": "string"
+            },
+            "locator": {
+              "description": "Open adapter-owned locator.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BuildOutputSpec": {
+      "additionalProperties": false,
+      "description": "Output specification declared by a build step.",
+      "properties": {
+        "expected_identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalDigest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional expected content identity (fixed-output/CA)."
+        },
+        "name": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Output name (for example `out`, `dev`)."
+        },
+        "verification_hints": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Adapter-owned verification hints (open bounded metadata).",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "BuildPlan": {
+      "additionalProperties": false,
+      "description": "Complete deterministic distributed build plan.",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter id."
+        },
+        "adapter_version": {
+          "description": "Adapter version label.",
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/BuildAuthorityPolicy",
+          "description": "Authority identity and scope policy."
+        },
+        "candidates": {
+          "default": [],
+          "description": "Deterministically ordered builder candidate/eligibility policy.",
+          "items": {
+            "$ref": "#/$defs/BuildCandidate"
+          },
+          "type": "array"
+        },
+        "descriptor_schema_version": {
+          "description": "Descriptor schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Content digest of the planned graph."
+        },
+        "limits": {
+          "$ref": "#/$defs/BuildPlanLimits",
+          "description": "Deterministic limits/policies."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded plan metadata.",
+          "type": "object"
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Canonical deterministic plan hash (`sha256:<hex>`)."
+        },
+        "plan_id": {
+          "default": "",
+          "description": "Derived stable plan id (excluded from the hash).",
+          "type": "string"
+        },
+        "pool_selectors": {
+          "default": [],
+          "description": "Normalized builder pool selectors (unordered set, sorted).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Plan schema version (must be [`BUILD_PLAN_SCHEMA_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourcePin",
+          "description": "Pinned source identity."
+        },
+        "targets": {
+          "description": "Top-level target outputs (unordered set, sorted/deduplicated).",
+          "items": {
+            "$ref": "#/$defs/OutputRef"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/BuildTrustPolicy",
+          "description": "Trust and distribution requirements for builders/final outputs."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Effective verification policy (required mode)."
+        }
+      },
+      "required": [
+        "schema_version",
+        "plan_hash",
+        "source",
+        "adapter_id",
+        "adapter_version",
+        "descriptor_schema_version",
+        "graph_digest",
+        "targets",
+        "verification",
+        "trust",
+        "authority",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildPlanLimits": {
+      "additionalProperties": false,
+      "description": "Deterministic plan limits/policies (never measured durations or live load).",
+      "properties": {
+        "batching": {
+          "$ref": "#/$defs/BuildBatchingPolicy",
+          "default": {
+            "enabled": false,
+            "max_steps_per_batch": 16,
+            "max_total_slots": 8
+          },
+          "description": "Batching policy."
+        },
+        "lease_ttl_secs": {
+          "description": "Build lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel": {
+          "description": "Maximum parallel steps in a campaign.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "description": "Retry budget per step.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step_timeout_ms": {
+          "default": null,
+          "description": "Default per-step timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_parallel",
+        "max_retries",
+        "lease_ttl_secs"
+      ],
+      "type": "object"
+    },
+    "BuildPlanPreviewOutput": {
+      "additionalProperties": false,
+      "description": "Output for `build_plan`.",
+      "properties": {
+        "candidates": {
+          "description": "Candidate count.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "selection": {
+          "$ref": "#/$defs/BuildPlanPreviewSelection",
+          "description": "Preview selection."
+        },
+        "steps": {
+          "description": "Bounded step summary (step id + action kind).",
+          "items": {
+            "$ref": "#/$defs/BuildPlanStepSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "selection",
+        "steps",
+        "candidates"
+      ],
+      "type": "object"
+    },
+    "BuildPlanPreviewSelection": {
+      "description": "Plan preview selection DTO.",
+      "oneOf": [
+        {
+          "description": "Distributable plan + graph.",
+          "properties": {
+            "graph": {
+              "$ref": "#/$defs/BuildGraph",
+              "description": "Full content-addressed graph."
+            },
+            "graph_digest": {
+              "$ref": "#/$defs/GraphDigest",
+              "description": "Graph digest."
+            },
+            "kind": {
+              "const": "distributed",
+              "type": "string"
+            },
+            "plan": {
+              "$ref": "#/$defs/BuildPlan",
+              "description": "Full deterministic plan."
+            },
+            "plan_hash": {
+              "$ref": "#/$defs/BuildPlanHash",
+              "description": "Plan hash."
+            }
+          },
+          "required": [
+            "kind",
+            "plan_hash",
+            "graph_digest",
+            "plan",
+            "graph"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Deterministic single-builder fallback selected before build.",
+          "properties": {
+            "fallback": {
+              "$ref": "#/$defs/BuildFallback",
+              "description": "Fallback marker."
+            },
+            "kind": {
+              "const": "fallback",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Bounded reason.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "fallback"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Distributed build is disabled.",
+          "properties": {
+            "kind": {
+              "const": "disabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BuildPlanStepSummary": {
+      "additionalProperties": false,
+      "description": "Bounded plan step summary for human output.",
+      "properties": {
+        "action_kind": {
+          "description": "Action kind label.",
+          "type": "string"
+        },
+        "outputs": {
+          "description": "Declared output names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "step_id": {
+          "description": "Step identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id",
+        "action_kind",
+        "outputs"
+      ],
+      "type": "object"
+    },
+    "BuildRequirements": {
+      "additionalProperties": false,
+      "description": "Semantic requirements the core scheduler understands for one build step.",
+      "properties": {
+        "features": {
+          "default": [],
+          "description": "Open feature labels required by the step.",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
+        "isolation": {
+          "$ref": "#/$defs/IsolationPolicy",
+          "default": "sandboxed",
+          "description": "Isolation requirement (sandboxed by default)."
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkPolicy",
+          "default": "none",
+          "description": "Network policy/requirement."
+        },
+        "rebuild_verifiability": {
+          "$ref": "#/$defs/RebuildVerifiability",
+          "default": "not_supported",
+          "description": "Explicit adapter-declared rebuild-verifiability marker."
+        },
+        "resources": {
+          "$ref": "#/$defs/ResourceHints",
+          "default": {
+            "cpu_cores": null,
+            "disk_bytes": null,
+            "memory_bytes": null
+          },
+          "description": "Resource hints/limits."
+        },
+        "slots": {
+          "description": "Builder slots the step occupies (default 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "systems": {
+          "description": "Open platform/system labels required by the step (at least one).",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "default": null,
+          "description": "Per-step timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "systems",
+        "slots"
+      ],
+      "type": "object"
+    },
+    "BuildStep": {
+      "additionalProperties": false,
+      "description": "One atomic build step in a [`BuildGraph`].",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ActionEnvelope",
+          "description": "Opaque content-addressed action payload envelope."
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Step dependencies derived from upstream step-output inputs.",
+          "items": {
+            "$ref": "#/$defs/StepId"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Stable step id derived from adapter recipe/identity."
+        },
+        "inputs": {
+          "default": [],
+          "description": "Inputs (artifacts, upstream step outputs, adapter external inputs).",
+          "items": {
+            "$ref": "#/$defs/BuildInput"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded step metadata.",
+          "type": "object"
+        },
+        "outputs": {
+          "description": "Declared outputs.",
+          "items": {
+            "$ref": "#/$defs/BuildOutputSpec"
+          },
+          "type": "array"
+        },
+        "requirements": {
+          "$ref": "#/$defs/BuildRequirements",
+          "description": "Semantic core requirements."
+        }
+      },
+      "required": [
+        "id",
+        "action",
+        "outputs",
+        "requirements"
+      ],
+      "type": "object"
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "BuildTrustPolicy": {
+      "additionalProperties": false,
+      "description": "Declared trust policy for builders and final output distribution.",
+      "properties": {
+        "allow_untrusted_verified_builders": {
+          "default": false,
+          "description": "Allow untrusted builders for content-addressed/rebuild verification\nmodes; trusted-builder mode always requires explicit trust.",
+          "type": "boolean"
+        },
+        "distribution_trusted_nodes": {
+          "default": [],
+          "description": "Explicitly trusted distribution target node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_signed_outputs": {
+          "default": false,
+          "description": "Require signed output evidence/artifacts.",
+          "type": "boolean"
+        },
+        "trust_local": {
+          "default": true,
+          "description": "Trust the local executor/candidate by default.",
+          "type": "boolean"
+        },
+        "trusted_builder_node_ids": {
+          "default": [],
+          "description": "Explicitly trusted builder node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CandidateId": {
+      "description": "Open validated builder candidate id identifier.",
+      "type": "string"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "IsolationPolicy": {
+      "description": "Semantic isolation requirement.",
+      "oneOf": [
+        {
+          "const": "sandboxed",
+          "description": "Build must run inside the adapter's local sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "unsandboxed",
+          "description": "Requested unsandboxed execution; adapters must reject this typed.",
+          "type": "string"
+        }
+      ]
+    },
+    "NetworkPolicy": {
+      "description": "Semantic step network requirement/policy.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network access; sandboxed build only.",
+          "type": "string"
+        },
+        {
+          "const": "fixed_output",
+          "description": "Fixed-output step allowed to fetch network content with hash\nverification; no other network access.",
+          "type": "string"
+        },
+        {
+          "const": "allowed",
+          "description": "Explicitly allowed general network access (still sandboxed).",
+          "type": "string"
+        }
+      ]
+    },
+    "OutputName": {
+      "description": "Open validated output name identifier.",
+      "type": "string"
+    },
+    "OutputRef": {
+      "additionalProperties": false,
+      "description": "Reference to one step output in a graph.",
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Output name on that step."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Producing step id."
+        }
+      },
+      "required": [
+        "step_id",
+        "output"
+      ],
+      "type": "object"
+    },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
+    "RebuildVerifiability": {
+      "description": "Explicit step-level rebuild-verifiability marker.\n\nNever inferred from graph shape; the adapter declares it from descriptor\nmetadata/policy (for example fixed outputs or an explicit opt-in list).",
+      "oneOf": [
+        {
+          "const": "not_supported",
+          "description": "Not declared rebuildable/comparable for independent rebuild verification.",
+          "type": "string"
+        },
+        {
+          "const": "comparable",
+          "description": "Adapter declares comparable canonical output digests for rebuilds.",
+          "type": "string"
+        },
+        {
+          "const": "content_addressed",
+          "description": "Outputs have pre-declared content identities (fixed-output/CA).",
+          "type": "string"
+        }
+      ]
+    },
+    "ResourceHints": {
+      "additionalProperties": false,
+      "description": "Resource hints/limits attached to a build step (declared, never live data).",
+      "properties": {
+        "cpu_cores": {
+          "default": null,
+          "description": "CPU cores hint.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "disk_bytes": {
+          "default": null,
+          "description": "Disk space limit hint in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_bytes": {
+          "default": null,
+          "description": "Memory limit hint in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SourcePin": {
+      "additionalProperties": false,
+      "description": "Pinned source identity used for deterministic planning and resumption.",
+      "properties": {
+        "digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalDigest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical content digest of the pinned source, when available."
+        },
+        "locator": {
+          "default": null,
+          "description": "Opaque adapter-owned pinned source locator (for example a snapshot\nreference); the core never interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source was resolved to an immutable pinned snapshot.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Source revision/commit identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "type": "object"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildPlanPreviewOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

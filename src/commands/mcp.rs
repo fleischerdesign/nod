@@ -467,7 +467,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 51);
+        assert_eq!(tools.len(), 57);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = crate::application::catalog::catalog()
@@ -485,7 +485,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(read_only_tools.len(), 24);
+        assert_eq!(read_only_tools.len(), 29);
         assert!(!read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_trigger"));

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `build_builders`.",
+  "properties": {
+    "campaign_id": {
+      "default": null,
+      "description": "Optional campaign id to annotate builder lease activity.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "BuildBuildersInput",
+  "type": "object"
+}

@@ -83,11 +83,19 @@ fn build_operations_context(
     flake_path: &Path,
     runtime: &RuntimeArtifacts,
     output: &OutputOptions,
+    node_config_path: Option<&Path>,
+    node_config: &NodeConfig,
 ) -> Result<OperationsContext, ApiError> {
-    let app = governance.production(flake_path)?;
+    // Bind the configured state.root explicitly so `--node-config` drives
+    // approvals/audit/state lookup instead of relying on the ambient default
+    // `/var/lib/nod`.
+    let bound = governance.with_state_dir(node_config.state.root.clone());
+    let app = bound.production_with_node_config(flake_path, node_config_path)?;
     let app = app.with_artifact_service(runtime.service());
     let app = wiring::with_stream_sink(app, output);
-    Ok(OperationsContext::new(Arc::new(app), flake_path).with_verbose(output.verbose))
+    Ok(OperationsContext::new(Arc::new(app), flake_path)
+        .with_verbose(output.verbose)
+        .with_state_dir(node_config.state.root.clone()))
 }
 
 /// Executes `nod store pull`.
@@ -126,7 +134,14 @@ pub async fn execute_pull(
     let source_transport = crate::domain::artifact::ArtifactSource::resolve(source, transport)?;
     let require_iroh = source_transport.transport == "iroh";
     let guard = start_runtime(&config, require_iroh).await?;
-    let ctx = build_operations_context(governance, flake_path, &guard.runtime, output)?;
+    let ctx = build_operations_context(
+        governance,
+        flake_path,
+        &guard.runtime,
+        output,
+        node_config_path,
+        &config,
+    )?;
     let result = store_pull(
         &ctx,
         StorePullInput {
@@ -188,7 +203,14 @@ pub async fn execute_serve(
         paths
     };
     let guard = start_runtime(&config, false).await?;
-    let ctx = build_operations_context(governance, flake_path, &guard.runtime, output)?;
+    let ctx = build_operations_context(
+        governance,
+        flake_path,
+        &guard.runtime,
+        output,
+        node_config_path,
+        &config,
+    )?;
     let result = store_serve(
         &ctx,
         StoreServeInput {
@@ -235,7 +257,14 @@ pub async fn execute_cache_serve(
 ) -> Result<(), ApiError> {
     let config = load_node_config(node_config_path)?;
     let guard = start_runtime(&config, false).await?;
-    let ctx = build_operations_context(governance, flake_path, &guard.runtime, output)?;
+    let ctx = build_operations_context(
+        governance,
+        flake_path,
+        &guard.runtime,
+        output,
+        node_config_path,
+        &config,
+    )?;
     let result = cache_serve(
         &ctx,
         CacheServeInput {

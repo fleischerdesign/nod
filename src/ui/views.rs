@@ -553,6 +553,7 @@ mod tests {
             workers: Default::default(),
             rollout: None,
             pull: None,
+            build: None,
             node_descriptor: Default::default(),
         };
         let events = vec![EventRecord {

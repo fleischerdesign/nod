@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `build_queue`.",
+  "properties": {
+    "campaign_id": {
+      "default": null,
+      "description": "Optional campaign id filter.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "BuildQueueInput",
+  "type": "object"
+}

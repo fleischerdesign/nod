@@ -2253,6 +2253,947 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "Distributed build plan preview completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "adapter_id": {
+                  "description": "Adapter id.",
+                  "type": "string"
+                },
+                "graph_digest": {
+                  "description": "Graph digest.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "plan_hash",
+                "graph_digest",
+                "adapter_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_plan_previewed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Distributed build fell back deterministically before building.",
+          "properties": {
+            "data": {
+              "properties": {
+                "adapter_id": {
+                  "description": "Adapter id.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Bounded reason.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "adapter_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_plan_fallback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign planned.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "graph_digest": {
+                  "description": "Graph digest.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash",
+                "graph_digest"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_planned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign started.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign resumed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                },
+                "resume_count": {
+                  "description": "Resume count.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash",
+                "resume_count"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_resumed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign failed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "code": {
+                  "description": "Stable failure code.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash",
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build campaign cancelled.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "detail": {
+                  "default": null,
+                  "description": "Bounded reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "plan_hash": {
+                  "description": "Plan hash.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "plan_hash"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_campaign_cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build lease issued.",
+          "properties": {
+            "data": {
+              "properties": {
+                "builder_node_id": {
+                  "description": "Builder node id.",
+                  "type": "string"
+                },
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                },
+                "step_ids": {
+                  "description": "Covered step ids.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "lease_id",
+                "step_ids",
+                "builder_node_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_lease_issued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build lease accepted.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "lease_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_lease_accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build lease rejected.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "detail": {
+                  "default": null,
+                  "description": "Bounded detail.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "lease_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_lease_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build lease expired.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "lease_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_lease_expired",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build lease cancelled.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "lease_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_lease_cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step queued.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step ready.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step assigned to a builder lease.",
+          "properties": {
+            "data": {
+              "properties": {
+                "builder_node_id": {
+                  "description": "Builder node id.",
+                  "type": "string"
+                },
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "lease_id",
+                "builder_node_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_assigned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step running.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "fencing_token": {
+                  "description": "Fencing token.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "lease_id": {
+                  "description": "Lease id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "lease_id",
+                "fencing_token"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_running",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step served from verified cache.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_cached",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step outputs verified.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "mode": {
+                  "description": "Verification mode.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                },
+                "verified": {
+                  "description": "Whether verification passed.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "mode",
+                "verified"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_verified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step failed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "code": {
+                  "description": "Stable failure code.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step retry scheduled.",
+          "properties": {
+            "data": {
+              "properties": {
+                "attempt": {
+                  "description": "Next attempt number.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "code": {
+                  "description": "Stable failure code.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "attempt",
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_retried",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build step completed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_step_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build output verification failed/quarantined.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "description": "Campaign id.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                },
+                "step_id": {
+                  "description": "Step id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "campaign_id",
+                "step_id",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_verification_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build policy denial.",
+          "properties": {
+            "data": {
+              "properties": {
+                "action": {
+                  "description": "Action id.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_policy_denied",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Build node/authority revocation or loss.",
+          "properties": {
+            "data": {
+              "properties": {
+                "campaign_id": {
+                  "default": null,
+                  "description": "Campaign id, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detail": {
+                  "description": "Bounded detail.",
+                  "type": "string"
+                },
+                "node_id": {
+                  "default": null,
+                  "description": "Node id, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "build_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

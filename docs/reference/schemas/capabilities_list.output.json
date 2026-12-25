@@ -189,7 +189,8 @@
             "audit",
             "approval",
             "store",
-            "cache"
+            "cache",
+            "build"
           ],
           "type": "string"
         },
@@ -254,7 +255,13 @@
         "cache_key_retire",
         "cache_key_revoke",
         "cache_scrub",
-        "cache_repair"
+        "cache_repair",
+        "build_plan",
+        "build_status",
+        "build_cancel",
+        "build_builders",
+        "build_queue",
+        "build_leases"
       ],
       "type": "string"
     },

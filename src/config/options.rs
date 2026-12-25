@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 use crate::domain::control::DEFAULT_DAEMON_SOCKET;
@@ -200,6 +200,44 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Distributed build flags shared by `nod build`.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildDistributedArgs {
+    /// Build a distribution graph across the configured builder pool
+    #[arg(long)]
+    pub distributed: bool,
+    /// Preview the deterministic distributed build plan without building
+    #[arg(long)]
+    pub plan: bool,
+    /// Read distributed build campaign status (all or --campaign)
+    #[arg(long)]
+    pub status: bool,
+    /// Cancel a distributed build campaign (requires --campaign)
+    #[arg(long)]
+    pub cancel: bool,
+    /// Campaign identifier for --distributed/--status/--cancel
+    #[arg(long, value_name = "ID")]
+    pub campaign: Option<String>,
+    /// Explicit node configuration file for distributed build
+    #[arg(long, value_name = "PATH")]
+    pub node_config: Option<PathBuf>,
+    /// Verification mode for distributed build (trusted-builder, content-addressed)
+    #[arg(long, value_name = "MODE")]
+    pub verification: Option<String>,
+    /// Build adapter id for distributed plan preview (defaults to configured adapters)
+    #[arg(long, value_name = "ID")]
+    pub adapter: Option<String>,
+    /// Builder pool selector (repeatable)
+    #[arg(long = "pool", value_name = "SELECTOR")]
+    pub pool: Vec<String>,
+    /// Approval id for --cancel when policy requires approval
+    #[arg(long, value_name = "ID")]
+    pub approval_id: Option<String>,
+    /// Cancellation reason for --cancel
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Rebuild and activate NixOS configurations (local or remote)
@@ -373,6 +411,9 @@ pub enum Commands {
         /// Maximum hosts built in-flight at once
         #[arg(long, value_name = "N")]
         concurrency: Option<usize>,
+
+        #[command(flatten)]
+        distributed: BuildDistributedArgs,
     },
 
     /// Run strict repository quality gates (nixfmt + deadnix + statix)
@@ -2277,6 +2318,7 @@ mod tests {
                 builder,
                 out_link,
                 concurrency,
+                ..
             } => {
                 assert_eq!(target, Some("web-*".to_string()));
                 assert_eq!(flake, None);
@@ -2315,6 +2357,7 @@ mod tests {
                 builder,
                 out_link,
                 concurrency,
+                ..
             } => {
                 assert_eq!(target, Some("web-01".to_string()));
                 assert_eq!(builder, Some("buildy".to_string()));

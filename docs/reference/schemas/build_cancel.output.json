@@ -1,0 +1,481 @@
+{
+  "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildCampaignPhase": {
+      "description": "Campaign lifecycle phase.",
+      "oneOf": [
+        {
+          "const": "planned",
+          "description": "Plan created, no leases issued/building yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Active scheduling/execution.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "New leasing paused; running leases may drain.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "All required steps completed/verified.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Campaign failed terminally.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Campaign cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildCancelOutput": {
+      "additionalProperties": false,
+      "description": "Output for `build_cancel`.",
+      "properties": {
+        "campaign": {
+          "$ref": "#/$defs/CampaignStatusSummary",
+          "description": "Campaign summary after cancellation."
+        },
+        "cancelled": {
+          "description": "Whether the campaign is now cancelled.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled",
+        "campaign"
+      ],
+      "type": "object"
+    },
+    "BuildFailure": {
+      "additionalProperties": false,
+      "description": "Serializable stable failure code/detail pair carried in results and state.",
+      "properties": {
+        "code": {
+          "description": "Stable machine code (`build.*`).",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Human-readable detail (never carries secrets).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildUsage": {
+      "additionalProperties": false,
+      "description": "Usage accounting for one executed step/attempt.",
+      "properties": {
+        "attempts": {
+          "default": 0,
+          "description": "Attempts consumed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_in": {
+          "default": 0,
+          "description": "Input bytes materialized/transferred.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_out": {
+          "default": 0,
+          "description": "Output bytes exported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_hits": {
+          "default": 0,
+          "description": "Cache hits observed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_count": {
+          "default": 0,
+          "description": "Number of outputs produced.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs_size_bytes": {
+          "default": 0,
+          "description": "Total output artifact size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wall_time_ms": {
+          "default": 0,
+          "description": "Wall-clock execution time in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CampaignId": {
+      "description": "Open validated campaign id identifier.",
+      "type": "string"
+    },
+    "CampaignStatusSummary": {
+      "additionalProperties": false,
+      "description": "Compact campaign status DTO (catalog output).",
+      "properties": {
+        "active_leases": {
+          "description": "Active lease count.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_epoch": {
+          "description": "Authority epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identity."
+        },
+        "authority_sequence": {
+          "description": "Authority sequence.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "campaign_id": {
+          "$ref": "#/$defs/CampaignId",
+          "description": "Campaign identifier."
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Terminal failure, when failed."
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Graph digest."
+        },
+        "phase": {
+          "$ref": "#/$defs/BuildCampaignPhase",
+          "description": "Current campaign phase."
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Plan hash."
+        },
+        "resume_count": {
+          "description": "Resume count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at": {
+          "default": null,
+          "description": "Start time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status_counts": {
+          "additionalProperties": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Counts by step status.",
+          "type": "object"
+        },
+        "steps_total": {
+          "description": "Total step count.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last update time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "$ref": "#/$defs/BuildUsage",
+          "description": "Campaign usage counters."
+        }
+      },
+      "required": [
+        "campaign_id",
+        "plan_hash",
+        "graph_digest",
+        "phase",
+        "authority_id",
+        "authority_epoch",
+        "authority_sequence",
+        "steps_total",
+        "status_counts",
+        "active_leases",
+        "usage",
+        "resume_count"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/BuildCancelOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

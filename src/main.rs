@@ -175,8 +175,7 @@ fn validate_machine_output(
 
 fn command_supports_machine(command: &Commands) -> bool {
     match command {
-        Commands::Build { .. }
-        | Commands::Check { .. }
+        Commands::Check { .. }
         | Commands::Dashboard { .. }
         | Commands::Reboot { .. }
         | Commands::Graph { .. }
@@ -424,31 +423,73 @@ async fn run(
             builder,
             out_link,
             concurrency,
+            distributed:
+                nod::config::options::BuildDistributedArgs {
+                    distributed,
+                    plan,
+                    status,
+                    cancel,
+                    campaign,
+                    node_config,
+                    verification,
+                    adapter,
+                    pool,
+                    approval_id,
+                    reason,
+                },
         } => {
             let flake_path = effective_flake(
                 flake.as_deref().unwrap_or_else(|| Path::new(".")),
                 Path::new("."),
             )?;
-            let ctx = governance.production_with_artifacts(&flake_path).await?;
-            let (ctx, artifact_runtime) = ctx;
-            let result = nod::commands::build::execute(
-                ctx,
-                target.as_deref(),
-                Some(&flake_path),
-                verbose,
-                quiet,
-                tag.as_deref(),
-                role.as_deref(),
-                all,
-                out_link.as_deref(),
-                builder.as_deref(),
-                concurrency,
-            )
-            .await;
-            if let Some(runtime) = artifact_runtime {
-                runtime.shutdown().await;
+            if distributed || plan || status || cancel {
+                nod::commands::build::execute_distributed(
+                    governance,
+                    nod::commands::build::DistributedBuildCli {
+                        distributed,
+                        plan_only: plan,
+                        status,
+                        cancel,
+                        campaign: campaign.as_deref(),
+                        verification: verification.as_deref(),
+                        node_config: node_config.as_deref(),
+                        adapter: adapter.as_deref(),
+                        pool: &pool,
+                        approval_id: approval_id.as_deref(),
+                        reason: reason.as_deref(),
+                        flake_path: &flake_path,
+                        target: target.as_deref(),
+                        tag: tag.as_deref(),
+                        role: role.as_deref(),
+                        all,
+                        verbose,
+                        quiet,
+                        output,
+                    },
+                )
+                .await?;
+            } else {
+                let ctx = governance.production_with_artifacts(&flake_path).await?;
+                let (ctx, artifact_runtime) = ctx;
+                let result = nod::commands::build::execute(
+                    ctx,
+                    target.as_deref(),
+                    Some(&flake_path),
+                    verbose,
+                    quiet,
+                    tag.as_deref(),
+                    role.as_deref(),
+                    all,
+                    out_link.as_deref(),
+                    builder.as_deref(),
+                    concurrency,
+                )
+                .await;
+                if let Some(runtime) = artifact_runtime {
+                    runtime.shutdown().await;
+                }
+                result?;
             }
-            result?;
         }
         Commands::Check { flake } => {
             let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;

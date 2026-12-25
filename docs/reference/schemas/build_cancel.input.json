@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `build_cancel`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id when policy requires approval bound to the plan hash.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "campaign_id": {
+      "description": "Campaign id to cancel.",
+      "type": "string"
+    },
+    "reason": {
+      "default": null,
+      "description": "Optional bounded reason.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "campaign_id"
+  ],
+  "title": "BuildCancelInput",
+  "type": "object"
+}

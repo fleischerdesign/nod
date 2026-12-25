@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `build_leases`.",
+  "properties": {
+    "active_only": {
+      "default": false,
+      "description": "Return only active leases.",
+      "type": "boolean"
+    },
+    "campaign_id": {
+      "default": null,
+      "description": "Optional campaign id filter.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "BuildLeasesInput",
+  "type": "object"
+}

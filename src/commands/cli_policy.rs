@@ -76,7 +76,19 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
         Commands::Switch { .. } | Commands::Test { .. } | Commands::Boot { .. } => {
             already_catalog(CapabilityId::DeployApply)
         }
-        Commands::Build { .. } => cli_op(cli_ops::BUILD, None),
+        Commands::Build {
+            distributed: args, ..
+        } => {
+            if args.status {
+                already_catalog(CapabilityId::BuildStatus)
+            } else if args.cancel {
+                already_catalog(CapabilityId::BuildCancel)
+            } else if args.plan {
+                already_catalog(CapabilityId::BuildPlan)
+            } else {
+                cli_op(cli_ops::BUILD, None)
+            }
+        }
         Commands::Check { .. } => cli_op(cli_ops::CHECK, None),
         Commands::Mcp { .. } => already_control(cli_ops::MCP),
         Commands::Capabilities => already_catalog(CapabilityId::CapabilitiesList),
@@ -283,6 +295,11 @@ fn cli_op(operation: &'static str, effect: Option<Effect>) -> CliPolicyClass {
 }
 
 /// Envelope operation id for a CLI command, derived from the shared metadata.
+/// Operation id for a distributed `nod build` invocation (CLI-only mutating).
+pub fn operation_id_for_distributed_build(_distributed: bool) -> &'static str {
+    "build"
+}
+
 pub fn operation_id(command: &Commands) -> &'static str {
     match classify_command(command) {
         CliPolicyClass::Cli(spec) => spec.operation,
@@ -467,6 +484,27 @@ mod tests {
             (&["test"], enforced("deploy_apply")),
             (&["boot"], enforced("deploy_apply")),
             (&["build"], cli("cli_build", Effect::StateChanging)),
+            (
+                &["build", "--plan"],
+                CliPolicyClass::AlreadyEnforced {
+                    capability: "build_plan",
+                    mechanism: "catalog_operation",
+                },
+            ),
+            (
+                &["build", "--status"],
+                CliPolicyClass::AlreadyEnforced {
+                    capability: "build_status",
+                    mechanism: "catalog_operation",
+                },
+            ),
+            (
+                &["build", "--cancel", "--campaign", "c1"],
+                CliPolicyClass::AlreadyEnforced {
+                    capability: "build_cancel",
+                    mechanism: "catalog_operation",
+                },
+            ),
             (&["check"], cli("cli_check", Effect::ReadOnly)),
             (
                 &["mcp"],
