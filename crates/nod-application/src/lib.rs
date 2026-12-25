@@ -6,6 +6,7 @@ pub mod agent;
 pub mod approval;
 pub mod artifacts;
 pub mod audit;
+pub mod build;
 pub mod build_placement;
 pub mod cache;
 pub mod cache_peer;
