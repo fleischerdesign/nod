@@ -1556,6 +1556,7 @@ async fn fetch_from_peer(
                         }
                         Ok(Ok(None)) => break,
                         Ok(Err(stream_error)) => {
+                            corrupt = failure_reason(&stream_error) == "corrupt";
                             error = Some(stream_error);
                             break;
                         }

@@ -225,7 +225,7 @@ fn map_store_error(error: StorePathError) -> NodError {
         StorePathError::Unavailable(detail) | StorePathError::UnavailableFeature(detail) => {
             NodError::artifact("cache.peer.unavailable", detail)
         }
-        StorePathError::Protocol(detail) => NodError::transport("transport.protocol", detail),
+        StorePathError::Protocol(detail) => NodError::artifact("cache.peer.invalid", detail),
         other => cache_error_from_store_path(other).into(),
     }
 }
