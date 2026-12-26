@@ -1,11 +1,55 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
-`v5.0.2` is the current release and `v4.0.0` is the first public tagged release.
+`v5.0.3` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (5.0.2):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (5.0.3):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 5.0.3 — 2026-12-26
+
+Patch release fixing GitOps source resolution under CppNix/Nix 2.35.6. No
+configuration, API or configuration-surface changes.
+
+### Fixes
+
+- **Materialize Nix flake source snapshots**: `nix flake metadata --json`
+  under CppNix/Nix 2.35.6 reports the computed `/nix/store/...-source` path
+  without materializing it in the store, while Lix 2.95.4 materializes it.
+  `NixCliEvaluator::resolve_source_snapshot` now checks whether a pinned
+  metadata source path exists; when it is missing it runs
+  `nix flake prefetch --json <canonical>`, parses `storePath` (falling back
+  to `path`), verifies the path exists, and uses that materialized path in the
+  snapshot. Existing Lix paths skip prefetch; prefetch failure or a missing
+  result falls back to the checkout snapshot instead of returning a missing
+  pinned path. This is a generic Nix/Lix compatibility fix.
+- Added unit coverage for prefetch output parsing (`storePath` with `path`
+  fallback), existing-vs-missing metadata path behavior, and applying a
+  materialized prefetch result to a pinned snapshot.
+
+### Verification
+
+Verified at the 5.0.3 release commit (2026-12-26) on Linux x86_64 with the Nix
+development shell and optimized release package build:
+
+- `nix develop -c cargo fmt --all -- --check` — passed.
+- `nix develop -c cargo clippy --all-targets --offline -- -D warnings` — passed.
+- `nix develop -c cargo test --no-fail-fast --offline` — **1468 passed, 0 failed, 13 ignored** (including the two new source-snapshot materialization tests).
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files.
+- `nix build .#default --no-link --print-out-paths` — produced `...-nod-5.0.3`;
+  `bin/nod --version` reports `nod 5.0.3`.
+- `nix flake check` — all 14 checks passed: `providers`, `module-eval` and the
+  12 offline NixOS VM checks.
+- `nix build .#default --override-input nixpkgs-unstable
+  github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575 --no-link
+  --print-out-paths` — produced `...-nod-5.0.3` (`bin/nod --version` reports
+  `nod 5.0.3`), confirming the package builds with the consumer
+  `nixpkgs-unstable` pin.
+- Direct CppNix 2.35.6 fresh-git-flake proof — a metadata-reported source path
+  missing from the store was materialized via `nix flake prefetch --json` and
+  `resolve_source_snapshot` returned an existing pinned source path.
 
 ## 5.0.2 — 2026-12-26
 

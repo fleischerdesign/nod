@@ -1,6 +1,6 @@
 [package]
 name = "nod-protocol"
-version = "5.0.2"
+version = "5.0.3"
 edition = "2021"
 description = "nod node protocol: transport-neutral messages, versioning and schemas"
 license = "MIT OR Apache-2.0"

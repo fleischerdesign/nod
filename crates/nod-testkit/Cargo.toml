@@ -1,6 +1,6 @@
 [package]
 name = "nod-testkit"
-version = "5.0.2"
+version = "5.0.3"
 edition = "2021"
 description = "nod test kit: fakes, transport conformance harness and simulation helpers (I1 skeleton)"
 license = "MIT OR Apache-2.0"
