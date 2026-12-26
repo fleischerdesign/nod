@@ -15,18 +15,20 @@ use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
 use nod_application::operations::OperationsContext;
+use nod_application::remote_security::RemoteSecurityService;
 use nod_application::store_path::StoreDistributionService;
 use nod_domain::actor::Actor;
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
-use nod_domain::identity::NodeKeypair;
+use nod_domain::identity::{NodeKeypair, TrustState};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{BuildAdapterRegistryPort, BuildContentTransferPort};
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
+use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
@@ -50,22 +52,26 @@ use nod_infrastructure::deployment::local_deployer::LocalDeployer;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::git::CliGit;
 use nod_infrastructure::identity;
+use nod_infrastructure::identity_store::FileIdentityStateStore;
 use nod_infrastructure::input_files::LocalInputFiles;
 use nod_infrastructure::nix::cli_evaluator::NixCliEvaluator;
 use nod_infrastructure::nix::cli_flake::NixCliFlakeStore;
 use nod_infrastructure::nix::closure_diff::CliClosureDiff;
 use nod_infrastructure::node_protocol::IrohRemoteNodePort;
+use nod_infrastructure::node_protocol::NodeProtocolServer;
 use nod_infrastructure::process_runner::OsProcessRunner;
 use nod_infrastructure::provider::process::ProcessProviderFactory;
 use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
     DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, JsonGitOpsRolloutStore,
-    LocalAuditStore, PrivateApprovalStore, PrivatePullPermitStore,
+    LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivatePlatformPolicyStore,
+    PrivatePullPermitStore,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::provider_state::FileProviderState;
 use nod_infrastructure::store_path::runtime::RuntimeStorePath;
+use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_infrastructure::system::OsSystemPort;
 use nod_infrastructure::topology_render::TopologyRendererRegistry;
 use nod_infrastructure::transport::IrohBindOptions;
@@ -92,6 +98,7 @@ pub fn load_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError>
 pub struct CliArtifactRuntime {
     artifacts: Option<RuntimeArtifacts>,
     store_path: Option<RuntimeStorePath>,
+    protocol_server: Option<NodeProtocolServer>,
     iroh: Option<Arc<IrohTransport>>,
 }
 
@@ -111,6 +118,9 @@ impl CliArtifactRuntime {
 
     /// Stops the artifact/store data planes and closes the standalone endpoint.
     pub async fn shutdown(self) {
+        if let Some(server) = self.protocol_server {
+            server.shutdown().await;
+        }
         if let Some(store_path) = self.store_path {
             store_path.shutdown().await;
         }
@@ -238,10 +248,14 @@ fn production_with_config(
     let coordinator_snapshot_store: Arc<
         dyn nod_domain::ports::coordinator::CoordinatorSnapshotStorePort,
     > = Arc::new(FileCoordinatorSnapshotStore::new(&state_dir));
-    let audit_store = default_audit_store(
-        governance.and_then(|governance| governance.policy.as_ref()),
-        &state_dir,
-    );
+    let audit_store = governance
+        .and_then(|governance| governance.audit_store.clone())
+        .unwrap_or_else(|| {
+            default_audit_store(
+                governance.and_then(|governance| governance.policy.as_ref()),
+                &state_dir,
+            )
+        });
     let flake_port = Arc::new(NixCliFlakeStore::new());
     let secret_port = Arc::new(PluggableSecretStore::new());
     let iso_builder = Arc::new(LocalIsoBuilder::new());
@@ -284,6 +298,9 @@ fn production_with_config(
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
     if let Some(service) = &artifact_service {
         inner = inner.with_artifact_service(service.clone());
+    }
+    if let Some(service) = &store_path_service {
+        inner = inner.with_store_path_service(service.clone());
     }
     if let Some(governance) = governance {
         inner = governance.apply(inner);
@@ -620,10 +637,11 @@ impl Governance {
                 .await?,
             );
         }
-        let runtime = if artifacts.is_some() || store_path.is_some() {
+        let mut runtime = if artifacts.is_some() || store_path.is_some() {
             Some(CliArtifactRuntime {
                 artifacts,
                 store_path,
+                protocol_server: None,
                 iroh,
             })
         } else {
@@ -637,15 +655,68 @@ impl Governance {
             .as_ref()
             .and_then(CliArtifactRuntime::store_path_service);
         let iroh_transport = runtime.as_ref().and_then(|runtime| runtime.iroh.clone());
+        let server_keypair = keypair.clone();
         let ctx = production_with_config(
             flake_path,
             Some(self),
             &node_config,
             keypair,
             artifact_service,
-            store_path_service,
-            iroh_transport,
+            store_path_service.clone(),
+            iroh_transport.clone(),
         )?;
+        if node_config.store.serve.enabled {
+            if let (Some(runtime), Some(service), Some(transport), Some(executor)) = (
+                runtime.as_mut(),
+                store_path_service,
+                iroh_transport,
+                ctx.capability_executor(),
+            ) {
+                let mut server_config = node_config.clone();
+                server_config.identity.node_id = Some(server_keypair.node_id().to_hex());
+                let state_dir = self.state_dir.clone();
+                let identity_store = Arc::new(FileIdentityStateStore::for_state(&state_dir));
+                let mut identity_state = identity_store.load()?;
+                if identity_state.trust.anchors.is_empty() {
+                    let anchors = server_config.peer_trust_anchors()?;
+                    identity_state.trust = TrustState::new(
+                        server_config.trust.tenant.clone(),
+                        server_config.trust.trust_domain.clone(),
+                        &anchors,
+                    );
+                    identity_store.save(&identity_state)?;
+                }
+                let remote_security = Arc::new(RemoteSecurityService::new(
+                    identity_store,
+                    Arc::new(PrivateAuthorityStore::new(&state_dir)),
+                    Arc::new(PrivateApprovalStore::new(&state_dir)),
+                    Arc::new(PrivatePlatformPolicyStore::new(&state_dir)),
+                    None,
+                    &server_config,
+                )?);
+                let security = RemoteSecurityService::protocol_context(
+                    remote_security,
+                    Arc::new(std::sync::RwLock::new(None)),
+                    None,
+                    None,
+                );
+                let descriptor = executor.descriptor();
+                let store_port: Arc<dyn nod_domain::ports::store_path::StorePathServePort> =
+                    service;
+                let router = Arc::new(StorePathServeRouter::new(Some(store_port), None));
+                let server = NodeProtocolServer::start_with_store_path(
+                    transport,
+                    server_config,
+                    server_keypair,
+                    descriptor,
+                    executor,
+                    security,
+                    Some(router),
+                )
+                .await?;
+                runtime.protocol_server = Some(server);
+            }
+        }
         Ok((ctx, runtime))
     }
 
@@ -802,7 +873,47 @@ pub fn sync_lock_held(state_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nod_domain::capability::NodeCapabilityId;
+    use nod_domain::governance::PolicyDocument;
     use nod_domain::host::HostEntity;
+    use nod_domain::ports::capability_executor::CapabilityRequest;
+    use std::path::PathBuf;
+
+    fn test_governance(state_dir: &Path, allow: bool) -> Governance {
+        let policy = allow.then(|| {
+            Arc::new(PolicySet::from_document(
+                PolicyDocument::from_toml_str("version = 1\ndefault = \"allow\"\n").unwrap(),
+            ))
+        });
+        let audit_store: Arc<dyn AuditStorePort> = Arc::new(LocalAuditStore::new(state_dir));
+        Governance {
+            actor: identity::current_actor(),
+            policy,
+            approvals: None,
+            audit_store: Some(audit_store),
+            state_dir: state_dir.to_path_buf(),
+            policy_loader: None,
+        }
+    }
+
+    fn write_cli_node_config(temp: &Path, state_root: &Path, enable_iroh: bool) -> PathBuf {
+        let transport = if enable_iroh {
+            "[transport.iroh]\nenabled = true\nrelay_mode = \"direct_only\"\nbind_addr = \"127.0.0.1\"\nipv4 = true\nipv6 = false\nport = 0\n"
+        } else {
+            ""
+        };
+        let path = temp.join("node.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[state]\nroot = \"{}\"\n\n[capabilities]\nenabled = [\"store.serve\"]\n\n[store.serve]\nenabled = true\n\n{}",
+                state_root.display(),
+                transport
+            ),
+        )
+        .unwrap();
+        path
+    }
 
     #[tokio::test]
     async fn production_binds_the_execution_router_and_config_store() {
@@ -852,5 +963,65 @@ mod tests {
         let local = policy.local.as_ref().expect("local policy layer");
         assert_eq!(local.rules.len(), 1);
         assert_eq!(local.rules[0].id, "deny");
+    }
+    #[tokio::test]
+    async fn cli_local_store_serve_uses_bound_store_path_service() {
+        let temp = tempfile::tempdir().unwrap();
+        let flake = temp.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state = temp.path().join("state");
+        let config = write_cli_node_config(temp.path(), &state, false);
+        let governance = test_governance(&state, true);
+        let (ctx, runtime) = governance
+            .production_with_node_config_and_artifacts(&flake, Some(&config))
+            .await
+            .unwrap();
+        let missing = "/nix/store/00000000000000000000000000000000-nod-missing";
+        let executor = ctx.capability_executor().unwrap();
+        let request = CapabilityRequest::new(
+            NodeCapabilityId::parse("store.serve").unwrap(),
+            "target",
+            serde_json::json!({ "roots": [missing] }),
+        );
+        let error = executor
+            .execute_capability(request, None)
+            .await
+            .unwrap_err();
+        assert!(
+            !error
+                .to_string()
+                .contains("no binding registered for service 'StoreDistributionService'"),
+            "local store.serve lost its StoreDistributionService binding: {error}"
+        );
+        assert!(
+            error.to_string().contains("store.not_found")
+                || error.to_string().contains("not found")
+                || error.to_string().contains(missing),
+            "expected a missing-path error, got: {error}"
+        );
+        if let Some(runtime) = runtime {
+            runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_store_serving_starts_a_protocol_server_on_its_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let flake = temp.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state = temp.path().join("state");
+        let config = write_cli_node_config(temp.path(), &state, true);
+        let governance = test_governance(&state, false);
+        let (_ctx, runtime) = governance
+            .production_with_node_config_and_artifacts(&flake, Some(&config))
+            .await
+            .unwrap();
+        let runtime = runtime.expect("store serving runtime");
+        assert!(runtime.iroh.is_some(), "CLI serving endpoint must be bound");
+        assert!(
+            runtime.protocol_server.is_some(),
+            "CLI serving must mount a node-protocol store-path server"
+        );
+        runtime.shutdown().await;
     }
 }
