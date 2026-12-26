@@ -152,7 +152,10 @@ pub struct NodConfig {
     #[serde(default)]
     pub daemon: DaemonEndpointConfig,
     /// Node runtime configuration when the flake embeds `nod.node`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::node_config::deserialize_nix_node_config"
+    )]
     pub node: Option<crate::node_config::NodeConfig>,
 }
 
@@ -357,5 +360,52 @@ mod tests {
         assert_eq!(entity.nod_config.enable, Some(true));
         assert_eq!(entity.nod_config.rollout.action, Some("switch".to_string()));
         assert!(entity.nod_config.expected_capabilities.len() == 2);
+    }
+
+    #[test]
+    fn nix_module_node_json_normalizes_camel_case_and_null_build() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{
+              "enable": true,
+              "peerEndpoint": "host",
+              "roles": ["server"],
+              "tags": [],
+              "build": {},
+              "rollout": {"dependsOn": []},
+              "healthChecks": {"systemd": {}},
+              "hooks": {},
+              "daemon": {"enable": true, "socket": "/run/nod/daemon.sock"},
+              "node": {
+                "labels": {"rackName": "A"},
+                "identity": {"keyPath": "/var/lib/nod/private/node.key", "nodeId": null},
+                "peers": {
+                  "edgePeer": {
+                    "nodeId": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+                    "expectedCapabilities": ["exec.build"]
+                  }
+                },
+                "artifacts": {"enabled": true, "cacheDir": null, "maxParallelPulls": 4},
+                "build": null,
+                "gitops": {"targets": ["web-01"]}
+              }
+            }"#,
+        )
+        .unwrap();
+        let node = nod.node.expect("node config");
+        assert_eq!(node.build, crate::build::config::BuildConfig::default());
+        assert_eq!(node.artifacts.max_parallel_pulls, 4);
+        assert_eq!(node.labels.get("rackName").map(String::as_str), Some("A"));
+        assert!(node.peers.contains_key("edgePeer"));
+        assert_eq!(
+            node.peers["edgePeer"].expected_capabilities[0].as_str(),
+            "exec.build"
+        );
+        assert_eq!(node.gitops.unwrap().targets, vec!["web-01".to_string()]);
+
+        let null_node = serde_json::from_str::<NodConfig>(
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"node":null}"#,
+        )
+        .unwrap();
+        assert!(null_node.node.is_none());
     }
 }

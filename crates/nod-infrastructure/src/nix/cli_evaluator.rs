@@ -1481,6 +1481,19 @@ mod tests {
     }
 
     #[test]
+    fn flake_meta_parses_nix_module_host_metadata_with_null_node_build() {
+        let metadata = include_str!("../../tests/fixtures/nod-module-host-metadata.json");
+        let meta = serde_json::from_str::<FlakeMeta>(metadata).unwrap();
+        let node = meta.nod.expect("nod config").node.expect("node config");
+        assert_eq!(
+            node.build,
+            nod_domain::build::config::BuildConfig::default()
+        );
+        assert_eq!(node.artifacts.max_parallel_pulls, 4);
+        assert!(node.identity_enabled());
+    }
+
+    #[test]
     fn nix_escape_handles_quotes_backslashes_and_interpolation() {
         assert_eq!(NixCliEvaluator::nix_escape("plain-name"), "plain-name");
         assert_eq!(NixCliEvaluator::nix_escape("a\"b"), "a\\\"b");

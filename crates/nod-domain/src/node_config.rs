@@ -94,7 +94,7 @@ pub struct NodeConfig {
     #[serde(default)]
     pub store: StoreConfig,
     /// Optional distributed build adapter/builder/coordinator configuration.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub build: crate::build::config::BuildConfig,
     /// Audit forwarding configuration.
     #[serde(default)]
@@ -366,6 +366,87 @@ impl NodeConfig {
             })
             .transpose()
     }
+}
+
+/// Deserializes a missing or JSON `null` value as `T::default()`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializes the NixOS module's `nod.node` JSON object into [`NodeConfig`].
+///
+/// The module emits camelCase keys and may emit JSON `null` for unset
+/// submodules (for example `build`). `NodeConfig` stays strict snake_case for
+/// TOML; normalize keys at this boundary while preserving user-keyed maps.
+pub(crate) fn deserialize_nix_node_config<'de, D>(
+    deserializer: D,
+) -> Result<Option<NodeConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let normalized = normalize_nix_json_keys(value);
+            serde_json::from_value(normalized)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+fn normalize_nix_json_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                let snake = camel_to_snake(&key);
+                let value = match snake.as_str() {
+                    // These are user-keyed maps, not config field objects.
+                    "labels" | "coordinator_quotas" | "adapter_settings" => value,
+                    "peers" => normalize_peer_map(value),
+                    _ => normalize_nix_json_keys(value),
+                };
+                out.insert(snake, value);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(normalize_nix_json_keys).collect())
+        }
+        other => other,
+    }
+}
+
+fn normalize_peer_map(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(name, config)| (name, normalize_nix_json_keys(config)))
+                .collect(),
+        ),
+        other => normalize_nix_json_keys(other),
+    }
+}
+
+fn camel_to_snake(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    for (index, ch) in key.char_indices() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Node identity key path and pinned node id.
@@ -2910,5 +2991,24 @@ mod d3_gitops_distributed_config_tests {
             "[build]\nadapters = [\"nix\"]\nplatforms = [\"x86_64-linux\"]\nfeatures = [\"kvm\"]\n"
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod nix_json_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn json_null_build_deserializes_as_default() {
+        let config: NodeConfig = serde_json::from_str(r#"{"build": null}"#).unwrap();
+        assert_eq!(config.build, crate::build::config::BuildConfig::default());
+        assert!(config.build.adapters.is_empty());
+    }
+
+    #[test]
+    fn toml_build_parsing_is_unchanged() {
+        let config = NodeConfig::parse("[build]\nadapters = [\"nix\"]\n").unwrap();
+        assert_eq!(config.build.adapters.len(), 1);
+        assert!(NodeConfig::parse("[build]\nadapters = []\n").is_ok());
     }
 }
