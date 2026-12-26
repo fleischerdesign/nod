@@ -1,0 +1,135 @@
+# Core store-path distribution Iroh benchmark baseline
+
+Measured on **2026-12-26** on `hom-wrk-01` (`develop` tree including slice 9,
+optimized `--release` profile, Nix dev shell).
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Host | `hom-wrk-01` |
+| Kernel | `Linux 6.18.68 #1-NixOS SMP PREEMPT_DYNAMIC x86_64` |
+| CPU | Intel(R) Core(TM) i7-9700KF CPU @ 3.60GHz, 8 logical CPUs |
+| Memory | 46 GiB RAM |
+| Rust / Nix | `rustc 1.97.1 (8bab26f4f 2026-07-14)`, Lix `2.95.4` |
+| Network | Loopback only: direct local Iroh and a local self-hosted `iroh-relay`; no public relay or WAN |
+
+## Reproduce
+
+```bash
+nix develop -c cargo test --release -p nod-infrastructure \
+  --test store_path_benchmark -- --ignored --nocapture
+```
+
+The test is `#[ignore]` so the normal gate does not run it. It prints one
+`STORE_PATH_BENCH <json>` line per case.
+
+## Methodology
+
+- **Real multi-endpoint Iroh transport**: every case uses two real Iroh
+  endpoints and the `nod-node/1` node protocol with `store-path-v1` messages
+  (`NodeProtocolServer` + `StorePathIrohClient`), real signed closure pages and
+  signed per-path manifests, FastCDC v1 chunking, staging/temp files on disk,
+  and `StoreDistributionService` pull/serve logic. No network transport mock is
+  involved. The synthetic scale cases use a deterministic filesystem/memory Nix
+  store port (`BenchNix`) so path counts and payload sizes can be scaled without
+  Nix CLI process startup dominating; the real-Nix cost case separately measures
+  real `nix-store` export/import on a custom store.
+- **Bytes**:
+  - `bytes_downloaded` / `bytes_missing` are raw NAR/chunk payload bytes from
+    `StorePullReport` (the bytes of missing path NARs only).
+  - `source_wire_sent_bytes` / `target_wire_received_bytes` are deltas of the
+    Iroh endpoint socket counters (`send_ipv4`/`send_ipv6`/`send_relay` and
+    `recv_data_*`), including QUIC framing, base64/JSON protocol framing,
+    requests, closure/manifest pages and handshake overhead.
+  - `wire_overhead_ratio` is target received data bytes divided by raw payload
+    bytes.
+- **Fixtures**:
+  - `chain_1000_cold`: 1000 chained paths × 100 KiB = 102,400,000 raw bytes
+    (~97.7 MiB); cold target.
+  - `chain_1000_delta_near_seeded`: same closure with 999 paths already validly
+    present in the target; only the root path is missing.
+  - `many_small_paths_1000`: 1000 chained paths × 4 KiB = 4,096,000 raw bytes.
+  - `huge_single_path_100mib`: one 100 MiB path (104,857,600 raw bytes, 408
+    chunks at default FastCDC parameters).
+  - `parallel_chunk_bounds`: 8 paths × 4 MiB with chunk request batch size 2;
+    compares `max_parallel_chunks=1` vs `8`.
+  - `parallel_path_bounds_sequential_gap`: 16 paths × 1 MiB; compares
+    `max_parallel_paths=1` vs `8`. Missing paths are currently processed
+    sequentially (see gap below).
+  - `resume_after_mid_chunk_drop`: 16 MiB single path; first chunk stream is
+    dropped after one chunk and the target retries after quarantine expiry.
+  - `direct_vs_loopback_relay`: 8 MiB path over direct loopback vs a local
+    self-hosted `iroh-relay` with loopback-bound endpoints (`relay_only`).
+  - `real_nix_100mib_export_import_cost`: a real 100 MiB file added to a custom
+    Nix store; measures real `nix store dump-path` export and
+    `nix-store --serve --write` import through `LocalStorePathNix`.
+- **Cleanup**: per-case temp directories and staging/temp files are confined
+  under `tempfile::TempDir` paths; the real-Nix custom store is made writable
+  before removal.
+
+## Results (`--release`, 2026-12-26)
+
+### Synthetic store + real Iroh endpoints
+
+| Case | Raw bytes | Elapsed | Throughput | Source wire bytes | Wire ratio | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `chain_1000_cold` | 102,400,000 | 7.58 s | 12.88 MiB/s | 161,991,619 | 1.58× | 131.9 paths/s; 1143 chunks; source exported 2000 calls / 204,800,000 B (2× NAR, manifest + chunk stream per path); target imported 1000 paths |
+| `chain_1000_delta_near_seeded` | 102,400 | 33.1 ms | 2.95 MiB/s (payload; closure 1000-path metadata dominates) | 471,831 | 4.61× | 999 already present, 1 missing, 1 chunk, 2 source exports; delta raw bytes are 0.1% of cold |
+| `many_small_paths_1000` | 4,096,000 | 5.91 s | 0.66 MiB/s | 27,861,085 | 6.80× | 1000 × 4 KiB; 5.91 ms/path; 169.2 paths/s; per-path protocol/export overhead dominates |
+| `huge_single_path_100mib` | 104,857,600 | 1.79 s | 55.99 MiB/s | 143,426,955 | 1.37× | 408 chunks; source exported 8 NAR streams = 838,860,800 B (manifest + chunk streams each re-export the NAR); target imported 1 path |
+| `parallel_chunk_bounds` (`max_parallel_chunks` 1 vs 8) | 29,705,212 | 808.4 ms / 639.2 ms | 35.04 / 44.32 MiB/s | — | — | 2-entry chunk request batches; ~1.26× speedup; source re-export CPU/disk and default source `max_concurrent_exports=4` limit parallel gain |
+| `parallel_path_bounds_sequential_gap` (`max_parallel_paths` 1 vs 8) | 16,073,724 | 358.3 ms / 353.0 ms | 42.78 / 43.43 MiB/s | — | — | **No benefit**: path scheduling is sequential; `max_parallel_paths` only feeds staging preflight overhead |
+| `resume_after_mid_chunk_drop` | 16,777,216 | 355.3 ms (resume; first failed attempt 54.7 ms) | 43.52 MiB/s | — | — | First error `store.unavailable`; resume reused 1 staged chunk, downloaded 54 chunks / 16,216,120 B; source exports 3 calls / 50,331,648 B |
+| `direct_vs_loopback_relay` (8 MiB) | 8,388,608 | 132.7 ms direct / 189.1 ms relay | 60.29 / 42.31 MiB/s | 11,495,349 / 11,506,560 | 1.37× | Local self-hosted relay-only loopback path |
+
+### Real Nix custom-store export/import cost
+
+| Case | NAR bytes | Export | Import | Total |
+|---|---:|---:|---:|---:|
+| `real_nix_100mib_export_import_cost` | 104,857,712 | 401.0 ms (249.4 MiB/s) | 1,226.4 ms (81.5 MiB/s) | 1.63 s |
+
+`import_ms` includes the real `nix-store --serve --write` import and
+verification path; `export_ms` includes `nix store dump-path` and streaming
+SHA-256/NAR verification.
+
+## Interpretation and limits
+
+- **Bytes transferred are delta-focused**: the 999-present delta case
+  downloaded only 102,400 raw bytes (one path), while still fetching and
+  verifying the 1000-entry signed closure graph. Wire bytes are larger than raw
+  NAR bytes because chunks travel as base64 JSON over the node protocol
+  (roughly 1.37×–1.58× for large payloads; up to ~6.8× for tiny 4 KiB paths
+  where metadata/handshake/closure overhead dominates).
+- **Source export amplification is visible**: every manifest/chunk stream
+  request re-exports the path through `export_nar` (serving currently exports
+  the raw NAR to a temporary file per stream, then chunks it). The 100 MiB
+  single-path case shows 8 export calls / ~8× NAR bytes because 408 chunks
+  require 7 chunk-request batches plus the manifest export; the 1000-path case
+  shows 2× (manifest + chunk stream per path). This is a source CPU/disk cost
+  and a future caching optimization target, not a correctness failure.
+- **Path-level pull parallelism remains unimplemented (explicit gap)**: design
+  §3.5/§6.1 allow independent missing paths to run up to
+  `max_parallel_paths`, but `process_missing_path` is still invoked in a
+  sequential loop. In this benchmark changing `max_parallel_paths` from 1 to 8
+  produced no measurable improvement (358 ms vs 353 ms on 16 × 1 MiB paths);
+  `max_parallel_paths` is currently read only by the staging-overhead preflight
+  formula. Implementing bounded concurrent path scheduling with dependency
+  ordering/GC/journal ordering remains follow-up work; it was deliberately not
+  rushed into slice 9 because the measured sequential delta path is already
+  dominated by per-path export/import, and the lock/GC ordering contract needs
+  its own hardening tests.
+- **Parallel chunk streams help modestly**: with 2-entry batches, 8 parallel
+  chunk streams were ~1.26× faster than 1 on 8 × 4 MiB paths; source export
+  serialization/re-export cost and the default `max_concurrent_exports=4`
+  server cap bound the benefit (concurrent export-limit `Busy` responses are
+  retried within the same pull while preserving staged progress).
+- **D4 baseline caveat**: the distributed-build D4 benchmark measured mock
+  orchestration and trivial fixtures, not real store-path transfer. These
+  numbers are a new loopback baseline over real Iroh endpoints with synthetic
+  scale fixtures plus real Nix export/import cost; they are not directly
+  comparable to D4 and are not WAN/SLA claims. No public relay, SSH, external
+  network or inbound TCP listener is used.
+- **CppNix vs Lix**: `real_nix_100mib_export_import_cost` ran with Lix 2.95.4;
+  CppNix-specific behavior is covered by format tests and remains a CI
+  constraint for CPPNix-only fixtures.

@@ -2897,6 +2897,7 @@ dependencies = [
  "indicatif",
  "iroh",
  "iroh-blobs",
+ "iroh-relay",
  "libc",
  "mockall",
  "nod-application",
