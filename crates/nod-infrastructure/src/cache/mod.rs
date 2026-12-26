@@ -3,6 +3,13 @@
 //! signing/key lifecycle, peer cache serving/staging/fetch, build-through and
 //! the opt-in HTTP binary-cache frontend.
 
+pub(crate) fn validate_nix_store_path(
+    value: &str,
+) -> Result<(), nod_domain::artifact::ArtifactError> {
+    nod_domain::store_path::validate_nix_store_path(value)
+        .map_err(nod_domain::cache::model::cache_error_from_store_path)
+}
+
 pub mod availability;
 pub mod build_executor;
 pub mod compression;

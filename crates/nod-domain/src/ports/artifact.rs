@@ -1,4 +1,4 @@
-//! Transport-neutral artifact/blob, content-addressed cache and Nix store ports.
+//! Transport-neutral generic artifact/blob and content-addressed cache ports.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,8 +7,7 @@ use async_trait::async_trait;
 
 use crate::artifact::{
     ArtifactCancellation, ArtifactChunk, ArtifactChunking, ArtifactFetchOutcome,
-    ArtifactFetchReport, ArtifactHash, ArtifactImportReport, ArtifactLimits, ArtifactManifest,
-    ArtifactNixMetadata, ArtifactProgressCallback, ArtifactSource, ArtifactTrustPolicy,
+    ArtifactFetchReport, ArtifactHash, ArtifactManifest, ArtifactProgressCallback, ArtifactSource,
 };
 use crate::errors::NodError;
 use crate::identity::NodeId;
@@ -82,6 +81,11 @@ pub trait ArtifactWorkspacePort: Send + Sync {
         &self,
         artifact_id: &str,
     ) -> Result<Option<(ArtifactManifest, ArtifactHash)>, NodError>;
+
+    /// Free bytes available for artifact staging/downloads.
+    async fn available_bytes(&self) -> Result<u64, NodError> {
+        Ok(u64::MAX)
+    }
 }
 
 /// Remote artifact data plane (Iroh blobs, optional HTTP cache).
@@ -169,7 +173,8 @@ impl GcRootLease {
             ));
         }
         for entry in &self.entries {
-            crate::artifact::validate_nix_store_path(&entry.store_path)?;
+            crate::store_path::validate_nix_store_path(&entry.store_path)
+                .map_err(|error| NodError::artifact("artifact.gc_root", error.to_string()))?;
             if entry.root_link.trim().is_empty()
                 || entry.root_link.len() > 4096
                 || entry.root_link.chars().any(char::is_control)
@@ -204,57 +209,4 @@ pub trait GcRootLeasePort: Send + Sync {
 
     /// Whether every root link in `lease` currently exists.
     async fn has_gc_root_lease(&self, lease: &GcRootLease) -> Result<bool, NodError>;
-}
-
-/// Local Nix store export/import adapter.
-#[async_trait]
-pub trait NixStorePort: Send + Sync {
-    /// Exports the complete closure of `root` as a Nix export stream into
-    /// `destination` and returns its closure metadata.
-    async fn export_closure(
-        &self,
-        root: &str,
-        destination: &Path,
-        limits: &ArtifactLimits,
-        progress: Option<ArtifactProgressCallback>,
-    ) -> Result<ArtifactNixMetadata, NodError>;
-
-    /// Verifies a Nix export stream against `manifest` and the trust policy,
-    /// imports it into the local Nix store, verifies closure completeness and
-    /// creates a GC root for the closure root.
-    async fn import_closure(
-        &self,
-        payload: &Path,
-        manifest: &ArtifactManifest,
-        trust: &ArtifactTrustPolicy,
-        limits: &ArtifactLimits,
-        progress: Option<ArtifactProgressCallback>,
-    ) -> Result<ArtifactImportReport, NodError>;
-
-    /// Verifies a Nix export stream against `manifest`, metadata and trust
-    /// policy without importing it into the local store. Used by independent
-    /// rebuild verification to authenticate remote output bytes even when the
-    /// same store path is already materialized locally.
-    async fn verify_closure_export(
-        &self,
-        payload: &Path,
-        manifest: &ArtifactManifest,
-        trust: &ArtifactTrustPolicy,
-        limits: &ArtifactLimits,
-    ) -> Result<(), NodError>;
-
-    /// Whether a store path is already present in the local store.
-    async fn has_store_path(&self, path: &str) -> Result<bool, NodError>;
-
-    /// Verifies that the store closure rooted at `root` contains exactly the
-    /// expected closure paths (or at least every expected path and no missing
-    /// reference).
-    async fn verify_closure_complete(
-        &self,
-        root: &str,
-        expected_paths: &[String],
-    ) -> Result<(), NodError>;
-
-    /// Free bytes available on the store filesystem.
-    async fn available_bytes(&self) -> Result<u64, NodError>;
 }

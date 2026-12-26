@@ -32,7 +32,8 @@ use nod_domain::ports::store::StorePort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
-use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
+use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     build_artifacts_root, FileBuildCampaignLock, JsonBuildCampaignStore,
     LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter, NodeProtocolBuildTransport,

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use nod_domain::artifact::validate_nix_store_path;
 use nod_domain::cache::config::DEFAULT_CACHE_PEER_CONCURRENCY;
 use nod_domain::cache::model::CacheNamespace;
 use nod_domain::cache::peer::{CachePeerGrant, CachePeerStatus, CacheTier};
@@ -18,6 +17,7 @@ use nod_domain::errors::NodError;
 use nod_domain::identity::NodeId;
 use nod_domain::node_config::{NodeConfig, NodePeerConfig};
 use nod_domain::ports::cache::{CachePeerCandidate, CachePeerDiscoveryPort};
+use nod_domain::store_path::validate_nix_store_path;
 use nod_domain::time::Timestamp;
 
 #[derive(Debug, Clone)]

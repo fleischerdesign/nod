@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use nod_domain::artifact::{
-    ensure_disk_space, required_import_space, validate_nix_store_path, ArtifactError, ArtifactHash,
-};
+use nod_domain::artifact::{ensure_disk_space, required_import_space, ArtifactError, ArtifactHash};
 use nod_domain::cache::model::*;
 use nod_domain::cache::peer::*;
 use nod_domain::errors::NodError;
@@ -18,6 +16,7 @@ use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
 use nod_domain::node_config::HttpCacheConfig;
 use nod_domain::ports::cache::{CacheNixExportPort, CachePeerCandidate};
+use nod_domain::store_path::validate_nix_store_path;
 use nod_domain::store_path::StorePathLimits;
 use nod_domain::time::Timestamp;
 
@@ -721,7 +720,7 @@ async fn fetch_pipeline(
                     continue;
                 }
                 if !request.closure && !nix_export.has_store_path(reference).await? {
-                    return Err(ArtifactError::ClosureIncomplete(format!(
+                    return Err(ArtifactError::InvalidInput(format!(
                         "reference {reference} is not present locally and closure expansion is disabled"
                     ))
                     .into());
@@ -765,7 +764,7 @@ async fn fetch_pipeline(
                         continue;
                     }
                     if !request.closure && !nix_export.has_store_path(reference).await? {
-                        return Err(ArtifactError::ClosureIncomplete(format!(
+                        return Err(ArtifactError::InvalidInput(format!(
                             "reference {reference} is not present locally and closure expansion is disabled"
                         ))
                         .into());

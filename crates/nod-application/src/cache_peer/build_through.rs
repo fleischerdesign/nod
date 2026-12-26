@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::CachePushRequest;
-use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
+use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::build_through::*;
 use nod_domain::cache::keys::validate_derivation_path;
 use nod_domain::cache::model::*;
@@ -25,6 +25,7 @@ use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
 use nod_domain::ports::cache::CachePeerCandidate;
+use nod_domain::store_path::validate_nix_store_path;
 
 use super::{error_code, CacheOperationContext, PeerDeps};
 

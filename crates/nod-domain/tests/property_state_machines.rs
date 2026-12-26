@@ -289,7 +289,6 @@ fn artifact_manifests_chunk_round_trip_and_reject_tampering() {
             ArtifactHash::of_bytes(&bytes),
             bytes.len() as u64,
             chunks,
-            None,
             signer.node_id(),
         );
         let limits = ArtifactLimits {
@@ -521,7 +520,6 @@ fn artifact_manifest_metadata_is_canonical() {
             length: 1,
             hash: ArtifactHash::of_bytes(b"x"),
         }],
-        None,
         NodeId::parse_hex("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c")
             .unwrap(),
     );

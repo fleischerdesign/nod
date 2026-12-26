@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 pub mod build_through;
 pub mod config;
+mod errors;
 pub mod keys;
 pub mod model;
 pub mod nix;

@@ -1,5 +1,5 @@
-//! Runtime assembly of the artifact cache, Nix adapter, Iroh blobs data plane
-//! and optional HTTP cache source.
+//! Runtime assembly of the generic artifact cache, Iroh blobs data plane and
+//! optional HTTP cache source.
 
 use std::sync::Arc;
 
@@ -12,7 +12,6 @@ use nod_domain::ports::artifact::ArtifactSourcePort;
 use crate::artifacts::cache::LocalArtifactCache;
 use crate::artifacts::http_cache::HttpArtifactCache;
 use crate::artifacts::iroh_blobs::IrohArtifactDataPlane;
-use crate::artifacts::nix::LocalNixStoreAdapter;
 use crate::identity_store::FileOperationJournalStore;
 use crate::state::shared::ensure_state_layout;
 use crate::transport::{IrohBindOptions, IrohTransport};
@@ -26,7 +25,7 @@ pub struct RuntimeArtifacts {
 
 impl RuntimeArtifacts {
     /// Starts the artifact service for `config`, attaching to `iroh` when one
-    /// is running. Auto-serves configured explicit store paths.
+    /// is running.
     pub async fn start(
         config: &NodeConfig,
         keypair: Option<&NodeKeypair>,
@@ -45,14 +44,10 @@ impl RuntimeArtifacts {
         })?;
         let cache_dir = config.artifacts.resolved_cache_dir(&config.state);
         let cache = Arc::new(LocalArtifactCache::open(&cache_dir).await?);
-        let nix = Arc::new(LocalNixStoreAdapter::new(
-            config.store.nix_store_root.clone(),
-            cache_dir.join("gcroots"),
-        ));
-        let trust = config.artifacts.trust_policy()?;
+        let trust = config.artifacts.artifact_trust_policy()?;
         let limits = config.artifacts.limits();
         let journal = Arc::new(FileOperationJournalStore::for_state(&config.state.root));
-        let mut service = ArtifactService::new(cache.clone(), cache.clone(), nix)
+        let mut service = ArtifactService::new(cache.clone(), cache.clone())
             .with_journal(journal)
             .with_trust(trust.clone())
             .with_limits(limits);

@@ -6,6 +6,7 @@
 //! serving allowlist is persisted under `<cache>/allowlist.json`.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -32,6 +33,7 @@ pub struct LocalArtifactCache {
     root: PathBuf,
     store: FsStore,
     allowlist: RwLock<BTreeSet<ArtifactHash>>,
+    free_space_override: Option<u64>,
 }
 
 impl LocalArtifactCache {
@@ -65,7 +67,14 @@ impl LocalArtifactCache {
             root,
             store,
             allowlist: RwLock::new(allowlist),
+            free_space_override: None,
         })
+    }
+
+    /// Overrides reported free space (test hook for disk-full preflight).
+    pub fn with_free_space_override(mut self, bytes: u64) -> Self {
+        self.free_space_override = Some(bytes);
+        self
     }
 
     /// Cache root directory.
@@ -281,7 +290,7 @@ impl ArtifactWorkspacePort for LocalArtifactCache {
     async fn remove_temp(&self, path: &Path) -> Result<(), NodError> {
         let tmp = self.root.join("tmp");
         if !path.starts_with(&tmp) {
-            return Err(ArtifactError::PathTraversal(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "refusing to remove non-temporary path {}",
                 path.display()
             ))
@@ -516,6 +525,32 @@ impl ArtifactWorkspacePort for LocalArtifactCache {
             .into());
         }
         Ok(Some((manifest, manifest_hash)))
+    }
+
+    async fn available_bytes(&self) -> Result<u64, NodError> {
+        if let Some(bytes) = self.free_space_override {
+            return Ok(bytes);
+        }
+        let path = if self.root.exists() {
+            self.root.clone()
+        } else {
+            self.root.parent().unwrap_or(Path::new("/")).to_path_buf()
+        };
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| NodError::artifact("artifact.io", "cache path contains NUL bytes"))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if result != 0 {
+            return Err(NodError::artifact(
+                "artifact.io",
+                format!(
+                    "cannot stat filesystem for {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        Ok((stat.f_frsize as u64).saturating_mul(stat.f_bavail as u64))
     }
 }
 

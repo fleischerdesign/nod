@@ -79,7 +79,8 @@ use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
-use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
+use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     build_artifacts_root, LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter,
     NodeProtocolBuildTransport, PrivateBuildBuilderStateStore, RemoteBuildArtifactTransfer,

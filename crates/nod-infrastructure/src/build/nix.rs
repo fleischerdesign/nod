@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
-use crate::artifacts::LocalNixStoreAdapter;
-use nod_domain::artifact::{validate_nix_store_path, ArtifactCancellation, ArtifactHash};
+use crate::build::nix_store::LocalNixStoreAdapter;
+use nod_domain::artifact::{ArtifactCancellation, ArtifactHash};
 use nod_domain::build::descriptor::{
     ActionKind, ActionSchema, BuildRebuildSupport, BuildRequirements, BuildSystemDescriptor,
     BuildSystemId, FeatureLabel, IsolationPolicy, NetworkPolicy, OutputName, PlatformLabel,
@@ -55,13 +55,18 @@ use nod_domain::build::model::{
 use nod_domain::build::verify::{compare_rebuild_digests, CanonicalOutputDigest};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
-use nod_domain::ports::artifact::{GcRootLeasePort, NixStorePort};
+use nod_domain::ports::artifact::GcRootLeasePort;
 use nod_domain::ports::build::{
     BuildCanonicalDigestRequest, BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort,
     BuildStepExecutionRequest, BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter,
     BuildVerificationOutcome, BuildVerificationRequest,
 };
 use nod_domain::ports::store_path::StorePathDistributionPort;
+
+fn validate_nix_store_path(value: &str) -> Result<(), BuildError> {
+    nod_domain::store_path::validate_nix_store_path(value)
+        .map_err(|error| BuildError::GraphInvalid(error.to_string()))
+}
 
 /// Open Nix adapter id.
 pub const NIX_ADAPTER_ID: &str = "nix";
@@ -500,19 +505,16 @@ pub(crate) async fn canonical_nar_digest(
 ) -> Result<CanonicalDigest, BuildError> {
     validate_nix_store_path(store_path)
         .map_err(|error| BuildError::OutputMismatch(error.to_string()))?;
-    let metadata = store
-        .query_path_info(store_path)
+    let nar_hash = store
+        .query_nar_hash(store_path)
         .await
-        .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
-    let entry = metadata.path(store_path).ok_or_else(|| {
-        BuildError::OutputCorrupt(format!(
-            "store path `{store_path}` is missing from path-info closure metadata"
-        ))
-    })?;
-    let nar_hash = entry.nar_hash.as_deref().ok_or_else(|| {
-        BuildError::OutputCorrupt(format!("store path `{store_path}` has no NAR hash"))
-    })?;
-    canonical_nar_digest_from_path_info(nar_hash)
+        .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?
+        .ok_or_else(|| {
+            BuildError::OutputCorrupt(format!(
+                "store path `{store_path}` has no NAR hash in path-info metadata"
+            ))
+        })?;
+    canonical_nar_digest_from_path_info(&nar_hash)
 }
 
 async fn compute_flat_content_sha256(

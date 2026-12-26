@@ -13,7 +13,8 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::{parse_nix_signature, validate_nix_store_path, ArtifactError, ArtifactHash};
+use crate::artifact::{ArtifactError, ArtifactHash};
+use crate::cache::errors::{parse_nix_signature, validate_nix_store_path};
 use crate::cache::model::{CacheCompression, CacheLimits};
 use crate::time::{now, Timestamp};
 
@@ -542,7 +543,7 @@ pub fn store_path_hash(store_path: &str) -> Result<&str, ArtifactError> {
     validate_nix_store_path(store_path)?;
     let base = store_path
         .strip_prefix("/nix/store/")
-        .ok_or_else(|| ArtifactError::InvalidStorePath(store_path.to_string()))?;
+        .ok_or_else(|| ArtifactError::InvalidInput(store_path.to_string()))?;
     Ok(&base[..32])
 }
 
@@ -591,7 +592,7 @@ pub fn validate_ca_field(value: &str) -> Result<(), ArtifactError> {
 pub fn reference_basename(path: &str) -> Result<&str, ArtifactError> {
     validate_nix_store_path(path)?;
     path.strip_prefix("/nix/store/")
-        .ok_or_else(|| ArtifactError::InvalidStorePath(path.to_string()))
+        .ok_or_else(|| ArtifactError::InvalidInput(path.to_string()))
 }
 
 /// Parses a Nix secret key file's text content (permissions must be checked at

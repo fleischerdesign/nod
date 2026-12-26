@@ -11,12 +11,13 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::{validate_nix_store_path, ArtifactHash};
+use crate::artifact::ArtifactHash;
 use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
 use crate::health::HealthVerdict;
 use crate::identity::{NodeId, NodeKeypair, Nonce, Signature};
 use crate::node_config::GitOpsPullAction;
+use crate::store_path::validate_nix_store_path;
 use crate::time::Timestamp;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 

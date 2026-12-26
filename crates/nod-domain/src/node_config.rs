@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artifact::{
     ArtifactLimits, ArtifactTrustPolicy, DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS,
-    DEFAULT_MAX_CLOSURE_PATHS, DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
+    DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
 };
 use crate::cache::CacheConfig;
 use crate::capability::{
@@ -1202,14 +1202,13 @@ impl ArtifactsConfig {
             max_blob_bytes: self.max_blob_bytes,
             max_chunk_bytes: self.max_chunk_bytes,
             max_chunks: self.max_chunks as usize,
-            max_closure_paths: DEFAULT_MAX_CLOSURE_PATHS,
             max_manifest_bytes: self.max_manifest_bytes as usize,
             max_parallel_pulls: self.max_parallel_pulls as usize,
         }
     }
 
     /// Effective trust policy for generic artifact transfer.
-    pub fn trust_policy(&self) -> Result<ArtifactTrustPolicy, NodError> {
+    pub fn artifact_trust_policy(&self) -> Result<ArtifactTrustPolicy, NodError> {
         let trusted_nodes = self
             .trusted_nodes
             .iter()
@@ -1220,9 +1219,7 @@ impl ArtifactsConfig {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ArtifactTrustPolicy {
             trusted_nodes,
-            trusted_nix_public_keys: Vec::new(),
             require_manifest_signature: self.require_manifest_signature,
-            require_nix_signatures: false,
         })
     }
 
@@ -2887,10 +2884,9 @@ published_root_ttl_secs = 7200
             config.artifacts.resolved_cache_dir(&config.state),
             PathBuf::from("/var/lib/nod/shared/artifacts")
         );
-        let policy = config.artifacts.trust_policy().unwrap();
+        let policy = config.artifacts.artifact_trust_policy().unwrap();
         assert_eq!(policy.trusted_nodes.len(), 1);
         assert!(policy.require_manifest_signature);
-        assert!(!policy.require_nix_signatures);
     }
 
     #[test]

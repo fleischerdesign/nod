@@ -11,7 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
+use crate::artifact::{ArtifactError, ArtifactHash};
+use crate::cache::errors::validate_nix_store_path;
 use crate::cache::model::{
     CacheLimits, CacheMetrics, CacheNamespace, CacheQuota, NarChunk, StorePathManifest,
 };
@@ -1305,12 +1306,12 @@ pub fn validate_upstream_narinfo(
     }
     let references: Vec<String> = manifest.reference_basenames()?;
     if info.references != references {
-        return Err(ArtifactError::ClosureIncomplete(
+        return Err(ArtifactError::InvalidInput(
             "upstream narinfo references do not match manifest".into(),
         ));
     }
     if info.deriver != manifest.deriver_basename()? {
-        return Err(ArtifactError::ClosureIncomplete(
+        return Err(ArtifactError::InvalidInput(
             "upstream narinfo deriver does not match manifest".into(),
         ));
     }

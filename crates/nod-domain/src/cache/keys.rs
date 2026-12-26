@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::{parse_nix_public_key, validate_nix_store_path, ArtifactError};
+use crate::artifact::ArtifactError;
+use crate::cache::errors::{parse_nix_public_key, validate_nix_store_path};
 use crate::time::Timestamp;
 
 /// Version of persisted per-namespace key lifecycle state.

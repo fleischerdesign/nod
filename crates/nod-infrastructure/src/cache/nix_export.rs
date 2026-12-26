@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use nod_domain::artifact::{
-    ensure_disk_space, required_import_space, validate_nix_store_path, ArtifactError, ArtifactHash,
-};
+use nod_domain::artifact::{ensure_disk_space, required_import_space, ArtifactError, ArtifactHash};
 use nod_domain::cache::model::{
     CacheLimits, CacheTrustPolicy, StorePathManifest, StorePathMetadata,
 };
@@ -24,6 +22,7 @@ use nod_domain::store_path::{
 };
 use nod_domain::time::now;
 
+use crate::cache::validate_nix_store_path;
 use crate::store_path::nix::LocalStorePathNix;
 
 /// Nix CLI NAR export adapter.
@@ -39,7 +38,7 @@ fn map_error(error: StorePathError) -> NodError {
         StorePathError::HashMismatch { .. } => {
             NodError::artifact("artifact.hash_mismatch", error.detail())
         }
-        StorePathError::Path(_) => NodError::artifact("artifact.path", error.detail()),
+        StorePathError::Path(_) => NodError::artifact("artifact.invalid", error.detail()),
         StorePathError::PathConflict(_) => NodError::artifact("cache.conflict", error.detail()),
         StorePathError::Io(_) => NodError::artifact("cache.io", error.detail()),
         StorePathError::GcRoot(_) => NodError::artifact("cache.gc_root", error.detail()),
@@ -166,7 +165,7 @@ impl CacheNixExportPort for LocalCacheNixExport {
             out.push(cache_metadata(entry)?);
         }
         if !found_root {
-            return Err(ArtifactError::ClosureIncomplete(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "root `{root}` is missing from nix path-info output"
             ))
             .into());
@@ -220,7 +219,7 @@ impl CacheNixExportPort for LocalCacheNixExport {
                 .link_path
                 .starts_with(self.shared.gc_roots().leases_dir())
         {
-            return Err(ArtifactError::PathTraversal(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "refusing to remove non-lease GC root {}",
                 lease.link_path.display()
             ))
@@ -314,7 +313,7 @@ impl CacheNixExportPort for LocalCacheNixExport {
             .verify_closure_complete(root, expected_paths)
             .await
             .map_err(|error| match error {
-                StorePathError::Closure(detail) => ArtifactError::ClosureIncomplete(detail).into(),
+                StorePathError::Closure(detail) => ArtifactError::InvalidInput(detail).into(),
                 other => map_error(other),
             })
     }

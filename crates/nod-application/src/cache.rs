@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use nod_domain::actor::Actor;
-use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
+use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::cache::config::CacheSigningConfig;
 use nod_domain::cache::keys::{
@@ -34,6 +34,7 @@ use nod_domain::ports::cache::{
     CacheNarIngestRequest, CacheNixExportPort, CacheNixSignerPort, CachePorts,
 };
 use nod_domain::ports::events::EventSink;
+use nod_domain::store_path::{parse_nix_public_key, validate_nix_store_path};
 use nod_domain::time::Timestamp;
 
 /// Actor/correlation context for cache operations (audit and metering).
@@ -838,7 +839,7 @@ impl CacheService {
                 .await?
                 .is_none()
             {
-                return Err(ArtifactError::ClosureIncomplete(format!(
+                return Err(ArtifactError::InvalidInput(format!(
                     "store path {store_path} references {reference} which is not present in namespace {namespace}"
                 ))
                 .into());
@@ -919,7 +920,7 @@ impl CacheService {
                 .public_keys()
                 .into_iter()
                 .map(|public_key| {
-                    nod_domain::artifact::parse_nix_public_key(&public_key)
+                    parse_nix_public_key(&public_key)
                         .map(|(name, _)| name)
                         .map_err(|error| {
                             NodError::config(format!(
@@ -1049,7 +1050,7 @@ impl CacheService {
                 .public_keys()
                 .into_iter()
                 .map(|public_key| {
-                    nod_domain::artifact::parse_nix_public_key(&public_key)
+                    parse_nix_public_key(&public_key)
                         .map(|(name, _)| name)
                         .map_err(|error| {
                             NodError::config(format!(
@@ -1114,7 +1115,7 @@ impl CacheService {
         let mut seen = BTreeSet::new();
         if let Some(signer) = &self.ports.signer {
             for public_key in signer.public_keys() {
-                let (key_name, _) = nod_domain::artifact::parse_nix_public_key(&public_key)?;
+                let (key_name, _) = parse_nix_public_key(&public_key)?;
                 if !seen.insert(key_name.clone()) {
                     continue;
                 }
@@ -1200,7 +1201,7 @@ impl CacheService {
             .public_keys()
             .into_iter()
             .map(|public_key| {
-                nod_domain::artifact::parse_nix_public_key(&public_key)
+                parse_nix_public_key(&public_key)
                     .map(|(name, _)| name)
                     .map_err(|error| NodError::config(error.to_string()))
             })
@@ -1325,7 +1326,7 @@ impl CacheService {
             ));
         }
         if let Some(public_key) = &request.public_key {
-            let (name, _) = nod_domain::artifact::parse_nix_public_key(public_key)?;
+            let (name, _) = parse_nix_public_key(public_key)?;
             if name != request.key_name {
                 return Err(NodError::artifact(
                     "cache.keys.invalid",
@@ -2328,7 +2329,7 @@ impl CacheService {
             .trusted_nix_keys
             .iter()
             .filter(|key| {
-                nod_domain::artifact::parse_nix_public_key(key)
+                parse_nix_public_key(key)
                     .map(|(name, _)| !revoked.contains(&name))
                     .unwrap_or(false)
             })
@@ -2338,7 +2339,7 @@ impl CacheService {
         if nod_domain::cache::nix::verify_nix_fingerprint(&fingerprint, &info.sigs, &trusted)? {
             Ok(())
         } else {
-            Err(ArtifactError::UntrustedNixSignature(format!(
+            Err(ArtifactError::SignatureInvalid(format!(
                 "no trusted Nix signature for upstream {}",
                 info.store_path
             ))
@@ -4188,16 +4189,14 @@ fn order_closure_paths(
     root: &str,
 ) -> Result<Vec<StorePathMetadata>, NodError> {
     if paths.is_empty() {
-        return Err(
-            ArtifactError::ClosureIncomplete("Nix store query returned no paths".into()).into(),
-        );
+        return Err(ArtifactError::InvalidInput("Nix store query returned no paths".into()).into());
     }
     let by_path: BTreeMap<String, StorePathMetadata> = paths
         .iter()
         .map(|entry| (entry.store_path.clone(), entry.clone()))
         .collect();
     if !by_path.contains_key(root) {
-        return Err(ArtifactError::ClosureIncomplete(format!(
+        return Err(ArtifactError::InvalidInput(format!(
             "root {root} is missing from closure metadata"
         ))
         .into());

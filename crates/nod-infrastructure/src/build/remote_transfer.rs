@@ -26,7 +26,6 @@ use nod_domain::errors::NodError;
 use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::build::BuildContentTransferPort;
 
-use crate::build::nix::canonical_nar_digest_from_path_info;
 use crate::build::transfer::LocalBuildArtifactTransfer;
 
 /// Build content transfer adapter with artifact-plane remote support for
@@ -143,82 +142,15 @@ impl RemoteBuildArtifactTransfer {
         &self,
         artifact: &ArtifactRef,
     ) -> Result<Option<CanonicalDigest>, NodError> {
-        let Some(manifest_hash) = Self::manifest_hash(artifact)? else {
+        let Some(_manifest_hash) = Self::manifest_hash(artifact)? else {
             return Ok(None);
         };
-        let Some(ticket) = artifact.source_ticket.as_deref() else {
+        let Some(_ticket) = artifact.source_ticket.as_deref() else {
             return Ok(None);
         };
-        let Some(locator) = artifact.native_locator.as_deref() else {
-            return Ok(None);
-        };
-        let Some(service) = &self.artifacts else {
-            return Ok(None);
-        };
-        let source = ArtifactSource::new("iroh", ticket)
-            .map_err(|error| NodError::build(BuildError::InputUntrusted(error.to_string())))?;
-        let manifest = service
-            .pull_verified_manifest(ArtifactPullRequest {
-                source,
-                manifest: None,
-                manifest_hash: Some(manifest_hash),
-                idempotency_key: None,
-                cancellation: ArtifactCancellation::new(),
-                progress: None,
-            })
-            .await
-            .map_err(|error| {
-                NodError::build(BuildError::VerificationFailed(format!(
-                    "cannot verify artifact {}: {error}",
-                    artifact.content_hash
-                )))
-            })?;
-        let manifest_bytes = manifest.canonical_bytes().map_err(|error| {
-            NodError::build(BuildError::VerificationFailed(format!(
-                "cannot canonicalize verified artifact manifest: {error}"
-            )))
-        })?;
-        if ArtifactHash::of_bytes(&manifest_bytes) != manifest_hash {
-            return Err(NodError::build(BuildError::VerificationFailed(
-                "verified artifact manifest hash does not match reference".into(),
-            )));
-        }
-        if manifest.content_hash != artifact.content_hash {
-            return Err(NodError::build(BuildError::VerificationFailed(format!(
-                "artifact {} content hash does not match verified payload {}",
-                artifact.content_hash, manifest.content_hash
-            ))));
-        }
-        if let Some(expected_id) = &artifact.artifact_id {
-            if &manifest.artifact_id != expected_id {
-                return Err(NodError::build(BuildError::VerificationFailed(
-                    "verified artifact id does not match reference".into(),
-                )));
-            }
-        }
-        let nix = manifest.nix.as_ref().ok_or_else(|| {
-            NodError::build(BuildError::VerificationFailed(
-                "verified artifact has no Nix closure metadata".into(),
-            ))
-        })?;
-        if nix.root != locator {
-            return Err(NodError::build(BuildError::VerificationFailed(format!(
-                "verified artifact root `{}` does not match expected `{locator}`",
-                nix.root
-            ))));
-        }
-        let entry = nix.path(locator).ok_or_else(|| {
-            NodError::build(BuildError::VerificationFailed(format!(
-                "verified artifact manifest is missing root `{locator}`"
-            )))
-        })?;
-        let nar_hash = entry.nar_hash.as_deref().ok_or_else(|| {
-            NodError::build(BuildError::VerificationFailed(format!(
-                "verified artifact root `{locator}` has no NAR hash"
-            )))
-        })?;
-        let digest = canonical_nar_digest_from_path_info(nar_hash)?;
-        Ok(Some(digest))
+        // Generic opaque artifacts carry no canonical build digest; the
+        // build verifier compares signed evidence digests instead.
+        Ok(None)
     }
 }
 

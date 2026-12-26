@@ -1383,8 +1383,6 @@ mod tests {
             content_hash: ArtifactHash::of_bytes(b"x"),
             size_bytes: 1,
             chunks: Vec::new(),
-            nix_store_path: None,
-            nix: None,
             serving_node_id: test_node_id(3),
             manifest_signature: None,
             created_at: from_unix_secs(1_700_000_000),

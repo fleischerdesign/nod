@@ -15,10 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::artifact::{
-    parse_nix_public_key, parse_nix_signature, validate_nix_store_path, ArtifactError, ArtifactHash,
-};
+use crate::artifact::{ArtifactError, ArtifactHash};
 use crate::cache::build_through::{CacheBuildThroughMetrics, CacheBuildThroughStatus};
+use crate::cache::errors::{parse_nix_public_key, parse_nix_signature, validate_nix_store_path};
 use crate::cache::nix::{
     store_path_fingerprint, validate_ca_field, validate_reference_basename, NarInfo, NixSha256,
 };
@@ -476,11 +475,9 @@ pub fn cache_error_from_store_path(error: crate::store_path::StorePathError) -> 
     use crate::store_path::StorePathError as E;
     match error {
         E::TrustSignature(_) => ArtifactError::SignatureInvalid(error.detail()),
-        E::TrustNix(_) | E::TrustNixRevoked(_) => {
-            ArtifactError::UntrustedNixSignature(error.detail())
-        }
+        E::TrustNix(_) | E::TrustNixRevoked(_) => ArtifactError::SignatureInvalid(error.detail()),
         E::Limit(_) => ArtifactError::LimitExceeded(error.detail()),
-        E::Path(_) => ArtifactError::InvalidStorePath(error.detail()),
+        E::Path(_) => ArtifactError::InvalidInput(error.detail()),
         E::HashMismatch { expected, actual } => ArtifactError::HashMismatch { expected, actual },
         E::DiskSpace {
             required,
@@ -492,7 +489,7 @@ pub fn cache_error_from_store_path(error: crate::store_path::StorePathError) -> 
         E::Cancelled => ArtifactError::Cancelled,
         E::NotFound(_) => ArtifactError::NotFound(error.detail()),
         E::Closure(_) | E::ClosureMismatch(_) | E::ClosureStale(_) => {
-            ArtifactError::ClosureIncomplete(error.detail())
+            ArtifactError::InvalidInput(error.detail())
         }
         E::Unavailable(_) | E::UnavailableFeature(_) | E::RateLimited(_) | E::Busy(_) => {
             ArtifactError::Unavailable(error.detail())
@@ -598,7 +595,7 @@ impl StorePathManifest {
                 validate_nix_store_path(deriver)?;
                 let base = deriver
                     .strip_prefix("/nix/store/")
-                    .ok_or_else(|| ArtifactError::InvalidStorePath(deriver.clone()))?;
+                    .ok_or_else(|| ArtifactError::InvalidInput(deriver.clone()))?;
                 validate_reference_basename(base)?;
                 Ok(Some(base.to_string()))
             }
@@ -612,7 +609,7 @@ impl StorePathManifest {
         for reference in &self.references {
             let base = reference
                 .strip_prefix("/nix/store/")
-                .ok_or_else(|| ArtifactError::InvalidStorePath(reference.clone()))?;
+                .ok_or_else(|| ArtifactError::InvalidInput(reference.clone()))?;
             validate_reference_basename(base)?;
             names.push(base.to_string());
         }
@@ -826,13 +823,13 @@ impl CacheTrustPolicy {
         {
             crate::store_path::trust::NixSignatureVerification::Trusted => Ok(()),
             crate::store_path::trust::NixSignatureVerification::Revoked => {
-                Err(ArtifactError::UntrustedNixSignature(format!(
+                Err(ArtifactError::SignatureInvalid(format!(
                     "signature for {} is revoked",
                     manifest.store_path
                 )))
             }
             crate::store_path::trust::NixSignatureVerification::MissingOrUntrusted => {
-                Err(ArtifactError::UntrustedNixSignature(format!(
+                Err(ArtifactError::SignatureInvalid(format!(
                     "no trusted Nix signature for {}",
                     manifest.store_path
                 )))

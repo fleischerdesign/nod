@@ -16,7 +16,7 @@ use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
+use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::model::CacheLimits;
 use nod_domain::cache::nix::{store_path_hash, validate_relative_nar_url, NarInfo, NixSha256};
 use nod_domain::errors::NodError;
@@ -24,6 +24,7 @@ use nod_domain::node_config::HttpCacheConfig;
 use nod_domain::ports::cache_peer::CacheUpstreamHttpPort;
 
 use crate::cache::compression::decompress_file_to_path;
+use crate::cache::validate_nix_store_path;
 
 /// Read-only HTTP upstream cache adapter.
 #[derive(Debug, Clone)]

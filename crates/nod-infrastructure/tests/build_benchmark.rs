@@ -41,7 +41,7 @@ use nod_domain::ports::build::{
 };
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::time::from_unix_secs;
-use nod_infrastructure::artifacts::LocalNixStoreAdapter;
+use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildExecutor, NixBuildPlanner,
 };

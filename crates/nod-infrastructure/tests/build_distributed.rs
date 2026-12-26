@@ -32,7 +32,7 @@ use nod_domain::build::{BuildError, BuildSystemDescriptor};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
-use nod_domain::ports::artifact::{GcRootLeasePort, NixStorePort};
+use nod_domain::ports::artifact::GcRootLeasePort;
 use nod_domain::ports::build::{
     BuildAdapterRegistryPort, BuildCanonicalDigestRequest, BuildContentTransferPort,
     BuildInputArtifactMaterialization, BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort,
@@ -40,7 +40,7 @@ use nod_domain::ports::build::{
     BuildVerificationOutcome, BuildVerificationRequest,
 };
 use nod_domain::ports::store_path::StorePathDistributionPort;
-use nod_infrastructure::artifacts::LocalNixStoreAdapter;
+use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     parse_nix_action_payload, LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter,
     NixBuildExecutor, NixBuildPlanner, NixBuildVerifier, NIX_REBUILD_OPT_IN_SETTING,

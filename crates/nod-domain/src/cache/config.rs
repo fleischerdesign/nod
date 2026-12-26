@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::{parse_nix_public_key, validate_nix_store_path};
+use crate::cache::errors::{parse_nix_public_key, validate_nix_store_path};
 use crate::cache::keys::{validate_derivation_path, validate_key_name};
 use crate::cache::model::{
     CacheCompression, CacheLimits, CacheNamespace, CacheNamespaceRecord, CacheQuota,

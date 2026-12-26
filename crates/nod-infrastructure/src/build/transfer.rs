@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use crate::artifacts::nix::LocalNixStoreAdapter;
+use crate::build::nix_store::LocalNixStoreAdapter;
 use nod_application::store_path::StoreDistributionService;
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::build::descriptor::VerificationMode;
@@ -20,7 +20,7 @@ use nod_domain::build::model::{
 };
 use nod_domain::build::scheduler::CachedOutputPresence;
 use nod_domain::errors::NodError;
-use nod_domain::ports::artifact::{GcRootLease, GcRootLeasePort, NixStorePort};
+use nod_domain::ports::artifact::{GcRootLease, GcRootLeasePort};
 use nod_domain::ports::build::BuildContentTransferPort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use serde::{Deserialize, Serialize};

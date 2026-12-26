@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
+use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::config::CachePeerCacheConfig;
 use nod_domain::cache::model::{CacheNamespace, StorePathManifest, StoredManifestEntry};
 use nod_domain::cache::peer::{
@@ -26,6 +26,7 @@ use nod_domain::ports::cache_peer::CachePeerCachePort;
 use nod_domain::time::{from_unix_secs, Timestamp};
 
 use crate::cache::storage::{cleanup_files_recursive, write_atomic_shared_bytes};
+use crate::cache::validate_nix_store_path;
 use crate::state::shared::ensure_shared_dir;
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;

@@ -17,12 +17,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use nod_domain::artifact::{nix_base32_encode, ArtifactError, ArtifactHash};
+use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::NixSha256;
 use nod_domain::cache::peer::CacheNarScan;
 use nod_domain::errors::NodError;
 use nod_domain::ports::cache::{CacheDataPort, CacheNarIngestRequest, CacheStoragePort};
+use nod_domain::store_path::nix_base32_encode;
 
 use crate::cache::compression::{
     compress_bytes, decompress_bytes, decompress_file_to_path, validate_level, DEFAULT_ZSTD_LEVEL,
@@ -1105,7 +1106,7 @@ impl CacheStoragePort for LocalCacheStorage {
         len: u64,
     ) -> Result<Vec<u8>, NodError> {
         if !path.starts_with(&self.tmp_dir) {
-            return Err(ArtifactError::PathTraversal(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "refusing to read non-temp path {}",
                 path.display()
             ))
@@ -1121,7 +1122,7 @@ impl CacheStoragePort for LocalCacheStorage {
         data: &[u8],
     ) -> Result<(), NodError> {
         if !path.starts_with(&self.tmp_dir) {
-            return Err(ArtifactError::PathTraversal(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "refusing to write non-temp path {}",
                 path.display()
             ))
@@ -1173,7 +1174,7 @@ impl CacheStoragePort for LocalCacheStorage {
 
     async fn remove_temp_file(&self, path: &Path) -> Result<(), NodError> {
         if !path.starts_with(&self.tmp_dir) {
-            return Err(ArtifactError::PathTraversal(format!(
+            return Err(ArtifactError::InvalidInput(format!(
                 "refusing to remove non-temp path {}",
                 path.display()
             ))

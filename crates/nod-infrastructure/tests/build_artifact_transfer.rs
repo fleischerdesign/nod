@@ -18,7 +18,7 @@ use nod_domain::node_config::IrohTransportConfig;
 use nod_domain::ports::build::BuildContentTransferPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_infrastructure::artifacts::{
-    IrohArtifactDataPlane, LocalArtifactCache, LocalNixStoreAdapter, ARTIFACT_BLOBS_ALPN,
+    IrohArtifactDataPlane, LocalArtifactCache, ARTIFACT_BLOBS_ALPN,
 };
 use nod_infrastructure::build::{LocalBuildArtifactTransfer, RemoteBuildArtifactTransfer};
 use nod_infrastructure::transport::{IrohBindOptions, IrohTransport};
@@ -110,33 +110,23 @@ async fn graph_document_transfers_between_nodes_over_iroh_artifact_plane() {
     );
     target_plane.attach(&target_transport).unwrap();
 
-    let source_nix = Arc::new(LocalNixStoreAdapter::new(
-        Some(temp.path().join("source-store")),
-        temp.path().join("source-gcroots"),
-    ));
-    let target_nix = Arc::new(LocalNixStoreAdapter::new(
-        Some(temp.path().join("target-store")),
-        temp.path().join("target-gcroots"),
-    ));
     let source_service = Arc::new(
-        ArtifactService::new(source_cache.clone(), source_cache.clone(), source_nix)
+        ArtifactService::new(source_cache.clone(), source_cache.clone())
             .with_signer(Arc::new(source_key.clone()))
             .with_source(source_plane.clone())
             .with_local_ticket(source_transport.ticket().unwrap().encode().unwrap())
             .with_trust(ArtifactTrustPolicy {
                 trusted_nodes: vec![target_key.node_id()],
                 require_manifest_signature: true,
-                ..ArtifactTrustPolicy::default()
             }),
     );
     let target_service = Arc::new(
-        ArtifactService::new(target_cache.clone(), target_cache.clone(), target_nix)
+        ArtifactService::new(target_cache.clone(), target_cache.clone())
             .with_signer(Arc::new(target_key.clone()))
             .with_source(target_plane.clone())
             .with_trust(ArtifactTrustPolicy {
                 trusted_nodes: vec![source_key.node_id()],
                 require_manifest_signature: true,
-                ..ArtifactTrustPolicy::default()
             }),
     );
 
