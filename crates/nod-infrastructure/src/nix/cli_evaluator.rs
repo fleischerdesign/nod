@@ -895,6 +895,51 @@ impl NixCliEvaluator {
             },
         }
     }
+
+    /// Parses the materialized store path from `nix flake prefetch --json`.
+    ///
+    /// CppNix returns `storePath` alongside locked/original metadata; some
+    /// Nix/Lix variants also expose `path`.
+    fn parse_prefetch_store_path(value: &serde_json::Value) -> Option<PathBuf> {
+        ["storePath", "path"].into_iter().find_map(|key| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| path.starts_with("/nix/store/"))
+                .map(PathBuf::from)
+        })
+    }
+
+    /// Whether a metadata snapshot needs `nix flake prefetch` before use.
+    ///
+    /// CppNix's `nix flake metadata --json` computes the `/nix/store/...-source`
+    /// path without materializing it; Lix already writes it to the store.
+    fn source_snapshot_needs_materialization<F>(snapshot: &SourceSnapshot, path_exists: F) -> bool
+    where
+        F: Fn(&Path) -> bool,
+    {
+        snapshot.pinned && !path_exists(&snapshot.source_path)
+    }
+
+    /// Applies `nix flake prefetch --json` output to a pinned snapshot, only
+    /// accepting an existing `/nix/store/...` path.
+    fn apply_prefetch_snapshot<F>(
+        snapshot: &SourceSnapshot,
+        prefetch_value: &serde_json::Value,
+        path_exists: F,
+    ) -> Option<SourceSnapshot>
+    where
+        F: Fn(&Path) -> bool,
+    {
+        let source_path = Self::parse_prefetch_store_path(prefetch_value)?;
+        if !path_exists(&source_path) {
+            return None;
+        }
+        let mut updated = snapshot.clone();
+        updated.source_path = source_path;
+        updated.pinned = true;
+        Some(updated)
+    }
 }
 
 #[async_trait]
@@ -979,11 +1024,30 @@ impl EvaluatorPort for NixCliEvaluator {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
             return Ok(SourceSnapshot::checkout(fallback, flake_path));
         };
-        Ok(Self::parse_source_snapshot(
-            &value,
-            fallback_revision,
-            flake_path,
-        ))
+        let snapshot = Self::parse_source_snapshot(&value, fallback_revision, flake_path);
+        if !Self::source_snapshot_needs_materialization(&snapshot, |path| path.exists()) {
+            return Ok(snapshot);
+        }
+        // Nix/CppNix reports the computed `/nix/store/...-source` path without
+        // writing it to the store. Prefetch materializes that same source.
+        let output = Command::new("nix")
+            .args(["flake", "prefetch", "--json"])
+            .arg(&canonical)
+            .output()
+            .await;
+        let Ok(output) = output else {
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
+        };
+        if !output.status.success() {
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return Ok(SourceSnapshot::checkout(fallback, flake_path));
+        };
+        match Self::apply_prefetch_snapshot(&snapshot, &value, |path| path.exists()) {
+            Some(snapshot) => Ok(snapshot),
+            None => Ok(SourceSnapshot::checkout(fallback, flake_path)),
+        }
     }
 
     async fn resolve_closures(
@@ -1457,6 +1521,101 @@ mod tests {
             NixCliEvaluator::source_fallback_revision(None, "", Path::new("/repo")),
             "unpinned:/repo"
         );
+    }
+
+    #[test]
+    fn prefetch_output_prefers_store_path_and_falls_back_to_path() {
+        let cppnix = serde_json::json!({
+            "hash": "sha256-abc",
+            "locked": {"rev": "abc123"},
+            "original": {"type": "git", "url": "file:///repo"},
+            "storePath": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"
+        });
+        assert_eq!(
+            NixCliEvaluator::parse_prefetch_store_path(&cppnix),
+            Some(PathBuf::from(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source"
+            ))
+        );
+
+        let fallback = serde_json::json!({
+            "storePath": null,
+            "path": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source"
+        });
+        assert_eq!(
+            NixCliEvaluator::parse_prefetch_store_path(&fallback),
+            Some(PathBuf::from(
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source"
+            ))
+        );
+
+        assert_eq!(
+            NixCliEvaluator::parse_prefetch_store_path(
+                &serde_json::json!({"storePath": "/tmp/not-a-store-path"})
+            ),
+            None
+        );
+        assert_eq!(
+            NixCliEvaluator::parse_prefetch_store_path(&serde_json::json!({"hash": "sha256-x"})),
+            None
+        );
+    }
+
+    #[test]
+    fn metadata_existing_source_path_skips_prefetch_and_missing_path_uses_prefetch_result() {
+        let metadata = serde_json::json!({
+            "path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source",
+            "locked": {"rev": "abc123", "narHash": "sha256-abc"}
+        });
+        let snapshot =
+            NixCliEvaluator::parse_source_snapshot(&metadata, "fallback", Path::new("/repo"));
+        assert!(snapshot.pinned);
+
+        // Lix: metadata path already exists -> no prefetch is needed.
+        assert!(!NixCliEvaluator::source_snapshot_needs_materialization(
+            &snapshot,
+            |path| path == snapshot.source_path.as_path()
+        ));
+
+        // CppNix: metadata path is absent -> prefetch is needed.
+        assert!(NixCliEvaluator::source_snapshot_needs_materialization(
+            &snapshot,
+            |_| false
+        ));
+
+        // Not-pinned checkout snapshots are never prefetched.
+        let checkout = SourceSnapshot::checkout("fallback", "/repo");
+        assert!(!NixCliEvaluator::source_snapshot_needs_materialization(
+            &checkout,
+            |_| false
+        ));
+
+        let prefetch = serde_json::json!({
+            "hash": "sha256-abc",
+            "storePath": "/nix/store/ffffffffffffffffffffffffffffffff-source"
+        });
+        let updated = NixCliEvaluator::apply_prefetch_snapshot(&snapshot, &prefetch, |path| {
+            path == Path::new("/nix/store/ffffffffffffffffffffffffffffffff-source")
+        })
+        .expect("prefetch materialized snapshot");
+        assert_eq!(
+            updated.source_path,
+            PathBuf::from("/nix/store/ffffffffffffffffffffffffffffffff-source")
+        );
+        assert!(updated.pinned);
+        assert_eq!(updated.revision, "abc123");
+        assert_eq!(updated.digest.as_deref(), Some("sha256-abc"));
+
+        // A missing/invalid prefetch result must not replace a pinned snapshot.
+        assert!(
+            NixCliEvaluator::apply_prefetch_snapshot(&snapshot, &prefetch, |_| false).is_none()
+        );
+        assert!(NixCliEvaluator::apply_prefetch_snapshot(
+            &snapshot,
+            &serde_json::json!({"hash": "sha256-abc"}),
+            |_| true
+        )
+        .is_none());
     }
 
     #[test]
