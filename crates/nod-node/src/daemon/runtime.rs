@@ -1465,7 +1465,7 @@ impl DaemonRuntime {
                 );
                 let cache_peer = cache_runtime.as_ref().map(|cache| {
                     cache.peer_service()
-                        as Arc<dyn nod_domain::ports::cache_peer::CachePeerServePort>
+                        as Arc<dyn nod_domain::ports::store_path::StorePathServePort>
                 });
                 match NodeProtocolServer::start(
                     iroh.clone(),

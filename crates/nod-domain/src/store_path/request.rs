@@ -720,6 +720,7 @@ mod tests {
                 manifest_hash: ArtifactHash::of_bytes(b"m"),
                 signature: None,
                 chunk_count: 1,
+                tier: None,
             },
             pages: Vec::new(),
             manifest: StorePathManifest {

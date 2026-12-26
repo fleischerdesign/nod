@@ -29,7 +29,7 @@ use crate::cache::availability::SnapshotCacheAvailabilityHints;
 use crate::cache::build_executor::IrohCacheBuildExecutor;
 use crate::cache::http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 use crate::cache::index::RedbCacheIndex;
-use crate::cache::iroh_peer::IrohCachePeerClient;
+use crate::cache::iroh_peer::IrohStorePathCacheClient;
 use crate::cache::key_state::FileCacheKeyStateStore;
 use crate::cache::nix_export::LocalCacheNixExport;
 use crate::cache::peer_cache::LocalPeerCache;
@@ -170,7 +170,7 @@ impl RuntimeCache {
 
         let peer_options = CachePeerServiceOptions::from_node_config(config)?;
         let peer_client: Option<Arc<dyn CachePeerClientPort>> = match (&iroh, &keypair) {
-            (Some(iroh), Some(keypair)) => Some(Arc::new(IrohCachePeerClient::new(
+            (Some(iroh), Some(keypair)) => Some(Arc::new(IrohStorePathCacheClient::new(
                 config.clone(),
                 keypair.clone(),
                 (*iroh).clone(),

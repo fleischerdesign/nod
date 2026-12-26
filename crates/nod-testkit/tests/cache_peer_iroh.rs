@@ -49,11 +49,20 @@ use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
 };
 use nod_domain::ports::identity::IdentityStateStorePort;
+use nod_domain::ports::store_path::{
+    StorePathChunkStream as SharedChunkStream, StorePathManifestStream as SharedManifestStream,
+    StorePathServePort,
+};
 use nod_domain::ports::transport::TransportPort;
+use nod_domain::store_path::{
+    StoreClosurePage, StoreClosurePageRequest, StorePathChunkData as SharedChunkData,
+    StorePathChunkRequest, StorePathManifestChunkPage, StorePathManifestHeader,
+    StorePathManifestRequest, StorePathScope,
+};
 use nod_domain::time::{from_unix_secs, now, Timestamp};
 use nod_infrastructure::cache::{
-    ConfiguredCachePeerDiscovery, IrohCacheBuildExecutor, IrohCachePeerClient, LocalCacheNixExport,
-    LocalCacheStaging, LocalCacheStorage, LocalPeerCache, RedbCacheIndex,
+    ConfiguredCachePeerDiscovery, IrohCacheBuildExecutor, IrohStorePathCacheClient,
+    LocalCacheNixExport, LocalCacheStaging, LocalCacheStorage, LocalPeerCache, RedbCacheIndex,
 };
 use nod_infrastructure::identity_store::FileIdentityStateStore;
 use nod_infrastructure::node_protocol::NodeProtocolServer;
@@ -407,7 +416,7 @@ fn advertised_descriptor(node: &TestNode) -> NodeDescriptor {
 async fn start_peer_server(
     node: &TestNode,
     bind_options: IrohBindOptions,
-    handler: Arc<dyn CachePeerServePort>,
+    handler: Arc<dyn StorePathServePort>,
 ) -> RunningServer {
     let descriptor = NodeDescriptor {
         node_id: node.keypair.node_id().to_hex(),
@@ -422,7 +431,7 @@ async fn start_peer_server(
 async fn start_peer_server_with(
     node: &TestNode,
     bind_options: IrohBindOptions,
-    handler: Arc<dyn CachePeerServePort>,
+    handler: Arc<dyn StorePathServePort>,
     executor: Arc<dyn CapabilityExecutorPort>,
     descriptor: NodeDescriptor,
     policy: Option<Arc<PolicySet>>,
@@ -664,7 +673,7 @@ async fn iroh_direct_tier0_fetch_authorization_and_zero_duplication() {
         },
     )
     .await;
-    let client = Arc::new(IrohCachePeerClient::new(
+    let client = Arc::new(IrohStorePathCacheClient::new(
         target_config.clone(),
         Arc::new(target_key.clone()),
         target_transport.clone(),
@@ -765,7 +774,7 @@ async fn iroh_direct_tier0_fetch_authorization_and_zero_duplication() {
     );
     let outsider_transport =
         bind_client_transport(&outsider_config, &outsider_key, IrohBindOptions::default()).await;
-    let outsider_client = IrohCachePeerClient::new(
+    let outsider_client = IrohStorePathCacheClient::new(
         outsider_config,
         Arc::new(outsider_key),
         outsider_transport.clone(),
@@ -905,7 +914,7 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             },
         )
         .await;
-        let client = Arc::new(IrohCachePeerClient::new(
+        let client = Arc::new(IrohStorePathCacheClient::new(
             target_config.clone(),
             Arc::new(target_key.clone()),
             target_transport.clone(),
@@ -1011,7 +1020,7 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             None,
         )
         .await;
-        let corrupt_handler: Arc<dyn CachePeerServePort> = Arc::new(CorruptServe {
+        let corrupt_handler: Arc<dyn StorePathServePort> = Arc::new(CorruptServe {
             inner: corrupt.peer.clone(),
         });
         let corrupt_server =
@@ -1056,7 +1065,7 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             },
         )
         .await;
-        let client = Arc::new(IrohCachePeerClient::new(
+        let client = Arc::new(IrohStorePathCacheClient::new(
             target_config.clone(),
             Arc::new(target_key.clone()),
             target_transport.clone(),
@@ -1222,7 +1231,7 @@ async fn iroh_local_relay_tier0_fetch_works_without_direct_path() {
         .wait_online(Duration::from_secs(5))
         .await
         .unwrap();
-    let client = Arc::new(IrohCachePeerClient::new(
+    let client = Arc::new(IrohStorePathCacheClient::new(
         target_config.clone(),
         Arc::new(target_key.clone()),
         target_transport.clone(),
@@ -1265,21 +1274,29 @@ struct CorruptServe {
 }
 
 #[async_trait]
-impl CachePeerServePort for CorruptServe {
-    async fn peer_manifest(
+impl StorePathServePort for CorruptServe {
+    async fn closure_page(
         &self,
         peer: NodeId,
-        query: CachePeerManifestQuery,
-    ) -> Result<CachePeerManifestData, NodError> {
-        self.inner.peer_manifest(peer, query).await
+        request: StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, nod_domain::store_path::StorePathError> {
+        self.inner.closure_page(peer, request).await
     }
 
-    async fn peer_chunks(
+    async fn manifest_stream(
         &self,
         peer: NodeId,
-        query: CachePeerChunkQuery,
-    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
-        let inner = self.inner.peer_chunks(peer, query).await?;
+        request: StorePathManifestRequest,
+    ) -> Result<Box<dyn SharedManifestStream>, nod_domain::store_path::StorePathError> {
+        self.inner.manifest_stream(peer, request).await
+    }
+
+    async fn chunks(
+        &self,
+        peer: NodeId,
+        request: StorePathChunkRequest,
+    ) -> Result<Box<dyn SharedChunkStream>, nod_domain::store_path::StorePathError> {
+        let inner = self.inner.chunks(peer, request).await?;
         Ok(Box::new(CorruptChunkStream {
             inner,
             corrupted: false,
@@ -1288,13 +1305,15 @@ impl CachePeerServePort for CorruptServe {
 }
 
 struct CorruptChunkStream {
-    inner: Box<dyn CachePeerChunkStream>,
+    inner: Box<dyn SharedChunkStream>,
     corrupted: bool,
 }
 
 #[async_trait]
-impl CachePeerChunkStream for CorruptChunkStream {
-    async fn next_chunk(&mut self) -> Result<Option<CachePeerChunkData>, NodError> {
+impl SharedChunkStream for CorruptChunkStream {
+    async fn next_chunk(
+        &mut self,
+    ) -> Result<Option<SharedChunkData>, nod_domain::store_path::StorePathError> {
         let mut chunk = self.inner.next_chunk().await?;
         if let Some(chunk) = chunk.as_mut() {
             if !self.corrupted && !chunk.data.is_empty() {
@@ -1305,7 +1324,7 @@ impl CachePeerChunkStream for CorruptChunkStream {
         Ok(chunk)
     }
 
-    async fn close(&mut self) -> Result<(), NodError> {
+    async fn close(&mut self) -> Result<(), nod_domain::store_path::StorePathError> {
         self.inner.close().await
     }
 
@@ -1433,7 +1452,7 @@ async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlie
         },
     )
     .await;
-    let cache_client = Arc::new(IrohCachePeerClient::new(
+    let cache_client = Arc::new(IrohStorePathCacheClient::new(
         cache_config.clone(),
         Arc::new(cache_key.clone()),
         cache_client_transport.clone(),
@@ -1526,7 +1545,7 @@ async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlie
         },
     )
     .await;
-    let target_client = Arc::new(IrohCachePeerClient::new(
+    let target_client = Arc::new(IrohStorePathCacheClient::new(
         target_config.clone(),
         Arc::new(target_key.clone()),
         target_client_transport.clone(),
@@ -1624,7 +1643,7 @@ async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlie
         },
     )
     .await;
-    let wave_client = Arc::new(IrohCachePeerClient::new(
+    let wave_client = Arc::new(IrohStorePathCacheClient::new(
         wave_config.clone(),
         Arc::new(wave_target_key.clone()),
         wave_client_transport.clone(),
@@ -1676,7 +1695,7 @@ async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlie
     );
     let outsider_transport =
         bind_client_transport(&outsider_config, &outsider_key, IrohBindOptions::default()).await;
-    let outsider_client = IrohCachePeerClient::new(
+    let outsider_client = IrohStorePathCacheClient::new(
         outsider_config,
         Arc::new(outsider_key.clone()),
         outsider_transport.clone(),
@@ -1793,7 +1812,7 @@ async fn benchmark_direct_vs_local_relay_tier0_fetch() {
         IrohBindOptions::default(),
     )
     .await;
-    let direct_client = Arc::new(IrohCachePeerClient::new(
+    let direct_client = Arc::new(IrohStorePathCacheClient::new(
         direct_target_config.clone(),
         Arc::new(direct_target_key.clone()),
         direct_target_transport.clone(),
@@ -1876,7 +1895,7 @@ async fn benchmark_direct_vs_local_relay_tier0_fetch() {
         .wait_online(Duration::from_secs(5))
         .await
         .unwrap();
-    let relay_client = Arc::new(IrohCachePeerClient::new(
+    let relay_client = Arc::new(IrohStorePathCacheClient::new(
         relay_target_config.clone(),
         Arc::new(relay_target_key.clone()),
         relay_target_transport.clone(),
@@ -1990,72 +2009,241 @@ struct DeriverOverrideServe {
     original_hashes: Mutex<BTreeMap<String, ArtifactHash>>,
 }
 
-struct RemapManifestHashStream {
-    inner: Box<dyn CachePeerChunkStream>,
-    manifest_hash: ArtifactHash,
+fn manifest_header_for(
+    request_id: &str,
+    scope: StorePathScope,
+    manifest: &StorePathManifest,
+    tier: Option<CacheTier>,
+) -> Result<StorePathManifestHeader, NodError> {
+    Ok(StorePathManifestHeader {
+        request_id: request_id.to_string(),
+        scope,
+        version: manifest.version,
+        store_path: manifest.store_path.clone(),
+        nar_hash: manifest.nar_hash,
+        nar_size: manifest.nar_size,
+        chunking: manifest.chunking.clone(),
+        references: manifest.references.clone(),
+        deriver: manifest.deriver.clone(),
+        ca: manifest.ca.clone(),
+        sigs: manifest.sigs.clone(),
+        provenance: manifest.provenance.clone(),
+        serving_node_id: manifest.serving_node_id,
+        created_at: manifest.created_at,
+        manifest_hash: manifest.manifest_hash().map_err(NodError::from)?,
+        signature: manifest.signature,
+        chunk_count: manifest.chunks.len() as u64,
+        tier,
+    })
+}
+
+struct TestManifestStream {
+    header: StorePathManifestHeader,
+    manifest: StorePathManifest,
+    next_index: usize,
+    completed: bool,
+    closed: bool,
 }
 
 #[async_trait]
-impl CachePeerChunkStream for RemapManifestHashStream {
-    async fn next_chunk(&mut self) -> Result<Option<CachePeerChunkData>, NodError> {
-        Ok(self.inner.next_chunk().await?.map(|mut chunk| {
-            chunk.manifest_hash = self.manifest_hash;
-            chunk
+impl SharedManifestStream for TestManifestStream {
+    fn header(&self) -> &StorePathManifestHeader {
+        &self.header
+    }
+
+    async fn next_page(
+        &mut self,
+    ) -> Result<Option<StorePathManifestChunkPage>, nod_domain::store_path::StorePathError> {
+        if self.closed || self.completed {
+            return Ok(None);
+        }
+        let total = self.manifest.chunks.len();
+        if self.next_index >= total {
+            self.completed = true;
+            return Ok(None);
+        }
+        let end = (self.next_index + 1024).min(total);
+        let page = StorePathManifestChunkPage {
+            request_id: self.header.request_id.clone(),
+            scope: self.header.scope.clone(),
+            store_path: self.header.store_path.clone(),
+            manifest_hash: self.header.manifest_hash,
+            page_index: (self.next_index / 1024) as u64,
+            chunks: self.manifest.chunks[self.next_index..end].to_vec(),
+            complete: end == total,
+        };
+        self.next_index = end;
+        if page.complete {
+            self.completed = true;
+        }
+        Ok(Some(page))
+    }
+
+    async fn close(&mut self) -> Result<(), nod_domain::store_path::StorePathError> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+struct CacheToSharedStream {
+    inner: Box<dyn CachePeerChunkStream>,
+    scope: StorePathScope,
+    request_id: String,
+    store_path: String,
+    manifest_hash: ArtifactHash,
+    closed: bool,
+}
+
+#[async_trait]
+impl SharedChunkStream for CacheToSharedStream {
+    async fn next_chunk(
+        &mut self,
+    ) -> Result<Option<SharedChunkData>, nod_domain::store_path::StorePathError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let Some(chunk) = self.inner.next_chunk().await.map_err(|error| {
+            nod_domain::store_path::StorePathError::Unavailable(error.to_string())
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SharedChunkData {
+            request_id: self.request_id.clone(),
+            scope: self.scope.clone(),
+            store_path: self.store_path.clone(),
+            manifest_hash: self.manifest_hash,
+            chunk_index: chunk.chunk_index,
+            content_hash: chunk.content_hash,
+            raw_len: chunk.raw_len,
+            data: chunk.data,
         }))
     }
-    async fn close(&mut self) -> Result<(), NodError> {
-        self.inner.close().await
+
+    async fn close(&mut self) -> Result<(), nod_domain::store_path::StorePathError> {
+        self.closed = true;
+        self.inner
+            .close()
+            .await
+            .map_err(|error| nod_domain::store_path::StorePathError::Unavailable(error.to_string()))
     }
+
     fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
         self.inner.bandwidth_limit_bytes_per_sec()
     }
 }
 
 #[async_trait]
-impl CachePeerServePort for DeriverOverrideServe {
-    async fn peer_manifest(
+impl StorePathServePort for DeriverOverrideServe {
+    async fn closure_page(
         &self,
         peer: NodeId,
-        query: CachePeerManifestQuery,
-    ) -> Result<CachePeerManifestData, NodError> {
-        let mut data = self.inner.peer_manifest(peer, query).await?;
+        request: StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, nod_domain::store_path::StorePathError> {
+        self.inner.closure_page(peer, request).await
+    }
+
+    async fn manifest_stream(
+        &self,
+        peer: NodeId,
+        request: StorePathManifestRequest,
+    ) -> Result<Box<dyn SharedManifestStream>, nod_domain::store_path::StorePathError> {
+        let StorePathScope::Cache { namespace } = &request.scope else {
+            return Err(nod_domain::store_path::StorePathError::Denied(
+                "test cache wrapper only serves cache scope".into(),
+            ));
+        };
+        let mut data = self
+            .inner
+            .peer_manifest(
+                peer,
+                CachePeerManifestQuery {
+                    request_id: request.request_id.clone(),
+                    namespace: namespace.clone(),
+                    store_path: request.store_path.clone(),
+                    deriver: request.deriver_hint.clone(),
+                },
+            )
+            .await
+            .map_err(|error| {
+                nod_domain::store_path::StorePathError::Unavailable(error.to_string())
+            })?;
         if data.store_path == self.root && data.manifest.deriver.is_none() {
             let original = data.manifest_hash;
             data.manifest.deriver = Some(self.deriver.clone());
-            data.manifest.manifest_signer = None;
-            data.manifest.manifest_sig = None;
-            data.manifest.sign(&self.keypair)?;
-            data.manifest_hash = data.manifest.manifest_hash()?;
+            data.manifest.signature = None;
+            data.manifest.sign(&self.keypair).map_err(|error| {
+                nod_domain::store_path::StorePathError::TrustSignature(error.to_string())
+            })?;
+            data.manifest_hash = data.manifest.manifest_hash().map_err(|error| {
+                nod_domain::store_path::StorePathError::Invalid(error.to_string())
+            })?;
             self.original_hashes
                 .lock()
                 .unwrap()
                 .insert(data.store_path.clone(), original);
         }
-        Ok(data)
+        let header = manifest_header_for(
+            &request.request_id,
+            request.scope.clone(),
+            &data.manifest,
+            Some(data.tier),
+        )
+        .map_err(|error| nod_domain::store_path::StorePathError::Invalid(error.to_string()))?;
+        Ok(Box::new(TestManifestStream {
+            header,
+            manifest: data.manifest,
+            next_index: 0,
+            completed: false,
+            closed: false,
+        }))
     }
 
-    async fn peer_chunks(
+    async fn chunks(
         &self,
         peer: NodeId,
-        mut query: CachePeerChunkQuery,
-    ) -> Result<Box<dyn CachePeerChunkStream>, NodError> {
-        let requested_hash = query.manifest_hash;
-        let original = {
-            self.original_hashes
-                .lock()
-                .unwrap()
-                .get(&query.store_path)
-                .copied()
+        request: StorePathChunkRequest,
+    ) -> Result<Box<dyn SharedChunkStream>, nod_domain::store_path::StorePathError> {
+        let namespace = match &request.scope {
+            StorePathScope::Cache { namespace } => namespace.clone(),
+            StorePathScope::Core => {
+                return Err(nod_domain::store_path::StorePathError::Denied(
+                    "test cache wrapper only serves cache scope".into(),
+                ))
+            }
         };
-        if let Some(original) = original {
-            query.manifest_hash = original;
-            let inner = self.inner.peer_chunks(peer, query).await?;
-            return Ok(Box::new(RemapManifestHashStream {
-                inner,
-                manifest_hash: requested_hash,
-            }));
-        }
-        self.inner.peer_chunks(peer, query).await
+        let requested_hash = request.manifest_hash;
+        let original = self
+            .original_hashes
+            .lock()
+            .unwrap()
+            .get(&request.store_path)
+            .copied();
+        let manifest_hash = original.unwrap_or(requested_hash);
+        let inner = self
+            .inner
+            .peer_chunks(
+                peer,
+                CachePeerChunkQuery {
+                    request_id: request.request_id.clone(),
+                    namespace: namespace.clone(),
+                    store_path: request.store_path.clone(),
+                    manifest_hash,
+                    chunks: request.chunks.clone(),
+                },
+            )
+            .await
+            .map_err(|error| {
+                nod_domain::store_path::StorePathError::Unavailable(error.to_string())
+            })?;
+        Ok(Box::new(CacheToSharedStream {
+            inner,
+            scope: request.scope,
+            request_id: request.request_id,
+            store_path: request.store_path,
+            manifest_hash: requested_hash,
+            closed: false,
+        }))
     }
 }
 
@@ -2115,7 +2303,7 @@ async fn iroh_build_through_executes_capability_fetches_output_and_rejects_untru
         calls: calls.clone(),
         descriptor: builder_descriptor.clone(),
     });
-    let builder_handler: Arc<dyn CachePeerServePort> = Arc::new(DeriverOverrideServe {
+    let builder_handler: Arc<dyn StorePathServePort> = Arc::new(DeriverOverrideServe {
         inner: builder.peer.clone(),
         keypair: builder_key.clone(),
         root: fixture.root.clone(),
@@ -2187,7 +2375,7 @@ async fn iroh_build_through_executes_capability_fetches_output_and_rejects_untru
         },
     )
     .await;
-    let cache_client = Arc::new(IrohCachePeerClient::new(
+    let cache_client = Arc::new(IrohStorePathCacheClient::new(
         cache_config.clone(),
         Arc::new(cache_key.clone()),
         cache_transport.clone(),
@@ -2258,7 +2446,7 @@ async fn iroh_build_through_executes_capability_fetches_output_and_rejects_untru
     )
     .await;
     let untrusted_key = NodeKeypair::from_secret_bytes([244; 32]);
-    let untrusted_client = Arc::new(IrohCachePeerClient::new(
+    let untrusted_client = Arc::new(IrohStorePathCacheClient::new(
         untrusted_config.clone(),
         Arc::new(untrusted_key.clone()),
         untrusted_transport.clone(),

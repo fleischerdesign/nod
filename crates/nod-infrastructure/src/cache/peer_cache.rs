@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 
 use nod_domain::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
 use nod_domain::cache::config::CachePeerCacheConfig;
-use nod_domain::cache::model::{CacheManifest, CacheNamespace, StoredManifestEntry};
+use nod_domain::cache::model::{CacheNamespace, StorePathManifest, StoredManifestEntry};
 use nod_domain::cache::peer::{
     CachePeerCacheCleanupReport, CachePeerCacheEvictionPolicy, CachePeerCacheStats,
 };
@@ -62,7 +62,8 @@ fn timestamp_of(metadata: &fs::Metadata) -> Timestamp {
 
 #[derive(Debug, Clone)]
 struct CachedManifest {
-    manifest: CacheManifest,
+    namespace: CacheNamespace,
+    manifest: StorePathManifest,
     manifest_hash: ArtifactHash,
     manifest_bytes: u64,
     store_path: String,
@@ -155,8 +156,7 @@ impl PeerCacheInner {
             ..Default::default()
         };
         self.used_bytes = self.used_bytes.saturating_sub(entry.manifest_bytes);
-        let _ =
-            fs::remove_file(self.manifest_path(&entry.manifest.namespace, &entry.manifest_hash));
+        let _ = fs::remove_file(self.manifest_path(&entry.namespace, &entry.manifest_hash));
         if self
             .store_index
             .get(&(namespace.to_string(), entry.store_path.clone()))
@@ -302,10 +302,10 @@ impl PeerCacheInner {
                 continue;
             };
             let valid_manifest =
-                fs::read(self.manifest_path(&entry.manifest.namespace, &entry.manifest_hash))
+                fs::read(self.manifest_path(&entry.namespace, &entry.manifest_hash))
                     .ok()
                     .and_then(|bytes| {
-                        CacheManifest::parse_canonical(&bytes, MAX_MANIFEST_BYTES).ok()
+                        StorePathManifest::parse_canonical(&bytes, MAX_MANIFEST_BYTES).ok()
                     })
                     .is_some_and(|manifest| {
                         manifest.manifest_hash().ok() == Some(entry.manifest_hash)
@@ -526,14 +526,13 @@ fn recover_from_disk(inner: &mut PeerCacheInner) -> Result<(), NodError> {
                     inner.corruptions = inner.corruptions.saturating_add(1);
                     continue;
                 };
-                let Ok(manifest) = CacheManifest::parse_canonical(&bytes, MAX_MANIFEST_BYTES)
+                let Ok(manifest) = StorePathManifest::parse_canonical(&bytes, MAX_MANIFEST_BYTES)
                 else {
                     let _ = fs::remove_file(&path);
                     inner.corruptions = inner.corruptions.saturating_add(1);
                     continue;
                 };
-                if manifest.namespace != namespace
-                    || manifest.manifest_hash().ok() != Some(file_hash)
+                if manifest.manifest_hash().ok() != Some(file_hash)
                     || validate_nix_store_path(&manifest.store_path).is_err()
                 {
                     let _ = fs::remove_file(&path);
@@ -552,6 +551,7 @@ fn recover_from_disk(inner: &mut PeerCacheInner) -> Result<(), NodError> {
                     .collect();
                 inner.sequence = inner.sequence.saturating_add(1);
                 parsed_manifests.push(CachedManifest {
+                    namespace: namespace.clone(),
                     store_path: manifest.store_path.clone(),
                     manifest_bytes: bytes.len() as u64,
                     stored_at,
@@ -622,13 +622,13 @@ fn recover_from_disk(inner: &mut PeerCacheInner) -> Result<(), NodError> {
     }
     // Admit recovered manifests only if their chunks exist; count refs.
     for mut entry in parsed_manifests {
-        let ns = entry.manifest.namespace.as_str().to_string();
+        let ns = entry.namespace.as_str().to_string();
         let has_all_chunks = entry
             .chunks
             .iter()
             .all(|hash| inner.chunks.contains_key(&(ns.clone(), *hash)));
         if !has_all_chunks {
-            let path = inner.manifest_path(&entry.manifest.namespace, &entry.manifest_hash);
+            let path = inner.manifest_path(&entry.namespace, &entry.manifest_hash);
             let _ = fs::remove_file(&path);
             inner.corruptions = inner.corruptions.saturating_add(1);
             continue;
@@ -662,16 +662,10 @@ impl CachePeerCachePort for LocalPeerCache {
     async fn put_manifest(
         &self,
         namespace: &CacheNamespace,
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: &ArtifactHash,
     ) -> Result<(), NodError> {
         namespace.validate()?;
-        if manifest.namespace != *namespace {
-            return Err(NodError::artifact(
-                "cache.peer_cache.namespace",
-                "manifest namespace does not match requested namespace",
-            ));
-        }
         validate_nix_store_path(&manifest.store_path)
             .map_err(|error| NodError::artifact("cache.peer_cache.invalid", error.to_string()))?;
         if manifest.chunks.is_empty() {
@@ -805,6 +799,7 @@ impl CachePeerCachePort for LocalPeerCache {
         inner.manifests.insert(
             (ns, hash),
             CachedManifest {
+                namespace: namespace.clone(),
                 manifest,
                 manifest_hash: hash,
                 manifest_bytes,
@@ -901,7 +896,7 @@ impl CachePeerCachePort for LocalPeerCache {
             .manifests
             .values()
             .filter(|candidate| {
-                candidate.manifest.namespace == *namespace && candidate.chunks.contains(&actual)
+                candidate.namespace == *namespace && candidate.chunks.contains(&actual)
             })
             .count() as u64;
         inner.chunks.insert(
@@ -959,7 +954,7 @@ impl CachePeerCachePort for LocalPeerCache {
         &self,
         namespace: &CacheNamespace,
         manifest_hash: &ArtifactHash,
-    ) -> Result<Option<(CacheManifest, ArtifactHash)>, NodError> {
+    ) -> Result<Option<(StorePathManifest, ArtifactHash)>, NodError> {
         namespace.validate()?;
         let key = (namespace.as_str().to_string(), *manifest_hash);
         let now = self.clock.now();
@@ -1128,7 +1123,7 @@ impl CachePeerCachePort for LocalPeerCache {
         let mut entries: Vec<StoredManifestEntry> = inner
             .manifests
             .values()
-            .filter(|entry| entry.manifest.namespace == *namespace)
+            .filter(|entry| entry.namespace == *namespace)
             .map(|entry| StoredManifestEntry {
                 manifest: entry.manifest.clone(),
                 manifest_hash: entry.manifest_hash,
@@ -1175,9 +1170,7 @@ impl CachePeerCachePort for LocalPeerCache {
         let entries: Vec<CachedManifest> = inner
             .manifests
             .iter()
-            .filter(|((entry_ns, _), entry)| {
-                entry_ns == &ns && entry.manifest.namespace == *namespace
-            })
+            .filter(|((entry_ns, _), entry)| entry_ns == &ns && entry.namespace == *namespace)
             .map(|(_, entry)| entry.clone())
             .collect();
         for entry in &entries {
@@ -1389,7 +1382,7 @@ mod tests {
         name: &str,
         chunks: &[&[u8]],
         created: u64,
-    ) -> (CacheManifest, ArtifactHash) {
+    ) -> (StorePathManifest, ArtifactHash) {
         let namespace = CacheNamespace::parse(namespace).unwrap();
         let spec = ChunkingSpec {
             min: 64,
@@ -1408,8 +1401,8 @@ mod tests {
             });
             offset = offset.saturating_add(data.len() as u64);
         }
-        let manifest = CacheManifest::new(
-            namespace,
+        let _ = namespace;
+        let manifest = nod_domain::cache::model::new_cache_manifest(
             format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{name}"),
             NixSha256::of_bytes(&nar),
             offset,
@@ -1419,7 +1412,8 @@ mod tests {
             None,
             None,
             Vec::new(),
-            CacheProvenance::default(),
+            StorePathProvenance::default(),
+            None,
             from_unix_secs(created),
         );
         let hash = manifest.manifest_hash().unwrap();
@@ -1429,7 +1423,7 @@ mod tests {
     async fn admit(
         cache: &LocalPeerCache,
         namespace: &str,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         hash: &ArtifactHash,
         chunks: &[Vec<u8>],
     ) {
@@ -1770,9 +1764,11 @@ mod tests {
         )
         .unwrap();
         let chunk = vec![b's'; 500];
+        let chunk_other = vec![b't'; 500];
         let (manifest_default, hash_default) =
             make_manifest("default", "shared-name", &[&chunk], 1000);
-        let (manifest_other, hash_other) = make_manifest("other", "shared-name", &[&chunk], 1000);
+        let (manifest_other, hash_other) =
+            make_manifest("other", "shared-name", &[&chunk_other], 1000);
         admit(
             &cache,
             "default",
@@ -1786,7 +1782,7 @@ mod tests {
             "other",
             &manifest_other,
             &hash_other,
-            std::slice::from_ref(&chunk),
+            std::slice::from_ref(&chunk_other),
         )
         .await;
         let default_ns = CacheNamespace::parse("default").unwrap();

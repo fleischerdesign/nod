@@ -206,8 +206,8 @@ rejected:
   `<state.shared>/cache` (rebuildable from manifest/chunk objects).
 - **Cache peer transport and tiers** (`[store.serve]`, `[peers.<name>].namespaces`):
   Tier 0 serves authorized paths already present in the node's local Nix
-  store on demand over Iroh (`nod-node/1` cache-peer messages requiring the
-  `cache-peer-v1` feature), exporting/chunking deterministically under a
+  store on demand over Iroh (`nod-node/1` `store-path-v1` messages with cache
+  scope), exporting/chunking deterministically under a
   temporary GC-root lease and retaining zero persistent chunk copies. Requests
   are authorized per namespace by explicit peer grants (default-deny); peer
   tiers derive from configured `expected_capabilities` (`store.serve` Tier 0,
@@ -1059,7 +1059,7 @@ GitOps approval binds the composite GitOps plan hash including embedded
 per-target build plans. Planning/preview never invokes an executor/verifier.
 
 **Protocol and workers.** The optional `nod-node/1` feature
-`build-graph-v1` is advertised alongside `cache-peer-v1`/`gitops-permit-v1`;
+`build-graph-v1` is advertised alongside `store-path-v1`/`gitops-permit-v1`;
 `capabilities-v1` remains the only required feature. Messages are canonical
 signed JSON with tenant/trust-domain, nonce, expiry and clock-skew checks,
 distinct from legacy `build_request`/`build_result`: `build_lease`

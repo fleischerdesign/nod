@@ -238,7 +238,6 @@ async fn start_server(
         descriptor,
         executor,
         security,
-        None,
         Some(router),
     )
     .await

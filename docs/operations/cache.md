@@ -126,7 +126,7 @@ dependency.
   self-hosted operation; tests use loopback/direct and a local self-hosted
   relay only.
 - **No inbound TCP by default**: peer serving and fetching use the existing
-  Iroh endpoint (`cache-peer-v1` feature) — no new listener/port. The only
+  Iroh endpoint (`store-path-v1` cache scope) — no new listener/port. The only
   opt-in inbound TCP listener is `[cache.http]` for stock Nix compatibility.
 - **Opt-in HTTP frontend + TLS**: `[cache.http]` is plain HTTP (no built-in TLS
   or mTLS). Bind it to loopback/private network and terminate TLS at a reverse

@@ -145,7 +145,8 @@ pub(crate) struct ManifestCache {
 }
 
 impl ManifestCache {
-    fn new(max_entries: usize) -> Self {
+    /// Creates a bounded manifest metadata cache.
+    pub(crate) fn new(max_entries: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
             order: VecDeque::new(),
@@ -153,7 +154,7 @@ impl ManifestCache {
         }
     }
 
-    fn get(&mut self, key: &ArtifactHash) -> Option<StorePathManifest> {
+    pub(crate) fn get(&mut self, key: &ArtifactHash) -> Option<StorePathManifest> {
         let manifest = self.entries.get(key).cloned()?;
         if let Some(position) = self.order.iter().position(|item| item == key) {
             self.order.remove(position);
@@ -162,7 +163,7 @@ impl ManifestCache {
         Some(manifest)
     }
 
-    fn insert(&mut self, key: ArtifactHash, manifest: StorePathManifest) {
+    pub(crate) fn insert(&mut self, key: ArtifactHash, manifest: StorePathManifest) {
         if !self.entries.contains_key(&key) {
             self.order.push_back(key);
         }
@@ -175,15 +176,14 @@ impl ManifestCache {
         }
     }
 
-    fn invalidate(&mut self, key: &ArtifactHash) {
+    pub(crate) fn invalidate(&mut self, key: &ArtifactHash) {
         self.entries.remove(key);
         if let Some(position) = self.order.iter().position(|item| item == key) {
             self.order.remove(position);
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 }

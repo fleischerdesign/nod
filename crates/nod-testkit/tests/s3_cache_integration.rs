@@ -101,7 +101,7 @@ impl CacheNixExportPort for FakeNixExport {
     async fn import_nar_manifest(
         &self,
         nar_path: &Path,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         _trust: &CacheTrustPolicy,
         _limits: &CacheLimits,
     ) -> Result<CacheImportOutcome, NodError> {
@@ -264,7 +264,7 @@ async fn s3_backend_supports_push_verify_rebuild_fetch_and_http_serve() {
             deriver: None,
             ca: None,
             sigs: Vec::new(),
-            provenance: CacheProvenance::default(),
+            provenance: StorePathProvenance::default(),
             context: AppCacheOperationContext::default(),
         })
         .await

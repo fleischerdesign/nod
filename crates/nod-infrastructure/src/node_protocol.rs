@@ -16,7 +16,6 @@ use nod_application::contract::ApiError;
 use nod_application::coordinator::CoordinatorControlPort;
 use nod_application::protocol_error::protocol_error_from_api;
 use nod_application::remote_security::{AuditForwardSender, NodeProtocolSecurity};
-use nod_domain::cache::peer::{CachePeerChunkQuery, CachePeerManifestQuery};
 use nod_domain::capability::{
     CapabilityDescriptor, EffectiveCapability, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
@@ -27,7 +26,6 @@ use nod_domain::host::NodePeer;
 use nod_domain::identity::{NodeId, NodeKeypair, TrustAnchors};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
-use nod_domain::ports::cache_peer::CachePeerServePort;
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     RemoteNodePort,
@@ -44,10 +42,9 @@ use nod_protocol::handshake::{
 };
 use nod_protocol::messages::{
     AuditAck, BuildCancel, BuildClaim, BuildLease, BuildLeaseAck, BuildProgress,
-    BuildStepResultAck, BuildStepResultMessage, CacheChunkData as ProtocolCacheChunkData,
-    CacheChunkEnd as ProtocolCacheChunkEnd, CacheManifestResponse, DesiredStateAck,
-    DesiredStateUpdate, Envelope, LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted,
-    OperationError, OperationProgress, OperationRequest, OperationResult,
+    BuildStepResultAck, BuildStepResultMessage, DesiredStateAck, DesiredStateUpdate, Envelope,
+    LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted, OperationError,
+    OperationProgress, OperationRequest, OperationResult,
     StorePathChunkData as ProtocolStorePathChunkData,
     StorePathChunkEnd as ProtocolStorePathChunkEnd,
 };
@@ -59,13 +56,10 @@ use crate::capabilities::detect_runtime_environment;
 use crate::crypto::random_nonce;
 use crate::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport, TlsFallbackTransport};
 
-/// Protocol feature for authorization-gated cache peer manifest/chunk messages.
-pub const CACHE_PEER_FEATURE: &str = "cache-peer-v1";
 /// Baseline features every `nod-node/1` peer must negotiate.
 const NODE_REQUIRED_FEATURES: &[&str] = &["capabilities-v1"];
 /// Optional features advertised by this implementation.
 const NODE_OPTIONAL_FEATURES: &[&str] = &[
-    CACHE_PEER_FEATURE,
     GIT_OPS_PERMIT_FEATURE,
     BUILD_GRAPH_FEATURE,
     STORE_PATH_FEATURE,
@@ -270,10 +264,10 @@ impl NodeProtocolServer {
         descriptor: NodeDescriptor,
         executor: Arc<dyn CapabilityExecutorPort>,
         security: Arc<NodeProtocolSecurity>,
-        peer_cache: Option<Arc<dyn CachePeerServePort>>,
+        store_path: Option<Arc<dyn StorePathServePort>>,
     ) -> Result<Self, NodError> {
         Self::start_with_store_path(
-            transport, config, keypair, descriptor, executor, security, peer_cache, None,
+            transport, config, keypair, descriptor, executor, security, store_path,
         )
         .await
     }
@@ -288,7 +282,6 @@ impl NodeProtocolServer {
         mut descriptor: NodeDescriptor,
         executor: Arc<dyn CapabilityExecutorPort>,
         security: Arc<NodeProtocolSecurity>,
-        peer_cache: Option<Arc<dyn CachePeerServePort>>,
         store_path: Option<Arc<dyn StorePathServePort>>,
     ) -> Result<Self, NodError> {
         if descriptor.node_id.is_empty() {
@@ -324,7 +317,6 @@ impl NodeProtocolServer {
                             let labels = labels.clone();
                             let executor = executor.clone();
                             let security = security.clone();
-                            let peer_cache = peer_cache.clone();
                             let store_path = store_path.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             connections.spawn(async move {
@@ -346,7 +338,6 @@ impl NodeProtocolServer {
                                                 let labels = labels.clone();
                                                 let executor = executor.clone();
                                                 let security = security.clone();
-                                                let peer_cache = peer_cache.clone();
                                                 let store_path = store_path.clone();
                                                 streams.spawn(async move {
                                                     if let Err(error) = handle_server_stream(
@@ -358,7 +349,6 @@ impl NodeProtocolServer {
                                                         labels,
                                                         executor,
                                                         security,
-                                                        peer_cache,
                                                         store_path,
                                                     )
                                                     .await
@@ -407,7 +397,6 @@ async fn handle_server_stream(
     labels: BTreeMap<String, String>,
     executor: Arc<dyn CapabilityExecutorPort>,
     security: Arc<NodeProtocolSecurity>,
-    peer_cache: Option<Arc<dyn CachePeerServePort>>,
     store_path: Option<Arc<dyn StorePathServePort>>,
 ) -> Result<(), NodError> {
     let hello = match recv_message(&mut stream).await? {
@@ -1151,144 +1140,6 @@ async fn handle_server_stream(
                     .await;
                 }
             }
-            Message::CacheManifestRequest(request) => {
-                let Some(handler) = &peer_cache else {
-                    send_cache_capability_error(&mut stream, &request.request_id).await;
-                    continue;
-                };
-                if !session
-                    .features
-                    .iter()
-                    .any(|feature| feature == CACHE_PEER_FEATURE)
-                {
-                    send_cache_capability_error(&mut stream, &request.request_id).await;
-                    continue;
-                }
-                let query = CachePeerManifestQuery {
-                    request_id: request.request_id.clone(),
-                    namespace: request.namespace.clone(),
-                    store_path: request.store_path.clone(),
-                    deriver: request.deriver.clone(),
-                };
-                match handler.peer_manifest(session.peer_node_id, query).await {
-                    Ok(data) => {
-                        let response = CacheManifestResponse {
-                            request_id: data.request_id,
-                            namespace: data.namespace,
-                            store_path: data.store_path,
-                            manifest: data.manifest,
-                            manifest_hash: data.manifest_hash,
-                            tier: data.tier,
-                        };
-                        if send_message(
-                            &mut stream,
-                            Message::CacheManifestResponse(Box::new(response)),
-                            Some(request.request_id.clone()),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        send_operation_error(&mut stream, &request.request_id, error).await;
-                    }
-                }
-            }
-            Message::CacheChunkRequest(request) => {
-                let Some(handler) = &peer_cache else {
-                    send_cache_capability_error(&mut stream, &request.request_id).await;
-                    continue;
-                };
-                if !session
-                    .features
-                    .iter()
-                    .any(|feature| feature == CACHE_PEER_FEATURE)
-                {
-                    send_cache_capability_error(&mut stream, &request.request_id).await;
-                    continue;
-                }
-                let query = CachePeerChunkQuery {
-                    request_id: request.request_id.clone(),
-                    namespace: request.namespace.clone(),
-                    store_path: request.store_path.clone(),
-                    manifest_hash: request.manifest_hash,
-                    chunks: request.chunks.clone(),
-                };
-                match handler.peer_chunks(session.peer_node_id, query).await {
-                    Ok(mut chunks) => {
-                        let bandwidth = chunks.bandwidth_limit_bytes_per_sec();
-                        let mut chunks_sent = 0u32;
-                        let mut bytes_sent = 0u64;
-                        let mut failure: Option<NodError> = None;
-                        loop {
-                            match chunks.next_chunk().await {
-                                Ok(Some(chunk)) => {
-                                    let encoded = base64::engine::general_purpose::STANDARD
-                                        .encode(&chunk.data);
-                                    let message = ProtocolCacheChunkData {
-                                        request_id: chunk.request_id,
-                                        namespace: chunk.namespace,
-                                        store_path: chunk.store_path,
-                                        manifest_hash: chunk.manifest_hash,
-                                        chunk_index: chunk.chunk_index,
-                                        content_hash: chunk.content_hash,
-                                        raw_len: chunk.raw_len,
-                                        data_base64: encoded,
-                                    };
-                                    if let Err(error) = send_message(
-                                        &mut stream,
-                                        Message::CacheChunkData(message),
-                                        Some(request.request_id.clone()),
-                                    )
-                                    .await
-                                    {
-                                        let _ = chunks.close().await;
-                                        return Err(error);
-                                    }
-                                    chunks_sent = chunks_sent.saturating_add(1);
-                                    bytes_sent = bytes_sent.saturating_add(chunk.raw_len);
-                                    if bandwidth > 0 && chunk.raw_len > 0 {
-                                        let nanos = ((u128::from(chunk.raw_len) * 1_000_000_000)
-                                            / u128::from(bandwidth))
-                                        .min(u128::from(u64::MAX))
-                                            as u64;
-                                        if nanos > 0 {
-                                            tokio::time::sleep(Duration::from_nanos(nanos)).await;
-                                        }
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(error) => {
-                                    failure = Some(error);
-                                    break;
-                                }
-                            }
-                        }
-                        let _ = chunks.close().await;
-                        if let Some(error) = failure {
-                            send_operation_error(&mut stream, &request.request_id, error).await;
-                        } else if send_message(
-                            &mut stream,
-                            Message::CacheChunkEnd(ProtocolCacheChunkEnd {
-                                request_id: request.request_id.clone(),
-                                chunks_sent,
-                                bytes_sent,
-                            }),
-                            Some(request.request_id.clone()),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        send_operation_error(&mut stream, &request.request_id, error).await;
-                    }
-                }
-            }
             Message::StoreClosurePageRequest(request) => {
                 if !session
                     .features
@@ -1519,23 +1370,6 @@ async fn send_store_capability_unavailable(stream: &mut Box<dyn StreamPort>, req
                 ProtocolErrorKind::Capability,
                 "capability.unavailable",
                 "store-path serving is not enabled on this node",
-                false,
-            ),
-        }),
-        Some(request_id.to_string()),
-    )
-    .await;
-}
-
-async fn send_cache_capability_error(stream: &mut Box<dyn StreamPort>, request_id: &str) {
-    let _ = send_message(
-        stream,
-        Message::OperationError(OperationError {
-            operation_id: request_id.to_string(),
-            error: ProtocolErrorBody::new(
-                ProtocolErrorKind::Capability,
-                "capability.unavailable",
-                "cache peer protocol is not enabled on this node",
                 false,
             ),
         }),

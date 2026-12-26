@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::artifact::{validate_nix_store_path, ArtifactError, ArtifactHash};
 use crate::cache::model::{
-    CacheLimits, CacheManifest, CacheMetrics, CacheNamespace, CacheQuota, NarChunk,
+    CacheLimits, CacheMetrics, CacheNamespace, CacheQuota, NarChunk, StorePathManifest,
 };
 use crate::cache::nix::{NarInfo, NixSha256};
 use crate::identity::NodeId;
@@ -1033,7 +1033,7 @@ pub struct CachePeerManifestData {
     /// Store path of the manifest.
     pub store_path: String,
     /// Canonical manifest.
-    pub manifest: CacheManifest,
+    pub manifest: StorePathManifest,
     /// Canonical manifest bytes hash.
     pub manifest_hash: ArtifactHash,
     /// Tier that served the manifest.
@@ -1288,7 +1288,7 @@ pub fn verify_chunk_against_manifest(
 /// Validates a parsed upstream narinfo against a loaded manifest.
 pub fn validate_upstream_narinfo(
     info: &NarInfo,
-    manifest: &CacheManifest,
+    manifest: &StorePathManifest,
     limits: &CacheLimits,
 ) -> Result<(), ArtifactError> {
     info.validate(limits)?;
@@ -1325,7 +1325,6 @@ pub fn validate_upstream_narinfo(
 /// Builds a manifest from a scanned NAR and metadata, without signing it.
 #[allow(clippy::too_many_arguments)]
 pub fn manifest_from_nar_scan(
-    namespace: CacheNamespace,
     store_path: String,
     scan: &CacheNarScan,
     chunking: &str,
@@ -1333,11 +1332,11 @@ pub fn manifest_from_nar_scan(
     deriver: Option<String>,
     ca: Option<String>,
     sigs: Vec<String>,
-    provenance: crate::cache::model::CacheProvenance,
+    provenance: crate::store_path::StorePathProvenance,
+    serving_node_id: Option<NodeId>,
     created_at: Timestamp,
-) -> CacheManifest {
-    let mut manifest = CacheManifest::new(
-        namespace,
+) -> StorePathManifest {
+    let mut manifest = crate::cache::model::new_cache_manifest(
         store_path,
         scan.nar_hash,
         scan.nar_size,
@@ -1348,6 +1347,7 @@ pub fn manifest_from_nar_scan(
         ca,
         sigs,
         provenance,
+        serving_node_id,
         created_at,
     );
     manifest.chunking = chunking.to_string();
@@ -1356,7 +1356,7 @@ pub fn manifest_from_nar_scan(
 
 /// Normalizes a unique chunk need list for staging acquisition.
 pub fn unique_stage_needs(
-    manifests: &[&CacheManifest],
+    manifests: &[&StorePathManifest],
 ) -> Result<Vec<CacheStageChunkNeed>, ArtifactError> {
     let mut map: BTreeMap<ArtifactHash, u64> = BTreeMap::new();
     for manifest in manifests {
@@ -1382,7 +1382,7 @@ pub fn unique_stage_needs(
 }
 
 /// Consumes a manifest's chunk map into a sorted unique hash set.
-pub fn manifest_chunk_hashes(manifest: &CacheManifest) -> BTreeSet<ArtifactHash> {
+pub fn manifest_chunk_hashes(manifest: &StorePathManifest) -> BTreeSet<ArtifactHash> {
     manifest
         .chunks
         .iter()

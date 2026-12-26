@@ -11,7 +11,7 @@ built into the single `nod` node runtime (ADRs 072–074). It combines:
 - an explicit, opt-in Nix HTTP binary-cache frontend for stock Nix read
   (`substituters`, `nix copy --from`, `nix build`) and write (`nix copy --to`
   PUT staging + atomic narinfo commit) compatibility;
-- an Iroh-native peer path (`nod-node/1` cache-peer messages, `cache-peer-v1`)
+- an Iroh-native peer path (`nod-node/1` store-path-v1 messages, cache scope)
   with no inbound port, explicit peer grants, verified streams and fallback
   source selection;
 - storage tiers: Tier 0 on-demand local Nix-store serving (zero extra

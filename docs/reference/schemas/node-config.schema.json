@@ -714,6 +714,7 @@
         "peer": {
           "$ref": "#/$defs/CachePeerCacheConfig",
           "default": {
+            "allow_store_paths": [],
             "enabled": false,
             "eviction_policy": "lru",
             "max_bytes": 1073741824,
@@ -1043,6 +1044,14 @@
       "additionalProperties": false,
       "description": "`[cache.peer]` optional Tier 1b bounded, evictable peer-cache role.\n\nDisabled by default, default-deny namespaces, hard quota with no pins.",
       "properties": {
+        "allow_store_paths": {
+          "default": [],
+          "description": "Explicit Tier 0 store-path allowlist (cache-only; empty allows any\nvalid local store path in an authorized namespace grant).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "enabled": {
           "default": false,
           "description": "Enable the optional Tier 1b bounded peer-cache role.",
@@ -3086,6 +3095,7 @@
         },
         "namespace": "default",
         "peer": {
+          "allow_store_paths": [],
           "enabled": false,
           "eviction_policy": "lru",
           "max_bytes": 1073741824,

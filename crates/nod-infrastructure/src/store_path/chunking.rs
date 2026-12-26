@@ -34,18 +34,6 @@ impl ChunkingParams for nod_domain::store_path::ChunkingSpec {
     }
 }
 
-impl ChunkingParams for nod_domain::cache::model::ChunkingSpec {
-    fn chunk_min(&self) -> u32 {
-        self.min
-    }
-    fn chunk_avg(&self) -> u32 {
-        self.avg
-    }
-    fn chunk_max(&self) -> u32 {
-        self.max
-    }
-}
-
 fn gear_table() -> &'static [u64; 256] {
     static TABLE: OnceLock<[u64; 256]> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -161,14 +149,6 @@ mod tests {
         }
     }
 
-    fn cache_spec() -> nod_domain::cache::model::ChunkingSpec {
-        nod_domain::cache::model::ChunkingSpec {
-            min: 64,
-            avg: 128,
-            max: 512,
-        }
-    }
-
     fn sample_data() -> Vec<u8> {
         (0..50_000u32)
             .map(|index| ((index * 31 + 7) % 251) as u8)
@@ -221,7 +201,7 @@ mod tests {
     fn cache_and_core_chunking_are_byte_for_byte_parity() {
         let data = sample_data();
         let core_chunks = chunk_slice(&data, spec());
-        let cache_chunks = chunk_slice(&data, cache_spec());
+        let cache_chunks = chunk_slice(&data, spec());
         assert_eq!(core_chunks, cache_chunks);
         let core_hashes: Vec<ArtifactHash> = core_chunks
             .iter()

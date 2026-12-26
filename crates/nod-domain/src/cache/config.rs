@@ -890,6 +890,10 @@ pub struct CachePeerCacheConfig {
     /// Namespaces allowed to be cached/served (required when enabled).
     #[serde(default)]
     pub namespaces: Vec<String>,
+    /// Explicit Tier 0 store-path allowlist (cache-only; empty allows any
+    /// valid local store path in an authorized namespace grant).
+    #[serde(default)]
+    pub allow_store_paths: Vec<String>,
     /// Entry TTL in seconds (expired manifests/chunks are evicted).
     #[serde(default = "default_peer_cache_ttl")]
     pub ttl_secs: u64,
@@ -933,6 +937,7 @@ impl Default for CachePeerCacheConfig {
             max_bytes: default_peer_cache_max_bytes(),
             max_disk_percent: None,
             namespaces: Vec::new(),
+            allow_store_paths: Vec::new(),
             ttl_secs: default_peer_cache_ttl(),
             max_concurrent_requests: default_peer_cache_concurrency(),
             max_requests_per_sec: 0,
@@ -960,6 +965,17 @@ impl CachePeerCacheConfig {
             return Err(NodError::config(
                 "cache.peer.namespaces must not be empty when cache.peer.enabled = true",
             ));
+        }
+        let mut paths = BTreeSet::new();
+        for path in &self.allow_store_paths {
+            validate_nix_store_path(path).map_err(|error| {
+                NodError::config(format!("cache.peer.allow_store_paths: {error}"))
+            })?;
+            if !paths.insert(path.as_str()) {
+                return Err(NodError::config(
+                    "cache.peer.allow_store_paths contains duplicates",
+                ));
+            }
         }
         if self.max_bytes == 0 {
             return Err(NodError::config(
@@ -1803,6 +1819,28 @@ mod tests {
             ..Default::default()
         };
         peer.validate().unwrap();
+        let peer = CachePeerCacheConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            allow_store_paths: vec!["relative".into()],
+            ..Default::default()
+        };
+        assert!(peer.validate().is_err());
+        let peer = CachePeerCacheConfig {
+            enabled: true,
+            namespaces: vec!["default".into()],
+            allow_store_paths: vec![
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(peer.validate().is_err());
+        let parsed = NodeConfig::parse(
+            "[cache.peer]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root\"]\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.cache.peer.allow_store_paths.len(), 1);
         let peer = CachePeerCacheConfig {
             max_disk_percent: Some(0),
             ..Default::default()

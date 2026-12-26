@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::ArtifactHash;
+use crate::cache::peer::CacheTier;
 use crate::canonical::{
     canonical_json, canonical_json_without_fields, decode_canonical, JsonLimits,
 };
@@ -531,8 +532,8 @@ impl StorePathManifest {
 
     /// Signs the manifest with the serving node key.
     pub fn sign(&mut self, key: &NodeKeypair) -> Result<(), StorePathError> {
-        let bytes = self.signing_bytes()?;
         self.serving_node_id = key.node_id();
+        let bytes = self.signing_bytes()?;
         self.signature = Some(key.sign(&bytes));
         Ok(())
     }
@@ -619,6 +620,9 @@ pub struct StorePathManifestHeader {
     pub signature: Option<Signature>,
     /// Total number of chunk descriptors.
     pub chunk_count: u64,
+    /// Optional cache serving tier (`store-path-v1` cache scope only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CacheTier>,
 }
 
 impl StorePathManifestHeader {
@@ -669,6 +673,19 @@ impl StorePathManifestHeader {
                 "manifest header chunk_count {} exceeds {}",
                 self.chunk_count, limits.max_chunks
             )));
+        }
+        match (&self.scope, self.tier) {
+            (StorePathScope::Core, Some(_)) => {
+                return Err(StorePathError::Invalid(
+                    "core manifest header must not carry a cache tier".into(),
+                ))
+            }
+            (StorePathScope::Cache { .. }, Some(tier)) if !tier.is_peer_servable() => {
+                return Err(StorePathError::Invalid(
+                    "cache manifest header tier must be a peer-servable tier".into(),
+                ))
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -917,6 +934,7 @@ mod tests {
             manifest_hash: m.manifest_hash().unwrap(),
             signature: m.signature,
             chunk_count: m.chunks.len() as u64,
+            tier: None,
         };
         header.validate(&StorePathLimits::default()).unwrap();
         let reconstructed = header

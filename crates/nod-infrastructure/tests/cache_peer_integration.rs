@@ -770,7 +770,7 @@ async fn tier0_manifest_and_chunk_stream_are_deterministic_zero_storage_and_gate
     assert_eq!(first.store_path, fixture.root);
     assert_eq!(first.manifest_hash, first.manifest.manifest_hash().unwrap());
     assert!(!first.manifest.chunks.is_empty());
-    assert!(first.manifest.manifest_sig.is_some());
+    assert!(first.manifest.signature.is_some());
     let second = source
         .peer
         .peer_manifest(requester.node_id(), query)
@@ -1421,7 +1421,7 @@ async fn explicit_upstream_http_cache_read_through_fallback() {
             deriver: meta.deriver.clone(),
             ca: meta.ca.clone(),
             sigs: meta.signatures.clone(),
-            provenance: CacheProvenance::default(),
+            provenance: StorePathProvenance::default(),
             context: CacheOperationContext::default(),
         })
         .await
@@ -3566,8 +3566,7 @@ impl CachePeerClientPort for BuildOutputClient {
         if data.store_path == self.root && data.manifest.deriver.is_none() {
             let original = data.manifest_hash;
             data.manifest.deriver = Some(self.deriver.clone());
-            data.manifest.manifest_signer = None;
-            data.manifest.manifest_sig = None;
+            data.manifest.signature = None;
             data.manifest.sign(&self.builder_key)?;
             data.manifest_hash = data.manifest.manifest_hash()?;
             self.original_hashes

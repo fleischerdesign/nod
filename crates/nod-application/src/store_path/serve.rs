@@ -212,6 +212,7 @@ impl StoreDistributionService {
             manifest_hash: manifest.manifest_hash()?,
             signature: manifest.signature,
             chunk_count: manifest.chunks.len() as u64,
+            tier: None,
         })
     }
 

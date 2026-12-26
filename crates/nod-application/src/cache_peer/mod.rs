@@ -28,9 +28,18 @@ use nod_domain::ports::cache_peer::{
     CacheAvailabilityHintPort, CacheBuildExecutorPort, CachePeerCachePort, CachePeerChunkStream,
     CachePeerClientPort, CachePeerServePort, CacheStagingPort, CacheUpstreamHttpPort,
 };
+use nod_domain::ports::store_path::{
+    StorePathChunkStream, StorePathManifestStream, StorePathServePort,
+};
+use nod_domain::store_path::{
+    StoreClosurePage, StoreClosurePageRequest, StorePathChunkData, StorePathChunkRequest,
+    StorePathError, StorePathLimits, StorePathManifestChunkPage, StorePathManifestHeader,
+    StorePathManifestRequest, StorePathScope,
+};
 use nod_domain::time::Timestamp;
 
 use crate::cache::{CacheOperationContext, CacheService};
+use crate::store_path::ManifestCache as SharedManifestCache;
 
 mod build_through;
 mod fetch;
@@ -44,7 +53,7 @@ pub struct CachePeerServiceOptions {
     pub tier2_serving_enabled: bool,
     /// Tier 0 local-store serving configuration (after capability gating).
     pub store_serve: StoreServeConfig,
-    /// Parsed Tier 0 allowed namespaces.
+    /// Namespace grants derived from configured peers (cache-only).
     pub serve_namespaces: BTreeSet<CacheNamespace>,
     /// Tier 0 explicit allowed store paths (empty = all in allowed namespaces).
     pub allow_store_paths: BTreeSet<String>,
@@ -83,10 +92,20 @@ impl CachePeerServiceOptions {
     pub fn from_node_config(config: &NodeConfig) -> Result<Self, NodError> {
         config.cache.validate()?;
         config.store.serve.validate()?;
-        let serve_namespaces = config.store.serve.parsed_namespaces()?;
+        // Tier 0 cache serving is namespace-gated by explicit peer grants and
+        // uses cache-only path allowlisting (`[cache.peer].allow_store_paths`).
+        let mut serve_namespaces = BTreeSet::new();
+        for (name, peer) in &config.peers {
+            for namespace in &peer.namespaces {
+                let parsed = CacheNamespace::parse(namespace).map_err(|error| {
+                    NodError::config(format!("peers.{name}.namespaces: {error}"))
+                })?;
+                serve_namespaces.insert(parsed);
+            }
+        }
         let allow_store_paths = config
-            .store
-            .serve
+            .cache
+            .peer
             .allow_store_paths
             .iter()
             .cloned()
@@ -117,7 +136,7 @@ impl CachePeerServiceOptions {
         Ok(Self {
             tier2_serving_enabled: config.cache.enabled && cache_cap,
             store_serve: StoreServeConfig {
-                enabled: config.store.serve.enabled && serve_cap,
+                enabled: config.cache.enabled && config.store.serve.enabled && serve_cap,
                 ..config.store.serve.clone()
             },
             serve_namespaces,
@@ -190,13 +209,6 @@ pub struct CachePrefetchRequest {
     pub context: CacheOperationContext,
 }
 
-#[derive(Debug, Clone)]
-struct CachedTier0Manifest {
-    manifest: CacheManifest,
-    manifest_hash: ArtifactHash,
-    sequence: u64,
-}
-
 #[derive(Debug, Clone, Default)]
 pub(super) struct PeerLoadState {
     pub(super) active: u32,
@@ -209,8 +221,7 @@ pub(super) struct PeerLoadState {
 }
 
 pub(super) struct PeerState {
-    tier0_manifests: BTreeMap<(String, String), CachedTier0Manifest>,
-    sequence: u64,
+    tier0_manifests: SharedManifestCache,
     pub(super) availability: CacheAvailabilityTable,
     pub(super) blacklist: BTreeMap<String, Timestamp>,
     rate_windows: BTreeMap<NodeId, (i64, u32)>,
@@ -223,10 +234,9 @@ pub(super) struct PeerState {
 }
 
 impl PeerState {
-    fn new(availability_max_entries: usize) -> Self {
+    fn new(availability_max_entries: usize, manifest_cache_entries: usize) -> Self {
         Self {
-            tier0_manifests: BTreeMap::new(),
-            sequence: 0,
+            tier0_manifests: SharedManifestCache::new(manifest_cache_entries),
             availability: CacheAvailabilityTable::new(availability_max_entries),
             blacklist: BTreeMap::new(),
             rate_windows: BTreeMap::new(),
@@ -236,26 +246,6 @@ impl PeerState {
             build_negative: BTreeMap::new(),
             build_in_flight: BTreeSet::new(),
             build_rates: BTreeMap::new(),
-        }
-    }
-
-    fn cache_tier0_manifest(
-        &mut self,
-        key: (String, String),
-        entry: CachedTier0Manifest,
-        max: usize,
-    ) {
-        self.tier0_manifests.insert(key, entry);
-        while self.tier0_manifests.len() > max.max(1) {
-            let Some(victim) = self
-                .tier0_manifests
-                .iter()
-                .min_by_key(|(_, entry)| entry.sequence)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.tier0_manifests.remove(&victim);
         }
     }
 }
@@ -774,21 +764,19 @@ impl PeerDeps {
         &self,
         namespace: &CacheNamespace,
         store_path: &str,
-    ) -> Result<Option<(CacheManifest, ArtifactHash)>, NodError> {
-        let key = (namespace.as_str().to_string(), store_path.to_string());
+    ) -> Result<Option<(StorePathManifest, ArtifactHash)>, NodError> {
+        let key = tier0_manifest_cache_key(namespace, store_path);
         let cached = {
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .tier0_manifests
-                .get(&key)
-                .map(|entry| (entry.manifest.clone(), entry.manifest_hash))
+            state.tier0_manifests.get(&key)
         };
-        let Some((manifest, manifest_hash)) = cached else {
+        let Some(manifest) = cached else {
             return Ok(None);
         };
+        let manifest_hash = manifest.manifest_hash().map_err(NodError::from)?;
         let nix_export = self.cache.ports().nix_export.clone().ok_or_else(|| {
             NodError::artifact(
                 "cache.nix_unavailable",
@@ -800,7 +788,7 @@ impl PeerDeps {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.tier0_manifests.remove(&key);
+            state.tier0_manifests.invalidate(&key);
             return Ok(None);
         }
         let paths = nix_export.query_paths(store_path, false).await?;
@@ -815,7 +803,7 @@ impl PeerDeps {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.tier0_manifests.remove(&key);
+            state.tier0_manifests.invalidate(&key);
             return Err(NodError::artifact(
                 "cache.conflict",
                 "local store path NAR hash changed since manifest was cached",
@@ -829,7 +817,7 @@ impl PeerDeps {
         namespace: &CacheNamespace,
         store_path: &str,
         permit: OwnedSemaphorePermit,
-    ) -> Result<(CacheManifest, ArtifactHash), NodError> {
+    ) -> Result<(StorePathManifest, ArtifactHash), NodError> {
         let result = self
             .compute_tier0_manifest_inner(namespace, store_path, permit)
             .await;
@@ -842,22 +830,12 @@ impl PeerDeps {
                     manifest.nar_size,
                 )
                 .await;
-                let key = (namespace.as_str().to_string(), store_path.to_string());
+                let key = tier0_manifest_cache_key(namespace, store_path);
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.sequence = state.sequence.saturating_add(1);
-                let sequence = state.sequence;
-                state.cache_tier0_manifest(
-                    key,
-                    CachedTier0Manifest {
-                        manifest: manifest.clone(),
-                        manifest_hash: hash,
-                        sequence,
-                    },
-                    self.options.store_serve.manifest_cache_entries as usize,
-                );
+                state.tier0_manifests.insert(key, manifest.clone());
                 Ok((manifest, hash))
             }
             Err(error) => {
@@ -874,7 +852,7 @@ impl PeerDeps {
         namespace: &CacheNamespace,
         store_path: &str,
         _permit: OwnedSemaphorePermit,
-    ) -> Result<(CacheManifest, ArtifactHash), NodError> {
+    ) -> Result<(StorePathManifest, ArtifactHash), NodError> {
         let nix_export = self.cache.ports().nix_export.clone().ok_or_else(|| {
             NodError::artifact(
                 "cache.nix_unavailable",
@@ -893,7 +871,7 @@ impl PeerDeps {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.gc_root_leases = state.gc_root_leases.saturating_add(1);
         }
-        let result: Result<CacheManifest, NodError> = async {
+        let result: Result<StorePathManifest, NodError> = async {
             let paths = nix_export.query_paths(store_path, false).await?;
             let metadata = paths
                 .iter()
@@ -911,7 +889,7 @@ impl PeerDeps {
                 .into());
             }
             let temp = storage.create_temp_file("tier0").await?;
-            let scan_result: Result<CacheManifest, NodError> = async {
+            let scan_result: Result<StorePathManifest, NodError> = async {
                 nix_export.export_nar(&metadata, &temp, &limits).await?;
                 let scan = data
                     .scan_nar_file(
@@ -922,8 +900,7 @@ impl PeerDeps {
                         Some(metadata.nar_size),
                     )
                     .await?;
-                let manifest = CacheManifest::new(
-                    namespace.clone(),
+                let manifest = nod_domain::cache::model::new_cache_manifest(
                     store_path.to_string(),
                     scan.nar_hash,
                     scan.nar_size,
@@ -933,7 +910,7 @@ impl PeerDeps {
                     metadata.deriver.clone(),
                     metadata.ca.clone(),
                     metadata.signatures.clone(),
-                    CacheProvenance {
+                    StorePathProvenance {
                         builder_node_id: self.cache.node_signer_id(),
                         builder: Some("nix-store".into()),
                         derivation: metadata.deriver.clone(),
@@ -942,9 +919,10 @@ impl PeerDeps {
                         source: Some("tier0".into()),
                         metadata: Default::default(),
                     },
+                    self.cache.node_signer_id(),
                     self.cache.now(),
                 );
-                manifest.validate(&limits)?;
+                validate_cache_manifest(&manifest, &limits)?;
                 Ok(manifest)
             }
             .await;
@@ -973,7 +951,7 @@ impl PeerDeps {
         &self,
         namespace: &CacheNamespace,
         store_path: &str,
-    ) -> Result<(CacheManifest, ArtifactHash), NodError> {
+    ) -> Result<(StorePathManifest, ArtifactHash), NodError> {
         if let Some(cached) = self.lookup_cached_tier0(namespace, store_path).await? {
             return Ok(cached);
         }
@@ -1160,7 +1138,7 @@ impl PeerDeps {
         namespace: CacheNamespace,
         store_path: String,
         query: CachePeerChunkQuery,
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: ArtifactHash,
         grant: CachePeerGrant,
         guard: PeerRequestGuard,
@@ -1321,7 +1299,7 @@ impl PeerDeps {
         namespace: CacheNamespace,
         store_path: String,
         query: CachePeerChunkQuery,
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: ArtifactHash,
         grant: CachePeerGrant,
         guard: PeerRequestGuard,
@@ -1444,7 +1422,7 @@ impl PeerDeps {
         config: &HttpCacheConfig,
         upstream: &Arc<dyn CacheUpstreamHttpPort>,
         expected_hash: Option<&ArtifactHash>,
-    ) -> Result<Option<(CacheManifest, ArtifactHash)>, NodError> {
+    ) -> Result<Option<(StorePathManifest, ArtifactHash)>, NodError> {
         let limits = self.cache.options().limits.clone();
         let record = self.cache.namespace_record_checked(namespace).await?;
         let timeout = std::time::Duration::from_secs(self.options.fetch.request_timeout_secs);
@@ -1467,7 +1445,7 @@ impl PeerDeps {
         let data = self.cache.ports().data.clone();
         let chunking = self.cache.options().chunking;
         let temp = storage.create_temp_file("upstream-manifest").await?;
-        let result: Result<(CacheManifest, ArtifactHash), NodError> = async {
+        let result: Result<(StorePathManifest, ArtifactHash), NodError> = async {
             upstream.download_nar(config, &info, &temp, &limits).await?;
             let scan = data
                 .scan_nar_file(
@@ -1484,8 +1462,7 @@ impl PeerDeps {
                 .map(|base| format!("/nix/store/{base}"))
                 .collect();
             let deriver = info.deriver_store_path()?;
-            let manifest = CacheManifest::new(
-                namespace.clone(),
+            let manifest = nod_domain::cache::model::new_cache_manifest(
                 store_path.to_string(),
                 scan.nar_hash,
                 scan.nar_size,
@@ -1495,7 +1472,7 @@ impl PeerDeps {
                 deriver.clone(),
                 info.ca.clone(),
                 info.sigs.clone(),
-                CacheProvenance {
+                StorePathProvenance {
                     builder_node_id: self.cache.node_signer_id(),
                     builder: Some("nix-binary-cache".into()),
                     derivation: deriver,
@@ -1504,6 +1481,7 @@ impl PeerDeps {
                     source: Some("upstream_http".into()),
                     metadata: Default::default(),
                 },
+                self.cache.node_signer_id(),
                 self.cache.now(),
             );
             let (manifest, hash) = self
@@ -1526,11 +1504,11 @@ impl PeerDeps {
 
 enum ServingEntry {
     Tier0 {
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: ArtifactHash,
     },
     Tier1b {
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: ArtifactHash,
     },
     Tier2(StoredManifestEntry),
@@ -1564,6 +1542,7 @@ impl CachePeerService {
         let discovery = cache.ports().peer_discovery.clone();
         let state = Arc::new(StdMutex::new(PeerState::new(
             options.fetch.availability_max_entries as usize,
+            options.store_serve.manifest_cache_entries as usize,
         )));
         let export_semaphore = Arc::new(Semaphore::new(
             options.store_serve.max_concurrent_exports as usize,
@@ -1859,6 +1838,281 @@ impl CachePeerServePort for CachePeerService {
     }
 }
 
+fn cache_nod_error_to_store_path(error: NodError) -> StorePathError {
+    match error {
+        NodError::StorePath { code, detail } => StorePathError::from_code(&code, detail),
+        NodError::Unauthorized { detail } | NodError::Auth { detail } => {
+            StorePathError::Denied(detail)
+        }
+        NodError::Timeout { detail } => StorePathError::Timeout(detail),
+        NodError::Busy { detail } => StorePathError::Busy(detail),
+        NodError::RateLimited { detail, .. } => StorePathError::RateLimited(detail),
+        NodError::Conflict { detail } => StorePathError::Conflict(detail),
+        NodError::Unavailable { detail } => StorePathError::Unavailable(detail),
+        NodError::Artifact { code, detail } => match code.as_str() {
+            "cache.not_found" => StorePathError::NotFound(detail),
+            "cache.stage.quota" => StorePathError::StagingQuota(detail),
+            "cache.stage.busy" => StorePathError::Busy(detail),
+            "cache.stage.missing" => StorePathError::NotFound(detail),
+            "cache.conflict" => StorePathError::Conflict(detail),
+            "cache.manifest_invalid" => StorePathError::ManifestMismatch(detail),
+            "cache.trust" => StorePathError::TrustSignature(detail),
+            "cache.trust.nix" => StorePathError::TrustNix(detail),
+            "cache.chunk_invalid" => StorePathError::Chunk(detail),
+            "cache.peer.invalid" | "cache.tier0.invalid" | "cache.tier2.invalid" => {
+                StorePathError::Protocol(detail)
+            }
+            "cache.tier0.unsupported_chunking" | "cache.tier0.parity" | "cache.upstream.parity" => {
+                StorePathError::ManifestMismatch(detail)
+            }
+            _ if code.contains("hash_mismatch") => StorePathError::HashMismatch {
+                expected: "valid content".into(),
+                actual: detail,
+            },
+            _ => StorePathError::Unavailable(detail),
+        },
+        other => StorePathError::Unavailable(other.to_string()),
+    }
+}
+
+fn tier0_manifest_cache_key(namespace: &CacheNamespace, store_path: &str) -> ArtifactHash {
+    ArtifactHash::of_bytes(format!("{}\0{store_path}", namespace.as_str()).as_bytes())
+}
+
+fn cache_manifest_header(
+    request_id: &str,
+    scope: StorePathScope,
+    manifest: &StorePathManifest,
+    tier: Option<CacheTier>,
+) -> Result<StorePathManifestHeader, StorePathError> {
+    Ok(StorePathManifestHeader {
+        request_id: request_id.to_string(),
+        scope,
+        version: manifest.version,
+        store_path: manifest.store_path.clone(),
+        nar_hash: manifest.nar_hash,
+        nar_size: manifest.nar_size,
+        chunking: manifest.chunking.clone(),
+        references: manifest.references.clone(),
+        deriver: manifest.deriver.clone(),
+        ca: manifest.ca.clone(),
+        sigs: manifest.sigs.clone(),
+        provenance: manifest.provenance.clone(),
+        serving_node_id: manifest.serving_node_id,
+        created_at: manifest.created_at,
+        manifest_hash: manifest.manifest_hash()?,
+        signature: manifest.signature,
+        chunk_count: manifest.chunks.len() as u64,
+        tier,
+    })
+}
+
+struct CacheManifestStream {
+    header: StorePathManifestHeader,
+    manifest: StorePathManifest,
+    page_size: usize,
+    next_index: usize,
+    completed: bool,
+    closed: bool,
+}
+
+#[async_trait]
+impl StorePathManifestStream for CacheManifestStream {
+    fn header(&self) -> &StorePathManifestHeader {
+        &self.header
+    }
+
+    async fn next_page(&mut self) -> Result<Option<StorePathManifestChunkPage>, StorePathError> {
+        if self.closed || self.completed {
+            return Ok(None);
+        }
+        let total = self.manifest.chunks.len();
+        if self.next_index >= total {
+            self.completed = true;
+            return Ok(None);
+        }
+        let end = (self.next_index + self.page_size.max(1)).min(total);
+        let chunks = self.manifest.chunks[self.next_index..end].to_vec();
+        let page = StorePathManifestChunkPage {
+            request_id: self.header.request_id.clone(),
+            scope: self.header.scope.clone(),
+            store_path: self.header.store_path.clone(),
+            manifest_hash: self.header.manifest_hash,
+            page_index: (self.next_index / self.page_size.max(1)) as u64,
+            chunks,
+            complete: end == total,
+        };
+        self.next_index = end;
+        if page.complete {
+            self.completed = true;
+        }
+        Ok(Some(page))
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+struct CacheSharedChunkStream {
+    inner: Box<dyn CachePeerChunkStream>,
+    scope: StorePathScope,
+    request_id: String,
+    store_path: String,
+    manifest_hash: ArtifactHash,
+    namespace: CacheNamespace,
+    closed: bool,
+}
+
+#[async_trait]
+impl StorePathChunkStream for CacheSharedChunkStream {
+    async fn next_chunk(&mut self) -> Result<Option<StorePathChunkData>, StorePathError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let Some(chunk) = self
+            .inner
+            .next_chunk()
+            .await
+            .map_err(cache_nod_error_to_store_path)?
+        else {
+            return Ok(None);
+        };
+        if chunk.request_id != self.request_id
+            || chunk.namespace != self.namespace
+            || chunk.store_path != self.store_path
+            || chunk.manifest_hash != self.manifest_hash
+        {
+            return Err(StorePathError::Protocol(
+                "cache chunk response binding mismatch".into(),
+            ));
+        }
+        Ok(Some(StorePathChunkData {
+            request_id: chunk.request_id,
+            scope: self.scope.clone(),
+            store_path: chunk.store_path,
+            manifest_hash: chunk.manifest_hash,
+            chunk_index: chunk.chunk_index,
+            content_hash: chunk.content_hash,
+            raw_len: chunk.raw_len,
+            data: chunk.data,
+        }))
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.inner
+            .close()
+            .await
+            .map_err(cache_nod_error_to_store_path)
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
+    }
+}
+
+#[async_trait]
+impl StorePathServePort for CachePeerService {
+    async fn closure_page(
+        &self,
+        _peer: NodeId,
+        _request: StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, StorePathError> {
+        Err(StorePathError::Denied(
+            "cache scope does not serve closure pages".into(),
+        ))
+    }
+
+    async fn manifest_stream(
+        &self,
+        peer: NodeId,
+        request: StorePathManifestRequest,
+    ) -> Result<Box<dyn StorePathManifestStream>, StorePathError> {
+        request.validate()?;
+        let StorePathScope::Cache { namespace } = &request.scope else {
+            return Err(StorePathError::Denied(
+                "cache store-path service only serves cache scope".into(),
+            ));
+        };
+        let query = CachePeerManifestQuery {
+            request_id: request.request_id.clone(),
+            namespace: namespace.clone(),
+            store_path: request.store_path.clone(),
+            deriver: request.deriver_hint.clone(),
+        };
+        let data = self
+            .deps
+            .peer_manifest_inner(peer, query)
+            .await
+            .map_err(cache_nod_error_to_store_path)?;
+        let manifest_hash = data.manifest.manifest_hash()?;
+        if manifest_hash != data.manifest_hash {
+            return Err(StorePathError::ManifestMismatch(
+                "cache manifest hash does not match canonical manifest".into(),
+            ));
+        }
+        let header = cache_manifest_header(
+            &request.request_id,
+            request.scope.clone(),
+            &data.manifest,
+            Some(data.tier),
+        )?;
+        let limits = StorePathLimits::default();
+        header.validate(&limits)?;
+        Ok(Box::new(CacheManifestStream {
+            header,
+            manifest: data.manifest,
+            page_size: limits.max_closure_page_entries,
+            next_index: 0,
+            completed: false,
+            closed: false,
+        }) as Box<dyn StorePathManifestStream>)
+    }
+
+    async fn chunks(
+        &self,
+        peer: NodeId,
+        request: StorePathChunkRequest,
+    ) -> Result<Box<dyn StorePathChunkStream>, StorePathError> {
+        let limits = StorePathLimits::default();
+        request.validate(&limits)?;
+        let namespace = match &request.scope {
+            StorePathScope::Cache { namespace } => namespace.clone(),
+            StorePathScope::Core => {
+                return Err(StorePathError::Denied(
+                    "cache store-path service only serves cache scope".into(),
+                ))
+            }
+        };
+        let query = CachePeerChunkQuery {
+            request_id: request.request_id.clone(),
+            namespace: namespace.clone(),
+            store_path: request.store_path.clone(),
+            manifest_hash: request.manifest_hash,
+            chunks: request.chunks.clone(),
+        };
+        let inner = self
+            .deps
+            .peer_chunks_inner(peer, query)
+            .await
+            .map_err(cache_nod_error_to_store_path)?;
+        Ok(Box::new(CacheSharedChunkStream {
+            inner,
+            scope: request.scope,
+            request_id: request.request_id,
+            store_path: request.store_path,
+            manifest_hash: request.manifest_hash,
+            namespace,
+            closed: false,
+        }) as Box<dyn StorePathChunkStream>)
+    }
+}
+
 struct Tier0StreamResources {
     cache: Arc<CacheService>,
     state: Arc<StdMutex<PeerState>>,
@@ -1874,7 +2128,7 @@ struct Tier0StreamResources {
 
 struct Tier0PeerChunkStream {
     resources: Option<Tier0StreamResources>,
-    manifest: CacheManifest,
+    manifest: StorePathManifest,
     manifest_hash: ArtifactHash,
     store_path: String,
     namespace: CacheNamespace,
@@ -1978,7 +2232,7 @@ impl CachePeerChunkStream for Tier0PeerChunkStream {
 
 struct Tier2PeerChunkStream {
     cache: Arc<CacheService>,
-    manifest: CacheManifest,
+    manifest: StorePathManifest,
     manifest_hash: ArtifactHash,
     store_path: String,
     namespace: CacheNamespace,
@@ -2074,7 +2328,7 @@ impl CachePeerChunkStream for Tier2PeerChunkStream {
 struct Tier1bPeerChunkStream {
     cache: Arc<CacheService>,
     peer_cache: Arc<dyn CachePeerCachePort>,
-    manifest: CacheManifest,
+    manifest: StorePathManifest,
     manifest_hash: ArtifactHash,
     store_path: String,
     namespace: CacheNamespace,
@@ -2198,7 +2452,10 @@ impl CachePeerChunkStream for Tier1bPeerChunkStream {
     }
 }
 
-fn requested_indices(manifest: &CacheManifest, requested: &[u32]) -> Result<Vec<u32>, NodError> {
+fn requested_indices(
+    manifest: &StorePathManifest,
+    requested: &[u32],
+) -> Result<Vec<u32>, NodError> {
     if manifest.chunks.is_empty() {
         return Err(NodError::artifact(
             "cache.manifest_invalid",
@@ -2269,6 +2526,37 @@ pub(super) fn error_code(error: &NodError) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_peer_config_uses_cache_enabled_peer_namespaces_and_cache_allowlist() {
+        let peer_id = nod_domain::identity::NodeKeypair::from_secret_bytes([44; 32])
+            .node_id()
+            .to_hex();
+        let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        let raw = format!(
+            "[cache]\nenabled = true\n[cache.peer]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"{root}\"]\n[store.serve]\nenabled = true\nnamespaces = [\"legacy-only\"]\n[capabilities]\nenabled = [\"store.serve\", \"cache.serve\"]\n[peers.edge]\nnode_id = \"{peer_id}\"\nendpoint = \"nod-iroh:v1:test\"\nnamespaces = [\"edge\"]\n"
+        );
+        let config = NodeConfig::parse(&raw).unwrap();
+        let options = CachePeerServiceOptions::from_node_config(&config).unwrap();
+        assert!(options.store_serve.enabled);
+        assert!(options
+            .serve_namespaces
+            .contains(&CacheNamespace::parse("edge").unwrap()));
+        assert!(!options
+            .serve_namespaces
+            .contains(&CacheNamespace::parse("legacy-only").unwrap()));
+        assert!(options.allow_store_paths.contains(root));
+        assert!(options.tier2_serving_enabled);
+
+        let disabled = NodeConfig::parse(&raw.replace(
+            "enabled = true\n[cache.peer]",
+            "enabled = false\n[cache.peer]",
+        ))
+        .unwrap();
+        let options = CachePeerServiceOptions::from_node_config(&disabled).unwrap();
+        assert!(!options.store_serve.enabled);
+        assert!(!options.tier2_serving_enabled);
+    }
 
     #[test]
     fn bandwidth_cap_combines_conservatively() {

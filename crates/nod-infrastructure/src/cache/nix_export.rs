@@ -12,7 +12,9 @@ use uuid::Uuid;
 use nod_domain::artifact::{
     ensure_disk_space, required_import_space, validate_nix_store_path, ArtifactError, ArtifactHash,
 };
-use nod_domain::cache::model::{CacheLimits, CacheManifest, CacheTrustPolicy, StorePathMetadata};
+use nod_domain::cache::model::{
+    CacheLimits, CacheTrustPolicy, StorePathManifest, StorePathMetadata,
+};
 use nod_domain::cache::peer::{CacheGcRootLease, CacheImportOutcome};
 use nod_domain::errors::NodError;
 use nod_domain::ports::cache::CacheNixExportPort;
@@ -132,11 +134,11 @@ fn cache_metadata(metadata: SharedMetadata) -> Result<StorePathMetadata, NodErro
 }
 
 fn validate_export_manifest(
-    manifest: &CacheManifest,
+    manifest: &StorePathManifest,
     trust: &CacheTrustPolicy,
     limits: &CacheLimits,
 ) -> Result<(), NodError> {
-    manifest.validate(limits)?;
+    nod_domain::cache::model::validate_cache_manifest(manifest, limits)?;
     trust.verify_manifest(manifest)?;
     trust.verify_nix_signatures(manifest)?;
     Ok(())
@@ -260,7 +262,7 @@ impl CacheNixExportPort for LocalCacheNixExport {
     async fn import_nar_manifest(
         &self,
         nar_path: &Path,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         trust: &CacheTrustPolicy,
         limits: &CacheLimits,
     ) -> Result<CacheImportOutcome, NodError> {

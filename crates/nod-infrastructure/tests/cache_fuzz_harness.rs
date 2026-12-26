@@ -110,7 +110,7 @@ async fn seeded_fuzz_harness_parsers_index_and_http_framing_do_not_panic() {
     for iteration in 0..500u64 {
         let len = (rng.next() % 384) as usize;
         let bytes = rng.bytes(len);
-        let _ = CacheManifest::parse_canonical(&bytes, 1024 * 1024);
+        let _ = StorePathManifest::parse_canonical(&bytes, 1024 * 1024);
         let text = String::from_utf8_lossy(&bytes);
         let _ = NarInfo::parse(&text, &limits);
         let _ = validate_relative_nar_url(&text);
@@ -140,7 +140,7 @@ async fn seeded_fuzz_harness_parsers_index_and_http_framing_do_not_panic() {
         let _ = encoding.validate(raw_len);
         // A syntactically bad manifest command is rejected without panic.
         let manifest_like = format!("{{bad json {}", String::from_utf8_lossy(&rng.bytes(12)));
-        assert!(CacheManifest::parse_canonical(manifest_like.as_bytes(), 1024).is_err());
+        assert!(StorePathManifest::parse_canonical(manifest_like.as_bytes(), 1024).is_err());
     }
 
     // ---- HTTP request/framing fuzz cases against the real listener ----

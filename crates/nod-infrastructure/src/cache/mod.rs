@@ -26,7 +26,7 @@ pub mod upstream_http;
 pub use build_executor::IrohCacheBuildExecutor;
 pub use http::{HttpAuthConfig, HttpBinaryCacheServer, HttpCacheServerConfig};
 pub use index::RedbCacheIndex;
-pub use iroh_peer::IrohCachePeerClient;
+pub use iroh_peer::IrohStorePathCacheClient;
 pub use key_state::FileCacheKeyStateStore;
 pub use nix_export::LocalCacheNixExport;
 pub use object_backend::{CacheObjectBackend, LocalObjectBackend};

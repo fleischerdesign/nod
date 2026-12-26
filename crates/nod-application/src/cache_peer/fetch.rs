@@ -18,7 +18,10 @@ use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
 use nod_domain::node_config::HttpCacheConfig;
 use nod_domain::ports::cache::{CacheNixExportPort, CachePeerCandidate};
+use nod_domain::store_path::StorePathLimits;
 use nod_domain::time::Timestamp;
+
+use crate::store_path::fetch_plan::{chunk_batches, staged_chunk_needs};
 
 use super::{
     build_through, error_code, CacheFetchRequest, CacheOperationContext, CachePeerService,
@@ -415,7 +418,7 @@ impl FetchAccounting {
 
 #[derive(Debug, Clone)]
 struct ChunkLocation {
-    manifest: CacheManifest,
+    manifest: StorePathManifest,
     manifest_hash: ArtifactHash,
     chunk_index: u32,
 }
@@ -528,7 +531,7 @@ async fn resolve_manifest_for_fetch(
     deriver_hint: Option<&str>,
     context: &CacheOperationContext,
     accounting: &mut FetchAccounting,
-) -> Result<(CacheManifest, ArtifactHash, CacheTier, Option<NodeId>), NodError> {
+) -> Result<(StorePathManifest, ArtifactHash, CacheTier, Option<NodeId>), NodError> {
     if let Some(entry) = deps.cache.lookup_manifest(namespace, store_path).await? {
         if expected_hash.is_none_or(|expected| expected == &entry.manifest_hash) {
             return Ok((entry.manifest, entry.manifest_hash, CacheTier::Tier2, None));
@@ -998,7 +1001,7 @@ async fn fetch_pipeline(
         });
     }
 
-    let mut manifests: BTreeMap<String, CacheManifest> = BTreeMap::new();
+    let mut manifests: BTreeMap<String, StorePathManifest> = BTreeMap::new();
     let mut hashes: BTreeMap<String, ArtifactHash> = BTreeMap::new();
     let mut local_meta: BTreeMap<String, StorePathMetadata> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -1159,7 +1162,7 @@ async fn fetch_pipeline(
         });
     }
 
-    let import_manifests: Vec<&CacheManifest> = import_paths
+    let import_manifests: Vec<&StorePathManifest> = import_paths
         .iter()
         .filter_map(|path| manifests.get(path))
         .collect();
@@ -1168,7 +1171,28 @@ async fn fetch_pipeline(
             "import closure contains a path without a manifest",
         ));
     }
-    let needs = unique_stage_needs(&import_manifests)?;
+    let mut unique_needs: BTreeMap<ArtifactHash, u64> = BTreeMap::new();
+    for manifest in &import_manifests {
+        for need in staged_chunk_needs(&manifest.chunks) {
+            if let Some(existing) = unique_needs.get(&need.content_hash) {
+                if *existing != need.raw_len {
+                    return Err(ArtifactError::InvalidInput(
+                        "same chunk hash has conflicting raw lengths".into(),
+                    )
+                    .into());
+                }
+            } else {
+                unique_needs.insert(need.content_hash, need.raw_len);
+            }
+        }
+    }
+    let needs: Vec<CacheStageChunkNeed> = unique_needs
+        .into_iter()
+        .map(|(content_hash, raw_len)| CacheStageChunkNeed {
+            content_hash,
+            raw_len,
+        })
+        .collect();
     for need in &needs {
         need.validate(limits.max_chunk_bytes)?;
     }
@@ -1573,7 +1597,7 @@ async fn fetch_from_peer(
             corrupt: false,
         };
     };
-    let mut by_manifest: BTreeMap<(String, ArtifactHash), (CacheManifest, Vec<u32>)> =
+    let mut by_manifest: BTreeMap<(String, ArtifactHash), (StorePathManifest, Vec<u32>)> =
         BTreeMap::new();
     for hash in assigned {
         let Some(location) = locations.get(hash) else {
@@ -1683,19 +1707,27 @@ async fn fetch_from_peer(
         let manifest_hash = remote_hash;
         chunk_indices.sort_unstable();
         chunk_indices.dedup();
-        let batches: Vec<Vec<u32>> = if candidate.tier == CacheTier::Tier0
-            || chunk_indices.len() <= 1
-            || max_parallel <= 1
-        {
-            vec![chunk_indices]
-        } else {
-            let parts = chunk_indices.len().min(max_parallel);
-            let size = chunk_indices.len().div_ceil(parts);
-            chunk_indices
-                .chunks(size)
-                .map(|part| part.to_vec())
-                .collect()
-        };
+        let mut remaining_chunks: BTreeMap<u32, ArtifactHash> = BTreeMap::new();
+        for index in &chunk_indices {
+            let Some(descriptor) = manifest.chunks.get(*index as usize) else {
+                return FetchSourceOutcome {
+                    completed: Vec::new(),
+                    error: Some(NodError::artifact(
+                        "cache.peer.invalid",
+                        "planned chunk index is out of manifest bounds",
+                    )),
+                    corrupt: true,
+                };
+            };
+            remaining_chunks.insert(*index, descriptor.content_hash);
+        }
+        let batches: Vec<Vec<u32>> = chunk_batches(
+            &remaining_chunks,
+            StorePathLimits::default().max_chunk_request_entries,
+        )
+        .into_iter()
+        .map(|batch| batch.into_iter().map(|(index, _)| index).collect())
+        .collect();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallel));
         let mut tasks = JoinSet::new();
         for batch in batches {
@@ -1734,6 +1766,7 @@ async fn fetch_from_peer(
                 };
                 let mut batch_completed = Vec::new();
                 let request_id = uuid::Uuid::new_v4().to_string();
+                let expected_namespace = namespace.clone();
                 let query = CachePeerChunkQuery {
                     request_id: request_id.clone(),
                     namespace,
@@ -1781,7 +1814,7 @@ async fn fetch_from_peer(
                                 break;
                             };
                             if chunk.request_id != request_id
-                                || chunk.namespace != manifest.namespace
+                                || chunk.namespace != expected_namespace
                                 || chunk.store_path != manifest.store_path
                                 || chunk.manifest_hash != manifest_hash
                             {
@@ -1901,7 +1934,7 @@ async fn fetch_from_upstream(
             }
         }
     };
-    let mut by_manifest: BTreeMap<(String, ArtifactHash), (CacheManifest, Vec<ArtifactHash>)> =
+    let mut by_manifest: BTreeMap<(String, ArtifactHash), (StorePathManifest, Vec<ArtifactHash>)> =
         BTreeMap::new();
     for hash in assigned {
         let Some(location) = locations.get(hash) else {
@@ -2182,7 +2215,7 @@ async fn prefetch_tier1b(
     })?;
     let limits = deps.cache.options().limits.clone();
     let namespace = request.namespace.clone();
-    let mut resolved: BTreeMap<String, (CacheManifest, ArtifactHash)> = BTreeMap::new();
+    let mut resolved: BTreeMap<String, (StorePathManifest, ArtifactHash)> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut scheduled: BTreeSet<String> = request.store_paths.iter().cloned().collect();
     let mut skipped_local = 0u64;

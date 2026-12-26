@@ -762,7 +762,7 @@ async fn attempt_build_through(
     let limits = deps.cache.options().limits.clone();
     // Resolve the complete builder closure from its authorized Tier 0 view and
     // verify every manifest (builder signature/provenance/trust policy).
-    let mut resolved: BTreeMap<String, (CacheManifest, ArtifactHash)> = BTreeMap::new();
+    let mut resolved: BTreeMap<String, (StorePathManifest, ArtifactHash)> = BTreeMap::new();
     let mut scheduled: BTreeSet<String> = BTreeSet::from([store_path.to_string()]);
     let mut stack: Vec<(String, u32)> = vec![(store_path.to_string(), 0)];
     while let Some((path, depth)) = stack.pop() {
@@ -845,7 +845,7 @@ async fn attempt_build_through(
             .verify_incoming_manifest(namespace, &data.manifest)
             .await
             .map_err(|error| classify_fetch_error(error, false).with_builder(builder_id))?;
-        if data.manifest.manifest_signer != Some(builder_id)
+        if data.manifest.serving_node_id != builder_id
             || data.manifest.provenance.builder_node_id != Some(builder_id)
         {
             return Err(BuildFailure::new(
@@ -1194,7 +1194,7 @@ async fn attempt_build_through(
             deriver: manifest.deriver.clone(),
             ca: manifest.ca.clone(),
             sigs,
-            provenance: CacheProvenance {
+            provenance: StorePathProvenance {
                 builder_node_id: Some(builder_id),
                 builder: Some("exec.build".into()),
                 derivation: manifest

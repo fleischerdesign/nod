@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::config::CacheStageConfig;
-use nod_domain::cache::model::{CacheLimits, CacheManifest, CacheNamespace};
+use nod_domain::cache::model::{CacheLimits, CacheNamespace, StorePathManifest};
 use nod_domain::cache::peer::{
     CacheStageChunkNeed, CacheStageCleanupReport, CacheStageLease, CacheStageRelease,
     CacheStageStats,
@@ -156,12 +156,12 @@ impl CacheStagingPort for LocalCacheStaging {
     async fn assemble_chunks(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         destination: &Path,
         limits: &CacheLimits,
     ) -> Result<(), NodError> {
         namespace.validate()?;
-        manifest.validate(limits)?;
+        nod_domain::cache::model::validate_cache_manifest(manifest, limits)?;
         let descriptors: Vec<(ArtifactHash, u64)> = manifest
             .chunks
             .iter()
@@ -405,8 +405,7 @@ mod tests {
             .unwrap();
         stage.put_chunk(&lease, &hash, &data, 1024).await.unwrap();
         let nar_hash = NixSha256::of_bytes(&data);
-        let manifest = CacheManifest::new(
-            namespace.clone(),
+        let manifest = nod_domain::cache::model::new_cache_manifest(
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
             nar_hash,
             data.len() as u64,
@@ -421,6 +420,7 @@ mod tests {
             None,
             Vec::new(),
             Default::default(),
+            None,
             nod_domain::time::from_unix_secs(100),
         );
         let dest = temp.path().join("out.nar");

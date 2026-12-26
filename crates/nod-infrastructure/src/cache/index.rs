@@ -23,7 +23,7 @@ use nod_domain::ports::cache::CacheIndexPort;
 use nod_domain::time::Timestamp;
 
 /// Current metadata index schema version.
-pub const CACHE_INDEX_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_INDEX_SCHEMA_VERSION: u32 = 2;
 
 const TABLE_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const TABLE_NAMESPACES: TableDefinition<&str, &[u8]> = TableDefinition::new("namespaces");
@@ -516,7 +516,7 @@ impl CacheIndexPort for RedbCacheIndex {
         &self,
         commit: CacheUploadCommit,
     ) -> Result<CacheCommitOutcome, NodError> {
-        let namespace = commit.manifest.namespace.clone();
+        let namespace = commit.namespace.clone();
         let txn = self
             .db
             .begin_write()
@@ -1913,5 +1913,76 @@ impl CacheIndexPort for RedbCacheIndex {
             .begin_read()
             .map_err(|error| index_error("cannot start metrics read", error))?;
         Self::compute_metrics_in(&txn, namespace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tests_time() -> Timestamp {
+        nod_domain::time::from_unix_secs(1_700_000_000)
+    }
+
+    #[test]
+    fn old_index_schema_and_old_cache_manifest_are_rejected_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta = txn.open_table(table_def).unwrap();
+                let version = encode(&1u32).unwrap();
+                meta.insert("schema_version", version.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let error = RedbCacheIndex::open(&path).unwrap_err();
+        assert!(
+            matches!(error, NodError::Artifact { ref code, .. } if code == "cache.index_version"),
+            "unexpected error: {error:?}"
+        );
+
+        // Fresh indexes use schema v2.
+        let fresh = RedbCacheIndex::open(temp.path().join("fresh.redb")).unwrap();
+        assert_eq!(
+            get_one::<u32>(&fresh.db, TABLE_META, "schema_version").unwrap(),
+            Some(CACHE_INDEX_SCHEMA_VERSION)
+        );
+        assert_eq!(CACHE_INDEX_SCHEMA_VERSION, 2);
+
+        // An old cache manifest carrying namespace/signature field names is
+        // rejected by the shared StorePathManifest strict canonical parser.
+        let manifest = nod_domain::cache::model::new_cache_manifest(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            NixSha256::of_bytes(b"nar"),
+            3,
+            nod_domain::cache::model::ChunkingSpec {
+                min: 64,
+                avg: 128,
+                max: 512,
+            },
+            vec![nod_domain::cache::model::NarChunk {
+                content_hash: ArtifactHash::of_bytes(b"nar"),
+                offset: 0,
+                raw_len: 3,
+            }],
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            None,
+            tests_time(),
+        );
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("namespace".into(), serde_json::json!("default"));
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(StorePathManifest::parse_canonical(&bytes, 1024 * 1024).is_err());
     }
 }

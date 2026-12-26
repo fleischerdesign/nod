@@ -2,11 +2,11 @@
 //! upload transactions, GC plans, quotas, trust policy, provenance and usage
 //! accounting.
 //!
-//! Every object carries its namespace so self-hosted and future hosted
-//! deployments share one model. Validation here is pure; adapters implement
-//! the I/O ports declared in `ports::cache`.
+//! Namespace scoping lives in the index/storage/auth layer; shared manifests
+//! from `store_path` carry no namespace. Validation here is pure; adapters
+//! implement the I/O ports declared in `ports::cache`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -25,14 +25,11 @@ use crate::cache::nix::{
 use crate::cache::peer::{
     CachePeerCacheStats, CachePeerMetrics, CacheSeedingStatus, CacheStageStats, CacheTier0Status,
 };
-use crate::canonical::{
-    canonical_json, canonical_json_without_fields, decode_canonical, JsonLimits,
-};
-use crate::identity::{NodeId, NodeKeypair, Signature};
+use crate::canonical::canonical_json;
+use crate::identity::{NodeId, NodeKeypair};
 use crate::time::Timestamp;
 
-/// Supported cache manifest format version.
-pub const CACHE_MANIFEST_VERSION: u32 = 1;
+pub use crate::store_path::{ChunkingSpec, NarChunk, StorePathManifest, StorePathProvenance};
 /// Default namespace used when none is configured.
 pub const DEFAULT_CACHE_NAMESPACE: &str = "default";
 /// Maximum NAR size accepted by default (8 GiB).
@@ -244,132 +241,6 @@ impl fmt::Display for CacheCompression {
     }
 }
 
-/// Versioned FastCDC chunking parameters (`fastcdc-v1:<min>/<avg>/<max>`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChunkingSpec {
-    /// Minimum chunk size in bytes.
-    pub min: u32,
-    /// Average (target) chunk size in bytes; must be a power of two.
-    pub avg: u32,
-    /// Maximum chunk size in bytes.
-    pub max: u32,
-}
-
-impl Default for ChunkingSpec {
-    fn default() -> Self {
-        Self {
-            min: 64 * 1024,
-            avg: 256 * 1024,
-            max: 1024 * 1024,
-        }
-    }
-}
-
-impl ChunkingSpec {
-    /// Validates the FastCDC parameter relationships.
-    pub fn validate(&self) -> Result<(), ArtifactError> {
-        if self.min < 64 {
-            return Err(ArtifactError::InvalidInput(
-                "chunking min must be at least 64 bytes".into(),
-            ));
-        }
-        if self.max > 8 * 1024 * 1024 {
-            return Err(ArtifactError::InvalidInput(
-                "chunking max must not exceed 8 MiB".into(),
-            ));
-        }
-        if self.min > self.avg || self.avg > self.max {
-            return Err(ArtifactError::InvalidInput(
-                "chunking requires min <= avg <= max".into(),
-            ));
-        }
-        if !self.avg.is_power_of_two() {
-            return Err(ArtifactError::InvalidInput(
-                "chunking avg must be a power of two".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Canonical versioned identifier.
-    pub fn id(&self) -> String {
-        format!("fastcdc-v1:{}/{}/{}", self.min, self.avg, self.max)
-    }
-
-    /// Parses the canonical identifier; rejects unknown algorithms or shapes.
-    pub fn parse(value: &str) -> Result<Self, ArtifactError> {
-        let rest = value.strip_prefix("fastcdc-v1:").ok_or_else(|| {
-            ArtifactError::InvalidInput(format!(
-                "unsupported chunking algorithm in `{value}` (expected fastcdc-v1)"
-            ))
-        })?;
-        let mut parts = rest.split('/');
-        let min = parts
-            .next()
-            .and_then(|part| part.parse::<u32>().ok())
-            .ok_or_else(|| ArtifactError::InvalidInput("invalid chunking min".into()))?;
-        let avg = parts
-            .next()
-            .and_then(|part| part.parse::<u32>().ok())
-            .ok_or_else(|| ArtifactError::InvalidInput("invalid chunking avg".into()))?;
-        let max = parts
-            .next()
-            .and_then(|part| part.parse::<u32>().ok())
-            .ok_or_else(|| ArtifactError::InvalidInput("invalid chunking max".into()))?;
-        if parts.next().is_some() {
-            return Err(ArtifactError::InvalidInput(
-                "chunking identifier has trailing components".into(),
-            ));
-        }
-        let spec = Self { min, avg, max };
-        spec.validate()?;
-        Ok(spec)
-    }
-}
-
-impl fmt::Display for ChunkingSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.id())
-    }
-}
-
-/// One NAR chunk in a manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NarChunk {
-    /// BLAKE3-256 raw chunk content hash.
-    pub content_hash: ArtifactHash,
-    /// Byte offset in the uncompressed NAR.
-    pub offset: u64,
-    /// Raw chunk length in bytes.
-    pub raw_len: u64,
-}
-
-impl NarChunk {
-    /// Validates one chunk against a chunking spec and limits.
-    pub fn validate(&self, spec: &ChunkingSpec, limits: &CacheLimits) -> Result<(), ArtifactError> {
-        if self.raw_len == 0 {
-            return Err(ArtifactError::InvalidInput(
-                "NAR chunk length must be greater than zero".into(),
-            ));
-        }
-        if self.raw_len > u64::from(spec.max) {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "NAR chunk length {} exceeds chunking max {}",
-                self.raw_len, spec.max
-            )));
-        }
-        if self.raw_len > limits.max_chunk_bytes {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "NAR chunk length {} exceeds limit {}",
-                self.raw_len, limits.max_chunk_bytes
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// One stored encoding of a raw chunk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -507,7 +378,7 @@ pub struct NarVariant {
 
 impl NarVariant {
     /// Validates structural offsets and segment map bounds.
-    pub fn validate(&self, manifest: &CacheManifest) -> Result<(), ArtifactError> {
+    pub fn validate(&self, manifest: &StorePathManifest) -> Result<(), ArtifactError> {
         if self.nar_hash != manifest.nar_hash {
             return Err(ArtifactError::InvalidInput(
                 "variant nar_hash does not match manifest".into(),
@@ -579,79 +450,6 @@ impl NarVariant {
     }
 }
 
-/// Provenance attached to a cache manifest. All fields are optional and
-/// bounded; secret-looking metadata is rejected.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CacheProvenance {
-    /// Building node identity, when known.
-    #[serde(default)]
-    pub builder_node_id: Option<NodeId>,
-    /// Builder label or agent name, when known.
-    #[serde(default)]
-    pub builder: Option<String>,
-    /// Derivation store path, when known.
-    #[serde(default)]
-    pub derivation: Option<String>,
-    /// Hash of build inputs, when known.
-    #[serde(default)]
-    pub inputs_hash: Option<ArtifactHash>,
-    /// Build/upload timestamp, when known.
-    #[serde(default)]
-    pub built_at: Option<Timestamp>,
-    /// Source label (`local`, `http`, `cli`, ...).
-    #[serde(default)]
-    pub source: Option<String>,
-    /// Additional small, non-secret metadata.
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
-}
-
-impl CacheProvenance {
-    /// Validates provenance fields and metadata.
-    pub fn validate(&self) -> Result<(), ArtifactError> {
-        if let Some(builder) = &self.builder {
-            validate_label("provenance.builder", builder)?;
-        }
-        if let Some(derivation) = &self.derivation {
-            validate_nix_store_path(derivation)?;
-        }
-        if let Some(source) = &self.source {
-            validate_label("provenance.source", source)?;
-        }
-        if self.metadata.len() > 16 {
-            return Err(ArtifactError::LimitExceeded(
-                "provenance metadata exceeds 16 entries".into(),
-            ));
-        }
-        for (key, value) in &self.metadata {
-            validate_label("provenance.metadata key", key)?;
-            if value.len() > 512 || value.chars().any(char::is_control) {
-                return Err(ArtifactError::InvalidInput(
-                    "provenance metadata value must be <=512 control-free characters".into(),
-                ));
-            }
-            let lower = key.to_ascii_lowercase();
-            if [
-                "secret",
-                "token",
-                "password",
-                "passphrase",
-                "private_key",
-                "credential",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-            {
-                return Err(ArtifactError::InvalidInput(format!(
-                    "provenance metadata key `{key}` may carry secret material"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
 fn validate_label(field: &str, value: &str) -> Result<(), ArtifactError> {
     if value.is_empty()
         || value.len() > 128
@@ -665,253 +463,126 @@ fn validate_label(field: &str, value: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// Canonical, optionally node-signed NAR manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CacheManifest {
-    /// Manifest format version (must be [`CACHE_MANIFEST_VERSION`]).
-    pub version: u32,
-    /// Namespace this manifest belongs to.
-    pub namespace: CacheNamespace,
-    /// Full store path this NAR belongs to.
-    pub store_path: String,
-    /// SHA-256 of the uncompressed NAR.
-    pub nar_hash: NixSha256,
-    /// Size of the uncompressed NAR.
-    pub nar_size: u64,
-    /// Versioned FastCDC identifier (`fastcdc-v1:<min>/<avg>/<max>`).
-    pub chunking: String,
-    /// Ordered NAR chunks.
-    pub chunks: Vec<NarChunk>,
-    /// Full referenced store paths, sorted and unique.
-    #[serde(default)]
-    pub references: Vec<String>,
-    /// Deriver store path, when known.
-    #[serde(default)]
-    pub deriver: Option<String>,
-    /// Optional content-addressed field.
-    #[serde(default)]
-    pub ca: Option<String>,
-    /// Nix signatures preserved from uploaders/upstream.
-    #[serde(default)]
-    pub sigs: Vec<String>,
-    /// Provenance metadata.
-    #[serde(default)]
-    pub provenance: CacheProvenance,
-    /// Node id that signed this manifest, when signed.
-    #[serde(default)]
-    pub manifest_signer: Option<NodeId>,
-    /// Ed25519 signature over canonical manifest bytes without this field.
-    #[serde(default)]
-    pub manifest_sig: Option<Signature>,
-    /// Creation time.
-    pub created_at: Timestamp,
+/// Deterministic valid node-id placeholder used only for unsigned cache
+/// manifests before a serving node signs them. Never trusted as a signer.
+pub fn unsigned_manifest_serving_node_id() -> NodeId {
+    use std::sync::OnceLock;
+    static PLACEHOLDER: OnceLock<NodeId> = OnceLock::new();
+    *PLACEHOLDER.get_or_init(|| NodeKeypair::from_secret_bytes([0x4e; 32]).node_id())
 }
 
-impl CacheManifest {
-    /// Builds a manifest skeleton without signature and with default
-    /// provenance; callers fill chunks/sigs and sign as needed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        namespace: CacheNamespace,
-        store_path: String,
-        nar_hash: NixSha256,
-        nar_size: u64,
-        chunking: ChunkingSpec,
-        chunks: Vec<NarChunk>,
-        references: Vec<String>,
-        deriver: Option<String>,
-        ca: Option<String>,
-        sigs: Vec<String>,
-        provenance: CacheProvenance,
-        created_at: Timestamp,
-    ) -> Self {
-        Self {
-            version: CACHE_MANIFEST_VERSION,
-            namespace,
-            store_path,
-            nar_hash,
-            nar_size,
-            chunking: chunking.id(),
-            chunks,
-            references,
-            deriver,
-            ca,
-            sigs,
-            provenance,
-            manifest_signer: None,
-            manifest_sig: None,
-            created_at,
+/// Maps a shared store-path error into the cache artifact error surface.
+pub fn cache_error_from_store_path(error: crate::store_path::StorePathError) -> ArtifactError {
+    use crate::store_path::StorePathError as E;
+    match error {
+        E::TrustSignature(_) => ArtifactError::SignatureInvalid(error.detail()),
+        E::TrustNix(_) | E::TrustNixRevoked(_) => {
+            ArtifactError::UntrustedNixSignature(error.detail())
         }
+        E::Limit(_) => ArtifactError::LimitExceeded(error.detail()),
+        E::Path(_) => ArtifactError::InvalidStorePath(error.detail()),
+        E::HashMismatch { expected, actual } => ArtifactError::HashMismatch { expected, actual },
+        E::DiskSpace {
+            required,
+            available,
+        } => ArtifactError::DiskSpace {
+            required,
+            available,
+        },
+        E::Cancelled => ArtifactError::Cancelled,
+        E::NotFound(_) => ArtifactError::NotFound(error.detail()),
+        E::Closure(_) | E::ClosureMismatch(_) | E::ClosureStale(_) => {
+            ArtifactError::ClosureIncomplete(error.detail())
+        }
+        E::Unavailable(_) | E::UnavailableFeature(_) | E::RateLimited(_) | E::Busy(_) => {
+            ArtifactError::Unavailable(error.detail())
+        }
+        E::Conflict(_) => ArtifactError::Conflict(error.detail()),
+        E::Io(_) => ArtifactError::Io(error.detail()),
+        _ => ArtifactError::InvalidInput(error.detail()),
     }
+}
 
-    /// Validates structure, hashes, chunk layout, closure fields and signature.
-    pub fn validate(&self, limits: &CacheLimits) -> Result<(), ArtifactError> {
-        limits.validate()?;
-        if self.version != CACHE_MANIFEST_VERSION {
-            return Err(ArtifactError::InvalidInput(format!(
-                "unsupported cache manifest version {}",
-                self.version
-            )));
-        }
-        self.namespace.validate()?;
-        validate_nix_store_path(&self.store_path)?;
-        if self.nar_size == 0 || self.nar_size > limits.max_nar_bytes {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "manifest nar_size {} is outside 1..={}",
-                self.nar_size, limits.max_nar_bytes
-            )));
-        }
-        let spec = ChunkingSpec::parse(&self.chunking)?;
-        if self.chunks.len() > limits.max_chunks {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "manifest has {} chunks, maximum is {}",
-                self.chunks.len(),
-                limits.max_chunks
-            )));
-        }
-        if self.chunks.is_empty() {
-            return Err(ArtifactError::InvalidInput(
-                "manifest must contain at least one chunk".into(),
-            ));
-        }
-        let mut offset = 0u64;
-        let mut chunks_set = BTreeSet::new();
-        for chunk in &self.chunks {
-            if chunk.offset != offset {
-                return Err(ArtifactError::InvalidInput(
-                    "manifest chunks must be contiguous and ordered".into(),
-                ));
-            }
-            chunk.validate(&spec, limits)?;
-            offset = offset
-                .checked_add(chunk.raw_len)
-                .ok_or_else(|| ArtifactError::LimitExceeded("chunk size overflow".into()))?;
-            chunks_set.insert(chunk.content_hash);
-        }
-        if offset != self.nar_size {
-            return Err(ArtifactError::InvalidInput(
-                "manifest chunk lengths must sum to nar_size".into(),
-            ));
-        }
-        if self.references.len() > limits.max_closure_paths {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "manifest references exceed {} paths",
-                limits.max_closure_paths
-            )));
-        }
-        let mut previous: Option<&str> = None;
-        for reference in &self.references {
-            validate_nix_store_path(reference)?;
-            if let Some(previous) = previous {
-                if reference.as_str() <= previous {
-                    return Err(ArtifactError::InvalidInput(
-                        "manifest references must be sorted and unique".into(),
-                    ));
-                }
-            }
-            previous = Some(reference.as_str());
-        }
-        if let Some(deriver) = &self.deriver {
-            validate_nix_store_path(deriver)?;
-        }
-        if let Some(ca) = &self.ca {
-            validate_ca_field(ca)?;
-        }
-        let mut sig_names = BTreeSet::new();
-        for signature in &self.sigs {
-            let (name, _) = parse_nix_signature(signature)?;
-            if !sig_names.insert(name) {
-                return Err(ArtifactError::InvalidInput(
-                    "manifest sigs contain duplicate key names".into(),
-                ));
-            }
-        }
-        self.provenance.validate()?;
-        match (&self.manifest_signer, &self.manifest_sig) {
-            (Some(_), Some(_)) => self.verify_signature()?,
-            (None, None) => {}
-            (Some(_), None) => {
-                return Err(ArtifactError::InvalidInput(
-                    "manifest_signer set without manifest_sig".into(),
-                ))
-            }
-            (None, Some(_)) => {
-                return Err(ArtifactError::InvalidInput(
-                    "manifest_sig set without manifest_signer".into(),
-                ))
-            }
-        }
-        let encoded_len = self.canonical_bytes()?.len();
-        if encoded_len > limits.max_manifest_bytes {
-            return Err(ArtifactError::LimitExceeded(format!(
-                "manifest size {encoded_len} exceeds {} bytes",
-                limits.max_manifest_bytes
-            )));
-        }
-        let _ = chunks_set;
-        Ok(())
+/// Shared store-path limits derived from cache bounds.
+pub fn cache_store_path_limits(limits: &CacheLimits) -> crate::store_path::StorePathLimits {
+    crate::store_path::StorePathLimits {
+        max_chunk_bytes: limits
+            .max_chunk_bytes
+            .min(crate::store_path::HARD_MAX_CHUNK_BYTES),
+        max_chunks: limits.max_chunks,
+        max_manifest_bytes: limits.max_manifest_bytes,
+        max_nar_bytes: limits.max_nar_bytes,
+        max_closure_paths: limits.max_closure_paths,
+        max_references_per_path: limits.max_closure_paths,
+        ..Default::default()
     }
+}
 
-    /// Canonical signing bytes: the manifest without `manifest_signature`.
-    pub fn signing_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
-        canonical_json_without_fields(self, &["manifest_sig"])
-            .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
+/// Validates a shared manifest under cache limits, mapping to the cache
+/// artifact error surface.
+pub fn validate_cache_manifest(
+    manifest: &StorePathManifest,
+    limits: &CacheLimits,
+) -> Result<(), ArtifactError> {
+    limits.validate()?;
+    let store_limits = cache_store_path_limits(limits);
+    manifest
+        .validate(&store_limits)
+        .map_err(cache_error_from_store_path)?;
+    Ok(())
+}
+
+/// Verifies a shared manifest node signature with cache error mapping.
+pub fn verify_cache_manifest_signature(manifest: &StorePathManifest) -> Result<(), ArtifactError> {
+    if manifest.signature.is_none() {
+        return Err(ArtifactError::SignatureInvalid(
+            "manifest signature is missing".into(),
+        ));
     }
+    manifest
+        .verify_signature()
+        .map_err(cache_error_from_store_path)
+}
 
-    /// Canonical complete manifest bytes.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
-        canonical_json(self).map_err(|error| ArtifactError::InvalidInput(error.to_string()))
+/// Builds an unsigned cache manifest carrying the shared store-path schema.
+/// Namespace is deliberately absent: it is an index/storage/authorization
+/// scope, not part of the signed canonical manifest.
+#[allow(clippy::too_many_arguments)]
+pub fn new_cache_manifest(
+    store_path: String,
+    nar_hash: NixSha256,
+    nar_size: u64,
+    chunking: ChunkingSpec,
+    chunks: Vec<NarChunk>,
+    references: Vec<String>,
+    deriver: Option<String>,
+    ca: Option<String>,
+    sigs: Vec<String>,
+    provenance: StorePathProvenance,
+    serving_node_id: Option<NodeId>,
+    created_at: Timestamp,
+) -> StorePathManifest {
+    StorePathManifest {
+        version: crate::store_path::manifest::STORE_PATH_MANIFEST_VERSION,
+        store_path,
+        nar_hash,
+        nar_size,
+        chunking: chunking.id(),
+        chunks,
+        references,
+        deriver,
+        ca,
+        sigs,
+        provenance,
+        serving_node_id: serving_node_id.unwrap_or_else(unsigned_manifest_serving_node_id),
+        signature: None,
+        created_at,
     }
+}
 
-    /// Parses strict canonical manifest bytes.
-    pub fn parse_canonical(bytes: &[u8], max_bytes: usize) -> Result<Self, ArtifactError> {
-        decode_canonical(
-            bytes,
-            &JsonLimits {
-                max_bytes,
-                ..JsonLimits::default()
-            },
-        )
-        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
-    }
-
-    /// Content hash of the canonical manifest bytes (BLAKE3-256).
-    pub fn manifest_hash(&self) -> Result<ArtifactHash, ArtifactError> {
-        Ok(ArtifactHash::of_bytes(&self.canonical_bytes()?))
-    }
-
-    /// Signs the manifest with a node keypair.
-    pub fn sign(&mut self, key: &NodeKeypair) -> Result<(), ArtifactError> {
-        self.manifest_signer = Some(key.node_id());
-        let bytes = self.signing_bytes()?;
-        self.manifest_sig = Some(key.sign(&bytes));
-        Ok(())
-    }
-
-    /// Verifies the manifest node signature against `manifest_signer`.
-    pub fn verify_signature(&self) -> Result<(), ArtifactError> {
-        let Some(signer) = &self.manifest_signer else {
-            return Err(ArtifactError::SignatureInvalid(
-                "manifest signer is missing".into(),
-            ));
-        };
-        let Some(signature) = &self.manifest_sig else {
-            return Err(ArtifactError::SignatureInvalid(
-                "manifest signature is missing".into(),
-            ));
-        };
-        let bytes = self.signing_bytes()?;
-        if !signer.verify(&bytes, signature) {
-            return Err(ArtifactError::SignatureInvalid(
-                "manifest signature does not verify".into(),
-            ));
-        }
-        Ok(())
-    }
-
+impl StorePathManifest {
     /// Nix fingerprint signed by cache keys.
-    pub fn fingerprint(&self) -> Result<String, ArtifactError> {
+    pub fn cache_fingerprint(&self) -> Result<String, ArtifactError> {
         store_path_fingerprint(
             &self.store_path,
             self.nar_hash,
@@ -955,7 +626,7 @@ impl CacheManifest {
         sigs: Vec<String>,
         limits: &CacheLimits,
     ) -> Result<NarInfo, ArtifactError> {
-        self.validate(limits)?;
+        validate_cache_manifest(self, limits)?;
         variant.validate(self)?;
         let info = NarInfo {
             store_path: self.store_path.clone(),
@@ -1097,29 +768,26 @@ impl CacheTrustPolicy {
     }
 
     /// Verifies manifest signature and builder provenance.
-    pub fn verify_manifest(&self, manifest: &CacheManifest) -> Result<(), ArtifactError> {
+    pub fn verify_manifest(&self, manifest: &StorePathManifest) -> Result<(), ArtifactError> {
         self.validate()?;
-        manifest.validate(&CacheLimits::default())?;
+        validate_cache_manifest(manifest, &CacheLimits::default())?;
         if !self.allow_unsigned && self.require_manifest_signature {
-            if manifest.manifest_sig.is_none() {
+            if manifest.signature.is_none() {
                 return Err(ArtifactError::SignatureInvalid(
                     "manifest signature is required".into(),
                 ));
             }
-            manifest.verify_signature()?;
+            verify_cache_manifest_signature(manifest)?;
             if !self.trusted_builders.is_empty() {
-                let signer = manifest
-                    .manifest_signer
-                    .as_ref()
-                    .ok_or_else(|| ArtifactError::SignatureInvalid("missing signer".into()))?;
+                let signer = &manifest.serving_node_id;
                 if !self.trusted_builders.contains(signer) {
                     return Err(ArtifactError::SignatureInvalid(format!(
                         "manifest signer {signer} is not a trusted builder"
                     )));
                 }
             }
-        } else if manifest.manifest_sig.is_some() {
-            manifest.verify_signature()?;
+        } else if manifest.signature.is_some() {
+            verify_cache_manifest_signature(manifest)?;
         }
         if let Some(builder) = &manifest.provenance.builder_node_id {
             if !self.trusted_builders.is_empty() && !self.trusted_builders.contains(builder) {
@@ -1132,21 +800,21 @@ impl CacheTrustPolicy {
     }
 
     /// Verifies Nix signatures for a manifest, preserving CA exemptions.
-    pub fn verify_nix_signatures(&self, manifest: &CacheManifest) -> Result<(), ArtifactError> {
+    pub fn verify_nix_signatures(&self, manifest: &StorePathManifest) -> Result<(), ArtifactError> {
         self.verify_nix_signatures_with_revoked(manifest, &BTreeSet::new())
     }
 
     /// Verifies Nix signatures while excluding revoked key ids (fail-closed).
     pub fn verify_nix_signatures_with_revoked(
         &self,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         revoked_key_names: &BTreeSet<String>,
     ) -> Result<(), ArtifactError> {
         self.validate()?;
         if self.allow_unsigned || !self.require_nix_signatures || manifest.ca.is_some() {
             return Ok(());
         }
-        let fingerprint = manifest.fingerprint()?;
+        let fingerprint = manifest.cache_fingerprint()?;
         let revoked: Vec<String> = revoked_key_names.iter().cloned().collect();
         match crate::store_path::trust::verify_nix_signatures_with_revocation(
             &fingerprint,
@@ -2016,7 +1684,7 @@ impl StorePathMetadata {
 #[serde(deny_unknown_fields)]
 pub struct CacheExportManifest {
     /// Manifest content.
-    pub manifest: CacheManifest,
+    pub manifest: StorePathManifest,
     /// Manifest canonical hash.
     pub manifest_hash: ArtifactHash,
     /// Manifest serialized bytes.
@@ -2139,9 +1807,8 @@ mod tests {
         CacheNamespace::parse("acme-prod").unwrap()
     }
 
-    fn sample_manifest() -> CacheManifest {
-        CacheManifest::new(
-            namespace(),
+    fn sample_manifest() -> StorePathManifest {
+        new_cache_manifest(
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
             NixSha256::of_bytes(b"nar"),
             3,
@@ -2159,7 +1826,8 @@ mod tests {
             None,
             None,
             Vec::new(),
-            CacheProvenance::default(),
+            StorePathProvenance::default(),
+            None,
             from_unix_secs(1_700_000_000),
         )
     }
@@ -2194,11 +1862,11 @@ mod tests {
     fn manifest_validates_signs_and_builds_narinfo() {
         let mut manifest = sample_manifest();
         let limits = CacheLimits::default();
-        manifest.validate(&limits).unwrap();
+        validate_cache_manifest(&manifest, &limits).unwrap();
         manifest.deriver = Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root.drv".into());
         let key = NodeKeypair::from_secret_bytes([7; 32]);
         manifest.sign(&key).unwrap();
-        manifest.validate(&limits).unwrap();
+        validate_cache_manifest(&manifest, &limits).unwrap();
         assert_eq!(
             manifest.manifest_hash().unwrap(),
             ArtifactHash::of_bytes(&manifest.canonical_bytes().unwrap())
@@ -2245,16 +1913,16 @@ mod tests {
         let limits = CacheLimits::default();
         let mut manifest = sample_manifest();
         manifest.chunks[0].offset = 1;
-        assert!(manifest.validate(&limits).is_err());
+        assert!(validate_cache_manifest(&manifest, &limits).is_err());
         let mut manifest = sample_manifest();
         manifest.nar_size = 4;
-        assert!(manifest.validate(&limits).is_err());
+        assert!(validate_cache_manifest(&manifest, &limits).is_err());
         let mut manifest = sample_manifest();
         let key = NodeKeypair::from_secret_bytes([7; 32]);
         manifest.sign(&key).unwrap();
         manifest.deriver = Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-deriver.drv".into());
         assert!(matches!(
-            manifest.validate(&limits).unwrap_err(),
+            validate_cache_manifest(&manifest, &limits).unwrap_err(),
             ArtifactError::SignatureInvalid(_)
         ));
     }
@@ -2357,7 +2025,7 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct StoredManifestEntry {
     /// Canonical manifest.
-    pub manifest: CacheManifest,
+    pub manifest: StorePathManifest,
     /// Canonical manifest bytes hash.
     pub manifest_hash: ArtifactHash,
     /// Serialized manifest byte size.
@@ -2381,10 +2049,12 @@ pub enum CacheCommitStatus {
 /// Input for the atomic upload commit transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheUploadCommit {
+    /// Namespace authorization/index scope (external to the signed manifest).
+    pub namespace: CacheNamespace,
     /// Upload transaction to close, when one was created.
     pub transaction_id: Option<Uuid>,
     /// Candidate manifest.
-    pub manifest: CacheManifest,
+    pub manifest: StorePathManifest,
     /// Canonical manifest bytes hash.
     pub manifest_hash: ArtifactHash,
     /// Serialized manifest length.

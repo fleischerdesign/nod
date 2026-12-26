@@ -184,7 +184,7 @@ pub struct CachePushRequest {
     /// Nix signatures preserved from the pusher.
     pub sigs: Vec<String>,
     /// Provenance metadata.
-    pub provenance: CacheProvenance,
+    pub provenance: StorePathProvenance,
     /// Actor/correlation context.
     pub context: CacheOperationContext,
 }
@@ -195,7 +195,7 @@ pub struct CacheMetadataPushRequest {
     /// Target namespace.
     pub namespace: CacheNamespace,
     /// Candidate manifest.
-    pub manifest: CacheManifest,
+    pub manifest: StorePathManifest,
     /// Proof-of-possession evidence.
     pub proof: PossessionProof,
     /// Actor/correlation context.
@@ -496,16 +496,10 @@ impl CacheService {
     pub async fn verify_incoming_manifest(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
     ) -> Result<CacheNamespaceRecord, NodError> {
-        if manifest.namespace != *namespace {
-            return Err(ArtifactError::InvalidInput(
-                "manifest namespace does not match requested namespace".into(),
-            )
-            .into());
-        }
         let record = self.require_namespace(namespace).await?;
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(manifest, &self.options.limits)?;
         record.trust.verify_manifest(manifest)?;
         self.verify_nix_signatures_checked(namespace, &record.trust, manifest)
             .await?;
@@ -517,28 +511,24 @@ impl CacheService {
     pub async fn finalize_local_manifest(
         &self,
         namespace: &CacheNamespace,
-        mut manifest: CacheManifest,
-    ) -> Result<(CacheManifest, ArtifactHash), NodError> {
-        if manifest.namespace != *namespace {
-            return Err(ArtifactError::InvalidInput(
-                "manifest namespace does not match requested namespace".into(),
-            )
-            .into());
-        }
+        mut manifest: StorePathManifest,
+    ) -> Result<(StorePathManifest, ArtifactHash), NodError> {
         let record = self.require_namespace(namespace).await?;
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&manifest, &self.options.limits)?;
         self.verify_nix_signatures_checked(namespace, &record.trust, &manifest)
             .await?;
-        if manifest.manifest_sig.is_none() {
+        if manifest.signature.is_none() {
             let signer = self.node_signer.as_ref().ok_or_else(|| {
                 NodError::artifact(
                     "cache.signer_unavailable",
                     "no node identity signer is configured for cache manifests",
                 )
             })?;
-            manifest.sign(signer)?;
+            manifest
+                .sign(signer)
+                .map_err(nod_domain::cache::model::cache_error_from_store_path)?;
         }
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&manifest, &self.options.limits)?;
         record.trust.verify_manifest(&manifest)?;
         let bytes = manifest.canonical_bytes()?;
         let hash = ArtifactHash::of_bytes(&bytes);
@@ -561,7 +551,7 @@ impl CacheService {
         else {
             return Ok(None);
         };
-        entry.manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&entry.manifest, &self.options.limits)?;
         record.trust.verify_manifest(&entry.manifest)?;
         self.verify_nix_signatures_checked(namespace, &record.trust, &entry.manifest)
             .await?;
@@ -572,7 +562,7 @@ impl CacheService {
     pub async fn read_manifest_chunk(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         chunk_index: u32,
     ) -> Result<Vec<u8>, NodError> {
         let record = self.require_namespace(namespace).await?;
@@ -1108,7 +1098,7 @@ impl CacheService {
         &self,
         namespace: &CacheNamespace,
         trust: &CacheTrustPolicy,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
     ) -> Result<(), NodError> {
         let revoked = self.revoked_key_names(namespace).await?;
         trust.verify_nix_signatures_with_revoked(manifest, &revoked)?;
@@ -1438,7 +1428,7 @@ impl CacheService {
     async fn final_signatures(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
     ) -> Result<Vec<String>, NodError> {
         let state = self.ensure_key_state(namespace).await?;
         let revoked = state.revoked_key_names();
@@ -1650,8 +1640,7 @@ impl CacheService {
                 .into());
             }
         }
-        let mut manifest = CacheManifest::new(
-            namespace.clone(),
+        let mut manifest = nod_domain::cache::model::new_cache_manifest(
             request.store_path.clone(),
             ingest.nar_hash,
             ingest.nar_size,
@@ -1662,9 +1651,10 @@ impl CacheService {
             request.ca.clone(),
             request.sigs.clone(),
             request.provenance.clone(),
+            self.node_signer_id(),
             now,
         );
-        if let Err(error) = manifest.validate(&self.options.limits) {
+        if let Err(error) = validate_cache_manifest(&manifest, &self.options.limits) {
             self.abort_upload(
                 &namespace,
                 pool,
@@ -1678,7 +1668,10 @@ impl CacheService {
             return Err(error.into());
         }
         if let Some(signer) = &self.node_signer {
-            if let Err(error) = manifest.sign(signer) {
+            if let Err(error) = manifest
+                .sign(signer)
+                .map_err(nod_domain::cache::model::cache_error_from_store_path)
+            {
                 self.abort_upload(
                     &namespace,
                     pool,
@@ -1692,7 +1685,7 @@ impl CacheService {
                 return Err(error.into());
             }
         }
-        if let Err(error) = manifest.validate(&self.options.limits) {
+        if let Err(error) = validate_cache_manifest(&manifest, &self.options.limits) {
             self.abort_upload(
                 &namespace,
                 pool,
@@ -1814,6 +1807,7 @@ impl CacheService {
             ..Default::default()
         };
         let commit = CacheUploadCommit {
+            namespace: namespace.clone(),
             transaction_id: Some(txn_id),
             manifest: manifest.clone(),
             manifest_hash,
@@ -1865,7 +1859,7 @@ impl CacheService {
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
         record: &CacheNamespaceRecord,
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: ArtifactHash,
         manifest_len: u64,
         final_sigs: &[String],
@@ -2060,13 +2054,7 @@ impl CacheService {
         let record = self.require_namespace(&namespace).await?;
         let pool = record.chunk_pool;
         let mut manifest = request.manifest;
-        if manifest.namespace != namespace {
-            return Err(ArtifactError::InvalidInput(
-                "manifest namespace does not match push namespace".into(),
-            )
-            .into());
-        }
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&manifest, &self.options.limits)?;
         self.check_closure_complete(
             &namespace,
             &record,
@@ -2114,12 +2102,14 @@ impl CacheService {
         }
         // Sign with the node key if the manifest is unsigned and a node
         // signer is available.
-        if manifest.manifest_sig.is_none() {
+        if manifest.signature.is_none() {
             if let Some(signer) = &self.node_signer {
-                manifest.sign(signer)?;
+                manifest
+                    .sign(signer)
+                    .map_err(nod_domain::cache::model::cache_error_from_store_path)?;
             }
         }
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&manifest, &self.options.limits)?;
         record.trust.verify_manifest(&manifest)?;
         let final_sigs = self.final_signatures(&namespace, &manifest).await?;
         let bytes = manifest.canonical_bytes()?;
@@ -2136,6 +2126,7 @@ impl CacheService {
             ..Default::default()
         };
         let commit = CacheUploadCommit {
+            namespace: namespace.clone(),
             transaction_id: None,
             manifest: manifest.clone(),
             manifest_hash,
@@ -2246,7 +2237,7 @@ impl CacheService {
             return Ok(None);
         };
         let manifest = entry.manifest;
-        manifest.validate(&self.options.limits)?;
+        validate_cache_manifest(&manifest, &self.options.limits)?;
         namespace_record.trust.verify_manifest(&manifest)?;
         self.verify_nix_signatures_checked(namespace, &namespace_record.trust, &manifest)
             .await?;
@@ -2535,7 +2526,7 @@ impl CacheService {
                     detail: "manifest canonical hash mismatch".into(),
                 });
             }
-            if let Err(error) = manifest.validate(&self.options.limits) {
+            if let Err(error) = validate_cache_manifest(manifest, &self.options.limits) {
                 scan.issues.push(CacheVerifyIssue {
                     store_path: Some(manifest.store_path.clone()),
                     chunk_hash: None,
@@ -2543,7 +2534,7 @@ impl CacheService {
                     detail: error.to_string(),
                 });
             }
-            if manifest.manifest_sig.is_some() {
+            if manifest.signature.is_some() {
                 if let Err(error) = manifest.verify_signature() {
                     scan.issues.push(CacheVerifyIssue {
                         store_path: Some(manifest.store_path.clone()),
@@ -4045,7 +4036,7 @@ impl CacheService {
                 invalid_objects += 1;
                 continue;
             }
-            let manifest = match CacheManifest::parse_canonical(
+            let manifest = match StorePathManifest::parse_canonical(
                 &bytes,
                 self.options.limits.max_manifest_bytes,
             ) {
@@ -4055,11 +4046,11 @@ impl CacheService {
                     continue;
                 }
             };
-            if manifest.namespace != namespace || manifest.validate(&self.options.limits).is_err() {
+            if validate_cache_manifest(&manifest, &self.options.limits).is_err() {
                 invalid_objects += 1;
                 continue;
             }
-            if manifest.manifest_sig.is_some() && manifest.verify_signature().is_err() {
+            if manifest.signature.is_some() && manifest.verify_signature().is_err() {
                 invalid_objects += 1;
                 continue;
             }
@@ -4163,7 +4154,7 @@ impl CacheService {
                     deriver: metadata.deriver.clone(),
                     ca: metadata.ca.clone(),
                     sigs: metadata.signatures.clone(),
-                    provenance: CacheProvenance {
+                    provenance: StorePathProvenance {
                         builder_node_id: self.node_signer.as_ref().map(|key| key.node_id()),
                         builder: Some("nix".into()),
                         derivation: metadata.deriver.clone(),

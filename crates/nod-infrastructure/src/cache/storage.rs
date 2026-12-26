@@ -718,7 +718,7 @@ impl LocalCacheStorage {
     async fn load_existing_variant(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         compression: CacheCompression,
         level: Option<i32>,
     ) -> Result<Option<NarVariant>, NodError> {
@@ -757,13 +757,13 @@ impl LocalCacheStorage {
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         chunk_records: &[ChunkRecord],
         compression: CacheCompression,
         level: Option<i32>,
         limits: &CacheLimits,
     ) -> Result<NarVariant, NodError> {
-        manifest.validate(limits)?;
+        nod_domain::cache::model::validate_cache_manifest(manifest, limits)?;
         let level = validate_level(compression, level)?;
         let by_hash: BTreeMap<ArtifactHash, &ChunkRecord> = chunk_records
             .iter()
@@ -1200,7 +1200,7 @@ impl CacheDataPort for LocalCacheStorage {
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         chunk_records: &[ChunkRecord],
         compression: CacheCompression,
         level: Option<i32>,
@@ -1391,7 +1391,7 @@ impl CacheDataPort for LocalCacheStorage {
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         records: &[ChunkRecord],
     ) -> Vec<CacheVerifyIssue> {
         let by_hash: BTreeMap<ArtifactHash, &ChunkRecord> = records

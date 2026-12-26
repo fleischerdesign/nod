@@ -257,8 +257,7 @@ pub async fn run_storage_conformance(
             record.content_hash
         );
     }
-    let manifest = CacheManifest::new(
-        namespace.clone(),
+    let manifest = nod_domain::cache::model::new_cache_manifest(
         "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-conformance".into(),
         ingest.nar_hash,
         ingest.nar_size,
@@ -268,10 +267,12 @@ pub async fn run_storage_conformance(
         None,
         None,
         Vec::new(),
-        CacheProvenance::default(),
+        StorePathProvenance::default(),
+        None,
         from_unix_secs(1_700_000_000),
     );
-    manifest.validate(&limits).expect("manifest validates");
+    nod_domain::cache::model::validate_cache_manifest(&manifest, &limits)
+        .expect("manifest validates");
     let manifest_bytes = manifest.canonical_bytes().expect("canonical manifest");
     let manifest_hash = ArtifactHash::of_bytes(&manifest_bytes);
     storage
@@ -364,8 +365,7 @@ pub async fn run_storage_conformance(
         })
         .await
         .expect("ingest large NAR");
-    let large_manifest = CacheManifest::new(
-        namespace.clone(),
+    let large_manifest = nod_domain::cache::model::new_cache_manifest(
         "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-conformance-large".into(),
         large_ingest.nar_hash,
         large_ingest.nar_size,
@@ -375,11 +375,11 @@ pub async fn run_storage_conformance(
         None,
         None,
         Vec::new(),
-        CacheProvenance::default(),
+        StorePathProvenance::default(),
+        None,
         from_unix_secs(1_700_000_001),
     );
-    large_manifest
-        .validate(&large_limits)
+    nod_domain::cache::model::validate_cache_manifest(&large_manifest, &large_limits)
         .expect("large manifest validates");
     let large_variant = data
         .ensure_variant(

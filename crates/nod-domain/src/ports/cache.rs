@@ -15,10 +15,10 @@ use crate::cache::keys::CacheKeyState;
 use crate::cache::model::{
     CacheBackupExport, CacheBackupExportOutcome, CacheCommitOutcome, CacheConflictRecord,
     CacheDeleteCommitOutcome, CacheDeleteCommitRequest, CacheGcCommitOutcome, CacheGcCommitRequest,
-    CacheIndexRebuild, CacheIndexRebuildOutcome, CacheManifest, CacheMetrics, CacheNamespace,
+    CacheIndexRebuild, CacheIndexRebuildOutcome, CacheMetrics, CacheNamespace,
     CacheNamespaceRecord, CachePin, CacheTrustPolicy, CacheUploadCommit, CacheUsageEvent,
     CacheVerifyIssue, ChunkEncoding, ChunkPoolMode, ChunkRecord, ChunkingSpec, NarVariant,
-    StorePathMetadata, StoredManifestEntry, UploadTransaction,
+    StorePathManifest, StorePathMetadata, StoredManifestEntry, UploadTransaction,
 };
 use crate::cache::nix::NixSha256;
 use crate::cache::peer::{
@@ -526,7 +526,7 @@ pub trait CacheDataPort: Send + Sync {
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         chunk_records: &[ChunkRecord],
         compression: crate::cache::model::CacheCompression,
         level: Option<i32>,
@@ -556,7 +556,7 @@ pub trait CacheDataPort: Send + Sync {
         &self,
         namespace: &CacheNamespace,
         pool: ChunkPoolMode,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         records: &[ChunkRecord],
     ) -> Vec<CacheVerifyIssue>;
 
@@ -627,7 +627,7 @@ pub trait CacheNixExportPort: Send + Sync {
     async fn import_nar_manifest(
         &self,
         nar_path: &Path,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         trust: &CacheTrustPolicy,
         limits: &crate::cache::model::CacheLimits,
     ) -> Result<CacheImportOutcome, NodError>;

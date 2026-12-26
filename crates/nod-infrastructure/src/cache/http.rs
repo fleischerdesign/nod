@@ -35,7 +35,7 @@ use nod_application::cache::{CacheOperationContext, CachePushRequest, CacheServi
 use nod_domain::actor::Actor;
 use nod_domain::agent::verify_token_hash;
 use nod_domain::cache::config::CacheHttpReadPolicy;
-use nod_domain::cache::model::{CacheCompression, CacheNamespace, CacheProvenance};
+use nod_domain::cache::model::{CacheCompression, CacheNamespace, StorePathProvenance};
 use nod_domain::cache::nix::{validate_relative_nar_url, NarInfo, NixCacheInfo, NixSha256};
 use nod_domain::errors::NodError;
 use nod_domain::node_config::NodeConfig;
@@ -931,7 +931,7 @@ async fn handle_narinfo(
                 deriver: deriver.clone(),
                 ca: info.ca.clone(),
                 sigs: info.sigs.clone(),
-                provenance: CacheProvenance {
+                provenance: StorePathProvenance {
                     builder_node_id: None,
                     builder: None,
                     derivation: deriver,

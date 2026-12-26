@@ -190,7 +190,7 @@ async fn push_fixture(
         deriver: None,
         ca: None,
         sigs,
-        provenance: CacheProvenance::default(),
+        provenance: StorePathProvenance::default(),
         context: CacheOperationContext::default(),
     };
     service.push_nar(request).await.unwrap();
@@ -533,7 +533,7 @@ async fn revocation_rejects_stored_and_incoming_signatures_fail_closed() {
             deriver: None,
             ca: None,
             sigs: vec![external.sign_fingerprint(&fingerprint2)],
-            provenance: CacheProvenance::default(),
+            provenance: StorePathProvenance::default(),
             context: CacheOperationContext::default(),
         })
         .await

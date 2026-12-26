@@ -126,7 +126,7 @@ impl CacheNixExportPort for BenchExport {
     async fn import_nar_manifest(
         &self,
         nar_path: &Path,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         _trust: &CacheTrustPolicy,
         _limits: &CacheLimits,
     ) -> Result<CacheImportOutcome, NodError> {
@@ -255,7 +255,7 @@ async fn push_nar(
             deriver: None,
             ca: None,
             sigs: Vec::new(),
-            provenance: CacheProvenance::default(),
+            provenance: StorePathProvenance::default(),
             context: CacheOperationContext::default(),
         })
         .await

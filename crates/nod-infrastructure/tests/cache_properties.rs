@@ -174,7 +174,7 @@ fn push_request(
         deriver: None,
         ca: None,
         sigs: Vec::new(),
-        provenance: CacheProvenance::default(),
+        provenance: StorePathProvenance::default(),
         context: CacheOperationContext::default(),
     }
 }
@@ -284,8 +284,7 @@ fn canonical_manifest_roundtrip_sign_verify_and_tamper_rejection() {
             offset += raw_len;
         }
         let store_path = format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-manifest-{seed}");
-        let mut manifest = CacheManifest::new(
-            CacheNamespace::parse("acme").unwrap(),
+        let mut manifest = nod_domain::cache::model::new_cache_manifest(
             store_path,
             NixSha256::of_bytes(&data),
             data.len() as u64,
@@ -295,18 +294,20 @@ fn canonical_manifest_roundtrip_sign_verify_and_tamper_rejection() {
             None,
             None,
             Vec::new(),
-            CacheProvenance {
+            StorePathProvenance {
                 builder: Some("property-test".into()),
                 source: Some("model".into()),
                 ..Default::default()
             },
+            None,
             from_unix_secs(1_700_000_000 + seed),
         );
-        manifest.validate(&limits()).unwrap();
+        nod_domain::cache::model::validate_cache_manifest(&manifest, &limits()).unwrap();
         manifest.sign(&keypair).unwrap();
-        manifest.validate(&limits()).unwrap();
+        nod_domain::cache::model::validate_cache_manifest(&manifest, &limits()).unwrap();
         let bytes = manifest.canonical_bytes().unwrap();
-        let parsed = CacheManifest::parse_canonical(&bytes, limits().max_manifest_bytes).unwrap();
+        let parsed =
+            StorePathManifest::parse_canonical(&bytes, limits().max_manifest_bytes).unwrap();
         assert_eq!(parsed, manifest);
         assert_eq!(
             parsed.manifest_hash().unwrap(),
@@ -318,7 +319,7 @@ fn canonical_manifest_roundtrip_sign_verify_and_tamper_rejection() {
         let mut tampered = manifest.clone();
         tampered.store_path.push_str("-tampered");
         assert!(matches!(
-            tampered.verify_signature(),
+            nod_domain::cache::model::verify_cache_manifest_signature(&tampered),
             Err(ArtifactError::SignatureInvalid(_))
         ));
         let mut tampered = manifest.clone();
@@ -328,14 +329,15 @@ fn canonical_manifest_roundtrip_sign_verify_and_tamper_rejection() {
         tampered.provenance.builder = Some("other-builder".into());
         assert!(tampered.verify_signature().is_err());
         let mut tampered = manifest.clone();
-        tampered.manifest_sig = None;
+        tampered.signature = None;
         assert!(tampered.verify_signature().is_err());
 
         // Canonical byte mutation is rejected or changes the parsed hash.
         let mut mutated = bytes.clone();
         let index = (rng.next() as usize) % mutated.len();
         mutated[index] ^= 0x5a;
-        if let Ok(other) = CacheManifest::parse_canonical(&mutated, limits().max_manifest_bytes) {
+        if let Ok(other) = StorePathManifest::parse_canonical(&mutated, limits().max_manifest_bytes)
+        {
             assert_ne!(
                 other.manifest_hash().unwrap(),
                 manifest.manifest_hash().unwrap()
@@ -371,7 +373,7 @@ fn canonical_manifest_roundtrip_sign_verify_and_tamper_rejection() {
     for _ in 0..256 {
         let len = (rng.next() % 512) as usize;
         let bytes = rng.bytes(len);
-        let _ = CacheManifest::parse_canonical(&bytes, limits().max_manifest_bytes);
+        let _ = StorePathManifest::parse_canonical(&bytes, limits().max_manifest_bytes);
     }
 }
 
@@ -508,8 +510,7 @@ async fn nar_reconstruction_manifest_verification_and_scan_parity() {
             .await
             .unwrap();
         assert_eq!(scan.chunks, ingest.chunks);
-        let manifest = CacheManifest::new(
-            namespace.clone(),
+        let manifest = nod_domain::cache::model::new_cache_manifest(
             format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-prop-{seed}"),
             ingest.nar_hash,
             ingest.nar_size,
@@ -519,10 +520,11 @@ async fn nar_reconstruction_manifest_verification_and_scan_parity() {
             None,
             None,
             Vec::new(),
-            CacheProvenance::default(),
+            StorePathProvenance::default(),
+            None,
             from_unix_secs(1_700_000_000 + seed),
         );
-        manifest.validate(&limits()).unwrap();
+        nod_domain::cache::model::validate_cache_manifest(&manifest, &limits()).unwrap();
         assert!(storage
             .verify_manifest(
                 &namespace,

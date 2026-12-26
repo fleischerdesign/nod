@@ -454,7 +454,7 @@ fn push_request(
         deriver: None,
         ca: None,
         sigs: Vec::new(),
-        provenance: CacheProvenance::default(),
+        provenance: StorePathProvenance::default(),
         context: CacheOperationContext::default(),
     }
 }
@@ -730,8 +730,7 @@ async fn crash_after_chunks_and_manifest_before_commit_recovers_via_ttl_cleanup_
             })
             .await
             .unwrap();
-        let manifest = CacheManifest::new(
-            namespace.clone(),
+        let manifest = nod_domain::cache::model::new_cache_manifest(
             STORE_PATH.to_string(),
             ingest.nar_hash,
             ingest.nar_size,
@@ -741,7 +740,8 @@ async fn crash_after_chunks_and_manifest_before_commit_recovers_via_ttl_cleanup_
             None,
             None,
             Vec::new(),
-            CacheProvenance::default(),
+            StorePathProvenance::default(),
+            None,
             clock.now(),
         );
         let bytes = manifest.canonical_bytes().unwrap();

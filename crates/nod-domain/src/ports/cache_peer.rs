@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use crate::artifact::ArtifactHash;
 use crate::cache::build_through::{CacheBuildDispatchRequest, CacheBuildDispatchResult};
-use crate::cache::model::{CacheLimits, CacheManifest, CacheNamespace, StoredManifestEntry};
+use crate::cache::model::{CacheLimits, CacheNamespace, StorePathManifest, StoredManifestEntry};
 use crate::cache::nix::NarInfo;
 use crate::cache::peer::{
     CacheAvailabilityRecord, CachePeerCacheCleanupReport, CachePeerCacheStats, CachePeerChunkData,
@@ -60,7 +60,7 @@ pub trait CacheStagingPort: Send + Sync {
     async fn assemble_chunks(
         &self,
         namespace: &CacheNamespace,
-        manifest: &CacheManifest,
+        manifest: &StorePathManifest,
         destination: &Path,
         limits: &CacheLimits,
     ) -> Result<(), NodError>;
@@ -188,7 +188,7 @@ pub trait CachePeerCachePort: Send + Sync {
     async fn put_manifest(
         &self,
         namespace: &CacheNamespace,
-        manifest: CacheManifest,
+        manifest: StorePathManifest,
         manifest_hash: &ArtifactHash,
     ) -> Result<(), NodError>;
 
@@ -216,7 +216,7 @@ pub trait CachePeerCachePort: Send + Sync {
         &self,
         namespace: &CacheNamespace,
         manifest_hash: &ArtifactHash,
-    ) -> Result<Option<(CacheManifest, ArtifactHash)>, NodError>;
+    ) -> Result<Option<(StorePathManifest, ArtifactHash)>, NodError>;
 
     /// Lists cached manifests in a namespace (tenant export/metering hook).
     async fn list_manifests(

@@ -205,7 +205,7 @@ fn push_request(
         deriver: None,
         ca: None,
         sigs: Vec::new(),
-        provenance: CacheProvenance::default(),
+        provenance: StorePathProvenance::default(),
         context: CacheOperationContext::default(),
     }
 }
@@ -949,7 +949,7 @@ async fn upload_expiry_cleanup_verify_corruption_export_delete_and_rebuild() {
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(CACHE_INDEX_SCHEMA_VERSION, 1);
+    assert_eq!(CACHE_INDEX_SCHEMA_VERSION, 2);
 }
 
 fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {

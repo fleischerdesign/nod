@@ -183,14 +183,15 @@ Feature: Optional bounded peer cache serves other nodes without importing
 Feature: Peer serving uses the Iroh node protocol with explicit grants
 
   Scenario: protocol messages and feature negotiation
-    Then cache-peer messages require the `cache-peer-v1` protocol feature
-    And `CacheManifestRequest {request_id, namespace, store_path, deriver?}`
-      returns `CacheManifestResponse {request_id, namespace, store_path,
-      manifest, manifest_hash, tier}` bound to the same namespace/store path/
-      manifest hash/tier
-    And `CacheChunkRequest {request_id, namespace, store_path, manifest_hash,
-      chunks[]}` streams verified `CacheChunkData` messages and terminates with
-      `CacheChunkEnd` or `OperationError`
+    Then cache scope requires the `store-path-v1` protocol feature
+    And `StorePathManifestRequest {request_id, scope: {cache: {namespace}},
+      store_path, deriver_hint?}` streams `StorePathManifestHeader` plus
+      `StorePathManifestChunkPage` messages reconstructing the shared
+      `StorePathManifest` (namespace remains an index/auth scope, not a signed
+      manifest field) with optional cache `tier`
+    And `StorePathChunkRequest {request_id, scope, store_path, manifest_hash,
+      chunks[]}` streams verified `StorePathChunkData` messages and terminates
+      with `StorePathChunkEnd` or `OperationError`
     And chunk payloads/query sizes are bounded and base64 payload length matches
       raw_len
     And messages travel on the node Iroh endpoint (no new listener/HTTP/SSH)
