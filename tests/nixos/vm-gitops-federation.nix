@@ -159,6 +159,10 @@ in
     def builder_config(builder_ip, port, control1_id, control1_ticket, control2_id, control2_ticket, targets):
         trusted = [control1_id, control2_id] + targets
         trusted_toml = ", ".join(f'"{item}"' for item in trusted)
+        target_peer_blocks = "\n".join(
+            f'[peers.target-{index}]\nnode_id = "{target_id}"\nstore_serve = true\n'
+            for index, target_id in enumerate(targets)
+        )
         return f"""
     [identity]
     key_path = "/root/builder-node.key"
@@ -179,6 +183,7 @@ in
     port = {port}
     [artifacts]
     enabled = true
+    max_blob_bytes = 16384
     trusted_nodes = [{trusted_toml}]
 
     [store.trust]
@@ -201,10 +206,14 @@ in
     node_id = "{control1_id}"
     endpoint = "{control1_ticket}"
     expected_capabilities = ["desired.gitops", "store.serve", "store.pull"]
+    store_serve = true
     [peers.control2]
     node_id = "{control2_id}"
     endpoint = "{control2_ticket}"
     expected_capabilities = ["desired.gitops", "store.serve", "store.pull"]
+    store_serve = true
+
+    {target_peer_blocks}
     """
 
     def target_config(name, key, ip, port, control_ids, builder_id, trusted):
@@ -230,10 +239,6 @@ in
     ipv4 = true
     ipv6 = false
     port = {port}
-    [artifacts]
-    enabled = true
-    trusted_nodes = [{trusted_toml}]
-
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
@@ -289,6 +294,7 @@ in
     port = {port}
     [artifacts]
     enabled = true
+    max_blob_bytes = 16384
     trusted_nodes = [{trusted_toml}]
 
     [store.trust]
@@ -322,10 +328,12 @@ in
     node_id = "{builder_id}"
     endpoint = "{builder_ticket}"
     expected_capabilities = ["build.execute", "exec.build", "store.serve", "store.pull"]
+    store_serve = true
     [peers.{target_name}]
     node_id = "{target_id}"
     endpoint = "{target_ticket}"
     expected_capabilities = ["store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.probe", "exec.status"]
+    store_serve = true
     """
 
     def flake_text(control1_id, control1_ticket, control2_id, control2_ticket, builder_id, builder_ticket, target_a_id, target_a_ticket, target_b_id, target_b_ticket):
@@ -356,6 +364,7 @@ in
         controller_meta = lambda flake_path, target_name: (
             '              capabilities.enabled = [ "desired.gitops" "transport.iroh" "store.serve" "store.pull" ];\n'
             '              artifacts.enabled = true;\n'
+            '              artifacts.maxBlobBytes = 16384;\n'
             f'              artifacts.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
@@ -365,6 +374,7 @@ in
         builder_meta = (
             '              capabilities.enabled = [ "build.execute" "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
+            '              artifacts.maxBlobBytes = 16384;\n'
             f'              artifacts.trustedNodes = [ "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
@@ -373,8 +383,6 @@ in
         )
         target_meta = (
             '              capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
-            '              artifacts.enabled = true;\n'
-            f'              artifacts.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
         )

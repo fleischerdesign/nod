@@ -265,9 +265,9 @@ in
             "          healthChecks = { systemd = {}; };\n"
             "          hooks = {};\n"
             "          daemon = { enable = false; };\n"
-            "          node = { gitops = { all = true; }; artifacts = { enabled = true; trusted_nodes = [ \""
+            "          node = { gitops = { all = true; }; store.trust.trustedNodes = [ \""
             + control_id
-            + "\" ]; }; };\n"
+            + "\" ]; store.trust.requireNixSignatures = false; };\n"
             "        };\n"
             "        system.build.toplevel = derivation {\n"
             "          name = \"nod-test-closure-v1\";\n"
@@ -331,13 +331,16 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{target_id}"]
-
     [store.trust]
     trusted_nodes = ["{target_id}"]
     require_nix_signatures = false
+
+    [store.serve]
+    enabled = true
+
+    [peers.target]
+    node_id = "{target_id}"
+    store_serve = true
     """
     target_config = f"""
     [identity]
@@ -370,10 +373,6 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
-
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{control_id}"]
 
     [store.trust]
     trusted_nodes = ["{control_id}"]
@@ -575,10 +574,6 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{control_id}"]
-
     [store.trust]
     trusted_nodes = ["{control_id}"]
     require_nix_signatures = false
@@ -612,13 +607,16 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{target_id}"]
-
     [store.trust]
     trusted_nodes = ["{target_id}"]
     require_nix_signatures = false
+
+    [store.serve]
+    enabled = true
+
+    [peers.target]
+    node_id = "{target_id}"
+    store_serve = true
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_relay_config}\nEOF")
     relay_flake = fleet_flake(relay_ticket, control_id)
@@ -672,10 +670,6 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
-
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{control_id}"]
 
     [store.trust]
     trusted_nodes = ["{control_id}"]

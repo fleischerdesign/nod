@@ -1,9 +1,10 @@
-# Real two-VM Nix store artifact transfer over Iroh blobs.
+# Real two-VM core store-path transfer over direct-only Iroh.
 #
 # Real: two NixOS VMs with separate /nix/store roots, the nod binary, a real
 # NixOS store path signed with a generated Nix key, the source nod daemon
-# serving content-addressed blobs over Iroh (direct-only, no relays), and the
-# target `nod store pull` importing the closure and creating a GC root.
+# serving the published closure through `store-path-v1` (direct-only, no
+# relays; cache and artifacts disabled), and the target `nod store pull`
+# verifying/importing path-by-path and creating a GC root.
 # Offline/deterministic: no public relays, no substituters, local VM network.
 { pkgs, nod }:
 let
@@ -187,11 +188,6 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{target_id}"]
-    require_manifest_signature = true
-
     [store.serve]
     enabled = true
     serve_paths = []
@@ -221,11 +217,6 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
-
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{source_id}"]
-    require_manifest_signature = true
 
     [store.trust]
     trusted_nodes = ["{source_id}"]
@@ -283,6 +274,10 @@ in
     assert report["idempotent_replay"] is False, report
 
     target.succeed(f"test -e {artifact}/data.txt")
+    assert source.execute("test ! -e /var/lib/nod-source/shared/artifacts")[0] == 0
+    assert source.execute("test ! -e /var/lib/nod-source/shared/cache")[0] == 0
+    assert target.execute("test ! -e /var/lib/nod-target/shared/artifacts")[0] == 0
+    assert target.execute("test ! -e /var/lib/nod-target/shared/cache")[0] == 0
     content = target.succeed(f"cat {artifact}/data.txt").strip()
     assert content == "nod-vm-artifact-fixture-content", content
     target.succeed(f"nix-store --query --requisites {artifact} >/dev/null")

@@ -914,6 +914,10 @@
           inherit pkgs nod;
         });
 
+        vm-store-path = pkgs.testers.nixosTest (import ./tests/nixos/vm-store-path.nix {
+          inherit pkgs nod;
+        });
+
         vm-artifacts = pkgs.testers.nixosTest (import ./tests/nixos/vm-artifacts.nix {
           inherit pkgs nod;
         });
@@ -938,6 +942,12 @@
           inherit pkgs nod;
         });
       };
+
+      # Optional heavy (>8 GiB) VM check; intentionally not under checks so
+      # `nix flake check` stays practical. See tests/nixos/vm-store-path-heavy.nix.
+      legacyPackages.${system}.vm-store-path-heavy = pkgs.testers.nixosTest (
+        import ./tests/nixos/vm-store-path-heavy.nix { inherit pkgs nod; }
+      );
 
       apps.${system}.default = {
         type = "app";

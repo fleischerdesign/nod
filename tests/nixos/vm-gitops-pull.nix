@@ -1,15 +1,16 @@
 # Real two-VM GitOps pull-permit verification.
 #
 # Real: a controller CLI node and a runtime-only target over direct-only Iroh.
-# The controller builds the target closure locally, serves it through its
-# artifact service, issues signed `gitops-permit-v1` permits and polls target
-# status/health. The target runs `[gitops.pull]`, accepts verified permits,
-# enforces local policy on the worker actor, pulls and verifies the artifact,
-# activates locally under the deployment lock and records results. The check
-# covers offline failure/retry, target policy denial without activation and a
-# later successful retry with monotonic authority epoch/permit sequence.
-# Offline/deterministic: no public relays, no SSH, no substituters; local VM
-# network only.
+# The controller builds the target closure locally, serves it through core
+# store-path serving, issues signed `gitops-permit-v2` permits carrying closure
+# digest and store sources, and polls target status/health. The target runs
+# `[gitops.pull]`, accepts verified permits, enforces local policy on the
+# worker actor, delta-pulls and verifies the store closure, activates locally
+# under the deployment lock and records results. Cache and artifacts are
+# disabled. The check covers offline failure/retry, target policy denial
+# without activation and a later successful retry with monotonic authority
+# epoch/permit sequence. Offline/deterministic: no public relays, no SSH, no
+# substituters; local VM network only.
 { pkgs, nod }:
 let
   nodBin = "${nod}/bin/nod";
@@ -235,6 +236,10 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+
+    [peers.target]
+    node_id = "{target_id}"
+    store_serve = true
 
     [gitops]
     all = true
@@ -470,6 +475,9 @@ in
     assert closure_path.startswith("/nix/store/"), rows
     assert action == "boot", rows
     target.succeed(f"test -x {closure_path}/bin/switch-to-configuration")
+    assert target.execute("test ! -e /var/lib/nod-target/shared/artifacts")[0] == 0
+    assert target.execute("test ! -e /var/lib/nod-target/shared/cache")[0] == 0
+    assert control.execute("test ! -e /var/lib/nod-control/shared/artifacts")[0] == 0
     profile = target.succeed("readlink -f /nix/var/nix/profiles/system").strip()
     assert closure_path in profile, (closure_path, profile)
 

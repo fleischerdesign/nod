@@ -3,11 +3,12 @@
 # Real: a controller CLI node, two runtime-only builder daemons and two runtime
 # targets over direct-only Iroh. The controller plans over a pool of builder
 # candidates, pins the flake source snapshot, provisions the pinned source to
-# builders through the artifact plane, fans out batched `exec.build` calls with
-# bounded parallelism, retries a failed builder on the next candidate, pulls
-# built closures directly from the trusted builder artifact on targets and
-# refuses distribution when no trust path exists. Offline/deterministic: no
-# public relays, no SSH, no substituters; local VM network only.
+# builders through core store-path serving, fans out batched `exec.build` calls
+# with bounded parallelism, retries a failed builder on the next candidate,
+# pulls built closures directly from the trusted builder store on targets and
+# refuses distribution when no trust path exists. Artifacts and cache are
+# disabled. Offline/deterministic: no public relays, no SSH, no substituters;
+# local VM network only.
 { pkgs, nod }:
 let
   nodBin = "${nod}/bin/nod";
@@ -300,6 +301,10 @@ in
 
     def builder_config(name, key, ip, trusted):
         trusted_toml = ", ".join(f'"{item}"' for item in trusted)
+        peer_blocks = "\n".join(
+            f'[peers.peer-{index}]\nnode_id = "{peer_id}"\nstore_serve = true\n'
+            for index, peer_id in enumerate(trusted)
+        )
         return f"""
     [identity]
     key_path = "/root/{key}"
@@ -328,6 +333,8 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+
+    {peer_blocks}
     """
 
     def target_config(name, key, ip, trusted):
@@ -366,6 +373,10 @@ in
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
+
+    [peers.control]
+    node_id = "{control_id}"
+    expected_capabilities = ["desired.gitops", "store.pull"]
     """
 
     control_config = f"""
@@ -401,6 +412,14 @@ in
 
     [store.serve]
     enabled = true
+
+    [peers.builder-a]
+    node_id = "{builder_a_id}"
+    store_serve = true
+
+    [peers.builder-b]
+    node_id = "{builder_b_id}"
+    store_serve = true
 
     [gitops]
     all = true
@@ -564,7 +583,7 @@ in
     assert groups["target-b"]["candidates"][1]["host"] == "builder-a", groups
     assert len(gitops["distribution"]) == 2, gitops["distribution"]
     for entry in gitops["distribution"]:
-        assert entry["sources"][0]["kind"] == "builder_artifact", entry
+        assert entry["sources"][0]["kind"] == "builder_store", entry
     builder_a.succeed("systemctl is-active --quiet nod-builder-a")
 
     _, switched = run_json(

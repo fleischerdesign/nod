@@ -188,6 +188,15 @@ in
             trusted.append(other_id)
         trusted.extend(targets)
         trusted_toml = ", ".join(f'"{item}"' for item in sorted(set(trusted)))
+        target_peer_blocks = "\n".join(
+            f'[peers.target-{index}]\nnode_id = "{target_id}"\nstore_serve = true\n'
+            for index, target_id in enumerate(targets)
+        )
+        other_builder_peer = (
+            f'\n[peers.builder-peer]\nnode_id = "{other_id}"\nstore_serve = true\n'
+            if other_id
+            else ""
+        )
         return f"""
     [identity]
     key_path = "/root/{name}-node.key"
@@ -213,8 +222,8 @@ in
 
     [artifacts]
     enabled = true
+    max_blob_bytes = 16384
     trusted_nodes = [{trusted_toml}]
-
 
     [store.trust]
     trusted_nodes = [{trusted_toml}]
@@ -238,6 +247,10 @@ in
     node_id = "{control_id}"
     endpoint = "{control_ticket}"
     expected_capabilities = ["desired.gitops", "store.serve", "store.pull"]
+    store_serve = true
+
+    {target_peer_blocks}
+    {other_builder_peer}
     """
 
     def builder_policy(control_id):
@@ -311,9 +324,6 @@ in
     ipv6 = false
     port = {port}
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = [{trusted_toml}]
     {pull_section}
 
     [store.trust]
@@ -357,6 +367,7 @@ in
     node_id = "{peer_id}"
     endpoint = "{peer_ticket}"
     expected_capabilities = {caps}
+    store_serve = true
     """
         trust_anchors = sorted({peer[1] for peer in peers if peer[0].startswith("builder") or peer[0].startswith("target")})
         anchors_toml = ", ".join(f'"{item}"' for item in trust_anchors)
@@ -388,8 +399,8 @@ in
 
     [artifacts]
     enabled = true
+    max_blob_bytes = 16384
     trusted_nodes = [{", ".join(f'"{peer[1]}"' for peer in peers if peer[0].startswith("builder") or peer[0].startswith("target"))}]
-
 
     [store.trust]
     trusted_nodes = [{", ".join(f'"{peer[1]}"' for peer in peers if peer[0].startswith("builder") or peer[0].startswith("target"))}]
@@ -430,6 +441,7 @@ in
         control_meta = (
             '              capabilities.enabled = [ "desired.gitops" "transport.iroh" "store.serve" "store.pull" ];\n'
             '              artifacts.enabled = true;\n'
+            '              artifacts.maxBlobBytes = 16384;\n'
             f'              artifacts.trustedNodes = [ "{builder_a_id}" "{builder_b_id}" "{target_a_id}" "{target_b_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{builder_a_id}" "{builder_b_id}" "{target_a_id}" "{target_b_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
@@ -439,6 +451,7 @@ in
         builder_meta = lambda: (
             '              capabilities.enabled = [ "build.execute" "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
+            '              artifacts.maxBlobBytes = 16384;\n'
             f'              artifacts.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
@@ -449,7 +462,6 @@ in
             '              capabilities.enabled = [ '
             + ('"desired.gitops" ' if pull else "")
             + '"store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
-            '              artifacts.enabled = true;\n'
             f'              store.trust.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
             + ('              gitops.pull = { enabled = true; actions = [ "switch" "boot" "rollback" ]; };\n' if pull else "")
@@ -912,22 +924,32 @@ in
     # 3. Coordinator restart/resume: publish a slow revision, stop the
     #    controller while a lease is active, restart and verify resume completes.
     push_repo(control, "v3-resume", sleep_secs=8)
-    deadline = time.time() + 120
+    deadline = time.time() + 180
     active = False
-    while time.time() < deadline:
+
+    def builder_a_active():
         for state in campaign_files(control):
             if state.get("phase") == "completed":
                 continue
-            active_steps = [
-                step
-                for step in state.get("steps", {}).values()
-                if step.get("status") in ("leased", "running", "output_available")
-            ]
-            if active_steps:
+            for step in state.get("steps", {}).values():
+                lease = step.get("active_lease") or {}
+                if (
+                    lease.get("builder_node_id") == builder_a_id
+                    and step.get("status")
+                    in ("leased", "running", "output_available")
+                ):
+                    return True
+        return False
+
+    while time.time() < deadline:
+        if builder_a_active():
+            # Keep the lease active for a moment so a fast leaf step has
+            # advanced to the slow target step (and its inputs are already
+            # materialized) before the coordinator is killed.
+            time.sleep(2.5)
+            if builder_a_active():
                 active = True
                 break
-        if active:
-            break
         time.sleep(0.2)
     assert active, "expected an active distributed campaign before restart"
     # Simulate an abrupt coordinator crash (SIGKILL, no graceful drain wait).
