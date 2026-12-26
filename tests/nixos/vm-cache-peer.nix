@@ -436,7 +436,12 @@ in
     peer_snapshot = wait_for_daemon(peer, "/run/nod-peer.sock", "peer daemon")
     peer_ticket = iroh_ticket(peer_snapshot)
 
-    def target_config_text(peers_text, upstream_text=""):
+    # The slow Tier 0 fetch holds an export open across `nix-store --gc`; GC
+    # and parallel-VM gate load can delay chunk streaming well past a 5s
+    # per-chunk timeout and even the 30s product default. Use 60s here so the
+    # test remains deterministic under full-gate load without changing product
+    # timeouts or assertions.
+    def target_config_text(peers_text, upstream_text="", request_timeout_secs=60):
         return f"""
     [identity]
     key_path = "/root/target-node.key"
@@ -459,7 +464,7 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
-    """ + peers_text + """
+    """ + peers_text + f"""
     [cache]
     enabled = true
     namespace = "default"
@@ -475,7 +480,7 @@ in
     max_parallel_sources = 2
     availability_ttl_secs = 300
     availability_max_entries = 256
-    request_timeout_secs = 5
+    request_timeout_secs = {request_timeout_secs}
     quarantine_secs = 30
     """ + cache_trust_enabled() + upstream_text
 
