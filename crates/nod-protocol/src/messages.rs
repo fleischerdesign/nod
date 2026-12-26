@@ -164,7 +164,7 @@ pub enum Message {
     BuildRequest(BuildRequest),
     /// Build result.
     BuildResult(BuildResult),
-    /// Signed distributed build lease (`build-graph-v1`).
+    /// Signed distributed build lease (`build-graph-v2`).
     BuildLease(Box<BuildLease>),
     /// Lease acceptance/queueing acknowledgement.
     BuildLeaseAck(BuildLeaseAck),
@@ -197,7 +197,7 @@ pub enum Message {
     HealthProbe(HealthProbe),
     /// Health result.
     HealthResult(HealthResult),
-    /// Signed target-side pull execution permit (`gitops-permit-v1`).
+    /// Signed target-side pull execution permit (`gitops-permit-v2`).
     #[serde(rename = "gitops_permit")]
     GitOpsPermit(Box<GitOpsPermit>),
     /// Pull permit acceptance/rejection acknowledgement.
@@ -2078,7 +2078,7 @@ mod tests {
     #[test]
     fn gitops_permit_and_ack_round_trip_sign_and_validate() {
         use nod_domain::node_config::GitOpsPullAction;
-        use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
+        use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
 
         let signer = key(7);
         let mut permit = GitOpsPermit {
@@ -2088,10 +2088,10 @@ mod tests {
             target_host: "target-a".into(),
             action: GitOpsPullAction::Switch,
             expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
-            artifact_sources: vec![PullArtifactSource {
+            expected_closure_digest: "b".repeat(64),
+            store_sources: vec![StoreClosureSource {
                 node_id: signer.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
-                manifest_hash: "b".repeat(64),
             }],
             authority_epoch: 1,
             sequence: 1,
@@ -2125,7 +2125,7 @@ mod tests {
         tampered.sequence = 2;
         assert!(tampered.verify(now()).is_err());
         let mut invalid = permit;
-        invalid.artifact_sources.clear();
+        invalid.store_sources.clear();
         assert!(Message::GitOpsPermit(Box::new(invalid)).validate().is_err());
     }
 

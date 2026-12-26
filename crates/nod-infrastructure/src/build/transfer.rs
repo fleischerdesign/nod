@@ -10,18 +10,35 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 
 use crate::artifacts::nix::LocalNixStoreAdapter;
+use nod_application::store_path::StoreDistributionService;
 use nod_domain::artifact::ArtifactHash;
+use nod_domain::build::descriptor::VerificationMode;
 use nod_domain::build::error::BuildError;
-use nod_domain::build::model::{ArtifactRef, BuildGraph, BuildOutputEvidence};
+use nod_domain::build::model::{
+    ArtifactRef, BuildContentRef, BuildGraph, BuildOutputEvidence, CanonicalDigest,
+    VerificationRecord,
+};
+use nod_domain::build::scheduler::CachedOutputPresence;
 use nod_domain::errors::NodError;
 use nod_domain::ports::artifact::{GcRootLease, GcRootLeasePort, NixStorePort};
-use nod_domain::ports::build::BuildArtifactTransferPort;
+use nod_domain::ports::build::BuildContentTransferPort;
+use nod_domain::ports::store_path::StorePathDistributionPort;
+use serde::{Deserialize, Serialize};
 
 /// Filesystem content-addressed build graph/artifact transfer adapter.
 #[derive(Debug, Clone)]
 pub struct LocalBuildArtifactTransfer {
     root: PathBuf,
     store: Option<std::sync::Arc<LocalNixStoreAdapter>>,
+    store_distribution: Option<std::sync::Arc<StoreDistributionService>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedOutputRecord {
+    root: String,
+    closure_digest: String,
+    canonical_digest: CanonicalDigest,
+    verification: VerificationRecord,
 }
 
 impl LocalBuildArtifactTransfer {
@@ -30,6 +47,7 @@ impl LocalBuildArtifactTransfer {
         Self {
             root: root.into(),
             store: None,
+            store_distribution: None,
         }
     }
 
@@ -38,6 +56,65 @@ impl LocalBuildArtifactTransfer {
     pub fn with_nix_store(mut self, store: std::sync::Arc<LocalNixStoreAdapter>) -> Self {
         self.store = Some(store);
         self
+    }
+
+    /// Attaches the core store distribution service used for store-closure
+    /// inputs/outputs/cached presence and external input publication.
+    pub fn with_store_distribution(
+        mut self,
+        service: std::sync::Arc<StoreDistributionService>,
+    ) -> Self {
+        self.store_distribution = Some(service);
+        self
+    }
+
+    fn store_distribution(&self) -> Result<std::sync::Arc<StoreDistributionService>, NodError> {
+        self.store_distribution.clone().ok_or_else(|| {
+            NodError::store_path(
+                "store.unavailable",
+                "build transfer has no store-path distribution service configured",
+            )
+        })
+    }
+
+    fn verified_dir(&self) -> PathBuf {
+        self.root.join("verified")
+    }
+
+    fn verified_record_path(&self, root: &str, closure_digest: &str) -> PathBuf {
+        let key = ArtifactHash::of_bytes(format!("{root}\0{closure_digest}").as_bytes()).to_hex();
+        self.verified_dir().join(format!("{key}.json"))
+    }
+
+    async fn write_verified_record(&self, record: &CachedOutputRecord) -> Result<(), NodError> {
+        tokio::fs::create_dir_all(self.verified_dir())
+            .await
+            .map_err(|error| {
+                NodError::build(BuildError::StateInconsistent(format!(
+                    "cannot prepare verified-output metadata store: {error}"
+                )))
+            })?;
+        let path = self.verified_record_path(&record.root, &record.closure_digest);
+        let bytes = serde_json::to_vec(record).map_err(|error| {
+            NodError::build(BuildError::StateInconsistent(format!(
+                "cannot serialize verified-output metadata: {error}"
+            )))
+        })?;
+        tokio::fs::write(&path, bytes).await.map_err(|error| {
+            NodError::build(BuildError::StateInconsistent(format!(
+                "cannot persist verified-output metadata: {error}"
+            )))
+        })
+    }
+
+    async fn read_verified_record(
+        &self,
+        root: &str,
+        closure_digest: &str,
+    ) -> Option<CachedOutputRecord> {
+        let path = self.verified_record_path(root, closure_digest);
+        let bytes = tokio::fs::read(path).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn blobs_dir(&self) -> PathBuf {
@@ -118,7 +195,7 @@ impl LocalBuildArtifactTransfer {
 }
 
 #[async_trait]
-impl BuildArtifactTransferPort for LocalBuildArtifactTransfer {
+impl BuildContentTransferPort for LocalBuildArtifactTransfer {
     async fn available_bytes(&self) -> Result<u64, NodError> {
         match &self.store {
             Some(store) => store.available_bytes().await,
@@ -126,45 +203,133 @@ impl BuildArtifactTransferPort for LocalBuildArtifactTransfer {
         }
     }
 
-    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError> {
-        if let Some(store) = &self.store {
-            if let Some(locator) = &artifact.native_locator {
-                if store.has_store_path(locator).await? {
-                    return Ok(true);
+    async fn has_reference(&self, reference: &BuildContentRef) -> Result<bool, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                closure
+                    .validate()
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                let service = self.store_distribution()?;
+                match service.closure_summary(&closure.root).await {
+                    Ok(summary) => Ok(summary.closure_digest == closure.closure_digest),
+                    Err(nod_domain::store_path::StorePathError::NotFound(_)) => Ok(false),
+                    Err(error) => Err(NodError::store_path(error.code(), error.to_string())),
                 }
             }
+            BuildContentRef::Artifact(artifact) => {
+                if let Some(store) = &self.store {
+                    if let Some(locator) = &artifact.native_locator {
+                        if store.has_store_path(locator).await? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(self.blob_path(&artifact.content_hash).is_file())
+            }
         }
-        Ok(self.blob_path(&artifact.content_hash).is_file())
     }
 
-    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError> {
-        if let Some(store) = &self.store {
-            if let Some(locator) = &artifact.native_locator {
-                if store.has_store_path(locator).await? {
-                    return Ok(0);
+    async fn materialize_reference(&self, reference: &BuildContentRef) -> Result<u64, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                let service = self.store_distribution()?;
+                let report =
+                    nod_domain::ports::store_path::StorePathDistributionPort::materialize_closure(
+                        &*service, closure,
+                    )
+                    .await
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                Ok(report.bytes_downloaded)
+            }
+            BuildContentRef::Artifact(artifact) => {
+                if let Some(store) = &self.store {
+                    if let Some(locator) = &artifact.native_locator {
+                        if store.has_store_path(locator).await? {
+                            return Ok(0);
+                        }
+                    }
                 }
+                let bytes = self.get_blob(&artifact.content_hash).await?;
+                Ok(bytes.len() as u64)
             }
         }
-        let bytes = self.get_blob(&artifact.content_hash).await?;
-        Ok(bytes.len() as u64)
+    }
+
+    async fn verify_reference_digest(
+        &self,
+        reference: &BuildContentRef,
+    ) -> Result<Option<CanonicalDigest>, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                let service = self.store_distribution()?;
+                let digest = nod_domain::ports::store_path::StorePathDistributionPort::verify_closure_digest(
+                    &*service, closure,
+                )
+                .await
+                .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                Ok(Some(digest))
+            }
+            BuildContentRef::Artifact(_) => Ok(None),
+        }
     }
 
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError> {
         evidence.validate()?;
-        if let Some(store) = &self.store {
-            if let Some(locator) = &evidence.artifact.native_locator {
-                if store.has_store_path(locator).await? {
-                    return Ok(evidence.artifact.size_bytes);
+        evidence
+            .verify_signature()
+            .map_err(|error| NodError::build(BuildError::VerificationFailed(error.to_string())))?;
+        match &evidence.reference {
+            BuildContentRef::StoreClosure(closure) => {
+                closure
+                    .validate()
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                let service = self.store_distribution()?;
+                let published = service
+                    .publish_closure(&closure.root, "build-output", Some(86_400))
+                    .await
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                if published.closure_digest != closure.closure_digest {
+                    return Err(NodError::build(BuildError::OutputCorrupt(format!(
+                        "published closure digest {} does not match output reference {}",
+                        published.closure_digest, closure.closure_digest
+                    ))));
                 }
+                if published.source_node_id != closure.source_node_id {
+                    return Err(NodError::build(BuildError::OutputCorrupt(format!(
+                        "published closure signer {} does not match output reference {}",
+                        published.source_node_id, closure.source_node_id
+                    ))));
+                }
+                let summary = service
+                    .closure_summary(&closure.root)
+                    .await
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                self.write_verified_record(&CachedOutputRecord {
+                    root: closure.root.clone(),
+                    closure_digest: closure.closure_digest.to_hex(),
+                    canonical_digest: evidence.canonical_digest.clone(),
+                    verification: evidence.verification.clone(),
+                })
+                .await?;
+                Ok(summary.total_nar_bytes)
+            }
+            BuildContentRef::Artifact(artifact) => {
+                if let Some(store) = &self.store {
+                    if let Some(locator) = &artifact.native_locator {
+                        if store.has_store_path(locator).await? {
+                            return Ok(artifact.size_bytes);
+                        }
+                    }
+                }
+                if !self.blob_path(&artifact.content_hash).is_file() {
+                    return Err(NodError::build(BuildError::OutputCorrupt(format!(
+                        "output artifact {} for `{}` was not exported",
+                        artifact.content_hash, evidence.output
+                    ))));
+                }
+                Ok(artifact.size_bytes)
             }
         }
-        if !self.blob_path(&evidence.artifact.content_hash).is_file() {
-            return Err(NodError::build(BuildError::OutputCorrupt(format!(
-                "output artifact {} for `{}` was not exported",
-                evidence.artifact.content_hash, evidence.output
-            ))));
-        }
-        Ok(evidence.artifact.size_bytes)
     }
 
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError> {
@@ -213,6 +378,26 @@ impl BuildArtifactTransferPort for LocalBuildArtifactTransfer {
             source_ticket: None,
             signatures: Vec::new(),
         })
+    }
+
+    async fn prepare_external_input(
+        &self,
+        locator: &str,
+    ) -> Result<Option<BuildContentRef>, NodError> {
+        if !locator.starts_with("/nix/store/") {
+            return Ok(None);
+        }
+        let Some(service) = &self.store_distribution else {
+            return Ok(None);
+        };
+        if service.closure_summary(locator).await.is_err() {
+            return Ok(None);
+        }
+        let reference = service
+            .publish_closure(locator, "build-external-input", Some(86_400))
+            .await
+            .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+        Ok(Some(BuildContentRef::StoreClosure(reference)))
     }
 
     async fn fetch_graph(
@@ -279,6 +464,84 @@ impl BuildArtifactTransferPort for LocalBuildArtifactTransfer {
                 .iter()
                 .all(|entry| !entry.root_link.contains("missing"))),
         }
+    }
+
+    async fn cached_outputs(
+        &self,
+        step: &nod_domain::build::BuildStep,
+        _verification: VerificationMode,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        let (Some(service), Some(store)) = (&self.store_distribution, &self.store) else {
+            return Ok(Vec::new());
+        };
+        let payload = match crate::build::nix::parse_nix_action_payload(step) {
+            Ok(payload) => payload,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut presence = Vec::with_capacity(step.outputs.len());
+        for spec in &step.outputs {
+            let Some(output) = payload
+                .outputs
+                .iter()
+                .find(|output| output.name == spec.name.as_str())
+            else {
+                continue;
+            };
+            let reference = match service
+                .publish_closure(&output.path, "build-cache", Some(86_400))
+                .await
+            {
+                Ok(reference) => reference,
+                Err(_) => {
+                    presence.push(CachedOutputPresence {
+                        output: spec.name.clone(),
+                        present: false,
+                        canonical_digest: None,
+                        reference: None,
+                        trusted: false,
+                        verification: None,
+                    });
+                    continue;
+                }
+            };
+            let canonical_digest =
+                match crate::build::nix::canonical_nar_digest(store, &output.path).await {
+                    Ok(digest) => digest,
+                    Err(_) => {
+                        presence.push(CachedOutputPresence {
+                            output: spec.name.clone(),
+                            present: false,
+                            canonical_digest: None,
+                            reference: None,
+                            trusted: false,
+                            verification: None,
+                        });
+                        continue;
+                    }
+                };
+            let record = self
+                .read_verified_record(&reference.root, &reference.closure_digest.to_hex())
+                .await;
+            let (trusted, verification) = match record {
+                Some(record)
+                    if record.root == reference.root
+                        && record.closure_digest == reference.closure_digest.to_hex()
+                        && record.canonical_digest == canonical_digest =>
+                {
+                    (true, Some(record.verification))
+                }
+                _ => (false, None),
+            };
+            presence.push(CachedOutputPresence {
+                output: spec.name.clone(),
+                present: true,
+                canonical_digest: Some(canonical_digest),
+                reference: Some(BuildContentRef::StoreClosure(reference)),
+                trusted,
+                verification,
+            });
+        }
+        Ok(presence)
     }
 }
 

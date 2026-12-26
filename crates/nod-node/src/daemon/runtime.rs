@@ -62,7 +62,7 @@ use nod_domain::ports::approval_store::{
 };
 use nod_domain::ports::audit_store::{AuditInfo, AuditStorePort, AuditVerifyResult};
 use nod_domain::ports::build::{
-    BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildBuilderStatePort, BuildEventSinkPort,
+    BuildAdapterRegistryPort, BuildBuilderStatePort, BuildContentTransferPort, BuildEventSinkPort,
     BuildProtocolHandlerPort, BuildTransportPort, BuildUsagePort, BuildUsageRecord,
 };
 use nod_domain::ports::capability_executor::{
@@ -73,7 +73,7 @@ use nod_domain::ports::daemon_control::DaemonControlError;
 use nod_domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::provider_runtime::ProviderStatePort;
-use nod_domain::ports::store_path::StorePathServePort;
+use nod_domain::ports::store_path::{StorePathDistributionPort, StorePathServePort};
 use nod_domain::ports::sync_lock::LockGuard;
 use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
@@ -1293,6 +1293,7 @@ impl DaemonRuntime {
                 &config.options.state_dir,
                 config.node_keypair.as_ref(),
                 artifacts.as_ref().map(|runtime| runtime.service()),
+                store_path_runtime.as_ref().map(|runtime| runtime.service()),
             )?;
             runtime_ctx = runtime_ctx
                 .with_build_registry(registry)
@@ -2478,7 +2479,7 @@ impl DaemonRuntime {
 
 type BuildRuntimeAdapters = (
     Arc<dyn BuildAdapterRegistryPort>,
-    Arc<dyn BuildArtifactTransferPort>,
+    Arc<dyn BuildContentTransferPort>,
 );
 
 fn rebuild_build_runtime(
@@ -2486,6 +2487,7 @@ fn rebuild_build_runtime(
     state_dir: &Path,
     keypair: Option<&Arc<NodeKeypair>>,
     artifact_service: Option<Arc<nod_application::artifacts::ArtifactService>>,
+    store_path_service: Option<Arc<nod_application::store_path::StoreDistributionService>>,
 ) -> Result<BuildRuntimeAdapters, NodError> {
     let build_gc_roots = config
         .artifacts
@@ -2495,12 +2497,20 @@ fn rebuild_build_runtime(
         config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
-    let local_transfer =
+    let mut local_transfer =
         LocalBuildArtifactTransfer::new(build_artifacts_root(state_dir)).with_nix_store(nix_store);
-    let transfer: Arc<dyn BuildArtifactTransferPort> = match &artifact_service {
-        Some(service) => Arc::new(
-            RemoteBuildArtifactTransfer::new(local_transfer).with_artifacts(service.clone()),
-        ),
+    if let Some(service) = &store_path_service {
+        local_transfer = local_transfer.with_store_distribution(service.clone());
+    }
+    let transfer: Arc<dyn BuildContentTransferPort> = match &artifact_service {
+        Some(service) => {
+            let mut remote =
+                RemoteBuildArtifactTransfer::new(local_transfer).with_artifacts(service.clone());
+            if let Some(store) = &store_path_service {
+                remote = remote.with_store_distribution(store.clone());
+            }
+            Arc::new(remote)
+        }
         None => Arc::new(local_transfer),
     };
     let registry = InMemoryBuildAdapterRegistry::new();
@@ -2513,8 +2523,9 @@ fn rebuild_build_runtime(
         let nix_config = NixAdapterConfig::new(build_gc_roots.clone())
             .with_store_root(config.store.nix_store_root.clone());
         let mut adapter = NixBuildAdapter::new(nix_config);
-        if let (Some(service), Some(keypair)) = (&artifact_service, keypair) {
-            adapter = adapter.with_execution(service.clone(), keypair.clone());
+        if let (Some(service), Some(keypair)) = (&store_path_service, keypair) {
+            let distribution: Arc<dyn StorePathDistributionPort> = service.clone();
+            adapter = adapter.with_execution(distribution, keypair.clone());
         }
         registry
             .register(Arc::new(adapter))
@@ -5347,10 +5358,10 @@ actions = ["switch"]
             target_host: hostname::get().unwrap().to_string_lossy().into_owned(),
             action: nod_domain::node_config::GitOpsPullAction::Switch,
             expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
-            artifact_sources: vec![nod_domain::permit::PullArtifactSource {
+            expected_closure_digest: "b".repeat(64),
+            store_sources: vec![nod_domain::permit::StoreClosureSource {
                 node_id: authority.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
-                manifest_hash: "b".repeat(64),
             }],
             authority_epoch: 1,
             sequence: 1,

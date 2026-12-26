@@ -1249,7 +1249,15 @@ async fn run_host_inner(
             .await;
     }
 
-    if let Err(error) = ctx.prepare_closure_for(&host, &closure).await {
+    let earlier_sources = rollout
+        .as_ref()
+        .and_then(|rollout| rollout.earlier_wave_sources.get(&host.name))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if let Err(error) = ctx
+        .prepare_closure_for_with_peers(&host, &closure, earlier_sources)
+        .await
+    {
         tick_and_emit(
             &ctx,
             &mut machine,
@@ -1483,8 +1491,16 @@ async fn run_pull_host(
             None,
         )
         .await;
-    let sources = match ctx.prepare_pull_artifact_sources(&host, &closure).await {
-        Ok(sources) => sources,
+    let earlier_sources = rollout
+        .earlier_wave_sources
+        .get(&host.name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (expected_closure_digest, sources) = match ctx
+        .prepare_store_sources_with_digest(&host, &closure, earlier_sources)
+        .await
+    {
+        Ok(prepared) => prepared,
         Err(error) => {
             tick_and_emit(
                 &ctx,
@@ -1506,6 +1522,8 @@ async fn run_pull_host(
         .filter(|pending| {
             pending.permit.action == action
                 && pending.permit.expected_closure == expected
+                && pending.permit.expected_closure_digest == expected_closure_digest
+                && pending.permit.store_sources == sources
                 && pending.permit.plan_hash == rollout.plan_hash
                 && pending.permit.authority_epoch == rollout.authority_epoch
                 && pending.permit.expires_at > nod_domain::time::now()
@@ -1535,7 +1553,8 @@ async fn run_pull_host(
             revision: rollout.revision.clone(),
             action,
             expected_closure: expected.clone(),
-            artifact_sources: sources,
+            expected_closure_digest: expected_closure_digest.clone(),
+            store_sources: sources,
             authority_epoch: rollout.authority_epoch,
             sequence,
         };
@@ -1929,7 +1948,8 @@ async fn rollback_pull_target(
         revision: rollout.revision.clone(),
         action: GitOpsPullAction::Rollback,
         expected_closure: String::new(),
-        artifact_sources: Vec::new(),
+        expected_closure_digest: String::new(),
+        store_sources: Vec::new(),
         authority_epoch: rollout.authority_epoch,
         sequence,
     };
@@ -3591,11 +3611,17 @@ mod tests {
                             provenance: Some(nod_domain::closure::ClosureProvenance {
                                 builder: "builder-a".into(),
                                 builder_node_id: Some(self.builder_node.clone()),
-                                artifact: Some(nod_domain::closure::ArtifactTransfer {
-                                    manifest_hash: format!("sha256:{}", "b".repeat(64)),
+                                store_closure: Some(nod_domain::store_path::StoreClosureRef {
+                                    root: self.expected.display().to_string(),
+                                    closure_digest: nod_domain::artifact::ArtifactHash::parse_hex(
+                                        &"a".repeat(64),
+                                    )
+                                    .unwrap(),
+                                    source_node_id: nod_domain::identity::NodeId::parse_hex(
+                                        &self.builder_node,
+                                    )
+                                    .unwrap(),
                                     source_ticket: Some("nod-iroh:v1:builder".into()),
-                                    serving_node_id: Some(self.builder_node.clone()),
-                                    artifact_id: None,
                                 }),
                             }),
                         }),
@@ -3863,8 +3889,7 @@ mod tests {
             .iter()
             .map(|capability| nod_domain::capability::NodeCapabilityId::parse(capability).unwrap())
             .collect();
-            config.artifacts.enabled = true;
-            config.artifacts.trusted_nodes = trusted.iter().map(NodeId::to_hex).collect();
+            config.store.trust.trusted_nodes = trusted.to_vec();
             config.gitops = Some(GitOpsConfig {
                 pull: GitOpsPullConfig {
                     enabled: true,
@@ -3904,7 +3929,7 @@ mod tests {
                 },
             );
             GitOpsRolloutState {
-                schema_version: 1,
+                schema_version: nod_domain::rollout::GITOPS_ROLLOUT_SCHEMA_VERSION,
                 revision: "rev1".into(),
                 plan_hash: plan_hash.into(),
                 scope: ScopeSummary {
@@ -3993,6 +4018,7 @@ mod tests {
                 plan_hash: "sha256:rollout-plan".into(),
                 revision: "rev1".into(),
                 authority_epoch: 1,
+                earlier_wave_sources: Default::default(),
                 recorder,
             }
         }
@@ -4042,19 +4068,10 @@ mod tests {
             assert_eq!(permit.authority_epoch, 1);
             assert_eq!(permit.sequence, 1);
             assert_eq!(permit.expected_closure, harness.expected);
-            assert_eq!(permit.artifact_sources.len(), 1);
-            assert_eq!(
-                permit.artifact_sources[0].node_id,
-                harness.builder.node_id()
-            );
-            assert_eq!(
-                permit.artifact_sources[0].source_ticket,
-                "nod-iroh:v1:builder"
-            );
-            assert_eq!(
-                permit.artifact_sources[0].manifest_hash,
-                format!("sha256:{}", "b".repeat(64))
-            );
+            assert_eq!(permit.expected_closure_digest, "a".repeat(64));
+            assert_eq!(permit.store_sources.len(), 1);
+            assert_eq!(permit.store_sources[0].node_id, harness.builder.node_id());
+            assert_eq!(permit.store_sources[0].source_ticket, "nod-iroh:v1:builder");
             assert!(harness.remote.status_polls.load(Ordering::SeqCst) >= 1);
             assert!(harness.remote.health_polls.load(Ordering::SeqCst) >= 1);
             let state = harness.store.state.lock().unwrap().clone().unwrap();
@@ -4124,7 +4141,8 @@ mod tests {
             assert_eq!(permits[1].action, GitOpsPullAction::Rollback);
             assert_eq!(permits[1].sequence, 2);
             assert_eq!(permits[1].expected_closure, "");
-            assert!(permits[1].artifact_sources.is_empty());
+            assert_eq!(permits[1].expected_closure_digest, "");
+            assert!(permits[1].store_sources.is_empty());
             let state = harness.store.state.lock().unwrap().clone().unwrap();
             assert_eq!(
                 state.hosts["target-a"].state,
@@ -4182,7 +4200,7 @@ mod tests {
             let harness = harness(PullBehavior::Success);
             *harness.remote.send_error.lock().unwrap() = Some(NodError::capability(
                 "capability.version_mismatch",
-                "peer did not negotiate gitops-permit-v1",
+                "peer did not negotiate gitops-permit-v2",
             ));
             let summary = run_pull(&harness, DeploymentAction::Switch, false).await;
             assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);

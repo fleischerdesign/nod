@@ -13,11 +13,11 @@ pub use codec::{
 };
 
 /// Optional protocol feature advertising signed target-side pull permits.
-pub const GIT_OPS_PERMIT_FEATURE: &str = "gitops-permit-v1";
+pub const GIT_OPS_PERMIT_FEATURE: &str = "gitops-permit-v2";
 /// Optional protocol feature advertising core/cache store-path distribution
 /// (`store-path-v1`) messages.
 pub const STORE_PATH_FEATURE: &str = "store-path-v1";
 /// Optional protocol feature advertising distributed build-graph messages.
-pub const BUILD_GRAPH_FEATURE: &str = "build-graph-v1";
+pub const BUILD_GRAPH_FEATURE: &str = "build-graph-v2";
 pub use error::{ProtocolErrorBody, ProtocolErrorKind, ProtocolFailure};
 pub use messages::{decode_envelope, encode_envelope, Envelope, Message};

@@ -38,10 +38,10 @@ enum PullBegin {
     Replay(StorePullReport),
 }
 
-struct VerifiedClosure {
-    entries: Vec<StoreClosureEntry>,
-    digest: ArtifactHash,
-    source_node_id: NodeId,
+pub(crate) struct VerifiedClosure {
+    pub(crate) entries: Vec<StoreClosureEntry>,
+    pub(crate) digest: ArtifactHash,
+    pub(crate) source_node_id: NodeId,
 }
 
 struct PullCounters {
@@ -461,7 +461,7 @@ impl StoreDistributionService {
         }
     }
 
-    async fn fetch_verified_closure(
+    pub(crate) async fn fetch_verified_closure(
         &self,
         root: &str,
         expected_digest: Option<ArtifactHash>,
@@ -598,7 +598,7 @@ impl StoreDistributionService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn fetch_manifest_with_fallback(
+    pub(crate) async fn fetch_manifest_with_fallback(
         &self,
         root: &str,
         closure_digest: ArtifactHash,

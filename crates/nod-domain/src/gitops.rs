@@ -9,7 +9,7 @@ use crate::control::ScopeSummary;
 use crate::governance::plan_hash;
 
 /// Schema version of the serialized GitOps plan.
-pub const GITOPS_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const GITOPS_PLAN_SCHEMA_VERSION: u32 = 2;
 
 /// Immutable source identity pinned for one rollout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -216,10 +216,12 @@ pub enum GitOpsDistributionSourceKind {
     LocalExisting,
     /// Executor serves its local store to the target (`store.serve` -> `store.pull`).
     ExecutorServe,
-    /// Target pulls directly from the builder's artifact source (`store.pull`).
-    BuilderArtifact,
-    /// Executor pulls the builder artifact into its own store (`store.pull`).
+    /// Target pulls directly from the builder's published store closure (`store.pull`).
+    BuilderStore,
+    /// Executor pulls the builder store closure into its own store (`store.pull`).
     ExecutorPullFromBuilder,
+    /// Optional fallback source served by an earlier-wave peer's store.
+    EarlierWaveStore,
 }
 
 /// One ordered distribution step/source in a target plan.
@@ -539,7 +541,7 @@ mod tests {
                 builder: Some("builder-b".into()),
                 builder_node_id: Some("22".into()),
                 sources: vec![GitOpsDistributionSource {
-                    kind: GitOpsDistributionSourceKind::BuilderArtifact,
+                    kind: GitOpsDistributionSourceKind::BuilderStore,
                     node_id: Some("22".into()),
                     requires_trust: vec!["22".into()],
                     detail: None,

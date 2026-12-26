@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One ordered store-path source a target may pull a closure from.",
+  "properties": {
+    "node_id": {
+      "description": "Node id that publishes/serves the closure.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "source_ticket": {
+      "description": "Iroh endpoint ticket for the source node.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "node_id",
+    "source_ticket"
+  ],
+  "title": "StoreClosureSource",
+  "type": "object"
+}

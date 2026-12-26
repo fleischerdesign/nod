@@ -11,9 +11,9 @@ use nod_domain::build::descriptor::{
 };
 use nod_domain::build::error::BuildError;
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildFallback, BuildGraph, BuildInput,
-    BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildStep, CanonicalDigest, GraphDigest,
-    OutputRef, SourcePin, VerificationRecord,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildFallback, BuildGraph,
+    BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildStep, CanonicalDigest,
+    GraphDigest, OutputRef, SourcePin, VerificationRecord,
 };
 use nod_domain::build::plan::{
     BuildBatchingPolicy, BuildCandidate, BuildPlan, BuildPlanLimits, BuildTrustPolicy,
@@ -323,7 +323,7 @@ fn evidence_for(
             let digest = CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap();
             BuildOutputEvidence {
                 output: output.name.clone(),
-                artifact: ArtifactRef {
+                reference: BuildContentRef::Artifact(ArtifactRef {
                     content_hash: ArtifactHash::of_bytes(output.name.as_str().as_bytes()),
                     size_bytes: output.name.as_str().len() as u64,
                     artifact_id: Some(format!(
@@ -335,7 +335,7 @@ fn evidence_for(
                     manifest_hash: None,
                     source_ticket: None,
                     signatures: Vec::new(),
-                },
+                }),
                 canonical_digest: digest,
                 provenance: BuildProvenance {
                     step_id: step.id.clone(),

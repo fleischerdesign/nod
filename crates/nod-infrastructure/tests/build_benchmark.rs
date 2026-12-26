@@ -22,27 +22,30 @@ use std::time::Instant;
 use build_support::*;
 use serde_json::json;
 
-use nod_application::artifacts::ArtifactService;
-use nod_domain::artifact::{ArtifactCancellation, ArtifactLimits, ArtifactTrustPolicy};
+use nod_domain::artifact::ArtifactCancellation;
 use nod_domain::build::descriptor::{BuildSystemId, TargetSelector, VerificationMode};
 use nod_domain::build::model::{
-    BuildAuthorityPolicy, BuildRequest, BuildRequestConstraints, BuildStepResultStatus,
+    BuildAuthorityPolicy, BuildContentRef, BuildRequest, BuildRequestConstraints,
+    BuildStepResultStatus,
 };
 use nod_domain::build::plan::{BuildBatchingPolicy, BuildPlan, BuildPlanLimits, BuildTrustPolicy};
 use nod_domain::build::scheduler::{batch_ready_steps, ready_steps};
 use nod_domain::build::state::BuildCampaignState;
 use nod_domain::build::BuildGraph;
 use nod_domain::identity::NodeKeypair;
+use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::artifact::GcRootLeasePort;
 use nod_domain::ports::build::{
-    BuildArtifactTransferPort, BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort,
+    BuildContentTransferPort, BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort,
     BuildStepExecutionRequest, BuildStepExecutorPort,
 };
+use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::time::from_unix_secs;
-use nod_infrastructure::artifacts::{LocalArtifactCache, LocalNixStoreAdapter};
+use nod_infrastructure::artifacts::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildExecutor, NixBuildPlanner,
 };
+use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_protocol::messages::{decode_envelope, encode_envelope, Envelope, Message};
 
 fn print_bench(value: serde_json::Value) {
@@ -141,15 +144,17 @@ async fn run_campaign_case(
                 output: step.outputs[0].name.clone(),
                 present: true,
                 canonical_digest: Some(output_digest(&payload)),
-                artifact: Some(nod_domain::build::model::ArtifactRef {
-                    content_hash: artifact.content_hash,
-                    size_bytes: artifact.size_bytes,
-                    artifact_id: Some(format!("cached-{}", step.id)),
-                    native_locator: None,
-                    manifest_hash: None,
-                    source_ticket: None,
-                    signatures: Vec::new(),
-                }),
+                reference: Some(BuildContentRef::Artifact(
+                    nod_domain::build::model::ArtifactRef {
+                        content_hash: artifact.content_hash,
+                        size_bytes: artifact.size_bytes,
+                        artifact_id: Some(format!("cached-{}", step.id)),
+                        native_locator: None,
+                        manifest_hash: None,
+                        source_ticket: None,
+                        signatures: Vec::new(),
+                    },
+                )),
                 trusted: true,
                 verification: Some(nod_domain::build::model::VerificationRecord::verified(
                     VerificationMode::TrustedBuilder,
@@ -486,7 +491,10 @@ async fn bench_artifact_transfer_graph_blob_and_gc_root_overhead() {
         let iterations = if size >= 1024 * 1024 { 20 } else { 50 };
         let started = Instant::now();
         for _ in 0..iterations {
-            let read = transfer.fetch_input(&reference).await.unwrap();
+            let read = transfer
+                .materialize_reference(&BuildContentRef::Artifact(reference.clone()))
+                .await
+                .unwrap();
             assert_eq!(read, size as u64);
         }
         let fetch_ms = started.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
@@ -577,6 +585,13 @@ async fn bench_artifact_transfer_graph_blob_and_gc_root_overhead() {
         "cycles": cycles,
         "acquire_release_ms": cycle_ms,
     }));
+}
+
+fn store_root_config(config: &NixAdapterConfig) -> PathBuf {
+    config
+        .store_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nix/store"))
 }
 
 fn nix_available() -> bool {
@@ -754,23 +769,22 @@ async fn bench_real_nix_planner_and_local_step_execution() {
     )
     .unwrap();
     let key = Arc::new(NodeKeypair::from_secret_bytes([7; 32]));
-    let cache = Arc::new(
-        LocalArtifactCache::open(temp.path().join("artifact-cache"))
-            .await
-            .unwrap(),
+    let mut store_config = NodeConfig::default();
+    store_config.state.root = temp.path().join("state");
+    store_config.store.nix_store_root = Some(store_root_config(&config));
+    store_config.store.serve.enabled = true;
+    store_config.store.serve.temp_dir = Some(temp.path().join("store-tmp"));
+    store_config.identity.node_id = Some(key.node_id().to_hex());
+    let runtime = RuntimeStorePath::start(&store_config, Some(key.clone()), None, None)
+        .await
+        .unwrap();
+    let distribution: Arc<dyn StorePathDistributionPort> = runtime.service();
+    let executor = NixBuildExecutor::new(
+        Arc::new(config),
+        store.clone(),
+        distribution.clone(),
+        key.clone(),
     );
-    let artifacts = Arc::new(
-        ArtifactService::new(cache.clone(), cache.clone(), store.clone())
-            .with_signer(key.clone())
-            .with_trust(ArtifactTrustPolicy {
-                trusted_nodes: vec![key.node_id()],
-                trusted_nix_public_keys: Vec::new(),
-                require_manifest_signature: false,
-                require_nix_signatures: false,
-            })
-            .with_limits(ArtifactLimits::default()),
-    );
-    let executor = NixBuildExecutor::new(Arc::new(config), store.clone(), artifacts, key.clone());
     let step = graph.steps[0].clone();
     let execution = BuildStepExecutionRequest {
         step: step.clone(),
@@ -792,11 +806,18 @@ async fn bench_real_nix_planner_and_local_step_execution() {
     let result = executor.execute(&execution).await.unwrap();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(result.status, BuildStepResultStatus::Succeeded);
-    let output_bytes: u64 = result
-        .outputs
-        .iter()
-        .map(|evidence| evidence.artifact.size_bytes)
-        .sum();
+    let mut output_bytes = 0u64;
+    for evidence in &result.outputs {
+        if let Some(reference) = evidence.reference.as_store_closure() {
+            output_bytes = output_bytes.saturating_add(
+                distribution
+                    .closure_summary(&reference.root)
+                    .await
+                    .unwrap()
+                    .total_nar_bytes,
+            );
+        }
+    }
     let gc_roots = result.gc_root_leases.len();
     for lease in &result.gc_root_leases {
         store.release_gc_root_lease(lease).await.unwrap();
@@ -808,7 +829,6 @@ async fn bench_real_nix_planner_and_local_step_execution() {
         "output_bytes": output_bytes,
         "gc_root_leases": gc_roots,
     }));
-    cache.shutdown().await;
     drop(plan);
     drop(graph);
     drop(store);

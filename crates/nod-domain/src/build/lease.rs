@@ -19,7 +19,7 @@ use crate::build::descriptor::{
 };
 use crate::build::error::BuildError;
 use crate::build::model::{
-    validate_text, ArtifactRef, BuildPlanHash, CanonicalDigest, GraphDigest,
+    validate_text, ArtifactRef, BuildContentRef, BuildPlanHash, CanonicalDigest, GraphDigest,
 };
 use crate::identity::{NodeId, NodeKeypair, Nonce, Signature};
 use crate::time::Timestamp;
@@ -30,7 +30,7 @@ fn default_lease_attempt() -> u32 {
 }
 
 /// Supported build lease schema version.
-pub const BUILD_LEASE_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_LEASE_SCHEMA_VERSION: u32 = 2;
 /// Maximum steps in one lease/batch.
 pub const MAX_LEASE_STEPS: usize = 1024;
 /// Maximum input artifact refs in one lease.
@@ -97,9 +97,9 @@ pub struct BuildLease {
     pub graph_digest: GraphDigest,
     /// Ordered step references (batch order preserved; ids unique).
     pub steps: Vec<BuildLeaseStep>,
-    /// Input artifact references required by the step(s) (unordered set).
+    /// Input content references required by the step(s) (unordered set).
     #[serde(default)]
-    pub input_refs: Vec<ArtifactRef>,
+    pub input_refs: Vec<BuildContentRef>,
     /// Verification mode required for outputs.
     pub verification: VerificationMode,
     /// Coordinator node identity issuing the lease.
@@ -144,7 +144,9 @@ impl BuildLease {
         for step in &mut self.steps {
             step.normalize();
         }
-        self.input_refs.iter_mut().for_each(ArtifactRef::normalize);
+        self.input_refs
+            .iter_mut()
+            .for_each(BuildContentRef::normalize);
         self.input_refs.sort();
         self.input_refs.dedup();
     }
@@ -525,7 +527,7 @@ mod tests {
                 ],
                 requirements: requirements(),
             }],
-            input_refs: vec![ArtifactRef {
+            input_refs: vec![BuildContentRef::Artifact(ArtifactRef {
                 content_hash: ArtifactHash::of_bytes(b"input"),
                 size_bytes: 5,
                 artifact_id: Some("input-1".into()),
@@ -533,7 +535,7 @@ mod tests {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: vec!["sig-b".into(), "sig-a".into(), "sig-a".into()],
-            }],
+            })],
             verification: VerificationMode::RebuildVerify,
             coordinator_node_id: coord.node_id(),
             builder_node_id: builder.node_id(),
@@ -563,7 +565,12 @@ mod tests {
         lease.verify(now).unwrap();
         lease.verify_with_skew(now, 0).unwrap();
         // Normalized unordered input refs/digests.
-        assert_eq!(lease.input_refs[0].signatures, vec!["sig-a", "sig-b"]);
+        match &lease.input_refs[0] {
+            BuildContentRef::Artifact(artifact) => {
+                assert_eq!(artifact.signatures, vec!["sig-a", "sig-b"])
+            }
+            other => panic!("expected artifact ref, got {other:?}"),
+        }
         assert_eq!(
             lease.steps[0].requirements.features[0].as_str(),
             "big-parallel"

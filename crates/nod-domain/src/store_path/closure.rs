@@ -271,7 +271,7 @@ impl StoreClosurePage {
 }
 
 /// Pinned closure reference used by GitOps, build evidence and permits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StoreClosureRef {
     /// Root store path of the closure.

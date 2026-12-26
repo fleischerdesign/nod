@@ -24,7 +24,7 @@ use crate::build::model::{
 use crate::identity::NodeId;
 
 /// Supported build plan schema version.
-pub const BUILD_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_PLAN_SCHEMA_VERSION: u32 = 2;
 /// Maximum number of candidate builders in one plan.
 pub const MAX_PLAN_CANDIDATES: usize = 1024;
 /// Maximum pool selectors in one plan.

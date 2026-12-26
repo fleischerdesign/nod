@@ -17,8 +17,8 @@ use crate::build::descriptor::{
 use crate::build::error::{BuildError, BuildFailure};
 use crate::build::lease::{BuildLeaseIdentity, LeaseValidity};
 use crate::build::model::{
-    ArtifactRef, BuildGraph, BuildOutputEvidence, BuildPlanHash, BuildProvenance, BuildStepResult,
-    BuildStepResultStatus, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
+    BuildContentRef, BuildGraph, BuildOutputEvidence, BuildPlanHash, BuildProvenance,
+    BuildStepResult, BuildStepResultStatus, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
 };
 use crate::build::plan::BuildPlan;
 use crate::build::verify::CanonicalOutputDigest;
@@ -27,7 +27,7 @@ use crate::ports::artifact::GcRootLease;
 use crate::time::Timestamp;
 
 /// Supported persisted campaign schema version.
-pub const BUILD_CAMPAIGN_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_CAMPAIGN_SCHEMA_VERSION: u32 = 2;
 /// Maximum lease/assignment history records retained in one campaign.
 pub const MAX_CAMPAIGN_LEASE_RECORDS: usize = 100_000;
 /// Maximum recorded attempts per step.
@@ -2808,13 +2808,13 @@ pub fn cached_output_evidence(
     output: String,
     provenance: BuildProvenance,
     digest: crate::build::model::CanonicalDigest,
-    artifact: ArtifactRef,
+    reference: BuildContentRef,
     verification: VerificationRecord,
 ) -> Result<BuildOutputEvidence, BuildError> {
     let output = crate::build::descriptor::OutputName::parse(&output)?;
     let evidence = BuildOutputEvidence {
         output,
-        artifact,
+        reference,
         canonical_digest: digest,
         provenance,
         verification,
@@ -2922,7 +2922,7 @@ mod tests {
         let content = crate::artifact::ArtifactHash::of_bytes(b"out");
         BuildOutputEvidence {
             output: OutputName::parse(output).unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(crate::build::model::ArtifactRef {
                 content_hash: content,
                 size_bytes: 3,
                 artifact_id: Some("artifact-out".into()),
@@ -2930,7 +2930,7 @@ mod tests {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: digest.clone(),
             provenance: BuildProvenance {
                 step_id: StepId::parse("leaf").unwrap(),
@@ -3346,7 +3346,7 @@ mod tests {
             serde_json::from_str::<BuildCampaignState>(
                 &String::from_utf8(bytes)
                     .unwrap()
-                    .replace("\"schema_version\":1", "\"schema_version\":2")
+                    .replace("\"schema_version\":2", "\"schema_version\":1")
             )
             .map_err(|_| BuildError::StateInconsistent("x".into()))
             .and_then(|state| state.validate()),
@@ -3363,7 +3363,7 @@ mod tests {
 mod d3_rebuild_verify_state_tests {
     use super::*;
     use crate::build::model::{
-        ArtifactRef, BuildOutputEvidence, BuildProvenance, CanonicalDigest, VerificationRecord,
+        BuildContentRef, BuildOutputEvidence, BuildProvenance, CanonicalDigest, VerificationRecord,
     };
     use crate::build::verify::CanonicalOutputDigest;
     use crate::identity::NodeKeypair;
@@ -3372,7 +3372,7 @@ mod d3_rebuild_verify_state_tests {
     fn evidence(builder: NodeId, digest: CanonicalDigest) -> BuildOutputEvidence {
         BuildOutputEvidence {
             output: crate::build::descriptor::OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(crate::build::model::ArtifactRef {
                 content_hash: crate::artifact::ArtifactHash::of_bytes(b"out"),
                 size_bytes: 3,
                 artifact_id: Some("a".into()),
@@ -3380,7 +3380,7 @@ mod d3_rebuild_verify_state_tests {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: digest.clone(),
             provenance: BuildProvenance {
                 step_id: crate::build::descriptor::StepId::parse("leaf").unwrap(),

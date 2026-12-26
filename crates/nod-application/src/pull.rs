@@ -13,19 +13,20 @@ use tokio::sync::{Mutex, MutexGuard, Notify};
 
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
-use crate::execution::verify_pulled_path;
+use crate::execution::verify_pulled_closure;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::health::HealthVerdict;
-use nod_domain::node_config::{GitOpsPullAction, NodeConfig};
+use nod_domain::node_config::GitOpsPullAction;
 use nod_domain::permit::{
     GitOpsPermit, PullPermitExecutionRecord, PullPermitExecutionStatus, PullPermitState,
     PullPermitStatus,
 };
 use nod_domain::ports::capability_executor::{CapabilityExecutorPort, CapabilityRequest};
 use nod_domain::ports::pull_permit::PullPermitStatePort;
+use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
 
@@ -145,6 +146,7 @@ impl PullFailure {
             | NodError::Capability { code, .. }
             | NodError::Transport { code, .. }
             | NodError::Artifact { code, .. }
+            | NodError::StorePath { code, .. }
             | NodError::GitOps { code, .. } => code.clone(),
             NodError::Unauthorized { .. } => "auth.unauthorized".into(),
             NodError::Auth { .. } => "auth".into(),
@@ -235,33 +237,38 @@ impl PullPermitWorker {
         } else if let Err(error) = permit.verify(now_ts) {
             failure = Some(PullFailure::from_error("authorization", error));
         } else if permit.action == GitOpsPullAction::Rollback {
-            stage = "rollback".into();
-            match self
-                .execute_handler(
-                    builtin::EXEC_ROLLBACK,
-                    permit,
-                    json!({ "host": permit.target_host }),
-                    "rollback",
-                )
-                .await
-            {
-                Ok(_) => match self.observe_health(permit).await {
-                    Ok(verdict) => {
-                        if verdict.is_failure() {
-                            failure = Some(PullFailure {
-                                stage: "health",
-                                code: "gitops.pull_health_failed".into(),
-                                detail: format!("health after rollback: {:?}", verdict),
-                            });
-                            health = Some(verdict);
-                        } else {
-                            health = Some(verdict);
-                            stage = "completed".into();
+            stage = "pull".into();
+            if let Err(error) = self.preflight_rollback_closure(permit).await {
+                failure = Some(error);
+            } else {
+                stage = "rollback".into();
+                match self
+                    .execute_handler(
+                        builtin::EXEC_ROLLBACK,
+                        permit,
+                        json!({ "host": permit.target_host }),
+                        "rollback",
+                    )
+                    .await
+                {
+                    Ok(_) => match self.observe_health(permit).await {
+                        Ok(verdict) => {
+                            if verdict.is_failure() {
+                                failure = Some(PullFailure {
+                                    stage: "health",
+                                    code: "gitops.pull_health_failed".into(),
+                                    detail: format!("health after rollback: {:?}", verdict),
+                                });
+                                health = Some(verdict);
+                            } else {
+                                health = Some(verdict);
+                                stage = "completed".into();
+                            }
                         }
-                    }
-                    Err(error) => failure = Some(PullFailure::from_error("health", error)),
-                },
-                Err(error) => failure = Some(PullFailure::from_error("rollback", error)),
+                        Err(error) => failure = Some(PullFailure::from_error("health", error)),
+                    },
+                    Err(error) => failure = Some(PullFailure::from_error("rollback", error)),
+                }
             }
         } else {
             stage = "pull".into();
@@ -348,82 +355,153 @@ impl PullPermitWorker {
         }
     }
 
-    async fn acquire_closure(&self, permit: &GitOpsPermit) -> Result<(), PullFailure> {
-        let config = self.ctx.node_config().cloned().unwrap_or_default();
-        let mut failures = Vec::new();
-        for (index, source) in permit.artifact_sources.iter().enumerate() {
-            if !source_trusted(&config, source) {
-                failures.push(format!(
-                    "source {} is not in artifacts.trusted_nodes",
-                    source.node_id.to_hex()
-                ));
-                continue;
-            }
-            // Keep the artifact journal operation id (`store_pull:<key>:<digest>`)
-            // within the 256-character journal bound: permit id plus the
-            // immutable source position is sufficient for retry idempotency.
-            let idempotency_key = format!("gitops-permit-pull:{}:{}", permit.permit_id, index);
-            let args = json!({
-                "source": source.source_ticket,
-                "transport": "iroh",
-                "manifest_hash": source.manifest_hash,
-                "idempotency_key": idempotency_key,
-            });
-            match self
+    /// Rollback preflight: when the permit pins a previous closure digest,
+    /// ensure that closure is complete locally (delta-pulling from permitted
+    /// sources when provided) before any profile switch. Failure never touches
+    /// the current generation.
+    async fn preflight_rollback_closure(&self, permit: &GitOpsPermit) -> Result<(), PullFailure> {
+        if permit.expected_closure_digest.is_empty() || permit.expected_closure.is_empty() {
+            return Ok(());
+        }
+        if !permit.store_sources.is_empty() {
+            let idempotency_key =
+                bounded_permit_key("gitops-permit-rollback-pull", &permit.permit_id);
+            let args = store_pull_arguments(
+                &permit.store_sources,
+                &permit.expected_closure,
+                &permit.expected_closure_digest,
+                &idempotency_key,
+            );
+            return match self
                 .execute_handler_with_key(
                     builtin::STORE_PULL,
                     permit,
                     args,
-                    &format!("pull-{index}"),
+                    "rollback-pull",
                     &idempotency_key,
                 )
                 .await
             {
-                Ok(result) => match verify_pulled_path(&result, &permit.expected_closure) {
-                    Ok(()) => return Ok(()),
-                    Err(error) => failures.push(format!(
-                        "source {} returned an unexpected closure: {error}",
-                        source.node_id.to_hex()
-                    )),
+                Ok(result) => match verify_pulled_closure(
+                    &result,
+                    &permit.expected_closure,
+                    &permit.expected_closure_digest,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(PullFailure {
+                        stage: "pull",
+                        code: "gitops.pull_closure_unavailable".into(),
+                        detail: format!(
+                            "rollback closure {} verification failed: {}",
+                            permit.expected_closure, error
+                        ),
+                    }),
                 },
-                Err(error)
-                    if matches!(
-                        error,
-                        NodError::Policy { .. }
-                            | NodError::Unauthorized { .. }
-                            | NodError::Auth { .. }
-                    ) =>
-                {
-                    // Policy denial or source authentication/trust failure: keep
-                    // trying a later permitted source when there is one, except
-                    // an explicit local policy refusal.
-                    if matches!(error, NodError::Policy { .. }) {
-                        return Err(PullFailure::from_error("policy", error));
-                    }
-                    failures.push(format!(
-                        "source {} failed: {error}",
-                        source.node_id.to_hex()
-                    ));
+                Err(error) if matches!(error, NodError::Policy { .. }) => {
+                    Err(PullFailure::from_error("policy", error))
                 }
-                Err(error) => failures.push(format!(
-                    "source {} failed: {error}",
-                    source.node_id.to_hex()
-                )),
-            }
+                Err(error) => Err(PullFailure {
+                    stage: "pull",
+                    code: "gitops.pull_closure_unavailable".into(),
+                    detail: format!(
+                        "rollback closure {} is unavailable: {}",
+                        permit.expected_closure, error
+                    ),
+                }),
+            };
         }
-        Err(PullFailure {
-            stage: "pull",
-            code: "gitops.pull_closure_unavailable".into(),
-            detail: if failures.is_empty() {
-                "permit carried no artifact source".to_string()
-            } else {
-                format!(
-                    "no artifact source delivered expected closure {}: {}",
-                    permit.expected_closure,
-                    failures.join("; ")
-                )
+        // No sources supplied: verify the previous closure is already complete
+        // and matches the pinned digest in the local store.
+        let Some(service) = self.ctx.store_path_service_opt() else {
+            return Err(PullFailure {
+                stage: "pull",
+                code: "gitops.pull_closure_unavailable".into(),
+                detail: format!(
+                    "rollback closure {} cannot be verified without a local store distribution service",
+                    permit.expected_closure
+                ),
+            });
+        };
+        let summary = service
+            .closure_summary(&permit.expected_closure)
+            .await
+            .map_err(|error| PullFailure {
+                stage: "pull",
+                code: "gitops.pull_closure_unavailable".into(),
+                detail: format!(
+                    "rollback closure {} is incomplete or missing: {}",
+                    permit.expected_closure, error
+                ),
+            })?;
+        let expected =
+            nod_domain::artifact::ArtifactHash::parse_hex(&permit.expected_closure_digest)
+                .map_err(|error| PullFailure {
+                    stage: "pull",
+                    code: "gitops.pull_closure_unavailable".into(),
+                    detail: format!("rollback closure digest is invalid: {error}"),
+                })?;
+        if summary.closure_digest != expected {
+            return Err(PullFailure {
+                stage: "pull",
+                code: "gitops.pull_closure_unavailable".into(),
+                detail: format!(
+                    "rollback closure {} digest {} does not match expected {}",
+                    permit.expected_closure, summary.closure_digest, expected
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn acquire_closure(&self, permit: &GitOpsPermit) -> Result<(), PullFailure> {
+        if permit.store_sources.is_empty() {
+            return Err(PullFailure {
+                stage: "pull",
+                code: "gitops.pull_closure_unavailable".into(),
+                detail: format!(
+                    "permit carried no store source for expected closure {}",
+                    permit.expected_closure
+                ),
+            });
+        }
+        let idempotency_key = bounded_permit_key("gitops-permit-pull", &permit.permit_id);
+        let args = store_pull_arguments(
+            &permit.store_sources,
+            &permit.expected_closure,
+            &permit.expected_closure_digest,
+            &idempotency_key,
+        );
+        match self
+            .execute_handler_with_key(builtin::STORE_PULL, permit, args, "pull", &idempotency_key)
+            .await
+        {
+            Ok(result) => match verify_pulled_closure(
+                &result,
+                &permit.expected_closure,
+                &permit.expected_closure_digest,
+            ) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(PullFailure {
+                    stage: "pull",
+                    code: "gitops.pull_closure_unavailable".into(),
+                    detail: format!(
+                        "store.pull did not deliver expected closure {}: {}",
+                        permit.expected_closure, error
+                    ),
+                }),
             },
-        })
+            Err(error) if matches!(error, NodError::Policy { .. }) => {
+                Err(PullFailure::from_error("policy", error))
+            }
+            Err(error) => Err(PullFailure {
+                stage: "pull",
+                code: "gitops.pull_closure_unavailable".into(),
+                detail: format!(
+                    "no store source delivered expected closure {}: {}",
+                    permit.expected_closure, error
+                ),
+            }),
+        }
     }
 
     async fn current_closure(&self, permit: &GitOpsPermit) -> Option<String> {
@@ -554,12 +632,34 @@ impl PullPermitWorker {
     }
 }
 
-fn source_trusted(config: &NodeConfig, source: &nod_domain::permit::PullArtifactSource) -> bool {
-    config
-        .artifacts
-        .trusted_nodes
-        .iter()
-        .any(|trusted| trusted == &source.node_id.to_hex())
+fn store_pull_arguments(
+    sources: &[nod_domain::permit::StoreClosureSource],
+    root: &str,
+    digest: &str,
+    idempotency_key: &str,
+) -> serde_json::Value {
+    json!({
+        "sources": sources
+            .iter()
+            .map(|source| json!({
+                "node_id": source.node_id.to_hex(),
+                "ticket": source.source_ticket,
+            }))
+            .collect::<Vec<_>>(),
+        "root": root,
+        "closure_digest": digest,
+        "idempotency_key": idempotency_key,
+    })
+}
+
+fn bounded_permit_key(prefix: &str, permit_id: &str) -> String {
+    let key = format!("{prefix}:{permit_id}");
+    if key.len() <= 256 {
+        key
+    } else {
+        let digest = nod_domain::artifact::ArtifactHash::of_bytes(permit_id.as_bytes());
+        format!("{prefix}:{}", digest.to_hex())
+    }
 }
 
 #[cfg(test)]
@@ -578,7 +678,7 @@ mod tests {
     use nod_domain::node_config::{
         AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullConfig, NodeConfig,
     };
-    use nod_domain::permit::{GitOpsPermit, PullArtifactSource};
+    use nod_domain::permit::{GitOpsPermit, StoreClosureSource};
     use nod_domain::ports::audit_store::AuditStorePort;
     use nod_domain::ports::capability_executor::{CapabilityProgressCallback, CapabilityResult};
     use nod_domain::ports::deployer::DeployerPort;
@@ -798,8 +898,7 @@ mod tests {
 
     fn target_config(trusted: &[NodeId]) -> NodeConfig {
         let mut config = NodeConfig::default();
-        config.artifacts.enabled = true;
-        config.artifacts.trusted_nodes = trusted.iter().map(NodeId::to_hex).collect();
+        config.store.trust.trusted_nodes = trusted.to_vec();
         config.gitops = Some(GitOpsConfig {
             pull: GitOpsPullConfig {
                 enabled: true,
@@ -821,7 +920,7 @@ mod tests {
         permit_id: &str,
         action: GitOpsPullAction,
         expected: &str,
-        sources: Vec<PullArtifactSource>,
+        sources: Vec<StoreClosureSource>,
         sequence: u64,
         issued_at: u64,
         expires_at: u64,
@@ -833,7 +932,12 @@ mod tests {
             target_host: "target-a".into(),
             action,
             expected_closure: expected.into(),
-            artifact_sources: sources,
+            expected_closure_digest: if action == GitOpsPullAction::Rollback {
+                String::new()
+            } else {
+                "a".repeat(64)
+            },
+            store_sources: sources,
             authority_epoch: 1,
             sequence,
             tenant: Some("vm".into()),
@@ -848,12 +952,15 @@ mod tests {
         permit
     }
 
-    fn source(node: &NodeKeypair, ticket: &str) -> PullArtifactSource {
-        PullArtifactSource {
+    fn source(node: &NodeKeypair, ticket: &str) -> StoreClosureSource {
+        StoreClosureSource {
             node_id: node.node_id(),
             source_ticket: ticket.into(),
-            manifest_hash: format!("sha256:{}", "b".repeat(64)),
         }
+    }
+
+    fn pull_report(root: &str) -> serde_json::Value {
+        json!({ "root": root, "closure_digest": "a".repeat(64) })
     }
 
     async fn queued_worker(
@@ -924,9 +1031,7 @@ mod tests {
         let publisher = NodeKeypair::from_secret_bytes([71; 32]);
         let expected = format!("/nix/store/{}", "0".repeat(32) + "-target");
         let executor = Arc::new(FakeExecutor::new());
-        executor.push_pull(Ok(
-            json!({ "nix_store_path": expected, "imported_paths": [expected] }),
-        ));
+        executor.push_pull(Ok(pull_report(&expected)));
         let permit = permit_by(
             &authority,
             "p-1",
@@ -964,12 +1069,18 @@ mod tests {
         );
         assert_eq!(pull.plan_hash.as_deref(), Some(permit.plan_hash.as_str()));
         assert_eq!(pull.authority_epoch, Some(1));
-        assert_eq!(pull.arguments["source"], "nod-iroh:v1:publisher");
         assert_eq!(
-            pull.arguments["idempotency_key"],
-            "gitops-permit-pull:p-1:0"
+            pull.arguments["sources"][0]["node_id"],
+            publisher.node_id().to_hex()
         );
-        assert_eq!(pull.idempotency_key, "gitops-permit-pull:p-1:0:request");
+        assert_eq!(
+            pull.arguments["sources"][0]["ticket"],
+            "nod-iroh:v1:publisher"
+        );
+        assert_eq!(pull.arguments["root"], expected);
+        assert_eq!(pull.arguments["closure_digest"], "a".repeat(64));
+        assert_eq!(pull.arguments["idempotency_key"], "gitops-permit-pull:p-1");
+        assert_eq!(pull.idempotency_key, "gitops-permit-pull:p-1:request");
         assert!(pull.idempotency_key.len() < 100);
         let activate = calls
             .iter()
@@ -1012,11 +1123,7 @@ mod tests {
         let good = NodeKeypair::from_secret_bytes([75; 32]);
         let expected = format!("/nix/store/{}", "0".repeat(32) + "-fallback");
         let executor = Arc::new(FakeExecutor::new());
-        executor.push_pull(Err(NodError::capability(
-            "capability.precondition",
-            "source failed transfer",
-        )));
-        executor.push_pull(Ok(json!({ "nix_store_path": expected })));
+        executor.push_pull(Ok(pull_report(&expected)));
         let permit = permit_by(
             &authority,
             "p-fallback",
@@ -1046,11 +1153,16 @@ mod tests {
             .collect();
         assert_eq!(
             pulls.len(),
-            2,
-            "untrusted source is skipped before transfer"
+            1,
+            "ordered fallback sources are delegated to one store.pull call"
         );
-        assert_eq!(pulls[0].arguments["source"], "nod-iroh:v1:failing");
-        assert_eq!(pulls[1].arguments["source"], "nod-iroh:v1:good");
+        let sources = pulls[0].arguments["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0]["ticket"], "nod-iroh:v1:untrusted");
+        assert_eq!(sources[1]["ticket"], "nod-iroh:v1:failing");
+        assert_eq!(sources[2]["ticket"], "nod-iroh:v1:good");
+        assert_eq!(pulls[0].arguments["root"], expected);
+        assert_eq!(pulls[0].arguments["closure_digest"], "a".repeat(64));
         let state = store.load().await.unwrap().unwrap();
         assert_eq!(
             state.results[0].status,
@@ -1065,7 +1177,7 @@ mod tests {
         let expected = format!("/nix/store/{}", "0".repeat(32) + "-expected");
         let wrong = format!("/nix/store/{}", "1".repeat(32) + "-wrong");
         let executor = Arc::new(FakeExecutor::new());
-        executor.push_pull(Ok(json!({ "nix_store_path": wrong })));
+        executor.push_pull(Ok(pull_report(&wrong)));
         let permit = permit_by(
             &authority,
             "p-wrong",
@@ -1178,13 +1290,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_rollback_preflight_delta_pulls_previous_closure_before_rollback() {
+        let authority = NodeKeypair::from_secret_bytes([87; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([88; 32]);
+        let previous = format!("/nix/store/{}", "0".repeat(32) + "-previous");
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Ok(pull_report(&previous)));
+        let mut permit = permit_by(
+            &authority,
+            "p-rollback-pull",
+            GitOpsPullAction::Rollback,
+            &previous,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        permit.expected_closure_digest = "a".repeat(64);
+        permit.sign(&authority).unwrap();
+        let (worker, store, _, _) = queued_worker(
+            target_config(&[publisher.node_id()]),
+            vec![permit],
+            vec![GitOpsPullAction::Rollback],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        let caps = executor.capabilities();
+        assert_eq!(
+            caps,
+            vec![
+                builtin::STORE_PULL.to_string(),
+                builtin::EXEC_ROLLBACK.to_string(),
+                builtin::EXEC_HEALTH.to_string()
+            ]
+        );
+        let calls = executor.calls();
+        let pull = calls
+            .iter()
+            .find(|request| request.capability.as_str() == builtin::STORE_PULL)
+            .unwrap();
+        assert_eq!(pull.arguments["root"], previous);
+        assert_eq!(pull.arguments["closure_digest"], "a".repeat(64));
+        assert_eq!(
+            pull.arguments["sources"][0]["ticket"],
+            "nod-iroh:v1:publisher"
+        );
+        assert_eq!(
+            pull.arguments["idempotency_key"],
+            "gitops-permit-rollback-pull:p-rollback-pull"
+        );
+        let state = store.load().await.unwrap().unwrap();
+        assert_eq!(
+            state.results[0].status,
+            PullPermitExecutionStatus::Succeeded
+        );
+        assert_eq!(state.results[0].stage, "completed");
+    }
+
+    #[tokio::test]
+    async fn worker_rollback_preflight_failure_never_switches_generation() {
+        let authority = NodeKeypair::from_secret_bytes([89; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([90; 32]);
+        let previous = format!("/nix/store/{}", "0".repeat(32) + "-previous");
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Err(NodError::store_path(
+            "store.closure.mismatch",
+            "previous closure digest changed",
+        )));
+        let mut permit = permit_by(
+            &authority,
+            "p-rollback-fail",
+            GitOpsPullAction::Rollback,
+            &previous,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        permit.expected_closure_digest = "a".repeat(64);
+        permit.sign(&authority).unwrap();
+        let (worker, store, _, _) = queued_worker(
+            target_config(&[publisher.node_id()]),
+            vec![permit],
+            vec![GitOpsPullAction::Rollback],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        let caps = executor.capabilities();
+        assert_eq!(caps, vec![builtin::STORE_PULL.to_string()]);
+        assert!(!caps
+            .iter()
+            .any(|cap| cap == builtin::EXEC_ROLLBACK || cap == builtin::EXEC_HEALTH));
+        let state = store.load().await.unwrap().unwrap();
+        assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+        assert_eq!(state.results[0].stage, "pull");
+        assert!(state.results[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("gitops.pull_closure_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn worker_rollback_preflight_without_sources_verifies_local_closure() {
+        let authority = NodeKeypair::from_secret_bytes([93; 32]);
+        let previous = format!("/nix/store/{}", "0".repeat(32) + "-previous");
+        let executor = Arc::new(FakeExecutor::new());
+        let mut permit = permit_by(
+            &authority,
+            "p-rollback-local",
+            GitOpsPullAction::Rollback,
+            &previous,
+            Vec::new(),
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        permit.expected_closure_digest = "a".repeat(64);
+        permit.sign(&authority).unwrap();
+        let (worker, store, _, _) = queued_worker(
+            target_config(&[]),
+            vec![permit],
+            vec![GitOpsPullAction::Rollback],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert!(executor.calls().is_empty());
+        let state = store.load().await.unwrap().unwrap();
+        assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+        assert_eq!(state.results[0].stage, "pull");
+        assert!(state.results[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("gitops.pull_closure_unavailable"));
+    }
+
+    #[tokio::test]
     async fn worker_skips_duplicate_activation_when_closure_is_already_active() {
         let authority = NodeKeypair::from_secret_bytes([81; 32]);
         let publisher = NodeKeypair::from_secret_bytes([82; 32]);
         let expected = format!("/nix/store/{}", "0".repeat(32) + "-active");
         let executor = Arc::new(FakeExecutor::new());
         *executor.current_closure.lock().unwrap() = Some(expected.clone());
-        executor.push_pull(Ok(json!({ "nix_store_path": expected })));
+        executor.push_pull(Ok(pull_report(&expected)));
         let permit = permit_by(
             &authority,
             "p-active",
@@ -1248,7 +1500,7 @@ mod tests {
         assert_eq!(state.results[0].stage, "authorization");
 
         let executor = Arc::new(FakeExecutor::new());
-        executor.push_pull(Ok(json!({ "nix_store_path": expected })));
+        executor.push_pull(Ok(pull_report(&expected)));
         *executor.health.lock().unwrap() = HealthVerdict::Degraded {
             problems: vec!["bad.service".into()],
         };
@@ -1305,7 +1557,7 @@ mod tests {
         let publisher = NodeKeypair::from_secret_bytes([86; 32]);
         let expected = format!("/nix/store/{}", "0".repeat(32) + "-status");
         let executor = Arc::new(FakeExecutor::new());
-        executor.push_pull(Ok(json!({ "nix_store_path": expected })));
+        executor.push_pull(Ok(pull_report(&expected)));
         let permit = permit_by(
             &authority,
             "p-status",

@@ -26,10 +26,10 @@ use nod_domain::build::descriptor::{
 use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
 use nod_domain::build::message::{BuildCancel, BuildClaim, BuildProgress, BuildStepResultAck};
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildGraph, BuildInput, BuildOutputEvidence,
-    BuildOutputSpec, BuildProvenance, BuildRequest, BuildRequestConstraints, BuildStep,
-    BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, OutputRef, SourcePin,
-    VerificationRecord,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildGraph, BuildInput,
+    BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildRequest, BuildRequestConstraints,
+    BuildStep, BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, OutputRef,
+    SourcePin, VerificationRecord,
 };
 use nod_domain::build::plan::{
     BuildBatchingPolicy, BuildCandidate, BuildPlan, BuildPlanLimits, BuildTrustPolicy,
@@ -42,11 +42,14 @@ use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    BuildArtifactTransferPort, BuildEventSinkPort, BuildLifecycleEvent, BuildPlannerConfig,
+    BuildContentTransferPort, BuildEventSinkPort, BuildLifecycleEvent, BuildPlannerConfig,
     BuildPlannerOutcome, BuildPlannerPort, BuildPolicyContext, BuildPolicyDecision,
     BuildPolicyPort, BuildStepExecutionRequest, BuildStepExecutorPort, BuildStepVerifierPort,
     BuildSystemAdapter, BuildTransportPort, BuildUsagePort, BuildUsageRecord,
     BuildVerificationOutcome, BuildVerificationRequest,
+};
+use nod_domain::store_path::{
+    validate_nix_store_path, StoreClosureRef, StorePathError, StorePullReport,
 };
 use nod_domain::time::{from_unix_secs, Timestamp};
 use nod_infrastructure::build::FileBuildCampaignLock;
@@ -399,6 +402,7 @@ pub struct AdapterControls {
     pub bad_signature_steps: Mutex<BTreeSet<String>>,
     pub verifier_fail: AtomicBool,
     pub emit_native_locator: AtomicBool,
+    pub emit_store_closure: AtomicBool,
 }
 
 impl Default for AdapterControls {
@@ -409,7 +413,145 @@ impl Default for AdapterControls {
             bad_signature_steps: Mutex::new(BTreeSet::new()),
             verifier_fail: AtomicBool::new(false),
             emit_native_locator: AtomicBool::new(true),
+            emit_store_closure: AtomicBool::new(false),
         }
+    }
+}
+
+pub fn fake_closure_digest(root: &str) -> String {
+    ArtifactHash::of_bytes(format!("fake-closure:{root}").as_bytes()).to_hex()
+}
+
+pub fn fake_store_canonical_digest(root: &str, digest: &str) -> CanonicalDigest {
+    let hash = ArtifactHash::of_bytes(format!("fake-nar:{root}:{digest}").as_bytes()).to_hex();
+    CanonicalDigest::sha256_hex(&hash).expect("synthetic canonical digest is valid hex")
+}
+
+/// Shared in-memory store-closure network for tests.
+pub struct FakeStoreNetwork {
+    nodes: Mutex<BTreeMap<NodeId, BTreeMap<String, String>>>,
+    pub publishes: AtomicUsize,
+    pub pulls: AtomicUsize,
+    pub materializes: AtomicUsize,
+    pub verifies: AtomicUsize,
+    pub bytes_pulled: AtomicUsize,
+}
+
+impl FakeStoreNetwork {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            nodes: Mutex::new(BTreeMap::new()),
+            publishes: AtomicUsize::new(0),
+            pulls: AtomicUsize::new(0),
+            materializes: AtomicUsize::new(0),
+            verifies: AtomicUsize::new(0),
+            bytes_pulled: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn register_local(&self, node: NodeId, root: &str) {
+        self.nodes
+            .lock()
+            .unwrap()
+            .entry(node)
+            .or_default()
+            .insert(root.to_string(), fake_closure_digest(root));
+    }
+
+    pub fn has_local(&self, node: NodeId, root: &str) -> bool {
+        self.nodes
+            .lock()
+            .unwrap()
+            .get(&node)
+            .is_some_and(|entries| entries.contains_key(root))
+    }
+
+    pub fn remove_local(&self, node: NodeId, root: &str) {
+        if let Some(entries) = self.nodes.lock().unwrap().get_mut(&node) {
+            entries.remove(root);
+        }
+    }
+
+    fn local_digest(&self, node: NodeId, root: &str) -> Option<String> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .get(&node)
+            .and_then(|entries| entries.get(root))
+            .cloned()
+    }
+
+    fn store(&self, node: NodeId, root: &str, digest: &str) {
+        self.nodes
+            .lock()
+            .unwrap()
+            .entry(node)
+            .or_default()
+            .insert(root.to_string(), digest.to_string());
+    }
+
+    fn pull_from(
+        &self,
+        target: NodeId,
+        sources: &[nod_domain::store_path::request::StorePathSource],
+        root: &str,
+        expected_digest: Option<&str>,
+        count_pull: bool,
+    ) -> Result<StorePullReport, StorePathError> {
+        if let Some(existing) = self.local_digest(target, root) {
+            if expected_digest.is_none_or(|expected| expected == existing) {
+                return Ok(StorePullReport {
+                    root: root.to_string(),
+                    closure_digest: ArtifactHash::parse_hex(&existing).unwrap(),
+                    source_node_id: None,
+                    paths_total: 1,
+                    paths_missing: 0,
+                    paths_imported: 0,
+                    paths_already_present: 1,
+                    bytes_missing: 0,
+                    bytes_downloaded: 0,
+                    chunks_downloaded: 0,
+                    chunks_reused: 0,
+                    gc_root: None,
+                    idempotent_replay: false,
+                });
+            }
+        }
+        for source in sources {
+            let Some(digest) = self.local_digest(source.node_id, root) else {
+                continue;
+            };
+            if let Some(expected) = expected_digest {
+                if digest != expected {
+                    continue;
+                }
+            }
+            self.store(target, root, &digest);
+            if count_pull {
+                self.pulls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.materializes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.bytes_pulled.fetch_add(128, Ordering::SeqCst);
+            return Ok(StorePullReport {
+                root: root.to_string(),
+                closure_digest: ArtifactHash::parse_hex(&digest).unwrap(),
+                source_node_id: Some(source.node_id),
+                paths_total: 1,
+                paths_missing: 1,
+                paths_imported: 1,
+                paths_already_present: 0,
+                bytes_missing: 128,
+                bytes_downloaded: 128,
+                chunks_downloaded: 1,
+                chunks_reused: 0,
+                gc_root: None,
+                idempotent_replay: false,
+            });
+        }
+        Err(StorePathError::Closure(format!(
+            "no fake store source has closure {root}"
+        )))
     }
 }
 
@@ -429,6 +571,8 @@ pub struct TestTransfer {
     pub fail_fetch: AtomicBool,
     pub fail_publish: AtomicBool,
     pub cache: Mutex<BTreeMap<String, Vec<CachedOutputPresence>>>,
+    pub store_network: Option<Arc<FakeStoreNetwork>>,
+    pub store_node_id: Option<NodeId>,
 }
 
 impl TestTransfer {
@@ -448,7 +592,53 @@ impl TestTransfer {
             fail_fetch: AtomicBool::new(false),
             fail_publish: AtomicBool::new(false),
             cache: Mutex::new(BTreeMap::new()),
+            store_network: None,
+            store_node_id: None,
         }
+    }
+
+    /// Enables an in-memory store-closure network node for this transfer.
+    pub fn with_fake_store(mut self, node_id: NodeId, network: Arc<FakeStoreNetwork>) -> Self {
+        self.store_node_id = Some(node_id);
+        self.store_network = Some(network);
+        self
+    }
+
+    fn store_network(&self) -> Result<(&Arc<FakeStoreNetwork>, NodeId), NodError> {
+        match (&self.store_network, self.store_node_id) {
+            (Some(network), Some(node_id)) => Ok((network, node_id)),
+            _ => Err(NodError::store_path(
+                "store.unavailable",
+                "test transfer has no fake store-closure network",
+            )),
+        }
+    }
+
+    pub fn publish_fake_store_closure(&self, root: &str) -> Result<StoreClosureRef, NodError> {
+        validate_nix_store_path(root)
+            .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+        let (network, node_id) = self.store_network()?;
+        network.register_local(node_id, root);
+        let digest = fake_closure_digest(root);
+        Ok(StoreClosureRef {
+            root: root.to_string(),
+            closure_digest: ArtifactHash::parse_hex(&digest).unwrap(),
+            source_node_id: node_id,
+            source_ticket: Some(format!("nod-iroh:v1:fake-{}", &node_id.to_hex()[..16])),
+        })
+    }
+
+    pub fn fake_store_canonical_digest(
+        &self,
+        reference: &StoreClosureRef,
+    ) -> Result<CanonicalDigest, NodError> {
+        let (network, _) = self.store_network()?;
+        let digest = network
+            .local_digest(reference.source_node_id, &reference.root)
+            .ok_or_else(|| {
+                NodError::store_path("store.not_found", "fake store closure is not published")
+            })?;
+        Ok(fake_store_canonical_digest(&reference.root, &digest))
     }
 
     pub async fn put_output(&self, bytes: &[u8]) -> ArtifactRef {
@@ -464,23 +654,86 @@ impl TestTransfer {
 }
 
 #[async_trait]
-impl BuildArtifactTransferPort for TestTransfer {
+impl BuildContentTransferPort for TestTransfer {
     async fn available_bytes(&self) -> Result<u64, NodError> {
         Ok(self.available.load(Ordering::SeqCst))
     }
 
-    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError> {
-        self.inner.has_artifact(artifact).await
+    async fn has_reference(&self, reference: &BuildContentRef) -> Result<bool, NodError> {
+        if self.fail_fetch.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                let (network, node_id) = self.store_network()?;
+                Ok(network.local_digest(node_id, &closure.root)
+                    == Some(closure.closure_digest.to_hex()))
+            }
+            BuildContentRef::Artifact(_) => self.inner.has_reference(reference).await,
+        }
     }
 
-    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError> {
+    async fn materialize_reference(&self, reference: &BuildContentRef) -> Result<u64, NodError> {
         if self.fail_fetch.load(Ordering::SeqCst) {
             self.fetch_failures.fetch_add(1, Ordering::SeqCst);
             return Err(NodError::build(BuildError::InputUntrusted(
                 "injected input trust/materialization failure".into(),
             )));
         }
-        self.inner.fetch_input(artifact).await
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                let (network, node_id) = self.store_network()?;
+                let sources = closure
+                    .source_ticket
+                    .as_deref()
+                    .map(|ticket| {
+                        vec![nod_domain::store_path::request::StorePathSource {
+                            node_id: closure.source_node_id,
+                            ticket: ticket.to_string(),
+                        }]
+                    })
+                    .unwrap_or_default();
+                let report = network
+                    .pull_from(
+                        node_id,
+                        &sources,
+                        &closure.root,
+                        Some(&closure.closure_digest.to_hex()),
+                        false,
+                    )
+                    .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                Ok(report.bytes_downloaded)
+            }
+            BuildContentRef::Artifact(_) => self.inner.materialize_reference(reference).await,
+        }
+    }
+
+    async fn verify_reference_digest(
+        &self,
+        reference: &BuildContentRef,
+    ) -> Result<Option<CanonicalDigest>, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                let (network, _) = self.store_network()?;
+                network.verifies.fetch_add(1, Ordering::SeqCst);
+                let digest = network
+                    .local_digest(closure.source_node_id, &closure.root)
+                    .ok_or_else(|| {
+                        NodError::store_path(
+                            "store.not_found",
+                            format!("fake source has no closure {}", closure.root),
+                        )
+                    })?;
+                if digest != closure.closure_digest.to_hex() {
+                    return Err(NodError::store_path(
+                        "store.closure.mismatch",
+                        "fake source closure digest mismatch",
+                    ));
+                }
+                Ok(Some(fake_store_canonical_digest(&closure.root, &digest)))
+            }
+            BuildContentRef::Artifact(_) => self.inner.verify_reference_digest(reference).await,
+        }
     }
 
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError> {
@@ -490,11 +743,48 @@ impl BuildArtifactTransferPort for TestTransfer {
                 "injected output publish failure".into(),
             )));
         }
+        if let BuildContentRef::StoreClosure(closure) = &evidence.reference {
+            evidence.validate().map_err(NodError::build)?;
+            evidence.verify_signature().map_err(|error| {
+                NodError::build(BuildError::VerificationFailed(error.to_string()))
+            })?;
+            let (network, node_id) = self.store_network()?;
+            network.register_local(node_id, &closure.root);
+            network.publishes.fetch_add(1, Ordering::SeqCst);
+            if closure.source_node_id != node_id {
+                return Err(NodError::build(BuildError::OutputCorrupt(
+                    "test store closure output signer mismatch".into(),
+                )));
+            }
+            if network.local_digest(node_id, &closure.root) != Some(closure.closure_digest.to_hex())
+            {
+                return Err(NodError::build(BuildError::OutputCorrupt(
+                    "test store closure output digest mismatch".into(),
+                )));
+            }
+            return Ok(128);
+        }
         self.inner.publish_output(evidence).await
     }
 
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError> {
         self.inner.put_graph(graph).await
+    }
+
+    async fn prepare_external_input(
+        &self,
+        locator: &str,
+    ) -> Result<Option<BuildContentRef>, NodError> {
+        if locator.starts_with("/nix/store/") {
+            if let Ok((network, node_id)) = self.store_network() {
+                if network.has_local(node_id, locator) {
+                    let reference = self.publish_fake_store_closure(locator)?;
+                    return Ok(Some(BuildContentRef::StoreClosure(reference)));
+                }
+                return Ok(None);
+            }
+        }
+        self.inner.prepare_external_input(locator).await
     }
 
     async fn fetch_graph(
@@ -633,67 +923,105 @@ impl BuildStepExecutorPort for TestExecutor {
             return self.stamp(request, result, now);
         }
         let payload = request.step.action.payload.clone();
-        let artifact = self.transfer.put_output(&payload).await;
-        let digest = if self
+        let store_mode = self.controls.emit_store_closure.load(Ordering::SeqCst);
+        let wrong_digest = self
             .controls
             .wrong_digest_steps
             .lock()
             .unwrap()
-            .contains(request.step.id.as_str())
-        {
-            output_digest(b"tampered")
-        } else {
-            output_digest(&payload)
-        };
-        let output_name = request.step.outputs[0].name.clone();
-        let provenance = BuildProvenance {
-            step_id: request.step.id.clone(),
-            graph_digest: request.graph_digest.clone(),
-            builder_node_id: self.keypair.node_id(),
-            adapter_id: test_adapter_id(),
-            action_digest: request.step.action.action_digest()?,
-            input_digests: Vec::new(),
-            lease_id: request.lease.as_ref().map(|lease| lease.lease_id.clone()),
-            fencing_token: request.lease.as_ref().map(|lease| lease.fencing_token),
-        };
-        let locator = if self.controls.emit_native_locator.load(Ordering::SeqCst) {
-            Some(store_locator(request.step.id.as_str()))
-        } else {
-            None
-        };
-        let mut evidence = BuildOutputEvidence {
-            output: output_name,
-            artifact: ArtifactRef {
-                content_hash: artifact.content_hash,
-                size_bytes: artifact.size_bytes,
-                artifact_id: Some(format!("artifact-{}", request.step.id)),
-                native_locator: locator,
-                manifest_hash: None,
-                source_ticket: None,
-                signatures: Vec::new(),
-            },
-            canonical_digest: digest,
-            provenance,
-            verification: VerificationRecord::verified(request.verification),
-            builder_signature: None,
-        };
-        evidence.sign(&self.keypair)?;
-        if self
+            .contains(request.step.id.as_str());
+        let bad_signature = self
             .controls
             .bad_signature_steps
             .lock()
             .unwrap()
-            .contains(request.step.id.as_str())
-        {
-            // Tamper a signed field after signing so the signature no longer
-            // verifies while everything else remains structurally valid.
-            evidence.provenance.action_digest = ArtifactHash::of_bytes(b"tampered-action");
+            .contains(request.step.id.as_str());
+        let action_digest = request.step.action.action_digest()?;
+        let mut evidences = Vec::new();
+        let mut total_size = 0u64;
+        if store_mode {
+            for spec in &request.step.outputs {
+                let root = store_locator(&format!("{}-{}", request.step.id, spec.name));
+                let closure = self.transfer.publish_fake_store_closure(&root)?;
+                let canonical = if wrong_digest {
+                    output_digest(b"tampered")
+                } else {
+                    self.transfer.fake_store_canonical_digest(&closure)?
+                };
+                let mut evidence = BuildOutputEvidence {
+                    output: spec.name.clone(),
+                    reference: BuildContentRef::StoreClosure(closure),
+                    canonical_digest: canonical,
+                    provenance: BuildProvenance {
+                        step_id: request.step.id.clone(),
+                        graph_digest: request.graph_digest.clone(),
+                        builder_node_id: self.keypair.node_id(),
+                        adapter_id: test_adapter_id(),
+                        action_digest,
+                        input_digests: Vec::new(),
+                        lease_id: request.lease.as_ref().map(|lease| lease.lease_id.clone()),
+                        fencing_token: request.lease.as_ref().map(|lease| lease.fencing_token),
+                    },
+                    verification: VerificationRecord::verified(request.verification),
+                    builder_signature: None,
+                };
+                evidence.sign(&self.keypair)?;
+                if bad_signature {
+                    evidence.provenance.action_digest = ArtifactHash::of_bytes(b"tampered-action");
+                }
+                evidences.push(evidence);
+                total_size = total_size.saturating_add(128);
+            }
+        } else {
+            let artifact = self.transfer.put_output(&payload).await;
+            let digest = if wrong_digest {
+                output_digest(b"tampered")
+            } else {
+                output_digest(&payload)
+            };
+            let locator = if self.controls.emit_native_locator.load(Ordering::SeqCst) {
+                Some(store_locator(request.step.id.as_str()))
+            } else {
+                None
+            };
+            let size_bytes = artifact.size_bytes;
+            total_size = size_bytes;
+            let mut evidence = BuildOutputEvidence {
+                output: request.step.outputs[0].name.clone(),
+                reference: BuildContentRef::Artifact(ArtifactRef {
+                    content_hash: artifact.content_hash,
+                    size_bytes,
+                    artifact_id: Some(format!("artifact-{}", request.step.id)),
+                    native_locator: locator,
+                    manifest_hash: None,
+                    source_ticket: None,
+                    signatures: Vec::new(),
+                }),
+                canonical_digest: digest,
+                provenance: BuildProvenance {
+                    step_id: request.step.id.clone(),
+                    graph_digest: request.graph_digest.clone(),
+                    builder_node_id: self.keypair.node_id(),
+                    adapter_id: test_adapter_id(),
+                    action_digest,
+                    input_digests: Vec::new(),
+                    lease_id: request.lease.as_ref().map(|lease| lease.lease_id.clone()),
+                    fencing_token: request.lease.as_ref().map(|lease| lease.fencing_token),
+                },
+                verification: VerificationRecord::verified(request.verification),
+                builder_signature: None,
+            };
+            evidence.sign(&self.keypair)?;
+            if bad_signature {
+                evidence.provenance.action_digest = ArtifactHash::of_bytes(b"tampered-action");
+            }
+            evidences.push(evidence);
         }
         let usage = BuildUsage {
             bytes_in: 0,
-            bytes_out: evidence.artifact.size_bytes,
-            outputs_size_bytes: evidence.artifact.size_bytes,
-            outputs_count: 1,
+            bytes_out: total_size,
+            outputs_size_bytes: total_size,
+            outputs_count: evidences.len() as u32,
             wall_time_ms: 1,
             attempts: 1,
             cache_hits: 0,
@@ -703,7 +1031,7 @@ impl BuildStepExecutorPort for TestExecutor {
             request.step.id.clone(),
             request.attempt,
             self.keypair.node_id(),
-            vec![evidence],
+            evidences,
             usage,
         );
         let result = self.stamp(request, result, now)?;

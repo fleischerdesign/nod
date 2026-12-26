@@ -175,7 +175,7 @@ pub trait RemoteNodePort: Send + Sync {
 
     /// Sends one signed pull permit and waits for its acknowledgement.
     ///
-    /// Transports that do not implement `gitops-permit-v1` fail closed with a
+    /// Transports that do not implement `gitops-permit-v2` fail closed with a
     /// typed capability error before any target side effect.
     async fn send_gitops_permit(
         &self,
@@ -185,7 +185,7 @@ pub trait RemoteNodePort: Send + Sync {
         let _ = (peer, permit);
         Err(NodError::capability(
             "capability.version_mismatch",
-            "remote node port does not support protocol feature `gitops-permit-v1`",
+            "remote node port does not support protocol feature `gitops-permit-v2`",
         ))
     }
 }

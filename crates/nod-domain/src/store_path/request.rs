@@ -149,6 +149,20 @@ pub struct StorePullReport {
     pub idempotent_replay: bool,
 }
 
+/// Summary of one local closure scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreClosureSummary {
+    /// Root store path of the closure.
+    pub root: String,
+    /// Deterministic closure digest.
+    pub closure_digest: ArtifactHash,
+    /// Number of paths in the closure.
+    pub path_count: u64,
+    /// Total raw NAR bytes across the closure.
+    pub total_nar_bytes: u64,
+}
+
 /// One served closure root returned by `store_serve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

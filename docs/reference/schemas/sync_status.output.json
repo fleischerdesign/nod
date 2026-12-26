@@ -752,29 +752,17 @@
             "null"
           ]
         },
-        "manifest_hash": {
+        "store_closure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreClosureRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "Artifact manifest hash, when exported.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "serving_node_id": {
-          "default": null,
-          "description": "Serving node id, when known.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "source_ticket": {
-          "default": null,
-          "description": "Artifact source ticket, when available.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Pinned store closure reference, when transferable."
         }
       },
       "required": [
@@ -1051,13 +1039,18 @@
           "type": "string"
         },
         {
-          "const": "builder_artifact",
-          "description": "Target pulls directly from the builder's artifact source (`store.pull`).",
+          "const": "builder_store",
+          "description": "Target pulls directly from the builder's published store closure (`store.pull`).",
           "type": "string"
         },
         {
           "const": "executor_pull_from_builder",
-          "description": "Executor pulls the builder artifact into its own store (`store.pull`).",
+          "description": "Executor pulls the builder store closure into its own store (`store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "earlier_wave_store",
+          "description": "Optional fallback source served by an earlier-wave peer's store.",
           "type": "string"
         }
       ]
@@ -1230,19 +1223,11 @@
     },
     "GitOpsPermit": {
       "additionalProperties": false,
-      "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+      "description": "Signed target-side pull execution permit (`gitops-permit-v2`).",
       "properties": {
         "action": {
           "$ref": "#/$defs/GitOpsPullAction",
           "description": "Action the target may perform."
-        },
-        "artifact_sources": {
-          "default": [],
-          "description": "Ordered artifact sources the target may pull from.",
-          "items": {
-            "$ref": "#/$defs/PullArtifactSource"
-          },
-          "type": "array"
         },
         "authority_epoch": {
           "description": "Rollout authority epoch.",
@@ -1252,6 +1237,11 @@
         },
         "expected_closure": {
           "description": "Verified expected closure store path (required for non-rollback).",
+          "type": "string"
+        },
+        "expected_closure_digest": {
+          "default": "",
+          "description": "Pinned verified closure digest (required for activation actions).",
           "type": "string"
         },
         "expires_at": {
@@ -1296,6 +1286,14 @@
           "description": "Signing authority node id.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
+        },
+        "store_sources": {
+          "default": [],
+          "description": "Ordered store-path sources the target may pull from.",
+          "items": {
+            "$ref": "#/$defs/StoreClosureSource"
+          },
+          "type": "array"
         },
         "target_host": {
           "description": "Target host the permit is bound to.",
@@ -2109,31 +2107,6 @@
       "description": "Open validated platform label identifier.",
       "type": "string"
     },
-    "PullArtifactSource": {
-      "additionalProperties": false,
-      "description": "One ordered artifact source a target may pull a closure from.",
-      "properties": {
-        "manifest_hash": {
-          "description": "Signed artifact manifest hash.",
-          "type": "string"
-        },
-        "node_id": {
-          "description": "Node id that signed/serves the artifact manifest and data.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "source_ticket": {
-          "description": "Iroh source ticket (or equivalent artifact source address).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "node_id",
-        "source_ticket",
-        "manifest_hash"
-      ],
-      "type": "object"
-    },
     "PullPermitExecutionRecord": {
       "description": "Persisted result for one executed permit.",
       "properties": {
@@ -2451,6 +2424,60 @@
     "StepId": {
       "description": "Open validated step id identifier.",
       "type": "string"
+    },
+    "StoreClosureRef": {
+      "additionalProperties": false,
+      "description": "Pinned closure reference used by GitOps, build evidence and permits.",
+      "properties": {
+        "closure_digest": {
+          "description": "Pinned deterministic closure digest.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "root": {
+          "description": "Root store path of the closure.",
+          "type": "string"
+        },
+        "source_node_id": {
+          "description": "Serving node identity (must equal the ticket node id).",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "source_ticket": {
+          "default": null,
+          "description": "Optional Iroh endpoint ticket; no credentials.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root",
+        "closure_digest",
+        "source_node_id"
+      ],
+      "type": "object"
+    },
+    "StoreClosureSource": {
+      "additionalProperties": false,
+      "description": "One ordered store-path source a target may pull a closure from.",
+      "properties": {
+        "node_id": {
+          "description": "Node id that publishes/serves the closure.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "source_ticket": {
+          "description": "Iroh endpoint ticket for the source node.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "source_ticket"
+      ],
+      "type": "object"
     },
     "SuccessEnvelope": {
       "description": "Success envelope body.",

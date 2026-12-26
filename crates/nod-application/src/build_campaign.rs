@@ -18,8 +18,9 @@ use nod_domain::build::message::{
     BuildCancel, BuildClaim, BuildLeaseAck, BuildProgress, BuildStepResultAck,
 };
 use nod_domain::build::model::{
-    ArtifactRef, BuildInput, BuildOutputEvidence, BuildPlanHash, BuildProvenance, BuildStepResult,
-    BuildStepResultStatus, BuildUsage, CanonicalDigest, GraphDigest, VerificationRecord,
+    BuildContentRef, BuildInput, BuildOutputEvidence, BuildPlanHash, BuildProvenance,
+    BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, GraphDigest,
+    VerificationRecord,
 };
 use nod_domain::build::plan::{BuildCandidate, BuildPlan};
 use nod_domain::build::scheduler::{
@@ -38,8 +39,8 @@ use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    build_action, BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildCampaignLockGuard,
-    BuildCampaignLockPort, BuildCampaignStatePort, BuildEventSinkPort, BuildLifecycleEvent,
+    build_action, BuildAdapterRegistryPort, BuildCampaignLockGuard, BuildCampaignLockPort,
+    BuildCampaignStatePort, BuildContentTransferPort, BuildEventSinkPort, BuildLifecycleEvent,
     BuildPolicyContext, BuildPolicyDecision, BuildPolicyPort, BuildProtocolHandlerPort,
     BuildTransportPort, BuildUsagePort, BuildUsageRecord, BuildVerificationRequest,
 };
@@ -65,7 +66,7 @@ pub struct BuildCampaignCoordinatorConfig {
     /// Optional per-campaign lock adapter.
     pub lock: Option<Arc<dyn BuildCampaignLockPort>>,
     /// Artifact transfer/presence/GC-root adapter.
-    pub artifacts: Arc<dyn BuildArtifactTransferPort>,
+    pub artifacts: Arc<dyn BuildContentTransferPort>,
     /// Signed message transport adapter.
     pub transport: Arc<dyn BuildTransportPort>,
     /// Adapter registry (descriptor/verifier lookup).
@@ -120,7 +121,7 @@ pub struct BuildCampaignCoordinator {
     binding: BuildNodeBinding,
     state_store: Arc<dyn BuildCampaignStatePort>,
     lock: Option<Arc<dyn BuildCampaignLockPort>>,
-    artifacts: Arc<dyn BuildArtifactTransferPort>,
+    artifacts: Arc<dyn BuildContentTransferPort>,
     transport: Arc<dyn BuildTransportPort>,
     registry: Arc<dyn BuildAdapterRegistryPort>,
     policy: Option<Arc<dyn BuildPolicyPort>>,
@@ -557,13 +558,13 @@ impl BuildCampaignCoordinator {
                                     valid = false;
                                     break;
                                 };
-                                let Some(artifact) = entry.artifact.clone() else {
+                                let Some(reference) = entry.reference.clone() else {
                                     valid = false;
                                     break;
                                 };
                                 outputs.push(BuildOutputEvidence {
                                     output: entry.output,
-                                    artifact,
+                                    reference,
                                     canonical_digest: digest,
                                     provenance: BuildProvenance {
                                         step_id: step_id.clone(),
@@ -845,6 +846,67 @@ impl BuildCampaignCoordinator {
         )))
     }
 
+    /// Collects input digests and content references for one step.
+    async fn collect_step_inputs(
+        &self,
+        step: &nod_domain::build::BuildStep,
+        state: &BuildCampaignState,
+    ) -> Result<(Vec<CanonicalDigest>, Vec<BuildContentRef>), NodError> {
+        let mut input_digests = Vec::new();
+        let mut input_refs: Vec<BuildContentRef> = Vec::new();
+        for input in &step.inputs {
+            match input {
+                BuildInput::Artifact(artifact) => {
+                    let reference = BuildContentRef::Artifact(artifact.clone());
+                    input_digests.push(reference.input_digest());
+                    input_refs.push(reference);
+                }
+                BuildInput::StepOutput {
+                    step_id: upstream_id,
+                    output,
+                } => {
+                    let evidence = state
+                        .steps
+                        .get(upstream_id)
+                        .and_then(|upstream| {
+                            upstream
+                                .outputs
+                                .iter()
+                                .find(|evidence| &evidence.output == output)
+                        })
+                        .ok_or_else(|| {
+                            NodError::build(BuildError::InputUnavailable(format!(
+                                "upstream output `{upstream_id}:{output}` is unavailable"
+                            )))
+                        })?;
+                    input_digests.push(evidence.canonical_digest.clone());
+                    input_refs.push(evidence.reference.clone());
+                }
+                BuildInput::External {
+                    locator,
+                    digest: Some(digest),
+                } => {
+                    input_digests.push(digest.clone());
+                    if let Some(reference) = self.artifacts.prepare_external_input(locator).await? {
+                        input_refs.push(reference);
+                    }
+                }
+                BuildInput::External {
+                    locator,
+                    digest: None,
+                } => {
+                    if let Some(reference) = self.artifacts.prepare_external_input(locator).await? {
+                        input_refs.push(reference);
+                    }
+                }
+            }
+        }
+        input_refs.iter_mut().for_each(BuildContentRef::normalize);
+        input_refs.sort();
+        input_refs.dedup();
+        Ok((input_digests, input_refs))
+    }
+
     async fn dispatch_batch(
         &self,
         campaign_id: &CampaignId,
@@ -921,7 +983,7 @@ impl BuildCampaignCoordinator {
         let lease_id =
             deterministic_lease_id(campaign_id, &state.authority_id, fencing_token, step_ids)?;
         let mut lease_steps = Vec::with_capacity(step_ids.len());
-        let mut input_refs: Vec<ArtifactRef> = Vec::new();
+        let mut input_refs: Vec<BuildContentRef> = Vec::new();
         for step_id in step_ids {
             let step = graph.step(step_id).ok_or_else(|| {
                 NodError::build(BuildError::GraphInvalid(format!(
@@ -934,58 +996,8 @@ impl BuildCampaignCoordinator {
                 .map(|step| step.attempt.saturating_add(1))
                 .unwrap_or(1);
             let action_digest = step.action.action_digest()?;
-            let mut input_digests = Vec::new();
-            for input in &step.inputs {
-                match input {
-                    BuildInput::Artifact(artifact) => {
-                        input_digests.push(CanonicalDigest::blake3_content(&artifact.content_hash));
-                        input_refs.push(artifact.clone());
-                    }
-                    BuildInput::StepOutput {
-                        step_id: upstream_id,
-                        output,
-                    } => {
-                        let evidence = state
-                            .steps
-                            .get(upstream_id)
-                            .and_then(|upstream| {
-                                upstream
-                                    .outputs
-                                    .iter()
-                                    .find(|evidence| &evidence.output == output)
-                            })
-                            .ok_or_else(|| {
-                                NodError::build(BuildError::InputUnavailable(format!(
-                                    "upstream output `{}:{}` is unavailable",
-                                    upstream_id, output
-                                )))
-                            })?;
-                        input_digests.push(evidence.canonical_digest.clone());
-                        input_refs.push(evidence.artifact.clone());
-                    }
-                    BuildInput::External {
-                        locator,
-                        digest: Some(digest),
-                    } => {
-                        input_digests.push(digest.clone());
-                        if let Some(artifact) =
-                            self.artifacts.prepare_external_input(locator).await?
-                        {
-                            input_refs.push(artifact);
-                        }
-                    }
-                    BuildInput::External {
-                        locator,
-                        digest: None,
-                    } => {
-                        if let Some(artifact) =
-                            self.artifacts.prepare_external_input(locator).await?
-                        {
-                            input_refs.push(artifact);
-                        }
-                    }
-                }
-            }
+            let (input_digests, step_refs) = self.collect_step_inputs(step, state).await?;
+            input_refs.extend(step_refs);
             let mut lease_step = BuildLeaseStep {
                 step_id: step_id.clone(),
                 attempt,
@@ -997,7 +1009,7 @@ impl BuildCampaignCoordinator {
             lease_step.validate()?;
             lease_steps.push(lease_step);
         }
-        input_refs.iter_mut().for_each(ArtifactRef::normalize);
+        input_refs.iter_mut().for_each(BuildContentRef::normalize);
         input_refs.sort();
         input_refs.dedup();
         let lease_ttl = i64::try_from(
@@ -1039,7 +1051,8 @@ impl BuildCampaignCoordinator {
         // Acquire input GC roots (native locators) for the campaign.
         let native_inputs: Vec<String> = input_refs
             .iter()
-            .filter_map(|artifact| artifact.native_locator.clone())
+            .filter_map(BuildContentRef::native_locator)
+            .map(str::to_string)
             .collect();
         if !native_inputs.is_empty() {
             let root_lease_id = format!("campaign-{campaign_id}-input-{lease_id}");
@@ -1392,7 +1405,7 @@ impl BuildCampaignCoordinator {
                         let output_paths: Vec<String> = result
                             .outputs
                             .iter()
-                            .filter_map(|evidence| evidence.artifact.native_locator.clone())
+                            .filter_map(|evidence| reference_gc_root_path(&evidence.reference))
                             .collect();
                         if !output_paths.is_empty() {
                             let root_id = format!(
@@ -1434,7 +1447,9 @@ impl BuildCampaignCoordinator {
                     Ok(StepVerification::RebuildPending { outputs, digests }) => {
                         let output_paths: Vec<String> = outputs
                             .iter()
-                            .filter_map(|evidence| evidence.artifact.native_locator.clone())
+                            .filter_map(|evidence| {
+                                pending_reference_gc_root_path(&evidence.reference)
+                            })
                             .collect();
                         if !output_paths.is_empty() {
                             let root_id = format!(
@@ -1497,7 +1512,7 @@ impl BuildCampaignCoordinator {
                         })?;
                         let output_paths: Vec<String> = outputs
                             .iter()
-                            .filter_map(|evidence| evidence.artifact.native_locator.clone())
+                            .filter_map(|evidence| reference_gc_root_path(&evidence.reference))
                             .collect();
                         if !output_paths.is_empty() {
                             let root_id = format!(
@@ -1731,13 +1746,13 @@ impl BuildCampaignCoordinator {
             if plan.verification == VerificationMode::RebuildVerify {
                 match self
                     .artifacts
-                    .verify_artifact_digest(&evidence.artifact)
+                    .verify_reference_digest(&evidence.reference)
                     .await
                 {
                     Ok(Some(digest)) => {
                         if digest != evidence.canonical_digest {
                             return Err(BuildError::VerificationFailed(format!(
-                                "output `{}` artifact NAR digest {} does not match signed evidence {}",
+                                "output `{}` reference digest {} does not match signed evidence {}",
                                 spec.name, digest, evidence.canonical_digest
                             )));
                         }
@@ -1746,11 +1761,18 @@ impl BuildCampaignCoordinator {
                             digest,
                         });
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if evidence.reference.as_store_closure().is_some() {
+                            return Err(BuildError::VerificationFailed(format!(
+                                "cannot remotely verify store closure output `{}` digest",
+                                spec.name
+                            )));
+                        }
+                    }
                     Err(error) => {
                         return Err(BuildError::VerificationFailed(format!(
-                            "cannot verify output `{}` artifact {}: {error}",
-                            spec.name, evidence.artifact.content_hash
+                            "cannot verify output `{}` reference: {error}",
+                            spec.name
                         )));
                     }
                 }
@@ -1783,35 +1805,97 @@ impl BuildCampaignCoordinator {
                         result.step_id, spec.name
                     ))
                 })?;
-            let mut present = self
-                .artifacts
-                .has_artifact(&evidence.artifact)
-                .await
-                .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
-            if !present
-                && evidence.artifact.manifest_hash.is_some()
-                && evidence.artifact.source_ticket.is_some()
-            {
-                self.artifacts
-                    .fetch_input(&evidence.artifact)
-                    .await
-                    .map_err(|error| {
-                        BuildError::OutputCorrupt(format!(
-                            "cannot materialize output `{}` artifact {}: {error}",
-                            spec.name, evidence.artifact.content_hash
-                        ))
-                    })?;
-                present = self
-                    .artifacts
-                    .has_artifact(&evidence.artifact)
-                    .await
-                    .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
-            }
-            if !present {
-                return Err(BuildError::OutputCorrupt(format!(
-                    "output `{}` artifact {} is not present/verifiable",
-                    spec.name, evidence.artifact.content_hash
-                )));
+            match &evidence.reference {
+                BuildContentRef::StoreClosure(reference) => {
+                    if plan.verification == VerificationMode::RebuildVerify {
+                        // First attempts verify the remote closure digest without
+                        // importing; the chosen closure is materialized only after
+                        // independent rebuild digests match.
+                        continue;
+                    }
+                    match self
+                        .artifacts
+                        .verify_reference_digest(&evidence.reference)
+                        .await
+                    {
+                        Ok(Some(digest)) => {
+                            if digest != evidence.canonical_digest {
+                                return Err(BuildError::VerificationFailed(format!(
+                                    "output `{}` closure NAR digest {} does not match signed evidence {}",
+                                    spec.name, digest, evidence.canonical_digest
+                                )));
+                            }
+                        }
+                        Ok(None) => {
+                            return Err(BuildError::VerificationFailed(format!(
+                                "cannot verify output `{}` store closure digest",
+                                spec.name
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(BuildError::VerificationFailed(format!(
+                                "cannot verify output `{}` store closure {}: {error}",
+                                spec.name, reference.root
+                            )));
+                        }
+                    }
+                    let mut present = self
+                        .artifacts
+                        .has_reference(&evidence.reference)
+                        .await
+                        .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    if !present {
+                        self.artifacts
+                            .materialize_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| {
+                                BuildError::OutputCorrupt(format!(
+                                    "cannot materialize output `{}` closure {}: {error}",
+                                    spec.name, reference.root
+                                ))
+                            })?;
+                        present = self
+                            .artifacts
+                            .has_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    }
+                    if !present {
+                        return Err(BuildError::OutputCorrupt(format!(
+                            "output `{}` store closure {} is not present/verifiable",
+                            spec.name, reference.root
+                        )));
+                    }
+                }
+                BuildContentRef::Artifact(artifact) => {
+                    let mut present = self
+                        .artifacts
+                        .has_reference(&evidence.reference)
+                        .await
+                        .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    if !present {
+                        self.artifacts
+                            .materialize_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| {
+                                BuildError::OutputCorrupt(format!(
+                                    "cannot materialize output `{}` artifact {}: {error}",
+                                    spec.name, artifact.content_hash
+                                ))
+                            })?;
+                        present = self
+                            .artifacts
+                            .has_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    }
+                    if !present {
+                        return Err(BuildError::OutputCorrupt(format!(
+                            "output `{}` artifact {} is not present/verifiable",
+                            spec.name, artifact.content_hash
+                        )));
+                    }
+                }
             }
         }
         let mut verifier_digests: Option<Vec<CanonicalOutputDigest>> = None;
@@ -1887,6 +1971,35 @@ impl BuildCampaignCoordinator {
                 let first_evidence = digests_from_evidence(&record.first_outputs)?;
                 compare_rebuild_digests(&first_evidence, &digests)?;
                 compare_rebuild_digests(&record.first_digests, &evidence_digests)?;
+                for evidence in &record.first_outputs {
+                    let mut present = self
+                        .artifacts
+                        .has_reference(&evidence.reference)
+                        .await
+                        .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    if !present {
+                        self.artifacts
+                            .materialize_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| {
+                                BuildError::OutputCorrupt(format!(
+                                    "cannot materialize rebuild-verify output `{}`: {error}",
+                                    evidence.output
+                                ))
+                            })?;
+                        present = self
+                            .artifacts
+                            .has_reference(&evidence.reference)
+                            .await
+                            .map_err(|error| BuildError::OutputCorrupt(error.to_string()))?;
+                    }
+                    if !present {
+                        return Err(BuildError::OutputCorrupt(format!(
+                            "rebuild-verify chosen output `{}` is not present/verifiable",
+                            evidence.output
+                        )));
+                    }
+                }
                 Ok(StepVerification::RebuildMatched {
                     outputs: record.first_outputs,
                     verification: VerificationRecord::verified(VerificationMode::RebuildVerify),
@@ -2418,59 +2531,7 @@ impl BuildCampaignCoordinator {
                     std::slice::from_ref(&step_id),
                 )?;
                 let attempt = state.steps[&step_id].attempt.saturating_add(1);
-                let mut input_digests = Vec::new();
-                let mut input_refs = Vec::new();
-                for input in &step.inputs {
-                    match input {
-                        BuildInput::Artifact(artifact) => {
-                            input_digests
-                                .push(CanonicalDigest::blake3_content(&artifact.content_hash));
-                            input_refs.push(artifact.clone());
-                        }
-                        BuildInput::StepOutput {
-                            step_id: upstream_id,
-                            output,
-                        } => {
-                            let evidence = state
-                                .steps
-                                .get(upstream_id)
-                                .and_then(|upstream| {
-                                    upstream
-                                        .outputs
-                                        .iter()
-                                        .find(|evidence| &evidence.output == output)
-                                })
-                                .ok_or_else(|| {
-                                    NodError::build(BuildError::InputUnavailable(format!(
-                                        "upstream output `{upstream_id}:{output}` is unavailable"
-                                    )))
-                                })?;
-                            input_digests.push(evidence.canonical_digest.clone());
-                            input_refs.push(evidence.artifact.clone());
-                        }
-                        BuildInput::External {
-                            locator,
-                            digest: Some(digest),
-                        } => {
-                            input_digests.push(digest.clone());
-                            if let Some(artifact) =
-                                self.artifacts.prepare_external_input(locator).await?
-                            {
-                                input_refs.push(artifact);
-                            }
-                        }
-                        BuildInput::External {
-                            locator,
-                            digest: None,
-                        } => {
-                            if let Some(artifact) =
-                                self.artifacts.prepare_external_input(locator).await?
-                            {
-                                input_refs.push(artifact);
-                            }
-                        }
-                    }
-                }
+                let (input_digests, input_refs) = self.collect_step_inputs(step, &state).await?;
                 let mut lease_step = BuildLeaseStep {
                     step_id: step_id.clone(),
                     attempt,
@@ -2479,9 +2540,6 @@ impl BuildCampaignCoordinator {
                     requirements: step.requirements.clone(),
                 };
                 lease_step.normalize();
-                input_refs.iter_mut().for_each(ArtifactRef::normalize);
-                input_refs.sort();
-                input_refs.dedup();
                 let mut lease = BuildLease {
                     schema_version: nod_domain::build::BUILD_LEASE_SCHEMA_VERSION,
                     lease_id: lease_id.clone(),
@@ -2732,6 +2790,17 @@ impl BuildProtocolHandlerPort for BuildCampaignCoordinator {
             )));
         }
         Ok(())
+    }
+}
+
+fn reference_gc_root_path(reference: &BuildContentRef) -> Option<String> {
+    reference.native_locator().map(str::to_string)
+}
+
+fn pending_reference_gc_root_path(reference: &BuildContentRef) -> Option<String> {
+    match reference {
+        BuildContentRef::Artifact(artifact) => artifact.native_locator.clone(),
+        BuildContentRef::StoreClosure(_) => None,
     }
 }
 

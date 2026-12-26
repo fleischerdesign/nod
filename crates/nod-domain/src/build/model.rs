@@ -24,10 +24,11 @@ use crate::build::descriptor::{
 use crate::build::error::{BuildError, BuildFailure};
 use crate::canonical::canonical_json;
 use crate::identity::{NodeId, Signature};
+use crate::store_path::StoreClosureRef;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 
 /// Supported build graph schema version.
-pub const BUILD_GRAPH_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_GRAPH_SCHEMA_VERSION: u32 = 2;
 /// Maximum number of steps in one graph.
 pub const MAX_GRAPH_STEPS: usize = 100_000;
 /// Maximum outputs per build step.
@@ -620,6 +621,84 @@ impl ArtifactRef {
             validate_text("artifact signature", signature, 1024)?;
         }
         Ok(())
+    }
+}
+
+/// Content reference carried by build evidence, lease inputs and presence
+/// checks: either opaque generic artifact content or a native store closure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BuildContentRef {
+    /// Opaque generic artifact content (graphs, blobs, non-Nix adapters).
+    Artifact(ArtifactRef),
+    /// Native Nix store closure pinned by root and deterministic digest.
+    StoreClosure(StoreClosureRef),
+}
+
+impl BuildContentRef {
+    /// Sorts/deduplicates unordered fields of the wrapped reference.
+    pub fn normalize(&mut self) {
+        if let BuildContentRef::Artifact(artifact) = self {
+            artifact.normalize();
+        }
+    }
+
+    /// Validates the wrapped reference; StoreClosure uses shared validation.
+    pub fn validate(&self) -> Result<(), BuildError> {
+        match self {
+            BuildContentRef::Artifact(artifact) => artifact.validate(),
+            BuildContentRef::StoreClosure(reference) => reference
+                .validate()
+                .map_err(|error| BuildError::GraphInvalid(error.to_string())),
+        }
+    }
+
+    /// Native store-path locator when known.
+    pub fn native_locator(&self) -> Option<&str> {
+        match self {
+            BuildContentRef::Artifact(artifact) => artifact.native_locator.as_deref(),
+            BuildContentRef::StoreClosure(reference) => Some(reference.root.as_str()),
+        }
+    }
+
+    /// Canonical digest of the reference identity for lease input digests.
+    pub fn input_digest(&self) -> CanonicalDigest {
+        match self {
+            BuildContentRef::Artifact(artifact) => {
+                CanonicalDigest::blake3_content(&artifact.content_hash)
+            }
+            BuildContentRef::StoreClosure(reference) => {
+                CanonicalDigest::blake3_content(&reference.closure_digest)
+            }
+        }
+    }
+
+    /// Generic artifact reference, when this is an artifact.
+    pub fn as_artifact(&self) -> Option<&ArtifactRef> {
+        match self {
+            BuildContentRef::Artifact(artifact) => Some(artifact),
+            BuildContentRef::StoreClosure(_) => None,
+        }
+    }
+
+    /// Store closure reference, when this is a store closure.
+    pub fn as_store_closure(&self) -> Option<&StoreClosureRef> {
+        match self {
+            BuildContentRef::Artifact(_) => None,
+            BuildContentRef::StoreClosure(reference) => Some(reference),
+        }
+    }
+}
+
+impl From<ArtifactRef> for BuildContentRef {
+    fn from(value: ArtifactRef) -> Self {
+        Self::Artifact(value)
+    }
+}
+
+impl From<StoreClosureRef> for BuildContentRef {
+    fn from(value: StoreClosureRef) -> Self {
+        Self::StoreClosure(value)
     }
 }
 
@@ -1250,8 +1329,8 @@ impl VerificationRecord {
 pub struct BuildOutputEvidence {
     /// Declared output name.
     pub output: OutputName,
-    /// Content-addressed artifact reference for this output/closure.
-    pub artifact: ArtifactRef,
+    /// Content reference for this output/closure.
+    pub reference: BuildContentRef,
     /// Canonical content/NAR digest of the produced output.
     pub canonical_digest: CanonicalDigest,
     /// Execution provenance.
@@ -1266,13 +1345,13 @@ pub struct BuildOutputEvidence {
 impl BuildOutputEvidence {
     /// Normalizes unordered fields.
     pub fn normalize(&mut self) {
-        self.artifact.normalize();
+        self.reference.normalize();
         self.provenance.normalize();
     }
 
     /// Validates evidence fields.
     pub fn validate(&self) -> Result<(), BuildError> {
-        self.artifact.validate()?;
+        self.reference.validate()?;
         self.provenance.validate()?;
         self.verification.validate()
     }
@@ -1442,7 +1521,7 @@ pub struct BuildStepResult {
 }
 
 /// Supported step result schema version.
-pub const BUILD_STEP_RESULT_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_STEP_RESULT_SCHEMA_VERSION: u32 = 2;
 
 impl BuildStepResult {
     /// Creates a successful result.
@@ -2092,7 +2171,7 @@ mod tests {
         };
         let evidence = BuildOutputEvidence {
             output: OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: ArtifactHash::of_bytes(b"payload"),
                 size_bytes: 7,
                 artifact_id: Some("artifact-1".into()),
@@ -2100,7 +2179,7 @@ mod tests {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: vec!["sig".into()],
-            },
+            }),
             canonical_digest: CanonicalDigest::sha256_hex(&"ab".repeat(32)).unwrap(),
             provenance,
             verification: VerificationRecord::verified(VerificationMode::TrustedBuilder),

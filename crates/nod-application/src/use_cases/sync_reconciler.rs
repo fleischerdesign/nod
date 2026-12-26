@@ -861,6 +861,8 @@ impl SyncReconcilerUseCase {
                     &declared.out_path.display().to_string(),
                     candidate,
                     self.ctx.node_config(),
+                    &inventory,
+                    &waves.waves,
                 ));
             }
         }
@@ -1170,6 +1172,10 @@ impl SyncReconcilerUseCase {
                 revision: gitops_plan.revision.clone(),
                 authority_epoch: permit_authority_epoch,
                 recorder: recorder.clone(),
+                earlier_wave_sources: crate::gitops_plan::earlier_wave_store_sources(
+                    &gitops_plan,
+                    &inventory,
+                ),
             });
 
         verify_distributed_summary(gitops_plan.distributed_build.as_ref(), &distributed)?;

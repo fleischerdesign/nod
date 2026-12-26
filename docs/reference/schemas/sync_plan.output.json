@@ -935,13 +935,18 @@
           "type": "string"
         },
         {
-          "const": "builder_artifact",
-          "description": "Target pulls directly from the builder's artifact source (`store.pull`).",
+          "const": "builder_store",
+          "description": "Target pulls directly from the builder's published store closure (`store.pull`).",
           "type": "string"
         },
         {
           "const": "executor_pull_from_builder",
-          "description": "Executor pulls the builder artifact into its own store (`store.pull`).",
+          "description": "Executor pulls the builder store closure into its own store (`store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "earlier_wave_store",
+          "description": "Optional fallback source served by an earlier-wave peer's store.",
           "type": "string"
         }
       ]

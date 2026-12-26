@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::validate_nix_store_path;
+use crate::artifact::{validate_nix_store_path, ArtifactHash};
 use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
 use crate::health::HealthVerdict;
@@ -21,9 +21,9 @@ use crate::time::Timestamp;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 
 /// Schema version of the persisted target pull-permit state.
-pub const PULL_PERMIT_STATE_SCHEMA_VERSION: u32 = 1;
-/// Maximum artifact sources accepted in one permit.
-pub const MAX_PERMIT_ARTIFACT_SOURCES: usize = 8;
+pub const PULL_PERMIT_STATE_SCHEMA_VERSION: u32 = 2;
+/// Maximum store-path sources accepted in one permit.
+pub const MAX_PERMIT_STORE_SOURCES: usize = 8;
 /// Default lifetime of a signed permit in seconds.
 pub const DEFAULT_PULL_PERMIT_TTL_SECS: i64 = 300;
 /// Bounded executed permit id history kept in target state.
@@ -31,44 +31,34 @@ pub const MAX_EXECUTED_PERMIT_IDS: usize = 512;
 /// Bounded execution result history kept in target state.
 pub const MAX_PERMIT_RESULTS: usize = 256;
 
-/// One ordered artifact source a target may pull a closure from.
+/// One ordered store-path source a target may pull a closure from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PullArtifactSource {
-    /// Node id that signed/serves the artifact manifest and data.
+pub struct StoreClosureSource {
+    /// Node id that publishes/serves the closure.
     pub node_id: NodeId,
-    /// Iroh source ticket (or equivalent artifact source address).
+    /// Iroh endpoint ticket for the source node.
     pub source_ticket: String,
-    /// Signed artifact manifest hash.
-    pub manifest_hash: String,
 }
 
-impl PullArtifactSource {
+impl StoreClosureSource {
     /// Validates bound fields.
     pub fn validate_fields(&self) -> Result<(), NodError> {
         if self.source_ticket.trim().is_empty()
+            || self.source_ticket.trim() != self.source_ticket
             || self.source_ticket.len() > 8192
             || self.source_ticket.chars().any(char::is_control)
         {
             return Err(NodError::gitops(
                 "gitops.permit_invalid",
-                "permit artifact source_ticket must be 1..=8192 characters without control characters",
-            ));
-        }
-        if self.manifest_hash.trim().is_empty()
-            || self.manifest_hash.len() > 256
-            || self.manifest_hash.chars().any(char::is_control)
-        {
-            return Err(NodError::gitops(
-                "gitops.permit_invalid",
-                "permit artifact manifest_hash must be 1..=256 characters without control characters",
+                "permit store source_ticket must be 1..=8192 trimmed characters without control characters",
             ));
         }
         Ok(())
     }
 }
 
-/// Signed target-side pull execution permit (`gitops-permit-v1`).
+/// Signed target-side pull execution permit (`gitops-permit-v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GitOpsPermit {
@@ -84,9 +74,12 @@ pub struct GitOpsPermit {
     pub action: GitOpsPullAction,
     /// Verified expected closure store path (required for non-rollback).
     pub expected_closure: String,
-    /// Ordered artifact sources the target may pull from.
+    /// Pinned verified closure digest (required for activation actions).
     #[serde(default)]
-    pub artifact_sources: Vec<PullArtifactSource>,
+    pub expected_closure_digest: String,
+    /// Ordered store-path sources the target may pull from.
+    #[serde(default)]
+    pub store_sources: Vec<StoreClosureSource>,
     /// Rollout authority epoch.
     pub authority_epoch: u64,
     /// Monotonic per-target permit sequence.
@@ -144,6 +137,9 @@ impl GitOpsPermit {
                     NodError::gitops("gitops.permit_invalid", error.to_string())
                 })?;
             }
+            if !self.expected_closure_digest.is_empty() {
+                validate_closure_digest(&self.expected_closure_digest)?;
+            }
         } else {
             if self.expected_closure.is_empty() {
                 return Err(NodError::gitops(
@@ -153,20 +149,27 @@ impl GitOpsPermit {
             }
             validate_nix_store_path(&self.expected_closure)
                 .map_err(|error| NodError::gitops("gitops.permit_invalid", error.to_string()))?;
+            if self.expected_closure_digest.is_empty() {
+                return Err(NodError::gitops(
+                    "gitops.permit_invalid",
+                    "permit expected_closure_digest is required for activation actions",
+                ));
+            }
+            validate_closure_digest(&self.expected_closure_digest)?;
         }
-        if self.artifact_sources.len() > MAX_PERMIT_ARTIFACT_SOURCES {
+        if self.store_sources.len() > MAX_PERMIT_STORE_SOURCES {
             return Err(NodError::gitops(
                 "gitops.permit_invalid",
-                format!("permit artifact_sources exceeds {MAX_PERMIT_ARTIFACT_SOURCES} entries"),
+                format!("permit store_sources exceeds {MAX_PERMIT_STORE_SOURCES} entries"),
             ));
         }
-        if self.action != GitOpsPullAction::Rollback && self.artifact_sources.is_empty() {
+        if self.action != GitOpsPullAction::Rollback && self.store_sources.is_empty() {
             return Err(NodError::gitops(
                 "gitops.permit_invalid",
-                "permit requires at least one artifact source for activation actions",
+                "permit requires at least one store source for activation actions",
             ));
         }
-        for source in &self.artifact_sources {
+        for source in &self.store_sources {
             source.validate_fields()?;
         }
         if let Some(tenant) = &self.tenant {
@@ -222,6 +225,16 @@ impl GitOpsPermit {
         }
         Ok(())
     }
+}
+
+fn validate_closure_digest(value: &str) -> Result<(), NodError> {
+    ArtifactHash::parse_hex(value).map_err(|error| {
+        NodError::gitops(
+            "gitops.permit_invalid",
+            format!("permit expected_closure_digest is invalid: {error}"),
+        )
+    })?;
+    Ok(())
 }
 
 fn validate_permit_text(field: &str, value: &str) -> Result<(), NodError> {
@@ -462,7 +475,7 @@ impl PullPermitState {
 
     /// Validates document consistency; malformed state fails closed.
     pub fn validate(&self) -> Result<(), NodError> {
-        if self.schema_version > PULL_PERMIT_STATE_SCHEMA_VERSION || self.schema_version == 0 {
+        if self.schema_version != PULL_PERMIT_STATE_SCHEMA_VERSION {
             return Err(NodError::gitops(
                 "gitops.pull_state_invalid",
                 format!(
@@ -692,10 +705,10 @@ mod tests {
             target_host: "target-a".into(),
             action: GitOpsPullAction::Switch,
             expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
-            artifact_sources: vec![PullArtifactSource {
+            expected_closure_digest: "a".repeat(64),
+            store_sources: vec![StoreClosureSource {
                 node_id: NodeId::parse_hex(&"1".repeat(64)).unwrap(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
-                manifest_hash: "sha256:manifest".into(),
             }],
             authority_epoch: 1,
             sequence: 1,
@@ -732,6 +745,74 @@ mod tests {
         assert_eq!(
             err_code(signed.verify(from_unix_secs(1_700_000_060))).as_deref(),
             Some("gitops.permit_expired")
+        );
+    }
+
+    #[test]
+    fn permit_v2_requires_closure_digest_and_bounded_store_sources() {
+        let keypair = key(1);
+        let base = permit(&keypair);
+
+        let mut no_digest = base.clone();
+        no_digest.expected_closure_digest.clear();
+        assert_eq!(
+            err_code(no_digest.validate_fields()).as_deref(),
+            Some("gitops.permit_invalid")
+        );
+
+        let mut no_sources = base.clone();
+        no_sources.store_sources.clear();
+        assert!(matches!(
+            no_sources.validate_fields(),
+            Err(NodError::GitOps { ref code, ref detail })
+                if code == "gitops.permit_invalid" && detail.contains("store source")
+        ));
+
+        let mut too_many = base.clone();
+        for index in 0..MAX_PERMIT_STORE_SOURCES {
+            too_many.store_sources.push(StoreClosureSource {
+                node_id: NodeKeypair::from_secret_bytes([(index + 2) as u8; 32]).node_id(),
+                source_ticket: format!("nod-iroh:v1:ticket-{index}"),
+            });
+        }
+        assert_eq!(
+            err_code(too_many.validate_fields()).as_deref(),
+            Some("gitops.permit_invalid")
+        );
+
+        let mut bad_ticket = base.clone();
+        bad_ticket.store_sources[0].source_ticket = " ticket ".into();
+        assert_eq!(
+            err_code(bad_ticket.validate_fields()).as_deref(),
+            Some("gitops.permit_invalid")
+        );
+
+        // Rollback permits may omit digest/sources for legacy profile-only rollback.
+        let mut rollback = base;
+        rollback.action = GitOpsPullAction::Rollback;
+        rollback.expected_closure.clear();
+        rollback.expected_closure_digest.clear();
+        rollback.store_sources.clear();
+        rollback.validate_fields().unwrap();
+    }
+
+    #[test]
+    fn pull_permit_state_v2_rejects_old_schema_documents() {
+        let state = PullPermitState::new("target-a");
+        assert_eq!(state.schema_version, PULL_PERMIT_STATE_SCHEMA_VERSION);
+        state.validate().unwrap();
+
+        let mut old = state.clone();
+        old.schema_version = 1;
+        assert_eq!(
+            err_code(old.validate()).as_deref(),
+            Some("gitops.pull_state_invalid")
+        );
+        let mut future = state;
+        future.schema_version = PULL_PERMIT_STATE_SCHEMA_VERSION + 1;
+        assert_eq!(
+            err_code(future.validate()).as_deref(),
+            Some("gitops.pull_state_invalid")
         );
     }
 

@@ -1,4 +1,4 @@
-//! Composite `build-graph-v1` protocol handler for nodes that combine a
+//! Composite `build-graph-v2` protocol handler for nodes that combine a
 //! builder worker with a coordinator (for example a self-scoped GitOps node).
 
 use std::sync::Arc;

@@ -15,7 +15,7 @@ use nod_domain::build::model::{
 use nod_domain::build::StepId;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::IrohTransportConfig;
-use nod_domain::ports::build::BuildArtifactTransferPort;
+use nod_domain::ports::build::BuildContentTransferPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_infrastructure::artifacts::{
     IrohArtifactDataPlane, LocalArtifactCache, LocalNixStoreAdapter, ARTIFACT_BLOBS_ALPN,

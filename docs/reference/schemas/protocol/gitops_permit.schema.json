@@ -25,47 +25,34 @@
         }
       ]
     },
-    "PullArtifactSource": {
+    "StoreClosureSource": {
       "additionalProperties": false,
-      "description": "One ordered artifact source a target may pull a closure from.",
+      "description": "One ordered store-path source a target may pull a closure from.",
       "properties": {
-        "manifest_hash": {
-          "description": "Signed artifact manifest hash.",
-          "type": "string"
-        },
         "node_id": {
-          "description": "Node id that signed/serves the artifact manifest and data.",
+          "description": "Node id that publishes/serves the closure.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "source_ticket": {
-          "description": "Iroh source ticket (or equivalent artifact source address).",
+          "description": "Iroh endpoint ticket for the source node.",
           "type": "string"
         }
       },
       "required": [
         "node_id",
-        "source_ticket",
-        "manifest_hash"
+        "source_ticket"
       ],
       "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+  "description": "Signed target-side pull execution permit (`gitops-permit-v2`).",
   "properties": {
     "action": {
       "$ref": "#/$defs/GitOpsPullAction",
       "description": "Action the target may perform."
-    },
-    "artifact_sources": {
-      "default": [],
-      "description": "Ordered artifact sources the target may pull from.",
-      "items": {
-        "$ref": "#/$defs/PullArtifactSource"
-      },
-      "type": "array"
     },
     "authority_epoch": {
       "description": "Rollout authority epoch.",
@@ -75,6 +62,11 @@
     },
     "expected_closure": {
       "description": "Verified expected closure store path (required for non-rollback).",
+      "type": "string"
+    },
+    "expected_closure_digest": {
+      "default": "",
+      "description": "Pinned verified closure digest (required for activation actions).",
       "type": "string"
     },
     "expires_at": {
@@ -119,6 +111,14 @@
       "description": "Signing authority node id.",
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
+    },
+    "store_sources": {
+      "default": [],
+      "description": "Ordered store-path sources the target may pull from.",
+      "items": {
+        "$ref": "#/$defs/StoreClosureSource"
+      },
+      "type": "array"
     },
     "target_host": {
       "description": "Target host the permit is bound to.",

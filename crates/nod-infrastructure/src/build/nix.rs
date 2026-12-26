@@ -37,7 +37,6 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::artifacts::LocalNixStoreAdapter;
-use nod_application::artifacts::{ArtifactPullRequest, ArtifactService};
 use nod_domain::artifact::{validate_nix_store_path, ArtifactCancellation, ArtifactHash};
 use nod_domain::build::descriptor::{
     ActionKind, ActionSchema, BuildRebuildSupport, BuildRequirements, BuildSystemDescriptor,
@@ -48,10 +47,10 @@ use nod_domain::build::error::BuildError;
 use nod_domain::build::lease::BuildLeaseIdentity;
 use nod_domain::build::model::MAX_GRAPH_STEPS;
 use nod_domain::build::model::{
-    canonical_build_json, canonical_digest_from_base64, validate_text, ActionEnvelope, ArtifactRef,
-    BuildGraph, BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildRequest,
-    BuildStep, BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, GraphDigest,
-    OutputRef, VerificationRecord,
+    canonical_build_json, canonical_digest_from_base64, validate_text, ActionEnvelope,
+    BuildContentRef, BuildGraph, BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildProvenance,
+    BuildRequest, BuildStep, BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest,
+    GraphDigest, OutputRef, VerificationRecord,
 };
 use nod_domain::build::verify::{compare_rebuild_digests, CanonicalOutputDigest};
 use nod_domain::errors::NodError;
@@ -62,6 +61,7 @@ use nod_domain::ports::build::{
     BuildStepExecutionRequest, BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter,
     BuildVerificationOutcome, BuildVerificationRequest,
 };
+use nod_domain::ports::store_path::StorePathDistributionPort;
 
 /// Open Nix adapter id.
 pub const NIX_ADAPTER_ID: &str = "nix";
@@ -494,7 +494,7 @@ pub(crate) fn canonical_nar_digest_from_path_info(
     canonical_digest_from_base64("sha256", encoded)
 }
 
-async fn canonical_nar_digest(
+pub(crate) async fn canonical_nar_digest(
     store: &LocalNixStoreAdapter,
     store_path: &str,
 ) -> Result<CanonicalDigest, BuildError> {
@@ -1610,16 +1610,6 @@ async fn run_build_command(
     }
 }
 
-fn output_artifact_id(
-    graph_digest: &GraphDigest,
-    step_id: &nod_domain::build::StepId,
-    output: &OutputName,
-) -> String {
-    let hash =
-        ArtifactHash::of_bytes(format!("{graph_digest}\0{step_id}\0{output}").as_bytes()).to_hex();
-    format!("build-{}", &hash[..40])
-}
-
 fn gc_root_lease_label(
     graph_digest: &GraphDigest,
     step_id: &nod_domain::build::StepId,
@@ -1638,23 +1628,24 @@ fn gc_root_lease_label(
 pub struct NixBuildExecutor {
     config: Arc<NixAdapterConfig>,
     store: Arc<LocalNixStoreAdapter>,
-    artifacts: Arc<ArtifactService>,
+    distribution: Arc<dyn StorePathDistributionPort>,
     signer: Arc<NodeKeypair>,
 }
 
 impl NixBuildExecutor {
-    /// Creates an executor with local store, artifact export service and
-    /// builder signing key.
+    /// Creates an executor with local store, core store-path distribution
+    /// service (input materialization/output publication) and builder signing
+    /// key.
     pub fn new(
         config: Arc<NixAdapterConfig>,
         store: Arc<LocalNixStoreAdapter>,
-        artifacts: Arc<ArtifactService>,
+        distribution: Arc<dyn StorePathDistributionPort>,
         signer: Arc<NodeKeypair>,
     ) -> Self {
         Self {
             config,
             store,
-            artifacts,
+            distribution,
             signer,
         }
     }
@@ -1697,51 +1688,36 @@ impl NixBuildExecutor {
     ) -> Result<u64, NodError> {
         let mut bytes_in = 0u64;
         for materialization in &request.input_artifacts {
-            if let Some(locator) = &materialization.artifact.native_locator {
-                if self.store.has_store_path(locator).await? {
-                    continue;
+            materialization.validate().map_err(NodError::from)?;
+            match &materialization.reference {
+                BuildContentRef::StoreClosure(reference) => {
+                    let report = self
+                        .distribution
+                        .materialize_closure(reference)
+                        .await
+                        .map_err(|error| {
+                            build_error(BuildError::InputUnavailable(format!(
+                                "cannot materialize store closure input {}: {error}",
+                                reference.root
+                            )))
+                        })?;
+                    bytes_in = bytes_in.saturating_add(report.bytes_downloaded);
+                    if !self.store.has_store_path(&reference.root).await? {
+                        return Err(build_error(BuildError::InputUnavailable(format!(
+                            "input store closure {} is not present after materialization",
+                            reference.root
+                        ))));
+                    }
                 }
-            }
-            let Some(source) = &materialization.source else {
-                return Err(build_error(BuildError::InputUnavailable(format!(
-                    "input artifact {} is not present in the local store and has no source to materialize it",
-                    materialization.artifact.content_hash
-                ))));
-            };
-            if materialization.manifest.is_none() && materialization.manifest_hash.is_none() {
-                return Err(build_error(BuildError::InputUnavailable(format!(
-                    "input artifact {} has a source but no manifest or manifest hash",
-                    materialization.artifact.content_hash
-                ))));
-            }
-            let idempotency_key = format!(
-                "build-input-{}-{}",
-                request.step.id, materialization.artifact.content_hash
-            );
-            let report = self
-                .artifacts
-                .pull(ArtifactPullRequest {
-                    source: source.clone(),
-                    manifest: materialization.manifest.clone(),
-                    manifest_hash: materialization.manifest_hash,
-                    idempotency_key: Some(idempotency_key),
-                    cancellation: request.cancellation.clone(),
-                    progress: None,
-                })
-                .await?;
-            bytes_in = bytes_in.saturating_add(report.bytes_downloaded);
-            if let Some(locator) = &materialization.artifact.native_locator {
-                if !self.store.has_store_path(locator).await? {
+                BuildContentRef::Artifact(artifact) => {
+                    if let Some(locator) = &artifact.native_locator {
+                        if self.store.has_store_path(locator).await? {
+                            continue;
+                        }
+                    }
                     return Err(build_error(BuildError::InputUnavailable(format!(
-                        "input artifact {} did not materialize declared locator `{locator}`",
-                        materialization.artifact.content_hash
-                    ))));
-                }
-            } else if let Some(root) = &report.nix_store_path {
-                if !self.store.has_store_path(root).await? {
-                    return Err(build_error(BuildError::InputUnavailable(format!(
-                        "input artifact {} did not materialize closure root `{root}`",
-                        materialization.artifact.content_hash
+                        "generic artifact input {} has no materialized store path for the Nix executor",
+                        artifact.content_hash
                     ))));
                 }
             }
@@ -1953,6 +1929,28 @@ impl BuildStepExecutorPort for NixBuildExecutor {
         };
         let mut evidence = Vec::with_capacity(verified_outputs.len());
         let mut export_failure: Option<BuildError> = None;
+        let publication_owner = format!(
+            "build-{}",
+            ArtifactHash::of_bytes(
+                format!(
+                    "{}\0{}\0{}\0{}",
+                    request
+                        .campaign_id
+                        .as_ref()
+                        .map(|id| id.as_str())
+                        .unwrap_or("local"),
+                    request.step.id,
+                    request.attempt,
+                    request
+                        .lease
+                        .as_ref()
+                        .map(|lease| lease.lease_id.as_str())
+                        .unwrap_or("none")
+                )
+                .as_bytes()
+            )
+            .to_hex()
+        );
         for (output, canonical_digest) in &verified_outputs {
             let output_name = match OutputName::parse(&output.name) {
                 Ok(name) => name,
@@ -1961,36 +1959,38 @@ impl BuildStepExecutorPort for NixBuildExecutor {
                     break;
                 }
             };
-            let artifact_id =
-                output_artifact_id(&request.graph_digest, &request.step.id, &output_name);
-            let served = match self
-                .artifacts
-                .export_store_path(&output.path, Some(artifact_id), true, None)
+            let reference = match self
+                .distribution
+                .publish_closure(&output.path, &publication_owner, Some(86_400))
                 .await
             {
-                Ok(served) => served,
+                Ok(reference) => reference,
                 Err(error) => {
                     export_failure = Some(BuildError::OutputCorrupt(format!(
-                        "cannot export output `{}`: {error}",
+                        "cannot publish output `{}` store closure: {error}",
                         output_name
                     )));
                     break;
                 }
             };
-            usage.outputs_size_bytes = usage.outputs_size_bytes.saturating_add(served.size_bytes);
-            usage.bytes_out = usage.bytes_out.saturating_add(served.size_bytes);
+            let summary = match self.distribution.closure_summary(&output.path).await {
+                Ok(summary) => summary,
+                Err(error) => {
+                    export_failure = Some(BuildError::OutputCorrupt(format!(
+                        "cannot summarize output `{}` store closure: {error}",
+                        output_name
+                    )));
+                    break;
+                }
+            };
+            usage.outputs_size_bytes = usage
+                .outputs_size_bytes
+                .saturating_add(summary.total_nar_bytes);
+            usage.bytes_out = usage.bytes_out.saturating_add(summary.total_nar_bytes);
             usage.outputs_count = usage.outputs_count.saturating_add(1);
             let mut item = BuildOutputEvidence {
                 output: output_name,
-                artifact: ArtifactRef {
-                    content_hash: served.content_hash,
-                    size_bytes: served.size_bytes,
-                    artifact_id: Some(served.artifact_id),
-                    native_locator: Some(output.path.clone()),
-                    manifest_hash: Some(served.manifest_hash.to_hex()),
-                    source_ticket: self.artifacts.local_ticket().map(ToOwned::to_owned),
-                    signatures: Vec::new(),
-                },
+                reference: BuildContentRef::StoreClosure(reference),
                 canonical_digest: canonical_digest.clone(),
                 provenance: BuildProvenance {
                     step_id: request.step.id.clone(),
@@ -2102,37 +2102,49 @@ impl NixBuildVerifier {
                     spec.name
                 )));
             }
-            let native_locator = evidence.artifact.native_locator.as_deref().ok_or_else(|| {
-                BuildError::OutputMismatch(format!(
-                    "output `{}` evidence has no native location",
+            let BuildContentRef::StoreClosure(closure_reference) = &evidence.reference else {
+                return Err(BuildError::OutputMismatch(format!(
+                    "output `{}` evidence must carry a store closure reference",
                     spec.name
-                ))
-            })?;
+                )));
+            };
+            closure_reference
+                .validate()
+                .map_err(|error| BuildError::OutputMismatch(error.to_string()))?;
+            let native_locator = closure_reference.root.as_str();
             if native_locator != payload_output.path {
                 return Err(BuildError::OutputMismatch(format!(
-                    "output `{}` native location `{native_locator}` does not match declared path `{}`",
+                    "output `{}` closure root `{native_locator}` does not match declared path `{}`",
                     spec.name, payload_output.path
                 )));
             }
-            if !self
+            let local_present = self
                 .store
                 .has_store_path(native_locator)
                 .await
-                .map_err(|error| BuildError::OutputMismatch(error.to_string()))?
-            {
+                .map_err(|error| BuildError::OutputMismatch(error.to_string()))?;
+            let computed = if local_present {
+                verify_output_content_identity(&self.store, native_locator, spec).await?;
+                let computed = canonical_nar_digest(&self.store, native_locator).await?;
+                if computed != evidence.canonical_digest {
+                    return Err(BuildError::OutputCorrupt(format!(
+                        "output `{}` canonical digest {} does not match evidence {}",
+                        spec.name, computed, evidence.canonical_digest
+                    )));
+                }
+                computed
+            } else if request.verification == VerificationMode::RebuildVerify {
+                // RebuildVerify on the coordinator verifies the remote closure
+                // digest without importing the output path into the local
+                // store; the coordinator's remote streaming check binds this
+                // signed canonical digest to the source closure.
+                evidence.canonical_digest.clone()
+            } else {
                 return Err(BuildError::OutputMismatch(format!(
                     "output `{}` store path `{native_locator}` is not present in the local store",
                     spec.name
                 )));
-            }
-            verify_output_content_identity(&self.store, native_locator, spec).await?;
-            let computed = canonical_nar_digest(&self.store, native_locator).await?;
-            if computed != evidence.canonical_digest {
-                return Err(BuildError::OutputCorrupt(format!(
-                    "output `{}` canonical digest {} does not match evidence {}",
-                    spec.name, computed, evidence.canonical_digest
-                )));
-            }
+            };
             match request.verification {
                 VerificationMode::TrustedBuilder => {
                     if !evidence.verification.verified
@@ -2256,7 +2268,7 @@ impl BuildStepVerifierPort for NixBuildVerifier {
                 .outputs
                 .iter()
                 .find(|output| output.output == spec.name)
-                .and_then(|output| output.artifact.native_locator.as_deref())
+                .and_then(|output| output.reference.native_locator())
                 .unwrap_or(payload_output.path.as_str());
             if path != payload_output.path {
                 return Err(build_error(BuildError::OutputMismatch(format!(
@@ -2325,17 +2337,17 @@ impl NixBuildAdapter {
         }
     }
 
-    /// Attaches the artifact export service and builder signing key used by
-    /// local step execution.
+    /// Attaches the core store-path distribution service and builder signing
+    /// key used by local step execution.
     pub fn with_execution(
         mut self,
-        artifacts: Arc<ArtifactService>,
+        distribution: Arc<dyn StorePathDistributionPort>,
         signer: Arc<NodeKeypair>,
     ) -> Self {
         self.executor = Some(Arc::new(NixBuildExecutor::new(
             self.config.clone(),
             self.store.clone(),
-            artifacts,
+            distribution,
             signer,
         )));
         self

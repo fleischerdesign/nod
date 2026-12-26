@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::errors::NodError;
 use crate::host::{BuilderHost, HostEntity};
+use crate::store_path::StoreClosureRef;
 
 /// One target whose closure is resolved or realized.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,24 +70,8 @@ pub struct DeclaredClosure {
     pub out_path: PathBuf,
 }
 
-/// Artifact metadata returned by a remote builder for a realized closure.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactTransfer {
-    /// Signed manifest hash (`hex`/`sha256:...`).
-    pub manifest_hash: String,
-    /// Iroh source ticket exposing the artifact, when available.
-    #[serde(default)]
-    pub source_ticket: Option<String>,
-    /// Builder node id that signed/served the artifact, when known.
-    #[serde(default)]
-    pub serving_node_id: Option<String>,
-    /// Artifact id, when reported.
-    #[serde(default)]
-    pub artifact_id: Option<String>,
-}
-
 /// Provenance of a realized closure (which builder produced it and how the
-/// artifact can be fetched).
+/// store closure can be fetched).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosureProvenance {
     /// Builder host name.
@@ -94,9 +79,9 @@ pub struct ClosureProvenance {
     /// Builder node id, when known.
     #[serde(default)]
     pub builder_node_id: Option<String>,
-    /// Builder artifact metadata when the closure was exported for transfer.
+    /// Pinned core store closure reference when the closure is transferable.
     #[serde(default)]
-    pub artifact: Option<ArtifactTransfer>,
+    pub store_closure: Option<StoreClosureRef>,
 }
 
 /// A closure present in the local store.

@@ -43,8 +43,8 @@ pub use message::{
     BuildStepResultAck, BUILD_MESSAGE_SCHEMA_VERSION, MAX_CANCEL_STEPS, MAX_CLAIM_LABELS,
 };
 pub use model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildFallback, BuildGraph, BuildInput,
-    BuildOutputEvidence, BuildOutputSpec, BuildPlanHash, BuildProvenance, BuildRequest,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildFallback, BuildGraph,
+    BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildPlanHash, BuildProvenance, BuildRequest,
     BuildRequestConstraints, BuildStep, BuildStepResult, BuildStepResultStatus, BuildUsage,
     CanonicalDigest, GraphDigest, OutputRef, SourcePin, VerificationRecord,
     BUILD_GRAPH_SCHEMA_VERSION,

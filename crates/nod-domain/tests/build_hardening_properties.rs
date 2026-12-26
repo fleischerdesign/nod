@@ -18,8 +18,8 @@ use nod_domain::build::descriptor::{
 use nod_domain::build::error::{BuildError, BuildFailure};
 use nod_domain::build::lease::{BuildLease, BuildLeaseStep, BUILD_LEASE_SCHEMA_VERSION};
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildFallback, BuildGraph, BuildInput,
-    BuildOutputEvidence, BuildOutputSpec, BuildPlanHash, BuildProvenance, BuildStep,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildFallback, BuildGraph,
+    BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildPlanHash, BuildProvenance, BuildStep,
     BuildStepResult, BuildUsage, CanonicalDigest, GraphDigest, OutputRef, SourcePin,
     VerificationRecord,
 };
@@ -247,7 +247,7 @@ fn evidence_for(
             let digest = CanonicalDigest::sha256_hex(&digest_byte.to_string().repeat(64)).unwrap();
             BuildOutputEvidence {
                 output: output.name.clone(),
-                artifact: ArtifactRef {
+                reference: BuildContentRef::Artifact(ArtifactRef {
                     content_hash: ArtifactHash::of_bytes(output.name.as_str().as_bytes()),
                     size_bytes: output.name.as_str().len() as u64,
                     artifact_id: Some(format!(
@@ -259,7 +259,7 @@ fn evidence_for(
                     manifest_hash: None,
                     source_ticket: None,
                     signatures: Vec::new(),
-                },
+                }),
                 canonical_digest: digest,
                 provenance: BuildProvenance {
                     step_id: step.id.clone(),
@@ -984,7 +984,7 @@ fn campaign_state_crash_boundaries_and_lease_fencing_invariants() {
 
     // Corrupt/inconsistent state is rejected by validate/verify_resume.
     let mut bad_schema = stages[1].clone();
-    bad_schema.schema_version = 2;
+    bad_schema.schema_version = 1;
     assert!(matches!(
         bad_schema.validate(),
         Err(BuildError::StateInconsistent(_))
@@ -1302,7 +1302,7 @@ fn builder_private_state_replay_fencing_progress_and_history_invariants() {
         let digest = CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap();
         let mut evidence = BuildOutputEvidence {
             output: OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: ArtifactHash::of_bytes(b"out"),
                 size_bytes: 3,
                 artifact_id: Some("artifact-out".into()),
@@ -1310,7 +1310,7 @@ fn builder_private_state_replay_fencing_progress_and_history_invariants() {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: digest,
             provenance: BuildProvenance {
                 step_id: StepId::parse("leaf").unwrap(),
@@ -1523,7 +1523,7 @@ fn evidence_with_digest(
 ) -> BuildOutputEvidence {
     BuildOutputEvidence {
         output: OutputName::parse("out").unwrap(),
-        artifact: ArtifactRef {
+        reference: BuildContentRef::Artifact(ArtifactRef {
             content_hash: ArtifactHash::of_bytes(b"out"),
             size_bytes: 3,
             artifact_id: Some("artifact-out".into()),
@@ -1531,7 +1531,7 @@ fn evidence_with_digest(
             manifest_hash: None,
             source_ticket: None,
             signatures: Vec::new(),
-        },
+        }),
         canonical_digest: CanonicalDigest::sha256_hex(&nibble.to_string().repeat(64)).unwrap(),
         provenance: BuildProvenance {
             step_id: StepId::parse(step_id).unwrap(),
@@ -1880,7 +1880,7 @@ fn rebuild_verify_comparison_and_quarantine_never_activate_on_mismatch() {
         output: OutputName::parse("out").unwrap(),
         present: true,
         canonical_digest: Some(CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap()),
-        artifact: Some(ArtifactRef {
+        reference: Some(BuildContentRef::Artifact(ArtifactRef {
             content_hash: ArtifactHash::of_bytes(b"out"),
             size_bytes: 3,
             artifact_id: Some("a".into()),
@@ -1888,7 +1888,7 @@ fn rebuild_verify_comparison_and_quarantine_never_activate_on_mismatch() {
             manifest_hash: None,
             source_ticket: None,
             signatures: Vec::new(),
-        }),
+        })),
         trusted: true,
         verification: Some(VerificationRecord::verified(
             VerificationMode::RebuildVerify,

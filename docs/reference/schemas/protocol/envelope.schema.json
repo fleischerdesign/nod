@@ -921,6 +921,117 @@
       ],
       "type": "object"
     },
+    "BuildContentRef": {
+      "description": "Content reference carried by build evidence, lease inputs and presence\nchecks: either opaque generic artifact content or a native store closure.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Opaque generic artifact content (graphs, blobs, non-Nix adapters).",
+          "properties": {
+            "artifact_id": {
+              "default": null,
+              "description": "Stable artifact identifier, when assigned.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "content_hash": {
+              "description": "BLAKE3 content hash of the artifact payload.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "artifact",
+              "type": "string"
+            },
+            "manifest_hash": {
+              "default": null,
+              "description": "Hash of the canonical signed artifact manifest blob, when this\nreference is transferable over the artifact plane.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_locator": {
+              "default": null,
+              "description": "Optional adapter-native locator (for example a store path); the core\nnever interprets it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "signatures": {
+              "default": [],
+              "description": "Signatures/trust evidence attached to the artifact reference.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "size_bytes": {
+              "description": "Payload size in bytes.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "source_ticket": {
+              "default": null,
+              "description": "Iroh/endpoint ticket of the node serving this artifact, when known.\nRuntime transfer metadata; never carries credentials.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "content_hash",
+            "size_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Native Nix store closure pinned by root and deterministic digest.",
+          "properties": {
+            "closure_digest": {
+              "description": "Pinned deterministic closure digest.",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "store_closure",
+              "type": "string"
+            },
+            "root": {
+              "description": "Root store path of the closure.",
+              "type": "string"
+            },
+            "source_node_id": {
+              "description": "Serving node identity (must equal the ticket node id).",
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "source_ticket": {
+              "default": null,
+              "description": "Optional Iroh endpoint ticket; no credentials.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "root",
+            "closure_digest",
+            "source_node_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "BuildFailure": {
       "additionalProperties": false,
       "description": "Serializable stable failure code/detail pair carried in results and state.",
@@ -1003,9 +1114,9 @@
         },
         "input_refs": {
           "default": [],
-          "description": "Input artifact references required by the step(s) (unordered set).",
+          "description": "Input content references required by the step(s) (unordered set).",
           "items": {
-            "$ref": "#/$defs/ArtifactRef"
+            "$ref": "#/$defs/BuildContentRef"
           },
           "type": "array"
         },
@@ -1278,10 +1389,6 @@
       "additionalProperties": false,
       "description": "Signed evidence for one produced output artifact.",
       "properties": {
-        "artifact": {
-          "$ref": "#/$defs/ArtifactRef",
-          "description": "Content-addressed artifact reference for this output/closure."
-        },
         "builder_signature": {
           "default": null,
           "description": "Builder signature over the canonical evidence, when signed.",
@@ -1303,6 +1410,10 @@
           "$ref": "#/$defs/BuildProvenance",
           "description": "Execution provenance."
         },
+        "reference": {
+          "$ref": "#/$defs/BuildContentRef",
+          "description": "Content reference for this output/closure."
+        },
         "verification": {
           "$ref": "#/$defs/VerificationRecord",
           "description": "Verification result/provenance."
@@ -1310,7 +1421,7 @@
       },
       "required": [
         "output",
-        "artifact",
+        "reference",
         "canonical_digest",
         "provenance",
         "verification"
@@ -3064,19 +3175,11 @@
     },
     "GitOpsPermit": {
       "additionalProperties": false,
-      "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+      "description": "Signed target-side pull execution permit (`gitops-permit-v2`).",
       "properties": {
         "action": {
           "$ref": "#/$defs/GitOpsPullAction",
           "description": "Action the target may perform."
-        },
-        "artifact_sources": {
-          "default": [],
-          "description": "Ordered artifact sources the target may pull from.",
-          "items": {
-            "$ref": "#/$defs/PullArtifactSource"
-          },
-          "type": "array"
         },
         "authority_epoch": {
           "description": "Rollout authority epoch.",
@@ -3086,6 +3189,11 @@
         },
         "expected_closure": {
           "description": "Verified expected closure store path (required for non-rollback).",
+          "type": "string"
+        },
+        "expected_closure_digest": {
+          "default": "",
+          "description": "Pinned verified closure digest (required for activation actions).",
           "type": "string"
         },
         "expires_at": {
@@ -3130,6 +3238,14 @@
           "description": "Signing authority node id.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
+        },
+        "store_sources": {
+          "default": [],
+          "description": "Ordered store-path sources the target may pull from.",
+          "items": {
+            "$ref": "#/$defs/StoreClosureSource"
+          },
+          "type": "array"
         },
         "target_host": {
           "description": "Target host the permit is bound to.",
@@ -4293,7 +4409,7 @@
           "type": "object"
         },
         {
-          "description": "Signed distributed build lease (`build-graph-v1`).",
+          "description": "Signed distributed build lease (`build-graph-v2`).",
           "properties": {
             "data": {
               "$ref": "#/$defs/BuildLease"
@@ -4581,7 +4697,7 @@
           "type": "object"
         },
         {
-          "description": "Signed target-side pull execution permit (`gitops-permit-v1`).",
+          "description": "Signed target-side pull execution permit (`gitops-permit-v2`).",
           "properties": {
             "data": {
               "$ref": "#/$defs/GitOpsPermit"
@@ -5686,31 +5802,6 @@
         }
       ]
     },
-    "PullArtifactSource": {
-      "additionalProperties": false,
-      "description": "One ordered artifact source a target may pull a closure from.",
-      "properties": {
-        "manifest_hash": {
-          "description": "Signed artifact manifest hash.",
-          "type": "string"
-        },
-        "node_id": {
-          "description": "Node id that signed/serves the artifact manifest and data.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "source_ticket": {
-          "description": "Iroh source ticket (or equivalent artifact source address).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "node_id",
-        "source_ticket",
-        "manifest_hash"
-      ],
-      "type": "object"
-    },
     "RebuildVerifiability": {
       "description": "Explicit step-level rebuild-verifiability marker.\n\nNever inferred from graph shape; the adapter declares it from descriptor\nmetadata/policy (for example fixed outputs or an explicit opt-in list).",
       "oneOf": [
@@ -6198,6 +6289,26 @@
         "request_id",
         "root",
         "offset"
+      ],
+      "type": "object"
+    },
+    "StoreClosureSource": {
+      "additionalProperties": false,
+      "description": "One ordered store-path source a target may pull a closure from.",
+      "properties": {
+        "node_id": {
+          "description": "Node id that publishes/serves the closure.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "source_ticket": {
+          "description": "Iroh endpoint ticket for the source node.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "source_ticket"
       ],
       "type": "object"
     },

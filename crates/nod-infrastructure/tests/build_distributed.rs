@@ -9,41 +9,43 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nod_application::artifacts::ArtifactService;
 use nod_application::build::{
     BuildPlanSelection, DistributedBuildPlanRequest, DistributedBuildPlanner,
     InMemoryBuildAdapterRegistry,
 };
-use nod_domain::artifact::{
-    ArtifactCancellation, ArtifactHash, ArtifactLimits, ArtifactTrustPolicy,
-};
+use nod_application::store_path::StoreDistributionService;
+use nod_domain::artifact::{ArtifactCancellation, ArtifactHash};
 use nod_domain::build::descriptor::{
     ActionKind, ActionSchema, AuthorityId, BuildRebuildSupport, BuildRequirements, BuildSystemId,
     CandidateId, FeatureLabel, IsolationPolicy, NetworkPolicy, OutputName, PlatformLabel,
     RebuildVerifiability, VerificationMode,
 };
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildGraph, BuildOutputEvidence,
-    BuildOutputSpec, BuildProvenance, BuildStep, BuildStepResult, BuildStepResultStatus,
-    BuildUsage, CanonicalDigest, OutputRef, SourcePin, VerificationRecord,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildGraph,
+    BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildStep, BuildStepResult,
+    BuildStepResultStatus, BuildUsage, CanonicalDigest, OutputRef, SourcePin, VerificationRecord,
 };
 use nod_domain::build::plan::{BuildPlanLimits, BuildTrustPolicy};
+use nod_domain::build::scheduler::{evaluate_cached_outputs, CacheDecision};
 use nod_domain::build::verify::CanonicalOutputDigest;
 use nod_domain::build::{BuildError, BuildSystemDescriptor};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
-use nod_domain::ports::artifact::{ArtifactCachePort, GcRootLeasePort, NixStorePort};
+use nod_domain::node_config::NodeConfig;
+use nod_domain::ports::artifact::{GcRootLeasePort, NixStorePort};
 use nod_domain::ports::build::{
-    BuildAdapterRegistryPort, BuildCanonicalDigestRequest, BuildInputArtifactMaterialization,
-    BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort, BuildStepExecutionRequest,
-    BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter, BuildVerificationOutcome,
-    BuildVerificationRequest,
+    BuildAdapterRegistryPort, BuildCanonicalDigestRequest, BuildContentTransferPort,
+    BuildInputArtifactMaterialization, BuildPlannerConfig, BuildPlannerOutcome, BuildPlannerPort,
+    BuildStepExecutionRequest, BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter,
+    BuildVerificationOutcome, BuildVerificationRequest,
 };
-use nod_infrastructure::artifacts::{LocalArtifactCache, LocalNixStoreAdapter};
+use nod_domain::ports::store_path::StorePathDistributionPort;
+use nod_infrastructure::artifacts::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
-    parse_nix_action_payload, NixAdapterConfig, NixBuildAdapter, NixBuildExecutor, NixBuildPlanner,
-    NixBuildVerifier, NIX_REBUILD_OPT_IN_SETTING,
+    parse_nix_action_payload, LocalBuildArtifactTransfer, NixAdapterConfig, NixBuildAdapter,
+    NixBuildExecutor, NixBuildPlanner, NixBuildVerifier, NIX_REBUILD_OPT_IN_SETTING,
 };
+use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 
 fn fixture_path() -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -447,36 +449,25 @@ async fn nix_planner_extracts_graph_multi_output_fod_features_and_never_builds()
     );
 }
 
-async fn build_artifacts(
+async fn build_store_distribution(
     temp: &tempfile::TempDir,
     key: &Arc<NodeKeypair>,
-) -> (
-    Arc<LocalArtifactCache>,
-    Arc<LocalNixStoreAdapter>,
-    Arc<ArtifactService>,
-) {
-    let cache = Arc::new(
-        LocalArtifactCache::open(temp.path().join("artifact-cache"))
-            .await
-            .unwrap(),
-    );
-    let gc_roots = temp.path().join("gcroots");
-    let store = Arc::new(LocalNixStoreAdapter::new(
-        Some(temp.path().join("store")),
-        gc_roots,
-    ));
-    let service = Arc::new(
-        ArtifactService::new(cache.clone(), cache.clone(), store.clone())
-            .with_signer(key.clone())
-            .with_trust(ArtifactTrustPolicy {
-                trusted_nodes: vec![key.node_id()],
-                trusted_nix_public_keys: Vec::new(),
-                require_manifest_signature: false,
-                require_nix_signatures: false,
-            })
-            .with_limits(ArtifactLimits::default()),
-    );
-    (cache, store, service)
+) -> Arc<StoreDistributionService> {
+    std::fs::create_dir_all(temp.path().join("store")).unwrap();
+    let mut config = NodeConfig::default();
+    config.state.root = temp.path().join("state");
+    config.store.nix_store_root = Some(temp.path().join("store"));
+    config.store.serve.enabled = true;
+    config.store.serve.temp_dir = Some(temp.path().join("store-tmp"));
+    config.capabilities.enabled = vec![
+        nod_domain::capability::NodeCapabilityId::parse("store.serve").unwrap(),
+        nod_domain::capability::NodeCapabilityId::parse("store.pull").unwrap(),
+    ];
+    config.identity.node_id = Some(key.node_id().to_hex());
+    let runtime = RuntimeStorePath::start(&config, Some(key.clone()), None, None)
+        .await
+        .unwrap();
+    runtime.service()
 }
 
 fn execution_request(
@@ -516,9 +507,14 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp_store_config(&temp);
     let key = Arc::new(NodeKeypair::from_secret_bytes([7; 32]));
-    let (cache, store, artifacts) = build_artifacts(&temp, &key).await;
+    let distribution_service = build_store_distribution(&temp, &key).await;
+    let distribution: Arc<dyn StorePathDistributionPort> = distribution_service.clone();
+    let store = Arc::new(LocalNixStoreAdapter::new(
+        config.store_root.clone(),
+        config.gc_roots_dir.clone(),
+    ));
     let adapter =
-        NixBuildAdapter::new(config.clone()).with_execution(artifacts.clone(), key.clone());
+        NixBuildAdapter::new(config.clone()).with_execution(distribution.clone(), key.clone());
     let registry = Arc::new(
         InMemoryBuildAdapterRegistry::with_adapters([
             Arc::new(adapter) as Arc<dyn BuildSystemAdapter>
@@ -535,7 +531,7 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
     let executor = NixBuildExecutor::new(
         Arc::new(config.clone()),
         store.clone(),
-        artifacts.clone(),
+        distribution.clone(),
         key.clone(),
     );
     let verifier = NixBuildVerifier::new(store.clone());
@@ -559,9 +555,13 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
         for evidence in &result.outputs {
             evidence.validate().unwrap();
             evidence.verify_signature().unwrap();
-            let locator = evidence.artifact.native_locator.as_deref().unwrap();
-            assert!(store.has_store_path(locator).await.unwrap());
-            assert!(cache.has(&evidence.artifact.content_hash).await.unwrap());
+            let reference = evidence
+                .reference
+                .as_store_closure()
+                .expect("store closure output");
+            assert!(store.has_store_path(&reference.root).await.unwrap());
+            let summary = distribution.closure_summary(&reference.root).await.unwrap();
+            assert_eq!(summary.closure_digest, reference.closure_digest);
         }
         assert_eq!(result.gc_root_leases.len(), 1);
         let lease = result.gc_root_leases[0].clone();
@@ -588,11 +588,7 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
                 .is_some_and(|payload| payload.derivation_name == "d1-graph")
         })
         .unwrap();
-    let graph_path = graph_result.outputs[0]
-        .artifact
-        .native_locator
-        .as_deref()
-        .unwrap();
+    let graph_path = graph_result.outputs[0].reference.native_locator().unwrap();
     let graph_actual = config
         .store_root
         .as_ref()
@@ -674,7 +670,7 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
         VerificationMode::TrustedBuilder,
     );
     missing_artifact_request.input_artifacts = vec![BuildInputArtifactMaterialization {
-        artifact: ArtifactRef {
+        reference: BuildContentRef::Artifact(ArtifactRef {
             content_hash: ArtifactHash::of_bytes(b"absent-artifact"),
             size_bytes: 14,
             artifact_id: Some("absent-artifact".into()),
@@ -682,7 +678,7 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
             manifest_hash: None,
             source_ticket: None,
             signatures: Vec::new(),
-        },
+        }),
         manifest: None,
         manifest_hash: None,
         source: None,
@@ -720,7 +716,6 @@ async fn nix_local_executor_builds_exports_verifies_and_releases_gc_roots() {
         assert!(!store.has_gc_root_lease(lease).await.unwrap());
         store.release_gc_root_lease(lease).await.unwrap();
     }
-    cache.shutdown().await;
 }
 
 fn leaf_result_step<'a>(graph: &'a BuildGraph, result: &BuildStepResult) -> &'a BuildStep {
@@ -740,9 +735,14 @@ async fn nix_verifier_content_addressed_rebuild_and_metadata_driven_eligibility(
     let temp = tempfile::tempdir().unwrap();
     let config = temp_store_config(&temp);
     let key = Arc::new(NodeKeypair::from_secret_bytes([8; 32]));
-    let (cache, store, artifacts) = build_artifacts(&temp, &key).await;
+    let distribution_service = build_store_distribution(&temp, &key).await;
+    let distribution: Arc<dyn StorePathDistributionPort> = distribution_service.clone();
+    let store = Arc::new(LocalNixStoreAdapter::new(
+        config.store_root.clone(),
+        config.gc_roots_dir.clone(),
+    ));
     let adapter =
-        NixBuildAdapter::new(config.clone()).with_execution(artifacts.clone(), key.clone());
+        NixBuildAdapter::new(config.clone()).with_execution(distribution.clone(), key.clone());
     let registry = Arc::new(
         InMemoryBuildAdapterRegistry::with_adapters([
             Arc::new(adapter) as Arc<dyn BuildSystemAdapter>
@@ -753,7 +753,7 @@ async fn nix_verifier_content_addressed_rebuild_and_metadata_driven_eligibility(
     let executor = NixBuildExecutor::new(
         Arc::new(config.clone()),
         store.clone(),
-        artifacts.clone(),
+        distribution.clone(),
         key.clone(),
     );
     let verifier = NixBuildVerifier::new(store.clone());
@@ -881,7 +881,124 @@ async fn nix_verifier_content_addressed_rebuild_and_metadata_driven_eligibility(
         .release_gc_root_lease(&result.gc_root_leases[0])
         .await
         .unwrap();
-    cache.shutdown().await;
+}
+
+#[tokio::test]
+async fn nix_cached_outputs_report_store_closures_and_require_verified_provenance() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp_store_config(&temp);
+    let key = Arc::new(NodeKeypair::from_secret_bytes([18; 32]));
+    let distribution_service = build_store_distribution(&temp, &key).await;
+    let distribution: Arc<dyn StorePathDistributionPort> = distribution_service.clone();
+    let store = Arc::new(LocalNixStoreAdapter::new(
+        config.store_root.clone(),
+        config.gc_roots_dir.clone(),
+    ));
+    let executor = NixBuildExecutor::new(
+        Arc::new(config.clone()),
+        store.clone(),
+        distribution.clone(),
+        key.clone(),
+    );
+    let planner = NixBuildPlanner::new(Arc::new(config.clone()));
+    let request = build_request("leaf");
+    let BuildPlannerOutcome::Distributable(graph) = planner
+        .plan(&request, &BuildPlannerConfig::empty())
+        .await
+        .unwrap()
+    else {
+        panic!("expected leaf graph")
+    };
+    let graph = *graph;
+    let step = graph.steps[0].clone();
+    let plan = nod_domain::build::BuildPlan::new(
+        graph.source.clone(),
+        graph.adapter_id.clone(),
+        graph.adapter_version.clone(),
+        graph.descriptor_schema_version,
+        graph.digest.clone(),
+        graph.targets.clone(),
+        VerificationMode::TrustedBuilder,
+        Vec::new(),
+        Vec::new(),
+        BuildTrustPolicy::default(),
+        BuildAuthorityPolicy {
+            authority_id: AuthorityId::parse("authority-1").unwrap(),
+            scope: Vec::new(),
+            tenant: None,
+            trust_domain: None,
+        },
+        BuildPlanLimits::default(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let transfer = LocalBuildArtifactTransfer::new(temp.path().join("transfer"))
+        .with_nix_store(store.clone())
+        .with_store_distribution(distribution_service.clone());
+    let result = executor
+        .execute(&execution_request(
+            &plan,
+            &step,
+            &key,
+            VerificationMode::TrustedBuilder,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.status, BuildStepResultStatus::Succeeded);
+    let evidence = &result.outputs[0];
+    assert!(evidence.reference.as_store_closure().is_some());
+
+    // Before the verified-output record is persisted, local content is not
+    // trusted for trusted-builder cache reuse.
+    let presence = transfer
+        .cached_outputs(&step, VerificationMode::TrustedBuilder)
+        .await
+        .unwrap();
+    assert_eq!(presence.len(), 1);
+    assert!(presence[0].reference.is_some());
+    assert!(!presence[0].trusted);
+    assert!(matches!(
+        evaluate_cached_outputs(&step, &presence, VerificationMode::TrustedBuilder).unwrap(),
+        CacheDecision::Rebuild(_)
+    ));
+
+    transfer.publish_output(evidence).await.unwrap();
+    let presence = transfer
+        .cached_outputs(&step, VerificationMode::TrustedBuilder)
+        .await
+        .unwrap();
+    assert!(presence[0].trusted);
+    assert!(presence[0].verification.is_some());
+    assert!(matches!(
+        evaluate_cached_outputs(&step, &presence, VerificationMode::TrustedBuilder).unwrap(),
+        CacheDecision::UseCached(_)
+    ));
+    for lease in &result.gc_root_leases {
+        store.release_gc_root_lease(lease).await.unwrap();
+    }
+
+    // RebuildVerify requires a recorded verified rebuild-verify provenance;
+    // pending/incomplete verification never satisfies cache skip.
+    let opt_in = BuildPlannerConfig::empty().with_setting(NIX_REBUILD_OPT_IN_SETTING, "d1-leaf");
+    let BuildPlannerOutcome::Distributable(rebuild_graph) =
+        planner.plan(&request, &opt_in).await.unwrap()
+    else {
+        panic!("expected rebuild leaf graph")
+    };
+    let rebuild_step = rebuild_graph.steps[0].clone();
+    let presence = transfer
+        .cached_outputs(&rebuild_step, VerificationMode::RebuildVerify)
+        .await
+        .unwrap();
+    assert!(matches!(
+        evaluate_cached_outputs(&rebuild_step, &presence, VerificationMode::RebuildVerify).unwrap(),
+        CacheDecision::Rebuild(_)
+    ));
+    let _ = &evidence.canonical_digest;
 }
 
 #[tokio::test]
@@ -1141,7 +1258,7 @@ impl BuildStepExecutorPort for EchoExecutor {
             .map_err(NodError::from)?;
         let mut evidence = BuildOutputEvidence {
             output: OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: digest,
                 size_bytes: bytes.len() as u64,
                 artifact_id: Some(format!("echo-{}", request.step.id)),
@@ -1149,7 +1266,7 @@ impl BuildStepExecutorPort for EchoExecutor {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: canonical,
             provenance: BuildProvenance {
                 step_id: request.step.id.clone(),
@@ -1392,7 +1509,7 @@ async fn second_custom_adapter_proves_spi_and_non_nix_graph_execution() {
         results[0].outputs[0].canonical_digest,
         results[1].outputs[0].canonical_digest
     );
-    assert!(results[0].outputs[0].artifact.native_locator.is_some());
+    assert!(results[0].outputs[0].reference.native_locator().is_some());
     assert!(matches!(
         echo_verifier_rejects(&registry, &graph, &plan).await,
         Err(NodError::Build(BuildError::VerificationFailed(_)))
@@ -1413,7 +1530,7 @@ async fn echo_verifier_rejects(
         NodeKeypair::from_secret_bytes([9; 32]).node_id(),
         vec![BuildOutputEvidence {
             output: OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: ArtifactHash::of_bytes(b"wrong"),
                 size_bytes: 5,
                 artifact_id: Some("wrong".into()),
@@ -1421,7 +1538,7 @@ async fn echo_verifier_rejects(
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: CanonicalDigest::sha256_hex(&"0".repeat(64)).unwrap(),
             provenance: BuildProvenance {
                 step_id: step.id.clone(),

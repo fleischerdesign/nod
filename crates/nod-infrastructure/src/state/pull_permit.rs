@@ -132,6 +132,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn old_schema_pull_permit_state_is_rejected_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PrivatePullPermitStore::new(dir.path());
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let mut value = serde_json::to_value(PullPermitState::new("target-a")).unwrap();
+        value["schema_version"] = serde_json::json!(1);
+        std::fs::write(store.path(), serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = store.load().await.unwrap_err();
+        assert!(
+            matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.pull_state_invalid"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn corrupt_private_state_is_a_typed_error() {
         let dir = tempfile::tempdir().unwrap();
         let store = PrivatePullPermitStore::new(dir.path());

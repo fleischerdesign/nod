@@ -21,17 +21,19 @@ use nod_domain::build::descriptor::{
 use nod_domain::build::error::{BuildError, BuildFailure};
 use nod_domain::build::lease::{BuildLease, BuildLeaseIdentity};
 use nod_domain::build::message::{BuildCancel, BuildLeaseAck, BuildStepResultAck};
-use nod_domain::build::model::{BuildInput, BuildStepResult, BuildStepResultStatus, BuildUsage};
+use nod_domain::build::model::{
+    BuildContentRef, BuildInput, BuildStepResult, BuildStepResultStatus, BuildUsage,
+};
 use nod_domain::build::{BuildConfig, BuilderLeaseStatus};
 use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    build_action, BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildBuilderStatePort,
-    BuildEventSinkPort, BuildLifecycleEvent, BuildPolicyContext, BuildPolicyDecision,
-    BuildPolicyPort, BuildProtocolHandlerPort, BuildStepExecutionRequest, BuildUsagePort,
-    BuildUsageRecord,
+    build_action, BuildAdapterRegistryPort, BuildBuilderStatePort, BuildContentTransferPort,
+    BuildEventSinkPort, BuildInputArtifactMaterialization, BuildLifecycleEvent, BuildPolicyContext,
+    BuildPolicyDecision, BuildPolicyPort, BuildProtocolHandlerPort, BuildStepExecutionRequest,
+    BuildUsagePort, BuildUsageRecord,
 };
 use nod_domain::time::Timestamp;
 use nod_domain::trust::MAX_CLOCK_SKEW_SECS;
@@ -70,7 +72,7 @@ pub struct BuildBuilderWorker {
     config: BuildConfig,
     binding: BuildNodeBinding,
     registry: Arc<dyn BuildAdapterRegistryPort>,
-    artifacts: Arc<dyn BuildArtifactTransferPort>,
+    artifacts: Arc<dyn BuildContentTransferPort>,
     state_store: Arc<dyn BuildBuilderStatePort>,
     policy: Option<Arc<dyn BuildPolicyPort>>,
     events: Option<Arc<dyn BuildEventSinkPort>>,
@@ -95,7 +97,7 @@ pub struct BuildBuilderWorkerConfig {
     /// Adapter registry with executor/verifier SPI implementations.
     pub registry: Arc<dyn BuildAdapterRegistryPort>,
     /// Artifact transfer/presence/GC-root adapter.
-    pub artifacts: Arc<dyn BuildArtifactTransferPort>,
+    pub artifacts: Arc<dyn BuildContentTransferPort>,
     /// Private builder state store.
     pub state_store: Arc<dyn BuildBuilderStatePort>,
     /// Optional policy hook.
@@ -210,6 +212,87 @@ impl BuildBuilderWorker {
                 state.complete_result(result, now)?;
             }
             interrupted.push(lease_id);
+        }
+        // Revalidate unacknowledged succeeded outputs after restart: re-publish
+        // serving publications when the local content is still complete, and
+        // replace the retained result with a signed failed result when any
+        // output path is gone/GC'd or no longer servable.
+        let unacked: Vec<(BuildLease, BuildStepResult)> = state
+            .leases
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .results
+                    .iter()
+                    .filter(|record| {
+                        !record.acked && record.result.status == BuildStepResultStatus::Succeeded
+                    })
+                    .map(|record| (entry.lease.clone(), record.result.clone()))
+            })
+            .collect();
+        let mut replaced: Vec<(LeaseId, StepId, u32, BuildStepResult)> = Vec::new();
+        for (lease, result) in unacked {
+            let mut unservable = false;
+            for evidence in &result.outputs {
+                match self.artifacts.has_reference(&evidence.reference).await {
+                    Ok(true) => {
+                        if let Err(error) = self.artifacts.publish_output(evidence).await {
+                            tracing::warn!(
+                                %error,
+                                step = %result.step_id,
+                                "unacked build output could not be republished after restart"
+                            );
+                            unservable = true;
+                            break;
+                        }
+                    }
+                    Ok(false) => {
+                        unservable = true;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            step = %result.step_id,
+                            "unacked build output reference could not be revalidated after restart"
+                        );
+                        unservable = true;
+                        break;
+                    }
+                }
+            }
+            if unservable {
+                let failed = self.build_terminal_result(
+                    &lease,
+                    &result.step_id,
+                    result.attempt,
+                    BuildStepResultStatus::Failed,
+                    &BuildError::OutputCorrupt(
+                        "unacknowledged build output is no longer present/servable after restart"
+                            .into(),
+                    ),
+                    result.usage.clone(),
+                    now,
+                )?;
+                for root_lease in &result.gc_root_leases {
+                    let _ = self.artifacts.release_gc_roots(root_lease).await;
+                }
+                replaced.push((lease.lease_id, result.step_id, result.attempt, failed));
+            }
+        }
+        for (lease_id, step_id, attempt, failed) in replaced {
+            if let Some(entry) = state
+                .leases
+                .iter_mut()
+                .find(|entry| entry.lease.lease_id == lease_id)
+            {
+                if let Some(record) = entry.results.iter_mut().find(|record| {
+                    record.result.step_id == step_id && record.result.attempt == attempt
+                }) {
+                    record.result = failed;
+                    record.acked = false;
+                }
+            }
         }
         state.prune(now);
         if let Err(error) = self.state_store.save(&state).await {
@@ -659,36 +742,61 @@ impl BuildBuilderWorker {
                 fencing_token: lease.fencing_token,
                 at: now,
             });
-            // Materialize content-addressed inputs.
-            let mut input_refs = lease.input_refs.clone();
+            // Materialize content references (store closure delta pull or
+            // generic artifact blob fetch) before executor side effects.
+            let mut input_refs: Vec<BuildContentRef> = lease.input_refs.clone();
             for input in &step.inputs {
                 if let BuildInput::Artifact(artifact) = input {
-                    input_refs.push(artifact.clone());
+                    input_refs.push(BuildContentRef::Artifact(artifact.clone()));
                 }
             }
+            input_refs.iter_mut().for_each(BuildContentRef::normalize);
+            input_refs.sort();
+            input_refs.dedup();
+            let mut materializations = Vec::with_capacity(input_refs.len());
             let mut bytes_in = 0u64;
             let mut input_failure: Option<BuildError> = None;
-            for artifact in &input_refs {
-                match self.artifacts.has_artifact(artifact).await {
+            for reference in &input_refs {
+                match self.artifacts.has_reference(reference).await {
                     Ok(true) => {}
                     Ok(false) => {
                         tracing::debug!(
-                            content_hash = %artifact.content_hash,
                             "build input is not materialized locally; fetching before execution"
                         );
+                        match self.artifacts.materialize_reference(reference).await {
+                            Ok(bytes) => bytes_in = bytes_in.saturating_add(bytes),
+                            Err(error) => {
+                                input_failure =
+                                    Some(BuildError::InputUnavailable(error.to_string()));
+                                break;
+                            }
+                        }
+                        match self.artifacts.has_reference(reference).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                input_failure = Some(BuildError::InputUnavailable(
+                                    "input reference is still absent after materialization".into(),
+                                ));
+                                break;
+                            }
+                            Err(error) => {
+                                input_failure =
+                                    Some(BuildError::InputUnavailable(error.to_string()));
+                                break;
+                            }
+                        }
                     }
                     Err(error) => {
                         input_failure = Some(BuildError::InputUnavailable(error.to_string()));
                         break;
                     }
                 }
-                match self.artifacts.fetch_input(artifact).await {
-                    Ok(bytes) => bytes_in = bytes_in.saturating_add(bytes),
-                    Err(error) => {
-                        input_failure = Some(BuildError::InputUnavailable(error.to_string()));
-                        break;
-                    }
-                }
+                materializations.push(BuildInputArtifactMaterialization {
+                    reference: reference.clone(),
+                    manifest: None,
+                    manifest_hash: None,
+                    source: None,
+                });
             }
             if let Some(build_error) = input_failure {
                 let result = self.build_terminal_result(
@@ -723,7 +831,7 @@ impl BuildBuilderWorker {
                 timeout_ms: Some(self.config.step_timeout_secs.saturating_mul(1000)),
                 cancellation: cancellation.clone(),
                 config: nod_domain::ports::build::BuildPlannerConfig::empty(),
-                input_artifacts: Vec::new(),
+                input_artifacts: materializations,
             };
             request.validate()?;
             let mut result = match executor.execute(&request).await {
@@ -761,15 +869,24 @@ impl BuildBuilderWorker {
                             evidence.provenance.lease_id = Some(lease.lease_id.clone());
                             evidence.provenance.fencing_token = Some(lease.fencing_token);
                             evidence.normalize();
-                            if let Err(error) = self.artifacts.publish_output(evidence).await {
-                                result.status = BuildStepResultStatus::Failed;
-                                result.outputs.clear();
-                                result.failure = Some(BuildFailure::from_error(
-                                    &BuildError::OutputCorrupt(error.to_string()),
-                                ));
-                                break;
+                            match self.artifacts.publish_output(evidence).await {
+                                Ok(bytes) => {
+                                    published = published.saturating_add(bytes);
+                                }
+                                Err(error) => {
+                                    result.status = BuildStepResultStatus::Failed;
+                                    result.outputs.clear();
+                                    let build_error = match error {
+                                        NodError::Build(
+                                            build_error @ (BuildError::VerificationFailed(_)
+                                            | BuildError::InputUntrusted(_)),
+                                        ) => build_error,
+                                        other => BuildError::OutputCorrupt(other.to_string()),
+                                    };
+                                    result.failure = Some(BuildFailure::from_error(&build_error));
+                                    break;
+                                }
                             }
-                            published = published.saturating_add(evidence.artifact.size_bytes);
                         }
                         result.usage.bytes_out = result.usage.bytes_out.max(published);
                     }

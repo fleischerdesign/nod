@@ -19,7 +19,7 @@ use crate::time::Timestamp;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 
 /// Supported builder private-state schema version.
-pub const BUILD_BUILDER_STATE_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_BUILDER_STATE_SCHEMA_VERSION: u32 = 2;
 /// Maximum retained lease entries (including completed replay entries).
 pub const MAX_BUILDER_LEASE_HISTORY: usize = 512;
 /// Maximum retained nonce replay guards.
@@ -723,7 +723,8 @@ mod tests {
     use crate::build::descriptor::{BuildSystemId, OutputName, StepId};
     use crate::build::lease::BuildLeaseStep;
     use crate::build::model::{
-        ArtifactRef, BuildOutputEvidence, BuildProvenance, CanonicalDigest, VerificationRecord,
+        ArtifactRef, BuildContentRef, BuildOutputEvidence, BuildProvenance, CanonicalDigest,
+        VerificationRecord,
     };
     use crate::identity::NodeKeypair;
     use crate::time::from_unix_secs;
@@ -773,7 +774,7 @@ mod tests {
         let step_id = lease.steps[0].step_id.clone();
         let evidence = BuildOutputEvidence {
             output: OutputName::parse("out").unwrap(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: ArtifactHash::of_bytes(b"out"),
                 size_bytes: 3,
                 artifact_id: Some("artifact-out".into()),
@@ -781,7 +782,7 @@ mod tests {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap(),
             provenance: BuildProvenance {
                 step_id: step_id.clone(),

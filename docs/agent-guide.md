@@ -724,14 +724,14 @@ Pull-executed targets (`[gitops.pull] enabled = true`, `[authority]`
 configured, `desired.gitops`, `store.pull`, `exec.activate` when any
 non-rollback action is allowed, `exec.rollback` when rollback is allowed,
 `exec.health`, `exec.status` and artifacts enabled) receive signed
-`GitOpsPermit` messages over the optional `gitops-permit-v1` protocol feature
+`GitOpsPermit` messages over the optional `gitops-permit-v2` protocol feature
 rather than pushed activation requests. A permit binds permit id, plan hash,
 revision, target host, action, expected closure store path, ordered artifact
 sources (max 8; node id, source ticket, manifest hash), authority epoch (> 0),
 per-target sequence (> 0), tenant/trust-domain, validity window (coordinator
 default TTL 300 s), nonce, signer and signature; `GitOpsPermitAck` confirms
 queueing or rejection, not execution. Sessions that did not negotiate
-`gitops-permit-v1` reject permits with `capability.version_mismatch`. The
+`gitops-permit-v2` reject permits with `capability.version_mismatch`. The
 target verifies signature, tenant/trust-domain, authority signer, authenticated
 peer, target binding, action subset, duplicate id, epoch/sequence monotonicity,
 expiry and nonce replay, persists the private queue at
@@ -1059,13 +1059,13 @@ GitOps approval binds the composite GitOps plan hash including embedded
 per-target build plans. Planning/preview never invokes an executor/verifier.
 
 **Protocol and workers.** The optional `nod-node/1` feature
-`build-graph-v1` is advertised alongside `store-path-v1`/`gitops-permit-v1`;
+`build-graph-v2` is advertised alongside `store-path-v1`/`gitops-permit-v2`;
 `capabilities-v1` remains the only required feature. Messages are canonical
 signed JSON with tenant/trust-domain, nonce, expiry and clock-skew checks,
 distinct from legacy `build_request`/`build_result`: `build_lease`
 (`BuildLease`), `build_lease_ack`, `build_claim`, `build_progress` (heartbeat
 and lease renewal), `build_cancel`, `build_step_result` and
-`build_step_result_ack`. Peers that did not negotiate `build-graph-v1` are
+`build_step_result_ack`. Peers that did not negotiate `build-graph-v2` are
 refused with typed `capability.version_mismatch` and no silent downgrade.
 Large graphs/evidence/logs are referenced by digest through the artifact
 plane. Remote transport is Iroh only (optional outbound TLS fallback), no SSH

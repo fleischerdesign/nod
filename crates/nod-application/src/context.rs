@@ -18,12 +18,12 @@ use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
 use nod_domain::host::{BuilderHost, HostEntity};
 use nod_domain::node_config::{GitOpsBuildConfig, NodeConfig};
-use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, PullArtifactSource};
+use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    BuildAdapterRegistryPort, BuildArtifactTransferPort, BuildCampaignLockPort,
-    BuildCampaignStatePort, BuildTransportPort,
+    BuildAdapterRegistryPort, BuildCampaignLockPort, BuildCampaignStatePort,
+    BuildContentTransferPort, BuildTransportPort,
 };
 use nod_domain::ports::capability_executor::CapabilityExecutorPort;
 use nod_domain::ports::capability_executor::CapabilityProgressCallback;
@@ -97,7 +97,7 @@ pub struct AppContext {
     node_config: Option<NodeConfig>,
     build_state_store: Option<Arc<dyn BuildCampaignStatePort>>,
     build_lock: Option<Arc<dyn BuildCampaignLockPort>>,
-    build_artifacts: Option<Arc<dyn BuildArtifactTransferPort>>,
+    build_artifacts: Option<Arc<dyn BuildContentTransferPort>>,
     build_transport: Option<Arc<dyn BuildTransportPort>>,
     build_registry: Option<Arc<dyn BuildAdapterRegistryPort>>,
     build_coordinator: Option<Arc<crate::build_campaign::BuildCampaignCoordinator>>,
@@ -353,25 +353,72 @@ impl AppContext {
         host: &HostEntity,
         closure: &nod_domain::closure::RealizedClosure,
     ) -> Result<(), NodError> {
+        self.prepare_closure_for_with_peers(host, closure, &[])
+            .await
+    }
+
+    /// Like [`Self::prepare_closure_for`] with optional trusted earlier-wave
+    /// store peers appended as fallback sources.
+    pub async fn prepare_closure_for_with_peers(
+        &self,
+        host: &HostEntity,
+        closure: &nod_domain::closure::RealizedClosure,
+        earlier_sources: &[StoreClosureSource],
+    ) -> Result<(), NodError> {
         if let Some(router) = &self.execution_router {
-            return router.distribute_closure(host, closure).await;
+            return router
+                .distribute_closure_with_peers(host, closure, earlier_sources)
+                .await;
         }
         Ok(())
     }
 
-    /// Prepares ordered artifact sources for a pull-permit target.
-    pub async fn prepare_pull_artifact_sources(
+    /// Prepares ordered store-path sources for a pull-permit target.
+    pub async fn prepare_store_sources(
         &self,
         host: &HostEntity,
         closure: &RealizedClosure,
-    ) -> Result<Vec<PullArtifactSource>, NodError> {
+    ) -> Result<Vec<StoreClosureSource>, NodError> {
+        self.prepare_store_sources_with_peers(host, closure, &[])
+            .await
+    }
+
+    /// Like [`Self::prepare_store_sources`] with optional trusted earlier-wave
+    /// store peers appended as fallback sources.
+    pub async fn prepare_store_sources_with_peers(
+        &self,
+        host: &HostEntity,
+        closure: &RealizedClosure,
+        earlier_sources: &[StoreClosureSource],
+    ) -> Result<Vec<StoreClosureSource>, NodError> {
         let router = self.execution_router.as_ref().ok_or_else(|| {
             NodError::capability(
                 "capability.unavailable",
-                "pull permits require an artifact-capable execution router",
+                "pull permits require a closure-capable execution router",
             )
         })?;
-        router.prepare_pull_artifact_sources(host, closure).await
+        router
+            .prepare_store_sources_with_peers(host, closure, earlier_sources)
+            .await
+    }
+
+    /// Like [`Self::prepare_store_sources_with_peers`] and also returns the
+    /// pinned closure digest required by a v2 pull permit.
+    pub async fn prepare_store_sources_with_digest(
+        &self,
+        host: &HostEntity,
+        closure: &RealizedClosure,
+        earlier_sources: &[StoreClosureSource],
+    ) -> Result<(String, Vec<StoreClosureSource>), NodError> {
+        let router = self.execution_router.as_ref().ok_or_else(|| {
+            NodError::capability(
+                "capability.unavailable",
+                "pull permits require a closure-capable execution router",
+            )
+        })?;
+        router
+            .prepare_store_sources_with_digest(host, closure, earlier_sources)
+            .await
     }
 
     /// Issues and signs a pull permit through the bound execution router.
@@ -832,13 +879,13 @@ impl AppContext {
     }
 
     /// Binds the build artifact/GC-root transfer adapter.
-    pub fn with_build_artifacts(mut self, artifacts: Arc<dyn BuildArtifactTransferPort>) -> Self {
+    pub fn with_build_artifacts(mut self, artifacts: Arc<dyn BuildContentTransferPort>) -> Self {
         self.build_artifacts = Some(artifacts);
         self
     }
 
     /// Resolves the bound build artifact transfer adapter.
-    pub fn build_artifacts(&self) -> Option<Arc<dyn BuildArtifactTransferPort>> {
+    pub fn build_artifacts(&self) -> Option<Arc<dyn BuildContentTransferPort>> {
         self.build_artifacts.clone()
     }
 

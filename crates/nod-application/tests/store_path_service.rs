@@ -3264,3 +3264,76 @@ async fn operations_store_serve_and_pull_map_approval_audit_and_events_without_t
         Event::StorePathServed { bytes, .. } if *bytes > 0
     )));
 }
+
+#[tokio::test]
+async fn distribution_port_remote_verify_does_not_import_and_materialize_is_delta() {
+    use nod_domain::ports::store_path::StorePathDistributionPort;
+    use nod_domain::store_path::StoreClosureRef;
+
+    let source = NodeKit::new(31);
+    let target = NodeKit::new(32);
+    let root = source
+        .nix
+        .add_path("verified-drive", b"verified-content", &[], None, None);
+    let mut source_opts = server_options(&source, &[target.node_id], Vec::new());
+    source_opts
+        .peer_grants
+        .insert(target.node_id, StorePeerGrant::default());
+    let source_service = source.service(source_opts, None);
+    let published = source_service
+        .publish_closure(&root, "test", None)
+        .await
+        .unwrap();
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let reference = StoreClosureRef {
+        root: root.clone(),
+        closure_digest: published.closure_digest,
+        source_node_id: source.node_id,
+        source_ticket: Some(format!("fake-ticket-{}", source.node_id)),
+    };
+
+    let canonical = target_service
+        .verify_closure_digest(&reference)
+        .await
+        .unwrap();
+    assert!(canonical.as_str().starts_with("sha256:"));
+    assert!(
+        target.nix.import_order().is_empty(),
+        "remote verification must not import the closure"
+    );
+    assert!(
+        source_port
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("closure_page:")),
+        "remote verification streams signed closure pages"
+    );
+
+    let report = target_service
+        .materialize_closure(&reference)
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 1);
+    assert!(target.nix.import_order().contains(&root));
+    assert_eq!(report.closure_digest, published.closure_digest);
+    let calls_after_first = source_port.calls().len();
+    let replay = target_service
+        .materialize_closure(&reference)
+        .await
+        .unwrap();
+    assert_eq!(replay.paths_missing, 0);
+    assert_eq!(replay.paths_imported, 0);
+    assert_eq!(replay.bytes_downloaded, 0);
+    assert_eq!(
+        source_port.calls().len(),
+        calls_after_first,
+        "delta materialization skips all remote transfer for a present closure"
+    );
+    let local_canonical = target_service
+        .verify_closure_digest(&reference)
+        .await
+        .unwrap();
+    assert_eq!(local_canonical, canonical);
+}

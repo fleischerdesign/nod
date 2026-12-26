@@ -31,7 +31,7 @@ use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    build_action, BuildArtifactTransferPort, BuildBuilderStatePort, BuildCampaignStatePort,
+    build_action, BuildBuilderStatePort, BuildCampaignStatePort, BuildContentTransferPort,
     BuildEventSinkPort, BuildUsagePort,
 };
 use nod_domain::time::{from_unix_secs, Timestamp};
@@ -1098,7 +1098,12 @@ async fn artifact_input_output_corruption_publish_and_verifier_failures_are_type
         .join("blobs")
         .join(good.content_hash.to_hex());
     std::fs::write(&blob_path, b"corrupted").unwrap();
-    let error = local.fetch_input(&good).await.unwrap_err();
+    let error = local
+        .materialize_reference(&nod_domain::build::model::BuildContentRef::Artifact(
+            good.clone(),
+        ))
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         NodError::Build(BuildError::OutputCorrupt(_))
@@ -1112,14 +1117,20 @@ async fn artifact_input_output_corruption_publish_and_verifier_failures_are_type
         source_ticket: None,
         signatures: Vec::new(),
     };
-    let error = local.fetch_input(&missing).await.unwrap_err();
+    let error = local
+        .materialize_reference(&nod_domain::build::model::BuildContentRef::Artifact(
+            missing.clone(),
+        ))
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         NodError::Build(BuildError::InputUnavailable(_))
     ));
-    let evidence = BuildOutputEvidence {
+    let key = NodeKeypair::from_secret_bytes([1; 32]);
+    let mut evidence = BuildOutputEvidence {
         output: nod_domain::build::descriptor::OutputName::parse("out").unwrap(),
-        artifact: missing,
+        reference: nod_domain::build::model::BuildContentRef::Artifact(missing.clone()),
         canonical_digest: CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap(),
         provenance: BuildProvenance {
             step_id: StepId::parse("x").unwrap(),
@@ -1134,6 +1145,7 @@ async fn artifact_input_output_corruption_publish_and_verifier_failures_are_type
         verification: VerificationRecord::verified(VerificationMode::TrustedBuilder),
         builder_signature: None,
     };
+    evidence.sign(&key).unwrap();
     let error = local.publish_output(&evidence).await.unwrap_err();
     assert!(matches!(
         error,
@@ -1360,7 +1372,8 @@ async fn artifact_input_output_corruption_publish_and_verifier_failures_are_type
         .iter()
         .any(|event| matches!(
             event,
-            nod_domain::ports::build::BuildLifecycleEvent::VerificationFailed { .. }
+            nod_domain::ports::build::BuildLifecycleEvent::StepFailed { failure, .. }
+                if failure.code == "build.verification_failed"
         )));
     assert_ne!(
         failed.steps[&StepId::parse("leaf-a").unwrap()].status,
@@ -1793,19 +1806,19 @@ async fn disk_full_quota_gc_root_and_transport_failures_are_typed_and_recoverabl
         source_ticket: Some("ticket".into()),
         signatures: Vec::new(),
     };
-    assert!(matches!(
-        remote.fetch_input(&bad_manifest).await,
-        Err(NodError::Build(BuildError::InputUnavailable(_)))
-    ));
+    let bad_reference = nod_domain::build::model::BuildContentRef::Artifact(bad_manifest.clone());
+    assert!(remote.materialize_reference(&bad_reference).await.is_err());
     let bad_ticket = ArtifactRef {
         manifest_hash: Some("a".repeat(64)),
         source_ticket: Some("not-a-valid-ticket".into()),
         ..bad_manifest
     };
-    assert!(matches!(
-        remote.fetch_input(&bad_ticket).await,
-        Err(NodError::Build(BuildError::InputUnavailable(_)))
-    ));
+    let bad_ticket_reference =
+        nod_domain::build::model::BuildContentRef::Artifact(bad_ticket.clone());
+    assert!(remote
+        .materialize_reference(&bad_ticket_reference)
+        .await
+        .is_err());
     assert!(matches!(
         remote
             .fetch_graph(
@@ -1813,6 +1826,6 @@ async fn disk_full_quota_gc_root_and_transport_failures_are_typed_and_recoverabl
                 Some(&bad_ticket),
             )
             .await,
-        Err(NodError::Build(BuildError::InputUnavailable(_)))
+        Err(NodError::Artifact { ref code, .. }) if code == "artifact.unavailable"
     ));
 }

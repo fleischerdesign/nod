@@ -227,6 +227,8 @@ impl GeneratePlanUseCase {
             .cloned()
             .collect();
         let build_groups = group_build_candidates(&group_inputs);
+        let mut waves = waves_for(&options, &hosts)?;
+        waves.last_hosts = Vec::new();
         let distribution = target_plans
             .iter()
             .filter(|target| target.drifted && target.status == GitOpsTargetStatus::Planned)
@@ -244,11 +246,11 @@ impl GeneratePlanUseCase {
                     &closure.display().to_string(),
                     candidate,
                     self.ctx.node_config(),
+                    inventory,
+                    &waves.waves,
                 ))
             })
             .collect();
-        let mut waves = waves_for(&options, &hosts)?;
-        waves.last_hosts = Vec::new();
         let wave_for_host: HashMap<String, usize> = waves
             .waves
             .iter()

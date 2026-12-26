@@ -1,11 +1,12 @@
-//! Build artifact transfer over the existing artifact plane.
+//! Build content transfer over the existing artifact plane and core store-path
+//! distribution.
 //!
 //! Wraps [`LocalBuildArtifactTransfer`] with optional `ArtifactService`
-//! transfer: graph documents and external inputs are exported as signed
-//! artifacts and served over Iroh, while builder outputs and input artifacts
-//! are pulled into the local Nix store through `ArtifactService::pull`.
-//! Nothing is served implicitly: every artifact must be published/allowlisted
-//! and pinned by manifest hash + content hash.
+//! transfer for opaque content and graph documents: graphs and external
+//! non-store content are exported as signed artifacts and served over Iroh,
+//! while native Nix store closures are always transferred by the core store
+//! distribution service (delta pull/publish). Store paths never use artifact
+//! export/import manifests.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,25 +14,27 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use nod_application::artifacts::{ArtifactPullRequest, ArtifactService};
-use nod_domain::artifact::{
-    validate_artifact_id, validate_nix_store_path, ArtifactCancellation, ArtifactHash,
-    ArtifactSource,
-};
+use nod_application::store_path::StoreDistributionService;
+use nod_domain::artifact::{ArtifactCancellation, ArtifactHash, ArtifactSource};
+use nod_domain::build::descriptor::VerificationMode;
 use nod_domain::build::error::BuildError;
-use nod_domain::build::model::{ArtifactRef, BuildGraph, BuildOutputEvidence, CanonicalDigest};
+use nod_domain::build::model::{
+    ArtifactRef, BuildContentRef, BuildGraph, BuildOutputEvidence, CanonicalDigest,
+};
+use nod_domain::build::scheduler::CachedOutputPresence;
 use nod_domain::errors::NodError;
 use nod_domain::ports::artifact::GcRootLease;
-use nod_domain::ports::build::BuildArtifactTransferPort;
+use nod_domain::ports::build::BuildContentTransferPort;
 
 use crate::build::nix::canonical_nar_digest_from_path_info;
 use crate::build::transfer::LocalBuildArtifactTransfer;
 
-/// Build artifact transfer adapter with artifact-plane remote support.
+/// Build content transfer adapter with artifact-plane remote support for
+/// opaque content and store-path distribution for native closures.
 pub struct RemoteBuildArtifactTransfer {
     inner: LocalBuildArtifactTransfer,
     artifacts: Option<Arc<ArtifactService>>,
     graphs: tokio::sync::Mutex<BTreeMap<String, ArtifactRef>>,
-    inputs: tokio::sync::Mutex<BTreeMap<String, ArtifactRef>>,
 }
 
 impl RemoteBuildArtifactTransfer {
@@ -41,13 +44,20 @@ impl RemoteBuildArtifactTransfer {
             inner,
             artifacts: None,
             graphs: tokio::sync::Mutex::new(BTreeMap::new()),
-            inputs: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Attaches the local artifact service used for remote transfer.
+    /// Attaches the local artifact service used for opaque remote transfer
+    /// (graph documents and non-store content only).
     pub fn with_artifacts(mut self, artifacts: Arc<ArtifactService>) -> Self {
         self.artifacts = Some(artifacts);
+        self
+    }
+
+    /// Attaches the core store-path distribution service used for native Nix
+    /// closure transfer.
+    pub fn with_store_distribution(mut self, service: Arc<StoreDistributionService>) -> Self {
+        self.inner = self.inner.with_store_distribution(service);
         self
     }
 
@@ -87,9 +97,10 @@ impl RemoteBuildArtifactTransfer {
 
     async fn pull_reference(&self, reference: &ArtifactRef) -> Result<u64, NodError> {
         let Some(service) = &self.artifacts else {
-            return Err(NodError::build(BuildError::InputUnavailable(
-                "remote artifact transfer is not configured with an artifact service".into(),
-            )));
+            return Err(NodError::artifact(
+                "artifact.unavailable",
+                "remote artifact transfer requires [artifacts] enabled",
+            ));
         };
         let Some(manifest_hash) = Self::manifest_hash(reference)? else {
             return Err(NodError::build(BuildError::InputUnavailable(
@@ -127,69 +138,8 @@ impl RemoteBuildArtifactTransfer {
         }
         Ok(report.bytes_downloaded)
     }
-}
 
-fn input_artifact_id(locator: &str) -> Result<String, NodError> {
-    validate_nix_store_path(locator)?;
-    let rest = locator.strip_prefix("/nix/store/").unwrap_or(locator);
-    let mut sanitized = String::from("build-input-");
-    for character in rest.chars() {
-        let mapped = if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-            character
-        } else {
-            '_'
-        };
-        if sanitized.len() >= 120 {
-            break;
-        }
-        sanitized.push(mapped);
-    }
-    validate_artifact_id(&sanitized)?;
-    Ok(sanitized)
-}
-
-#[async_trait]
-impl BuildArtifactTransferPort for RemoteBuildArtifactTransfer {
-    async fn available_bytes(&self) -> Result<u64, NodError> {
-        self.inner.available_bytes().await
-    }
-
-    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError> {
-        if self.artifacts.is_some()
-            && artifact.manifest_hash.is_some()
-            && artifact.source_ticket.is_some()
-            && !self.locally_indexed_remote(artifact).await?
-        {
-            return Ok(false);
-        }
-        self.inner.has_artifact(artifact).await
-    }
-
-    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError> {
-        if artifact.manifest_hash.is_some() && artifact.source_ticket.is_some() {
-            if self.locally_indexed_remote(artifact).await?
-                && self.inner.has_artifact(artifact).await?
-            {
-                return self.inner.fetch_input(artifact).await;
-            }
-            let bytes = self.pull_reference(artifact).await?;
-            if let Some(locator) = &artifact.native_locator {
-                if !self.inner.has_store_path(locator).await? {
-                    return Err(NodError::build(BuildError::InputUnavailable(format!(
-                        "input artifact {} did not materialize `{locator}` in the local store",
-                        artifact.content_hash
-                    ))));
-                }
-            }
-            return Ok(bytes);
-        }
-        if self.inner.has_artifact(artifact).await? {
-            return self.inner.fetch_input(artifact).await;
-        }
-        self.inner.fetch_input(artifact).await
-    }
-
-    async fn verify_artifact_digest(
+    async fn verify_artifact_reference_digest(
         &self,
         artifact: &ArtifactRef,
     ) -> Result<Option<CanonicalDigest>, NodError> {
@@ -270,6 +220,67 @@ impl BuildArtifactTransferPort for RemoteBuildArtifactTransfer {
         let digest = canonical_nar_digest_from_path_info(nar_hash)?;
         Ok(Some(digest))
     }
+}
+
+#[async_trait]
+impl BuildContentTransferPort for RemoteBuildArtifactTransfer {
+    async fn available_bytes(&self) -> Result<u64, NodError> {
+        self.inner.available_bytes().await
+    }
+
+    async fn has_reference(&self, reference: &BuildContentRef) -> Result<bool, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(_) => self.inner.has_reference(reference).await,
+            BuildContentRef::Artifact(artifact) => {
+                if self.artifacts.is_some()
+                    && artifact.manifest_hash.is_some()
+                    && artifact.source_ticket.is_some()
+                    && !self.locally_indexed_remote(artifact).await?
+                {
+                    return Ok(false);
+                }
+                self.inner.has_reference(reference).await
+            }
+        }
+    }
+
+    async fn materialize_reference(&self, reference: &BuildContentRef) -> Result<u64, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(_) => self.inner.materialize_reference(reference).await,
+            BuildContentRef::Artifact(artifact) => {
+                if artifact.manifest_hash.is_some() && artifact.source_ticket.is_some() {
+                    if self.locally_indexed_remote(artifact).await?
+                        && self.inner.has_reference(reference).await?
+                    {
+                        return self.inner.materialize_reference(reference).await;
+                    }
+                    let bytes = self.pull_reference(artifact).await?;
+                    if let Some(locator) = &artifact.native_locator {
+                        if !self.inner.has_store_path(locator).await? {
+                            return Err(NodError::build(BuildError::InputUnavailable(format!(
+                                "input artifact {} did not materialize `{locator}` in the local store",
+                                artifact.content_hash
+                            ))));
+                        }
+                    }
+                    return Ok(bytes);
+                }
+                self.inner.materialize_reference(reference).await
+            }
+        }
+    }
+
+    async fn verify_reference_digest(
+        &self,
+        reference: &BuildContentRef,
+    ) -> Result<Option<CanonicalDigest>, NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(_) => self.inner.verify_reference_digest(reference).await,
+            BuildContentRef::Artifact(artifact) => {
+                self.verify_artifact_reference_digest(artifact).await
+            }
+        }
+    }
 
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError> {
         self.inner.publish_output(evidence).await
@@ -312,38 +323,14 @@ impl BuildArtifactTransferPort for RemoteBuildArtifactTransfer {
         Ok(reference)
     }
 
-    async fn prepare_external_input(&self, locator: &str) -> Result<Option<ArtifactRef>, NodError> {
-        let Some(service) = &self.artifacts else {
-            return Ok(None);
-        };
-        if !locator.starts_with("/nix/store/") {
-            return Ok(None);
+    async fn prepare_external_input(
+        &self,
+        locator: &str,
+    ) -> Result<Option<BuildContentRef>, NodError> {
+        if locator.starts_with("/nix/store/") {
+            return self.inner.prepare_external_input(locator).await;
         }
-        if let Some(cached) = self.inputs.lock().await.get(locator) {
-            return Ok(Some(cached.clone()));
-        }
-        if !self.inner.has_store_path(locator).await? {
-            return Ok(None);
-        }
-        let artifact_id = input_artifact_id(locator)?;
-        let served = service
-            .export_store_path(locator, Some(artifact_id), true, None)
-            .await?;
-        let reference = ArtifactRef {
-            content_hash: served.content_hash,
-            size_bytes: served.size_bytes,
-            artifact_id: Some(served.artifact_id),
-            native_locator: Some(locator.to_string()),
-            manifest_hash: Some(served.manifest_hash.to_hex()),
-            source_ticket: service.local_ticket().map(ToOwned::to_owned),
-            signatures: Vec::new(),
-        };
-        reference.validate().map_err(NodError::from)?;
-        self.inputs
-            .lock()
-            .await
-            .insert(locator.to_string(), reference.clone());
-        Ok(Some(reference))
+        Ok(None)
     }
 
     async fn fetch_graph(
@@ -360,11 +347,14 @@ impl BuildArtifactTransferPort for RemoteBuildArtifactTransfer {
         if reference.manifest_hash.is_none() || reference.source_ticket.is_none() {
             return self.inner.fetch_graph(digest, Some(reference)).await;
         }
+        let Some(service) = &self.artifacts else {
+            return Err(NodError::artifact(
+                "artifact.unavailable",
+                "cross-node build graph transfer requires [artifacts] enabled",
+            ));
+        };
         let bytes_pulled = self.pull_reference(reference).await?;
         let _ = bytes_pulled;
-        let Some(service) = &self.artifacts else {
-            return self.inner.fetch_graph(digest, Some(reference)).await;
-        };
         let artifact_id = reference.artifact_id.as_deref().ok_or_else(|| {
             NodError::build(BuildError::InputUntrusted(
                 "graph artifact reference has no artifact id".into(),
@@ -408,5 +398,13 @@ impl BuildArtifactTransferPort for RemoteBuildArtifactTransfer {
 
     async fn has_gc_roots(&self, lease: &GcRootLease) -> Result<bool, NodError> {
         self.inner.has_gc_roots(lease).await
+    }
+
+    async fn cached_outputs(
+        &self,
+        step: &nod_domain::build::BuildStep,
+        verification: VerificationMode,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        self.inner.cached_outputs(step, verification).await
     }
 }

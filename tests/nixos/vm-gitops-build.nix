@@ -200,23 +200,16 @@ in
 
         builder_meta = lambda control_id: (
             '              capabilities.enabled = [ "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
-            f'              artifacts.enabled = true;\n'
-            f'              artifacts.trustedNodes = [ "{control_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{control_id}" ];\n'
             '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
         )
         target_meta = (
             '              capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
-            '              artifacts.enabled = true;\n'
             + (
-                '              artifacts.trustedNodes = [ ];\n'
                 '              store.trust.trustedNodes = [ ];\n'
                 if untrusted
-                else '              artifacts.trustedNodes = [ '
-                + " ".join(f'"{item}"' for item in trusted_nodes)
-                + ' ];\n'
-                + '              store.trust.trustedNodes = [ '
+                else '              store.trust.trustedNodes = [ '
                 + " ".join(f'"{item}"' for item in trusted_nodes)
                 + ' ];\n'
             )
@@ -330,11 +323,6 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = [{trusted_toml}]
-
-
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
@@ -375,10 +363,6 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = [{trusted_toml}]
-
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
@@ -405,16 +389,6 @@ in
     ipv4 = true
     ipv6 = false
     port = 0
-
-    [artifacts]
-    enabled = true
-    trusted_nodes = [
-      "{builder_a_id}",
-      "{builder_b_id}",
-      "{target_a_id}",
-      "{target_b_id}",
-    ]
-
 
     [store.trust]
     trusted_nodes = [

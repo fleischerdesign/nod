@@ -1401,7 +1401,7 @@ mod tests {
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, SignedPolicyLayer};
     use nod_domain::identity::{EnrollmentRegistry, NodeKeypair, Nonce, Signature, TrustState};
     use nod_domain::node_config::{AuthorityKind, GitOpsPullAction, NodeConfig};
-    use nod_domain::permit::{GitOpsPermit, PullArtifactSource, PullPermitState};
+    use nod_domain::permit::{GitOpsPermit, PullPermitState, StoreClosureSource};
     use nod_domain::ports::approval_store::ApprovalError;
     use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
     use nod_domain::ports::pull_permit::PullPermitStatePort;
@@ -2493,10 +2493,10 @@ mod tests {
             target_host: "web-1".into(),
             action: GitOpsPullAction::Switch,
             expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-test"),
-            artifact_sources: vec![PullArtifactSource {
+            expected_closure_digest: "b".repeat(64),
+            store_sources: vec![StoreClosureSource {
                 node_id: authority.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
-                manifest_hash: "b".repeat(64),
             }],
             authority_epoch,
             sequence,
@@ -2722,7 +2722,8 @@ mod tests {
         );
         rollback.action = GitOpsPullAction::Rollback;
         rollback.expected_closure = String::new();
-        rollback.artifact_sources.clear();
+        rollback.store_sources.clear();
+        rollback.expected_closure_digest.clear();
         rollback.sign(&authority).unwrap();
         let error = service
             .accept_gitops_permit(&rollback, Some(authority.node_id()), now)

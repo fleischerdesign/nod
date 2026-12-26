@@ -2859,7 +2859,7 @@ mod tests {
     #[tokio::test]
     async fn unnegotiated_gitops_permit_is_rejected_with_typed_protocol_error() {
         use nod_domain::node_config::GitOpsPullAction;
-        use nod_domain::permit::{GitOpsPermit, PullArtifactSource};
+        use nod_domain::permit::{GitOpsPermit, StoreClosureSource};
         use nod_domain::ports::transport::TransportEndpoint;
         use nod_protocol::handshake::create_hello;
 
@@ -2979,10 +2979,10 @@ mod tests {
             target_host: "target".into(),
             action: GitOpsPullAction::Switch,
             expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-target"),
-            artifact_sources: vec![PullArtifactSource {
+            expected_closure_digest: "b".repeat(64),
+            store_sources: vec![StoreClosureSource {
                 node_id: client_key.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
-                manifest_hash: "b".repeat(64),
             }],
             authority_epoch: 1,
             sequence: 1,

@@ -1,4 +1,4 @@
-//! Signed canonical build-graph-v1 protocol messages.
+//! Signed canonical build-graph-v2 protocol messages.
 //!
 //! Every message is strict (`deny_unknown_fields`), bounded, carries explicit
 //! tenant/trust-domain bindings and an Ed25519 signature over canonical JSON
@@ -22,7 +22,7 @@ use crate::time::Timestamp;
 use crate::trust::MAX_CLOCK_SKEW_SECS;
 
 /// Supported build-graph protocol message schema version.
-pub const BUILD_MESSAGE_SCHEMA_VERSION: u32 = 1;
+pub const BUILD_MESSAGE_SCHEMA_VERSION: u32 = 2;
 /// Maximum step ids in one cancellation.
 pub const MAX_CANCEL_STEPS: usize = 1024;
 /// Maximum open capability/feature lists on a claim.

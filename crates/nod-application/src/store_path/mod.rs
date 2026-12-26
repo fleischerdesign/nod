@@ -2,6 +2,7 @@
 //! client-side delta closure pull and server-side core-scope serving through
 //! domain ports (zero direct transport/Nix/staging implementation).
 
+pub mod distribution;
 pub mod fetch_plan;
 pub mod locks;
 pub mod pull;

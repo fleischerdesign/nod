@@ -14,10 +14,11 @@ use crate::errors::NodError;
 use crate::gitops::{GitOpsBuildGroup, GitOpsPlan, GitOpsTargetStatus};
 use crate::health::HealthVerdict;
 use crate::permit::{GitOpsPermit, GitOpsPermitAck};
+use crate::store_path::StoreClosureRef;
 use crate::time::Timestamp;
 
 /// Schema version of the shared rollout state document.
-pub const GITOPS_ROLLOUT_SCHEMA_VERSION: u32 = 1;
+pub const GITOPS_ROLLOUT_SCHEMA_VERSION: u32 = 2;
 
 /// Lifecycle phase of one persisted rollout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -84,15 +85,9 @@ pub struct GitOpsBuildProvenance {
     /// Builder node id, when known.
     #[serde(default)]
     pub builder_node_id: Option<String>,
-    /// Artifact manifest hash, when exported.
+    /// Pinned store closure reference, when transferable.
     #[serde(default)]
-    pub manifest_hash: Option<String>,
-    /// Artifact source ticket, when available.
-    #[serde(default)]
-    pub source_ticket: Option<String>,
-    /// Serving node id, when known.
-    #[serde(default)]
-    pub serving_node_id: Option<String>,
+    pub store_closure: Option<StoreClosureRef>,
 }
 
 /// Persisted build result for one target.
@@ -778,6 +773,24 @@ mod tests {
             plan_hash: String::new(),
         }
         .with_hash()
+    }
+
+    #[test]
+    fn rollout_state_v2_rejects_old_schema_and_stale_plan_hash() {
+        let mut state =
+            GitOpsRolloutState::from_plan_after(&plan(), None, from_unix_secs(1_700_000_000));
+        state.validate().unwrap();
+        let mut old = state.clone();
+        old.schema_version = 1;
+        assert!(matches!(
+            old.validate(),
+            Err(NodError::GitOps { ref code, .. }) if code == "gitops.rollout_state_invalid"
+        ));
+        assert!(plan().verify_hash().is_ok());
+        let mut stale = plan();
+        stale.plan_hash = format!("sha256:{}", "0".repeat(64));
+        assert!(stale.verify_hash().is_err());
+        let _ = &mut state;
     }
 
     #[test]

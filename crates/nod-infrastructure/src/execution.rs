@@ -481,10 +481,7 @@ impl LocalCapabilityHandler {
             .map_err(|_| {
                 NodError::timeout(format!("exec.build batch exceeded {timeout_secs}s"))
             })??;
-            let service = self.ctx.artifact_service_opt();
-            let source_ticket = service
-                .as_ref()
-                .and_then(|service| service.local_ticket().map(str::to_string));
+            let store_service = self.ctx.store_path_service_opt();
             let builder_node_id = self.descriptor.node_id.clone();
             let mut output = Vec::with_capacity(results.len());
             for result in results {
@@ -516,21 +513,21 @@ impl LocalCapabilityHandler {
                             "closure": closure,
                             "builder_node_id": builder_node_id,
                         });
-                        if let Some(service) = &service {
+                        if let Some(service) = &store_service {
                             if let Some(callback) = &progress {
                                 callback(
                                     "publish",
-                                    Some(&format!("exporting closure for {}", result.target)),
+                                    Some(&format!("publishing closure for {}", result.target)),
                                     None,
                                 );
                             }
-                            match service.export_store_path(&closure, None, true, None).await {
-                                Ok(artifact) => {
-                                    entry["artifact"] = serde_json::to_value(&artifact)
+                            let owner = format!("exec.build:{}", result.target);
+                            let ttl = Some(service.options().cleanup.published_root_ttl_secs);
+                            match service.publish_closure(&closure, &owner, ttl).await {
+                                Ok(reference) => {
+                                    entry["store_closure"] = serde_json::to_value(&reference)
                                         .map_err(|error| NodError::internal(error.to_string()))?;
-                                    entry["manifest_hash"] =
-                                        Value::String(artifact.manifest_hash.to_hex());
-                                    if let Some(ticket) = &source_ticket {
+                                    if let Some(ticket) = &reference.source_ticket {
                                         entry["source_ticket"] = Value::String(ticket.clone());
                                     }
                                 }
@@ -539,7 +536,7 @@ impl LocalCapabilityHandler {
                                         "target": result.target,
                                         "ok": false,
                                         "error": format!(
-                                            "closure realized at {closure} but artifact export failed: {error}"
+                                            "closure realized at {closure} but store closure publication failed: {error}"
                                         ),
                                     });
                                 }
@@ -554,13 +551,10 @@ impl LocalCapabilityHandler {
                     })),
                 }
             }
-            let mut payload = json!({
+            let payload = json!({
                 "results": output,
                 "builder_node_id": builder_node_id,
             });
-            if let Some(ticket) = source_ticket {
-                payload["source_ticket"] = Value::String(ticket);
-            }
             return Ok(payload);
         }
         let host_name = args
@@ -593,22 +587,21 @@ impl LocalCapabilityHandler {
             "closure": closure_str,
             "builder_node_id": self.descriptor.node_id.clone(),
         });
-        if let Some(service) = self.ctx.artifact_service_opt() {
+        if let Some(service) = self.ctx.store_path_service_opt() {
             if let Some(callback) = &progress {
                 callback(
                     "publish",
-                    Some("exporting build output for store.serve"),
+                    Some("publishing build output for store.serve"),
                     None,
                 );
             }
-            let artifact = service
-                .export_store_path(&closure_str, None, true, None)
-                .await?;
-            result["manifest_hash"] = Value::String(artifact.manifest_hash.to_hex());
-            result["artifact"] = serde_json::to_value(&artifact)
+            let owner = format!("exec.build:{host_name}");
+            let ttl = Some(service.options().cleanup.published_root_ttl_secs);
+            let reference = service.publish_closure(&closure_str, &owner, ttl).await?;
+            result["store_closure"] = serde_json::to_value(&reference)
                 .map_err(|error| NodError::internal(error.to_string()))?;
-            if let Some(ticket) = service.local_ticket() {
-                result["source_ticket"] = Value::String(ticket.to_string());
+            if let Some(ticket) = &reference.source_ticket {
+                result["source_ticket"] = Value::String(ticket.clone());
             }
         }
         Ok(result)
@@ -1380,10 +1373,10 @@ mod tests {
         use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
         use nod_domain::identity::NodeKeypair;
         use nod_domain::node_config::{
-            ArtifactsConfig, AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullConfig,
+            AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullConfig,
         };
         use nod_domain::permit::{
-            GitOpsPermit, PullArtifactSource, PullPermitExecutionStatus, PullPermitState,
+            GitOpsPermit, PullPermitExecutionStatus, PullPermitState, StoreClosureSource,
         };
         use nod_domain::ports::pull_permit::PullPermitStatePort;
 
@@ -1411,10 +1404,10 @@ mod tests {
             target_host: "target".into(),
             action: nod_domain::node_config::GitOpsPullAction::Switch,
             expected_closure: expected.clone(),
-            artifact_sources: vec![PullArtifactSource {
+            expected_closure_digest: "b".repeat(64),
+            store_sources: vec![StoreClosureSource {
                 node_id: publisher.node_id(),
                 source_ticket: "nod-iroh:v1:publisher".into(),
-                manifest_hash: "b".repeat(64),
             }],
             authority_epoch: 1,
             sequence: 1,
@@ -1441,11 +1434,7 @@ mod tests {
         .iter()
         .map(|capability| NodeCapabilityId::parse(capability).unwrap())
         .collect();
-        config.artifacts = ArtifactsConfig {
-            enabled: true,
-            trusted_nodes: vec![publisher.node_id().to_hex()],
-            ..Default::default()
-        };
+        config.store.trust.trusted_nodes = vec![publisher.node_id()];
         config.gitops = Some(GitOpsConfig {
             pull: GitOpsPullConfig {
                 enabled: true,

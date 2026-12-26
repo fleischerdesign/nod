@@ -15,6 +15,7 @@ use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
 use nod_application::operations::OperationsContext;
+use nod_application::store_path::StoreDistributionService;
 use nod_domain::actor::Actor;
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
@@ -23,11 +24,12 @@ use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
-use nod_domain::ports::build::{BuildAdapterRegistryPort, BuildArtifactTransferPort};
+use nod_domain::ports::build::{BuildAdapterRegistryPort, BuildContentTransferPort};
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store::StorePort;
+use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
 use nod_infrastructure::artifacts::{LocalNixStoreAdapter, RuntimeArtifacts};
@@ -87,22 +89,36 @@ pub fn load_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError>
 /// Artifact runtime started for one-shot CLI commands that build or
 /// distribute closures. Kept alive for the duration of the command.
 pub struct CliArtifactRuntime {
-    artifacts: RuntimeArtifacts,
+    artifacts: Option<RuntimeArtifacts>,
+    store_path: Option<RuntimeStorePath>,
     iroh: Option<Arc<IrohTransport>>,
 }
 
 impl CliArtifactRuntime {
-    /// The running artifact/store service.
+    /// The running artifact service (present when `[artifacts]` is enabled).
     pub fn service(&self) -> Arc<ArtifactService> {
-        self.artifacts.service()
+        self.artifacts
+            .as_ref()
+            .expect("artifact runtime was not started")
+            .service()
     }
 
-    /// Stops the artifact data plane and closes the standalone endpoint.
+    /// The running core store-path distribution service, when started.
+    pub fn store_path_service(&self) -> Option<Arc<StoreDistributionService>> {
+        self.store_path.as_ref().map(RuntimeStorePath::service)
+    }
+
+    /// Stops the artifact/store data planes and closes the standalone endpoint.
     pub async fn shutdown(self) {
+        if let Some(store_path) = self.store_path {
+            store_path.shutdown().await;
+        }
         if let Some(iroh) = &self.iroh {
             let _ = iroh.close().await;
         }
-        self.artifacts.shutdown().await;
+        if let Some(artifacts) = self.artifacts {
+            artifacts.shutdown().await;
+        }
     }
 }
 
@@ -182,7 +198,15 @@ fn production_with_governance(
         nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
             .unwrap_or(generate_node_keypair()?),
     );
-    production_with_config(flake_path, governance, &node_config, keypair, None, None)
+    production_with_config(
+        flake_path,
+        governance,
+        &node_config,
+        keypair,
+        None,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,6 +216,7 @@ fn production_with_config(
     node_config: &NodeConfig,
     keypair: Arc<NodeKeypair>,
     artifact_service: Option<Arc<ArtifactService>>,
+    store_path_service: Option<Arc<StoreDistributionService>>,
     iroh_transport: Option<Arc<IrohTransport>>,
 ) -> Result<AppContext, NodError> {
     let mut node_config = node_config.clone();
@@ -306,12 +331,20 @@ fn production_with_config(
         node_config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
-    let local_build_artifacts =
+    let mut local_build_artifacts =
         LocalBuildArtifactTransfer::new(build_artifacts_root(&state_dir)).with_nix_store(nix_store);
-    let build_artifacts: Arc<dyn BuildArtifactTransferPort> = match &artifact_service {
-        Some(service) => Arc::new(
-            RemoteBuildArtifactTransfer::new(local_build_artifacts).with_artifacts(service.clone()),
-        ),
+    if let Some(service) = &store_path_service {
+        local_build_artifacts = local_build_artifacts.with_store_distribution(service.clone());
+    }
+    let build_artifacts: Arc<dyn BuildContentTransferPort> = match &artifact_service {
+        Some(service) => {
+            let mut remote = RemoteBuildArtifactTransfer::new(local_build_artifacts)
+                .with_artifacts(service.clone());
+            if let Some(store) = &store_path_service {
+                remote = remote.with_store_distribution(store.clone());
+            }
+            Arc::new(remote)
+        }
         None => Arc::new(local_build_artifacts),
     };
     let build_transport = Arc::new(NodeProtocolBuildTransport::new(
@@ -324,8 +357,9 @@ fn production_with_config(
             let mut nix_config = NixAdapterConfig::new(build_gc_roots.clone())
                 .with_store_root(node_config.store.nix_store_root.clone());
             let mut adapter = NixBuildAdapter::new(nix_config.clone());
-            if let Some(service) = &artifact_service {
-                adapter = adapter.with_execution(service.clone(), keypair.clone());
+            if let Some(service) = &store_path_service {
+                let distribution: Arc<dyn StorePathDistributionPort> = service.clone();
+                adapter = adapter.with_execution(distribution, keypair.clone());
             }
             build_registry
                 .register(Arc::new(adapter))
@@ -386,6 +420,9 @@ fn production_with_config(
         .with_node_config(node_config.clone());
     if let Some(service) = artifact_service {
         ctx = ctx.with_artifact_service(service);
+    }
+    if let Some(service) = store_path_service {
+        ctx = ctx.with_store_path_service(service);
     }
     if let Some(governance) = governance {
         ctx = governance.apply(ctx);
@@ -533,25 +570,71 @@ impl Governance {
             nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
                 .unwrap_or(generate_node_keypair()?),
         );
-        let runtime = if node_config.artifacts.enabled {
+        let mut artifacts = None;
+        let mut iroh = None;
+        if node_config.artifacts.enabled {
             if node_config.transport.iroh.enabled {
-                let (artifacts, iroh) =
+                let (started, transport) =
                     RuntimeArtifacts::start_standalone_iroh(&node_config, &keypair).await?;
-                Some(CliArtifactRuntime {
-                    artifacts,
-                    iroh: Some(iroh),
-                })
+                artifacts = Some(started);
+                iroh = Some(transport);
             } else {
-                let artifacts = RuntimeArtifacts::start(&node_config, Some(&keypair), None).await?;
-                Some(CliArtifactRuntime {
-                    artifacts,
-                    iroh: None,
-                })
+                artifacts =
+                    Some(RuntimeArtifacts::start(&node_config, Some(&keypair), None).await?);
             }
+        }
+        let store_needed = node_config.store.serve.enabled
+            || node_config.capabilities.enabled.iter().any(|capability| {
+                capability.as_str() == nod_domain::capability::builtin::STORE_PULL
+                    || capability.as_str() == nod_domain::capability::builtin::STORE_SERVE
+            })
+            || !node_config.build.adapters.is_empty();
+        let mut store_path = None;
+        if store_needed {
+            let store_iroh = match &iroh {
+                Some(transport) => Some(transport.clone()),
+                None if node_config.transport.iroh.enabled => Some(
+                    IrohTransport::bind_with_options(
+                        &node_config.transport.iroh,
+                        &keypair,
+                        IrohBindOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        NodError::config(format!("cannot start Iroh endpoint: {error}"))
+                    })?,
+                ),
+                None => None,
+            };
+            if iroh.is_none() {
+                iroh = store_iroh.clone();
+            }
+            store_path = Some(
+                RuntimeStorePath::start(
+                    &node_config,
+                    Some(keypair.clone()),
+                    store_iroh.as_ref(),
+                    None,
+                )
+                .await?,
+            );
+        }
+        let runtime = if artifacts.is_some() || store_path.is_some() {
+            Some(CliArtifactRuntime {
+                artifacts,
+                store_path,
+                iroh,
+            })
         } else {
             None
         };
-        let artifact_service = runtime.as_ref().map(CliArtifactRuntime::service);
+        let artifact_service = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.artifacts.as_ref())
+            .map(|artifacts| artifacts.service());
+        let store_path_service = runtime
+            .as_ref()
+            .and_then(CliArtifactRuntime::store_path_service);
         let iroh_transport = runtime.as_ref().and_then(|runtime| runtime.iroh.clone());
         let ctx = production_with_config(
             flake_path,
@@ -559,6 +642,7 @@ impl Governance {
             &node_config,
             keypair,
             artifact_service,
+            store_path_service,
             iroh_transport,
         )?;
         Ok((ctx, runtime))
@@ -676,12 +760,21 @@ pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodErr
         node_config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
-    let local_build_artifacts =
+    let store_path_service = ctx.store_path_service_opt();
+    let mut local_build_artifacts =
         LocalBuildArtifactTransfer::new(build_artifacts_root(state_dir)).with_nix_store(nix_store);
-    let build_artifacts: Arc<dyn BuildArtifactTransferPort> = match ctx.artifact_service_opt() {
-        Some(service) => Arc::new(
-            RemoteBuildArtifactTransfer::new(local_build_artifacts).with_artifacts(service),
-        ),
+    if let Some(service) = &store_path_service {
+        local_build_artifacts = local_build_artifacts.with_store_distribution(service.clone());
+    }
+    let build_artifacts: Arc<dyn BuildContentTransferPort> = match ctx.artifact_service_opt() {
+        Some(service) => {
+            let mut remote =
+                RemoteBuildArtifactTransfer::new(local_build_artifacts).with_artifacts(service);
+            if let Some(store) = &store_path_service {
+                remote = remote.with_store_distribution(store.clone());
+            }
+            Arc::new(remote)
+        }
         None => Arc::new(local_build_artifacts),
     };
     Ok(ctx

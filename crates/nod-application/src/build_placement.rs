@@ -393,12 +393,16 @@ fn eligible_exec_build(host: &HostEntity) -> bool {
             }))
 }
 
-/// Remote builders must export built closures through the artifact store.
+/// Remote builders must publish built closures through core store serving.
 fn export_capable(host: &HostEntity) -> bool {
-    host.nod_config
-        .node
-        .as_ref()
-        .is_some_and(|node| node.artifacts.enabled && node.store.serve.enabled)
+    host.nod_config.node.as_ref().is_some_and(|node| {
+        node.store.serve.enabled
+            && node
+                .capabilities
+                .enabled
+                .iter()
+                .any(|capability| capability.as_str() == "store.serve")
+    })
 }
 
 async fn target_self_candidate(
@@ -802,8 +806,6 @@ mod tests {
             r#"
 [capabilities]
 enabled = ["exec.build", "store.serve"]
-[artifacts]
-enabled = true
 [store.serve]
 enabled = true
 "#,
@@ -854,7 +856,7 @@ enabled = true
         assert!(resolved
             .iter()
             .all(|item| item.error.is_none() && !item.candidates.is_empty()));
-        // Only builders with artifacts + store.serve are eligible; plain is excluded.
+        // Only builders with store.serve enabled are eligible; plain is excluded.
         let primaries: Vec<String> = resolved
             .iter()
             .map(|item| {
@@ -883,7 +885,7 @@ enabled = true
     }
 
     #[tokio::test]
-    async fn pool_excludes_builders_without_artifact_export() {
+    async fn pool_excludes_builders_without_store_serving() {
         let ctx = ctx_with(None);
         let mut incomplete = pool_builder("incomplete", &["builder"], &[]);
         incomplete
@@ -891,7 +893,8 @@ enabled = true
             .node
             .as_mut()
             .unwrap()
-            .artifacts
+            .store
+            .serve
             .enabled = false;
         let complete = pool_builder("complete", &["builder"], &[]);
         let resolved = resolve_target_build_candidates(

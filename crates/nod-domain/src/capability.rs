@@ -25,7 +25,7 @@ pub mod builtin {
     pub const EXEC_EVAL: &str = "exec.eval";
     /// Build a NixOS toplevel closure locally.
     pub const EXEC_BUILD: &str = "exec.build";
-    /// Distributed build step execution on a builder node (`build-graph-v1`).
+    /// Distributed build step execution on a builder node (`build-graph-v2`).
     pub const BUILD_EXECUTE: &str = "build.execute";
     /// Activate a closure locally.
     pub const EXEC_ACTIVATE: &str = "exec.activate";

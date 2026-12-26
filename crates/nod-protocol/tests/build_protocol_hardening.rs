@@ -1,4 +1,4 @@
-//! Deterministic hardening/fuzz tests for `build-graph-v1` protocol messages:
+//! Deterministic hardening/fuzz tests for `build-graph-v2` protocol messages:
 //! malformed/truncated/oversized frames, unknown fields, invalid/expired/stale
 //! signatures and bounds, feature negotiation, and seeded codec mutation fuzz.
 //! Runs offline in the normal gate with bounded iterations and no external
@@ -16,8 +16,8 @@ use nod_domain::build::message::{
     BUILD_MESSAGE_SCHEMA_VERSION, MAX_CANCEL_STEPS, MAX_CLAIM_LABELS,
 };
 use nod_domain::build::model::{
-    ArtifactRef, BuildOutputEvidence, BuildPlanHash, BuildProvenance, BuildStepResult, BuildUsage,
-    CanonicalDigest, GraphDigest, VerificationRecord,
+    ArtifactRef, BuildContentRef, BuildOutputEvidence, BuildPlanHash, BuildProvenance,
+    BuildStepResult, BuildUsage, CanonicalDigest, GraphDigest, VerificationRecord,
 };
 use nod_domain::canonical::canonicalize_value;
 use nod_domain::identity::{NodeKeypair, Nonce};
@@ -200,7 +200,7 @@ fn sample_result(lease: &BuildLease, builder: &NodeKeypair) -> BuildStepResult {
     let digest = CanonicalDigest::blake3_content(&ArtifactHash::of_bytes(payload));
     let mut evidence = BuildOutputEvidence {
         output: OutputName::parse("out").unwrap(),
-        artifact: ArtifactRef {
+        reference: BuildContentRef::Artifact(ArtifactRef {
             content_hash: ArtifactHash::of_bytes(payload),
             size_bytes: payload.len() as u64,
             artifact_id: Some("artifact-leaf".into()),
@@ -208,7 +208,7 @@ fn sample_result(lease: &BuildLease, builder: &NodeKeypair) -> BuildStepResult {
             manifest_hash: None,
             source_ticket: None,
             signatures: Vec::new(),
-        },
+        }),
         canonical_digest: digest,
         provenance: BuildProvenance {
             step_id: step_id(),
@@ -429,7 +429,7 @@ fn signed_build_messages_round_trip_and_reject_tampering_expiry_and_unknown_fiel
 
     // Schema version and zero fencing/epoch/sequence are rejected.
     let mut bad_schema = sample_lease(&coordinator, &builder);
-    bad_schema.schema_version = 2;
+    bad_schema.schema_version = 1;
     bad_schema.signature = None;
     assert!(bad_schema.validate_fields().is_err());
     let mut bad_epoch = sample_lease(&coordinator, &builder);
@@ -738,7 +738,7 @@ fn build_graph_feature_requires_explicit_negotiation_without_silent_downgrade() 
     let lookalike = negotiate_features(
         &[
             "capabilities-v1".to_string(),
-            "build-graph-v1-preview".to_string(),
+            "build-graph-v2-preview".to_string(),
         ],
         &capabilities,
         &available,

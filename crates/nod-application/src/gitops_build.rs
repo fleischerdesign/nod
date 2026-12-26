@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use nod_domain::build::descriptor::{AuthorityId, CandidateId, IsolationPolicy, PlatformLabel};
 use nod_domain::build::error::BuildError;
+use nod_domain::build::model::BuildContentRef;
 use nod_domain::build::model::{
     BuildAuthorityPolicy, BuildRequest, BuildRequestConstraints, SourcePin,
 };
@@ -27,7 +28,7 @@ use nod_domain::build::plan::{BuildPlan, BuildPlanLimits, BuildTrustPolicy, Dist
 use nod_domain::build::{
     BuildCandidate, BuildGraph, BuildSystemId, TargetSelector, VerificationMode,
 };
-use nod_domain::closure::{ArtifactTransfer, ClosureProvenance, RealizedClosure};
+use nod_domain::closure::{ClosureProvenance, RealizedClosure};
 use nod_domain::control::ScopeSummary;
 use nod_domain::errors::NodError;
 use nod_domain::gitops::{
@@ -288,11 +289,7 @@ pub async fn plan_gitops_distributed_builds(
 fn trusted_builder_nodes(node_config: Option<&NodeConfig>) -> Vec<NodeId> {
     let mut nodes = Vec::new();
     if let Some(node) = node_config {
-        for raw in &node.artifacts.trusted_nodes {
-            if let Ok(node_id) = NodeId::parse_hex(raw) {
-                nodes.push(node_id);
-            }
-        }
+        nodes.extend(node.store.trust.trusted_nodes.iter().copied());
     }
     nodes.sort();
     nodes.dedup();
@@ -374,9 +371,8 @@ fn distributed_candidates(
             metadata: BTreeMap::new(),
         }
     };
-    let local_builder_eligible = node_config.is_some_and(|node| {
-        node.is_build_builder() && node.artifacts.enabled && node.store.serve.enabled
-    });
+    let local_builder_eligible =
+        node_config.is_some_and(|node| node.is_build_builder() && node.store.serve.enabled);
     let pool = &config.pool;
     for selector in pool {
         match selector.as_str() {
@@ -502,7 +498,7 @@ fn distributed_host_candidate(
     };
     if is_self {
         let node = local_node_config?;
-        if !node.is_build_builder() || !node.artifacts.enabled || !node.store.serve.enabled {
+        if !node.is_build_builder() || !node.store.serve.enabled {
             return None;
         }
         if !node.build.adapters.contains(adapter_id) {
@@ -540,7 +536,6 @@ fn distributed_host_candidate(
             .iter()
             .any(|capability| capability.as_str() == "build.execute");
     if !advertises_execute
-        || !node.artifacts.enabled
         || !node.store.serve.enabled
         || !node
             .capabilities
@@ -656,11 +651,18 @@ pub async fn execute_gitops_distributed_target(
                 target_ref.step_id, target_ref.output
             )))
         })?;
-    let path = evidence.artifact.native_locator.clone().ok_or_else(|| {
-        NodError::build(BuildError::OutputMismatch(
-            "target output evidence has no native locator".into(),
-        ))
-    })?;
+    let closure_reference = match &evidence.reference {
+        BuildContentRef::StoreClosure(reference) => reference,
+        BuildContentRef::Artifact(_) => {
+            return Err(NodError::build(BuildError::OutputMismatch(
+                "distributed build output evidence did not carry a store closure reference".into(),
+            )))
+        }
+    };
+    closure_reference
+        .validate()
+        .map_err(|error| NodError::build(BuildError::VerificationFailed(error.to_string())))?;
+    let path = closure_reference.root.clone();
     if let Some(expected) = expected_closure {
         if !expected.is_empty() && path != expected {
             return Err(NodError::build(BuildError::OutputMismatch(format!(
@@ -670,30 +672,25 @@ pub async fn execute_gitops_distributed_target(
         }
     }
     let builder_node_id = evidence.provenance.builder_node_id;
+    if closure_reference.source_node_id != builder_node_id {
+        return Err(NodError::build(BuildError::OutputMismatch(format!(
+            "store closure reference signer {} does not match output builder {}",
+            closure_reference.source_node_id, builder_node_id
+        ))));
+    }
     let builder = plan
         .candidates
         .iter()
         .find(|candidate| candidate.node_id == Some(builder_node_id))
         .map(|candidate| candidate.candidate_id.to_string())
         .unwrap_or_else(|| builder_node_id.to_hex());
-    let manifest_hash = evidence.artifact.manifest_hash.clone().ok_or_else(|| {
-        NodError::build(BuildError::OutputMismatch(
-            "final closure artifact has no manifest hash".into(),
-        ))
-    })?;
-    let artifact = Some(ArtifactTransfer {
-        manifest_hash,
-        source_ticket: evidence.artifact.source_ticket.clone(),
-        serving_node_id: Some(builder_node_id.to_hex()),
-        artifact_id: evidence.artifact.artifact_id.clone(),
-    });
     Ok(RealizedClosure {
         target: prepared.host.clone(),
         path: std::path::PathBuf::from(path),
         provenance: Some(ClosureProvenance {
             builder,
             builder_node_id: Some(builder_node_id.to_hex()),
-            artifact,
+            store_closure: Some(closure_reference.clone()),
         }),
     })
 }
@@ -1058,16 +1055,16 @@ mod tests {
         let mut config = NodeConfig::parse(
             r#"
 [capabilities]
-enabled = ["desired.gitops"]
+enabled = ["desired.gitops", "build.execute", "store.serve", "store.pull"]
 [build]
 adapters = ["fake"]
-[artifacts]
+[store.serve]
 enabled = true
 "#,
         )
         .unwrap();
         if let Some(node_id) = trusted {
-            config.artifacts.trusted_nodes = vec![node_id.to_hex()];
+            config.store.trust.trusted_nodes = vec![node_id];
         }
         let ctx = AppContext::new(
             Arc::new(NoEvaluator),
@@ -1084,8 +1081,6 @@ enabled = true
             r#"
 [capabilities]
 enabled = ["build.execute", "store.serve", "store.pull"]
-[artifacts]
-enabled = true
 [store.serve]
 enabled = true
 [build]

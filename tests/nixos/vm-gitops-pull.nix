@@ -230,11 +230,6 @@ in
     ipv6 = false
     port = 0
 
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{target_id}"]
-
-
     [store.trust]
     trusted_nodes = ["{target_id}"]
     require_nix_signatures = false
@@ -281,11 +276,6 @@ in
     ipv4 = true
     ipv6 = false
     port = 4101
-
-    [artifacts]
-    enabled = true
-    trusted_nodes = ["{control_id}"]
-
 
     [store.trust]
     trusted_nodes = ["{control_id}"]
@@ -391,8 +381,6 @@ in
             "            daemon = { enable = false; };\n"
             "            node = {\n"
             '              capabilities.enabled = [ "desired.gitops" "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
-            "              artifacts.enabled = true;\n"
-            f'              artifacts.trustedNodes = [ "{control_id}" ];\n'
             f'              store.trust.trustedNodes = [ "{control_id}" ];\n'
             "              store.trust.requireNixSignatures = false;\n"
             '              gitops.pull = { enabled = true; actions = [ "switch" "boot" "rollback" ]; };\n'

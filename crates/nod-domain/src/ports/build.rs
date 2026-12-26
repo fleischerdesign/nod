@@ -23,8 +23,9 @@ use crate::build::message::{
     BuildCancel, BuildClaim, BuildLeaseAck, BuildProgress, BuildStepResultAck,
 };
 use crate::build::model::{
-    validate_text, ArtifactRef, BuildGraph, BuildOutputEvidence, BuildPlanHash, BuildRequest,
-    BuildStep, BuildStepResult, BuildUsage, GraphDigest, SourcePin, VerificationRecord,
+    validate_text, ArtifactRef, BuildContentRef, BuildGraph, BuildOutputEvidence, BuildPlanHash,
+    BuildRequest, BuildStep, BuildStepResult, BuildUsage, GraphDigest, SourcePin,
+    VerificationRecord,
 };
 use crate::build::scheduler::CachedOutputPresence;
 use crate::build::state::BuildCampaignState;
@@ -124,40 +125,67 @@ pub trait BuildPlannerPort: Send + Sync {
     ) -> Result<BuildPlannerOutcome, NodError>;
 }
 
-/// Input artifact materialization descriptor attached to an execution request.
+/// Input content materialization descriptor attached to an execution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInputArtifactMaterialization {
-    /// Expected artifact reference.
-    pub artifact: ArtifactRef,
-    /// Signed artifact manifest, when already available.
+    /// Expected content reference (generic artifact or store closure).
+    pub reference: BuildContentRef,
+    /// Signed artifact manifest, when already available (Artifact only).
     pub manifest: Option<ArtifactManifest>,
-    /// Manifest hash to fetch, when no inline manifest is supplied.
+    /// Manifest hash to fetch, when no inline manifest is supplied (Artifact only).
     pub manifest_hash: Option<ArtifactHash>,
-    /// Remote/local artifact source, when fetch is needed.
+    /// Remote/local artifact source, when fetch is needed (Artifact only).
     pub source: Option<ArtifactSource>,
 }
 
 impl BuildInputArtifactMaterialization {
     /// Validates the materialization descriptors.
     pub fn validate(&self) -> Result<(), BuildError> {
-        self.artifact.validate()?;
-        if let Some(manifest) = &self.manifest {
-            manifest
-                .validate()
-                .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
-            if manifest.content_hash != self.artifact.content_hash {
-                return Err(BuildError::InputUntrusted(format!(
-                    "input manifest content hash {} does not match artifact ref {}",
-                    manifest.content_hash, self.artifact.content_hash
-                )));
+        self.reference.validate()?;
+        match &self.reference {
+            BuildContentRef::StoreClosure(_) => {
+                if self.manifest.is_some() || self.manifest_hash.is_some() || self.source.is_some()
+                {
+                    return Err(BuildError::InputUntrusted(
+                        "store closure input must not carry generic artifact manifest/source fields"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            BuildContentRef::Artifact(artifact) => {
+                if let Some(manifest) = &self.manifest {
+                    manifest
+                        .validate()
+                        .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
+                    if manifest.content_hash != artifact.content_hash {
+                        return Err(BuildError::InputUntrusted(format!(
+                            "input manifest content hash {} does not match artifact ref {}",
+                            manifest.content_hash, artifact.content_hash
+                        )));
+                    }
+                    if let Some(manifest_hash) = &self.manifest_hash {
+                        let bytes = manifest.canonical_bytes().map_err(|error| {
+                            BuildError::InputUntrusted(format!(
+                                "cannot canonicalize input manifest: {error}"
+                            ))
+                        })?;
+                        if ArtifactHash::of_bytes(&bytes) != *manifest_hash {
+                            return Err(BuildError::InputUntrusted(
+                                "input manifest hash does not match canonical inline manifest"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(source) = &self.source {
+                    source
+                        .validate()
+                        .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
+                }
+                Ok(())
             }
         }
-        if let Some(source) = &self.source {
-            source
-                .validate()
-                .map_err(|error| BuildError::InputUntrusted(error.to_string()))?;
-        }
-        Ok(())
     }
 }
 
@@ -450,45 +478,47 @@ pub trait BuildCampaignLockPort: Send + Sync {
     ) -> Result<Box<dyn BuildCampaignLockGuard>, NodError>;
 }
 
-/// Artifact-plane transfer/presence and GC-root lifecycle port used by build
-/// workers and coordinators. Large graphs/evidence stay content-addressed.
+/// Content transfer/presence and GC-root lifecycle port used by build workers
+/// and coordinators. Generic artifacts cover opaque content/graph documents;
+/// native store closures use `StorePathDistributionPort`.
 #[async_trait]
-pub trait BuildArtifactTransferPort: Send + Sync {
+pub trait BuildContentTransferPort: Send + Sync {
     /// Free bytes available for build storage preflight.
     async fn available_bytes(&self) -> Result<u64, NodError> {
         Ok(u64::MAX)
     }
 
-    /// Whether content for `artifact` is already present and verifiable.
-    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError>;
+    /// Whether content for `reference` is already present and verifiable.
+    async fn has_reference(&self, reference: &BuildContentRef) -> Result<bool, NodError>;
 
-    /// Fetches/materializes an input artifact and returns bytes transferred.
-    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError>;
+    /// Fetches/materializes an input reference and returns bytes transferred.
+    async fn materialize_reference(&self, reference: &BuildContentRef) -> Result<u64, NodError>;
 
-    /// Fetches and verifies an artifact's remote payload/manifest without
-    /// trusting an already-present local store path, returning its canonical
-    /// adapter digest when the transport can verify it (used for independent
-    /// rebuild verification). Returns `None` when unavailable.
-    async fn verify_artifact_digest(
+    /// Verifies a reference's remote content/digest without trusting or
+    /// importing an already-present local store path; returns the canonical
+    /// output digest when the transport can verify it.
+    async fn verify_reference_digest(
         &self,
-        artifact: &ArtifactRef,
+        reference: &BuildContentRef,
     ) -> Result<Option<crate::build::model::CanonicalDigest>, NodError> {
-        let _ = artifact;
+        let _ = reference;
         Ok(None)
     }
 
-    /// Publishes one produced output artifact for coordinator/target transfer,
-    /// returning bytes published.
+    /// Publishes one produced output reference for transfer and verifies the
+    /// serving publication, returning bytes published.
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError>;
 
     /// Stores a content-addressed graph document, returning its artifact ref.
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError>;
 
-    /// Publishes/prepares one external adapter input locator (for example a
-    /// Nix store path) as a transferable artifact when the runtime supports
-    /// artifact-plane transfer. Returns `None` when the input is local-only or
-    /// not preparable.
-    async fn prepare_external_input(&self, locator: &str) -> Result<Option<ArtifactRef>, NodError> {
+    /// Publishes/prepares one external input locator as a transferable
+    /// reference (Nix store paths become store closures; opaque locators may
+    /// use the generic artifact plane), or `None` when local-only/missing.
+    async fn prepare_external_input(
+        &self,
+        locator: &str,
+    ) -> Result<Option<BuildContentRef>, NodError> {
         let _ = locator;
         Ok(None)
     }
@@ -524,10 +554,10 @@ pub trait BuildArtifactTransferPort: Send + Sync {
     }
 }
 
-/// Signed build-graph-v1 message transport port (node protocol adapter).
+/// Signed build-graph-v2 message transport port (node protocol adapter).
 ///
 /// Implementations resolve the remote node identity to its transport
-/// connection and require negotiated `build-graph-v1`; no transport-specific
+/// connection and require negotiated `build-graph-v2`; no transport-specific
 /// types leak into application code.
 #[async_trait]
 pub trait BuildTransportPort: Send + Sync {
@@ -591,7 +621,7 @@ pub trait BuildTransportPort: Send + Sync {
     }
 }
 
-/// Node-protocol handler port for incoming `build-graph-v1` messages.
+/// Node-protocol handler port for incoming `build-graph-v2` messages.
 ///
 /// Transport adapters verify framing/feature negotiation and authenticated
 /// peer identity, then invoke these typed handlers. Handlers enforce
@@ -1328,5 +1358,72 @@ mod tests {
             OutputName::parse("x").unwrap(),
             BuildOutputName::parse("y").unwrap(),
         );
+    }
+    #[test]
+    fn content_ref_materialization_rejects_generic_fields_on_store_closures() {
+        use crate::build::model::BuildContentRef;
+        use crate::store_path::StoreClosureRef;
+        let reference = StoreClosureRef {
+            root: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-out".into(),
+            closure_digest: ArtifactHash::of_bytes(b"closure"),
+            source_node_id: test_node_id(2),
+            source_ticket: Some("nod-iroh:v1:ticket".into()),
+        };
+        let valid = BuildInputArtifactMaterialization {
+            reference: BuildContentRef::StoreClosure(reference.clone()),
+            manifest: None,
+            manifest_hash: None,
+            source: None,
+        };
+        valid.validate().unwrap();
+        let manifest = ArtifactManifest {
+            artifact_id: "artifact-1".into(),
+            version: crate::artifact::ARTIFACT_MANIFEST_VERSION,
+            kind: crate::artifact::ArtifactKind::generic(),
+            content_hash: ArtifactHash::of_bytes(b"x"),
+            size_bytes: 1,
+            chunks: Vec::new(),
+            nix_store_path: None,
+            nix: None,
+            serving_node_id: test_node_id(3),
+            manifest_signature: None,
+            created_at: from_unix_secs(1_700_000_000),
+            metadata: BTreeMap::new(),
+        };
+        let with_manifest = BuildInputArtifactMaterialization {
+            reference: BuildContentRef::StoreClosure(reference.clone()),
+            manifest: Some(manifest.clone()),
+            manifest_hash: None,
+            source: None,
+        };
+        assert!(matches!(
+            with_manifest.validate(),
+            Err(BuildError::InputUntrusted(_))
+        ));
+        let with_source = BuildInputArtifactMaterialization {
+            reference: BuildContentRef::StoreClosure(reference),
+            manifest: None,
+            manifest_hash: None,
+            source: Some(ArtifactSource::new("iroh", "nod-iroh:v1:ticket").unwrap()),
+        };
+        assert!(matches!(
+            with_source.validate(),
+            Err(BuildError::InputUntrusted(_))
+        ));
+        let artifact = BuildInputArtifactMaterialization {
+            reference: BuildContentRef::Artifact(ArtifactRef {
+                content_hash: ArtifactHash::of_bytes(b"x"),
+                size_bytes: 1,
+                artifact_id: Some("artifact-1".into()),
+                native_locator: None,
+                manifest_hash: None,
+                source_ticket: None,
+                signatures: Vec::new(),
+            }),
+            manifest: None,
+            manifest_hash: None,
+            source: None,
+        };
+        artifact.validate().unwrap();
     }
 }

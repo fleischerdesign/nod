@@ -1,16 +1,17 @@
 //! Application rollout recorder and pure helpers shared by GitOps sync and
 //! fleet deployment paths.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use nod_domain::closure::{ArtifactTransfer, ClosureProvenance, RealizedClosure};
+use nod_domain::closure::{ClosureProvenance, RealizedClosure};
 use nod_domain::errors::NodError;
 use nod_domain::health::HealthVerdict;
 use nod_domain::node_config::GitOpsPullAction;
-use nod_domain::permit::PullArtifactSource;
+use nod_domain::permit::StoreClosureSource;
 use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
 use nod_domain::rollout::{
     GitOpsBuildProvenance, GitOpsBuildResult, GitOpsBuildResultState, GitOpsHostRolloutState,
@@ -47,8 +48,10 @@ pub struct PullPermitDraft {
     pub action: GitOpsPullAction,
     /// Expected closure store path (empty for rollback).
     pub expected_closure: String,
-    /// Ordered artifact sources.
-    pub artifact_sources: Vec<PullArtifactSource>,
+    /// Pinned verified closure digest (empty for rollback when unset).
+    pub expected_closure_digest: String,
+    /// Ordered store-path sources.
+    pub store_sources: Vec<StoreClosureSource>,
     /// Rollout authority epoch.
     pub authority_epoch: u64,
     /// Monotonic per-target sequence.
@@ -66,6 +69,8 @@ pub struct RolloutPermitContext {
     pub authority_epoch: u64,
     /// Mutable persisted rollout recorder.
     pub recorder: Arc<RolloutRecorder>,
+    /// Deterministic optional earlier-wave store sources keyed by target host.
+    pub earlier_wave_sources: BTreeMap<String, Vec<StoreClosureSource>>,
 }
 
 /// Synchronized rollout state with optional atomic persistence.
@@ -243,22 +248,10 @@ pub fn realized_closure_from_build(result: &GitOpsBuildResult) -> Option<Realize
 
 /// Converts persisted provenance into closure provenance.
 pub fn provenance_from_build(provenance: &GitOpsBuildProvenance) -> ClosureProvenance {
-    let artifact = provenance
-        .manifest_hash
-        .as_ref()
-        .map(|manifest_hash| ArtifactTransfer {
-            manifest_hash: manifest_hash.clone(),
-            source_ticket: provenance.source_ticket.clone(),
-            serving_node_id: provenance
-                .serving_node_id
-                .clone()
-                .or_else(|| provenance.builder_node_id.clone()),
-            artifact_id: None,
-        });
     ClosureProvenance {
         builder: provenance.builder.clone(),
         builder_node_id: provenance.builder_node_id.clone(),
-        artifact,
+        store_closure: provenance.store_closure.clone(),
     }
 }
 
@@ -267,18 +260,7 @@ pub fn provenance_to_build(provenance: &ClosureProvenance) -> GitOpsBuildProvena
     GitOpsBuildProvenance {
         builder: provenance.builder.clone(),
         builder_node_id: provenance.builder_node_id.clone(),
-        manifest_hash: provenance
-            .artifact
-            .as_ref()
-            .map(|artifact| artifact.manifest_hash.clone()),
-        source_ticket: provenance
-            .artifact
-            .as_ref()
-            .and_then(|artifact| artifact.source_ticket.clone()),
-        serving_node_id: provenance
-            .artifact
-            .as_ref()
-            .and_then(|artifact| artifact.serving_node_id.clone()),
+        store_closure: provenance.store_closure.clone(),
     }
 }
 

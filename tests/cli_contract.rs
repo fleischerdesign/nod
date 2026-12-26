@@ -823,7 +823,7 @@ fn cache_cli_operations_run_against_strict_node_config() {
 fn pull_status_json_and_human_output_read_the_target_queue() {
     use nod::domain::identity::{NodeKeypair, Nonce, Signature};
     use nod::domain::node_config::GitOpsPullAction;
-    use nod::domain::permit::{GitOpsPermit, PullArtifactSource, PullPermitState};
+    use nod::domain::permit::{GitOpsPermit, PullPermitState, StoreClosureSource};
     use nod::domain::ports::pull_permit::PullPermitStatePort;
     use nod::infrastructure::state::PrivatePullPermitStore;
 
@@ -852,10 +852,10 @@ fn pull_status_json_and_human_output_read_the_target_queue() {
         target_host: "host-a".into(),
         action: GitOpsPullAction::Switch,
         expected_closure: format!("/nix/store/{}", "0".repeat(32) + "-host-a"),
-        artifact_sources: vec![PullArtifactSource {
+        expected_closure_digest: "b".repeat(64),
+        store_sources: vec![StoreClosureSource {
             node_id: authority.node_id(),
             source_ticket: "nod-iroh:v1:ticket".into(),
-            manifest_hash: "b".repeat(64),
         }],
         authority_epoch: 1,
         sequence: 1,

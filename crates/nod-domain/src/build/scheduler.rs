@@ -12,7 +12,7 @@ use crate::build::descriptor::{BuildSystemId, CampaignId, OutputName, StepId, Ve
 use crate::build::error::BuildError;
 use crate::build::lease::{check_result_fencing, BuildLeaseIdentity};
 use crate::build::model::{
-    ArtifactRef, BuildGraph, BuildStep, BuildUsage, CanonicalDigest, VerificationRecord,
+    BuildContentRef, BuildGraph, BuildStep, BuildUsage, CanonicalDigest, VerificationRecord,
 };
 use crate::build::plan::{BuildBatchingPolicy, BuildCandidate, BuildPlanLimits, BuildTrustPolicy};
 use crate::build::state::{
@@ -123,9 +123,9 @@ pub struct CachedOutputPresence {
     /// Canonical content/NAR digest, when known.
     #[serde(default)]
     pub canonical_digest: Option<CanonicalDigest>,
-    /// Artifact reference, when known.
+    /// Content reference, when known.
     #[serde(default)]
-    pub artifact: Option<ArtifactRef>,
+    pub reference: Option<BuildContentRef>,
     /// Whether provenance/signature is trusted by policy.
     #[serde(default)]
     pub trusted: bool,
@@ -164,7 +164,7 @@ pub fn evaluate_cached_outputs(
                 spec.name
             )));
         };
-        if !entry.present || entry.artifact.is_none() {
+        if !entry.present || entry.reference.is_none() {
             return Ok(CacheDecision::Rebuild(format!(
                 "output `{}` is not present",
                 spec.name
@@ -540,7 +540,9 @@ pub fn cached_digest_map(
 }
 
 /// Helper returning the content hash of an artifact ref (test/status).
-pub fn artifact_content_hash(artifact: &ArtifactRef) -> &crate::artifact::ArtifactHash {
+pub fn artifact_content_hash(
+    artifact: &crate::build::model::ArtifactRef,
+) -> &crate::artifact::ArtifactHash {
     &artifact.content_hash
 }
 
@@ -556,7 +558,8 @@ mod tests {
         LeaseId, NetworkPolicy, PlatformLabel, RebuildVerifiability,
     };
     use crate::build::model::{
-        ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildOutputSpec, OutputRef, SourcePin,
+        ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildOutputSpec,
+        OutputRef, SourcePin,
     };
     use crate::build::plan::{BuildBatchingPolicy, BuildPlan, BuildPlanLimits, BuildTrustPolicy};
     use crate::identity::NodeId;
@@ -1006,7 +1009,7 @@ mod tests {
             output: OutputName::parse("out").unwrap(),
             present: true,
             canonical_digest: Some(digest.clone()),
-            artifact: Some(artifact.clone()),
+            reference: Some(BuildContentRef::Artifact(artifact.clone())),
             trusted: true,
             verification: Some(VerificationRecord::verified(
                 VerificationMode::TrustedBuilder,

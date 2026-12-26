@@ -32,10 +32,10 @@ use nod_domain::build::message::{
     BuildCancel, BuildClaim, BuildProgress, BuildProgressPhase, BuildStepResultAck,
 };
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildGraph, BuildInput, BuildOutputEvidence,
-    BuildOutputSpec, BuildProvenance, BuildRequest, BuildRequestConstraints, BuildStep,
-    BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, OutputRef, SourcePin,
-    VerificationRecord,
+    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildGraph, BuildInput,
+    BuildOutputEvidence, BuildOutputSpec, BuildProvenance, BuildRequest, BuildRequestConstraints,
+    BuildStep, BuildStepResult, BuildStepResultStatus, BuildUsage, CanonicalDigest, OutputRef,
+    SourcePin, VerificationRecord,
 };
 use nod_domain::build::plan::{
     BuildBatchingPolicy, BuildCandidate, BuildPlan, BuildPlanLimits, BuildTrustPolicy,
@@ -52,8 +52,8 @@ use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
-    build_action, BuildArtifactTransferPort, BuildBuilderStatePort, BuildCampaignLockPort,
-    BuildCampaignStatePort, BuildCanonicalDigestRequest, BuildEventSinkPort, BuildLifecycleEvent,
+    build_action, BuildBuilderStatePort, BuildCampaignLockPort, BuildCampaignStatePort,
+    BuildCanonicalDigestRequest, BuildContentTransferPort, BuildEventSinkPort, BuildLifecycleEvent,
     BuildPolicyContext, BuildPolicyDecision, BuildPolicyPort, BuildStepExecutionRequest,
     BuildStepExecutorPort, BuildStepVerifierPort, BuildSystemAdapter, BuildTransportPort,
     BuildUsagePort, BuildUsageRecord, BuildVerificationOutcome, BuildVerificationRequest,
@@ -303,17 +303,24 @@ impl TestTransfer {
 }
 
 #[async_trait]
-impl BuildArtifactTransferPort for TestTransfer {
+impl BuildContentTransferPort for TestTransfer {
     async fn available_bytes(&self) -> Result<u64, NodError> {
         Ok(self.available.load(Ordering::SeqCst))
     }
 
-    async fn has_artifact(&self, artifact: &ArtifactRef) -> Result<bool, NodError> {
-        self.inner.has_artifact(artifact).await
+    async fn has_reference(&self, reference: &BuildContentRef) -> Result<bool, NodError> {
+        self.inner.has_reference(reference).await
     }
 
-    async fn fetch_input(&self, artifact: &ArtifactRef) -> Result<u64, NodError> {
-        self.inner.fetch_input(artifact).await
+    async fn materialize_reference(&self, reference: &BuildContentRef) -> Result<u64, NodError> {
+        self.inner.materialize_reference(reference).await
+    }
+
+    async fn verify_reference_digest(
+        &self,
+        reference: &BuildContentRef,
+    ) -> Result<Option<CanonicalDigest>, NodError> {
+        self.inner.verify_reference_digest(reference).await
     }
 
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError> {
@@ -322,6 +329,13 @@ impl BuildArtifactTransferPort for TestTransfer {
 
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError> {
         self.inner.put_graph(graph).await
+    }
+
+    async fn prepare_external_input(
+        &self,
+        locator: &str,
+    ) -> Result<Option<BuildContentRef>, NodError> {
+        self.inner.prepare_external_input(locator).await
     }
 
     async fn fetch_graph(
@@ -459,7 +473,7 @@ impl BuildStepExecutorPort for TestExecutor {
         };
         let mut evidence = BuildOutputEvidence {
             output: output_name.clone(),
-            artifact: ArtifactRef {
+            reference: BuildContentRef::Artifact(ArtifactRef {
                 content_hash: artifact.content_hash,
                 size_bytes: artifact.size_bytes,
                 artifact_id: Some(format!("artifact-{}", request.step.id)),
@@ -467,17 +481,22 @@ impl BuildStepExecutorPort for TestExecutor {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            },
+            }),
             canonical_digest: digest,
             provenance,
             verification: VerificationRecord::verified(request.verification),
             builder_signature: None,
         };
         evidence.sign(&self.keypair)?;
+        let size_bytes = evidence
+            .reference
+            .as_artifact()
+            .map(|artifact| artifact.size_bytes)
+            .unwrap_or(0);
         let usage = BuildUsage {
             bytes_in: 0,
-            bytes_out: evidence.artifact.size_bytes,
-            outputs_size_bytes: evidence.artifact.size_bytes,
+            bytes_out: size_bytes,
+            outputs_size_bytes: size_bytes,
             outputs_count: 1,
             wall_time_ms: 5,
             attempts: 1,
@@ -1055,7 +1074,7 @@ async fn cache_presence_skips_verified_steps_and_untrusted_presence_rebuilds() {
             output: OutputName::parse("out").unwrap(),
             present: true,
             canonical_digest: Some(output_digest(&leaf_a_payload)),
-            artifact: Some(ArtifactRef {
+            reference: Some(BuildContentRef::Artifact(ArtifactRef {
                 content_hash: artifact_ref.content_hash,
                 size_bytes: artifact_ref.size_bytes,
                 artifact_id: Some("cached-leaf-a".into()),
@@ -1063,7 +1082,7 @@ async fn cache_presence_skips_verified_steps_and_untrusted_presence_rebuilds() {
                 manifest_hash: None,
                 source_ticket: None,
                 signatures: Vec::new(),
-            }),
+            })),
             trusted: true,
             verification: Some(VerificationRecord::verified(
                 VerificationMode::TrustedBuilder,
@@ -1110,7 +1129,7 @@ async fn cache_presence_skips_verified_steps_and_untrusted_presence_rebuilds() {
             output: OutputName::parse("out").unwrap(),
             present: true,
             canonical_digest: Some(output_digest(&leaf_a_payload)),
-            artifact: Some(artifact_ref.clone()),
+            reference: Some(BuildContentRef::Artifact(artifact_ref.clone())),
             trusted: false,
             verification: Some(VerificationRecord::verified(
                 VerificationMode::TrustedBuilder,
@@ -1850,7 +1869,7 @@ async fn campaign_resume_corruption_lock_duplicate_and_stale_result_rejection() 
     let artifact = transfer.put_output(&payload).await;
     let mut evidence = BuildOutputEvidence {
         output: OutputName::parse("out").unwrap(),
-        artifact: ArtifactRef {
+        reference: BuildContentRef::Artifact(ArtifactRef {
             content_hash: artifact.content_hash,
             size_bytes: artifact.size_bytes,
             artifact_id: Some("artifact-leaf-a".into()),
@@ -1858,7 +1877,7 @@ async fn campaign_resume_corruption_lock_duplicate_and_stale_result_rejection() 
             manifest_hash: None,
             source_ticket: None,
             signatures: Vec::new(),
-        },
+        }),
         canonical_digest: output_digest(&payload),
         provenance: BuildProvenance {
             step_id: StepId::parse("leaf-a").unwrap(),

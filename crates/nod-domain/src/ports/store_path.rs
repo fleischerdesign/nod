@@ -18,10 +18,12 @@ use crate::store_path::manifest::{
     StorePathManifest, StorePathManifestChunkPage, StorePathManifestHeader, StorePathMetadata,
 };
 use crate::store_path::request::{
-    ExportedNar, PublishedRoot, StorePathChunkData, StorePathChunkRequest, StorePathGcLease,
-    StorePathImportOutcome, StorePathLockKind, StorePathManifestRequest, StorePathStageChunkNeed,
-    StorePathStageLease, StorePathStageRelease, StorePathStageStats, StorePathValidity,
+    ExportedNar, PublishedRoot, StoreClosurePullRequest, StoreClosureSummary, StorePathChunkData,
+    StorePathChunkRequest, StorePathGcLease, StorePathImportOutcome, StorePathLockKind,
+    StorePathManifestRequest, StorePathStageChunkNeed, StorePathStageLease, StorePathStageRelease,
+    StorePathStageStats, StorePathValidity, StorePullReport,
 };
+use crate::store_path::StoreClosureRef;
 
 /// Streaming sorted closure metadata reader (bounded batches).
 #[async_trait]
@@ -200,6 +202,47 @@ pub trait StorePathServePort: Send + Sync {
         peer: NodeId,
         request: StorePathChunkRequest,
     ) -> Result<Box<dyn StorePathChunkStream>, StorePathError>;
+}
+
+/// Core store-path distribution operations used by GitOps and build callers.
+///
+/// Implemented by `StoreDistributionService`; callers never manipulate store
+/// registries, manifests or transport files directly.
+#[async_trait]
+pub trait StorePathDistributionPort: Send + Sync {
+    /// Publishes a local closure root for serving and returns its pinned ref.
+    async fn publish_closure(
+        &self,
+        root: &str,
+        owner: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<StoreClosureRef, StorePathError>;
+
+    /// Removes a published root registration (idempotent).
+    async fn unpublish_closure(&self, root: &str) -> Result<(), StorePathError>;
+
+    /// Pulls and verifies a pinned closure, importing only missing paths.
+    async fn pull_closure(
+        &self,
+        request: StoreClosurePullRequest,
+    ) -> Result<StorePullReport, StorePathError>;
+
+    /// Streams closure pages/manifests/chunks from the reference source and
+    /// verifies all signatures, hashes and the closure digest without
+    /// importing anything; returns the root's canonical NAR digest.
+    async fn verify_closure_digest(
+        &self,
+        reference: &StoreClosureRef,
+    ) -> Result<crate::build::model::CanonicalDigest, StorePathError>;
+
+    /// Materializes a closure reference into the local store via delta pull.
+    async fn materialize_closure(
+        &self,
+        reference: &StoreClosureRef,
+    ) -> Result<StorePullReport, StorePathError>;
+
+    /// Scans and summarizes the local closure for `root`.
+    async fn closure_summary(&self, root: &str) -> Result<StoreClosureSummary, StorePathError>;
 }
 
 /// Shared bounded staging engine port (core scope or cache namespace scope).

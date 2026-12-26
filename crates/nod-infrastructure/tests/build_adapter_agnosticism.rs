@@ -19,7 +19,7 @@ use nod_application::build::{
 };
 use nod_application::build_campaign::campaign_summary;
 use nod_domain::build::state::{BuildCampaignPhase, BuildStepStatus};
-use nod_domain::ports::build::{BuildArtifactTransferPort, BuildEventSinkPort};
+use nod_domain::ports::build::{BuildContentTransferPort, BuildEventSinkPort};
 use nod_domain::time::from_unix_secs;
 
 fn at(offset: i64) -> nod_domain::time::Timestamp {
@@ -112,10 +112,10 @@ async fn second_non_nix_adapter_executes_distributed_plan_transfer_status_and_re
         assert_eq!(step.status, BuildStepStatus::Done);
         assert_eq!(step.outputs.len(), 1);
         let evidence = &step.outputs[0];
-        assert!(evidence.artifact.native_locator.is_none());
+        assert!(evidence.reference.native_locator().is_none());
         assert!(
-            transfer.has_artifact(&evidence.artifact).await.unwrap(),
-            "output artifact must be present/verifiable through the artifact port"
+            transfer.has_reference(&evidence.reference).await.unwrap(),
+            "output content reference must be present/verifiable through the transfer port"
         );
     }
     // Both builders ran at least one step; the parent step ran on one of them
