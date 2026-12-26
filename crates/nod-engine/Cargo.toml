@@ -1,6 +1,6 @@
 [package]
 name = "nod-engine"
-version = "5.0.1"
+version = "5.0.2"
 edition = "2021"
 description = "nod engine: composition root and reusable fleet engine library"
 license = "MIT OR Apache-2.0"

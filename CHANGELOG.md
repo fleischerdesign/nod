@@ -1,11 +1,50 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
-`v5.0.1` is the current release and `v4.0.0` is the first public tagged release.
+`v5.0.2` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (5.0.1):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (5.0.2):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 5.0.2 — 2026-12-26
+
+Patch release fixing NixOS-module host discovery for `nod daemon` ownership
+preflight. No runtime behavior, configuration behavior or API changes beyond
+accepting the module's actual JSON metadata encoding.
+
+### Fixes
+
+- **NixOS-module `nod.node` metadata parses cleanly**: the module emits
+  `config.nod.node` with camelCase keys and JSON `null` for unset optional
+  submodules such as `build`. `NodConfig.node` now normalizes camelCase module
+  keys to `NodeConfig`'s strict snake_case schema (preserving user-keyed maps)
+  and a present JSON `null` for `build` deserializes as `BuildConfig::default()`
+  instead of failing the whole flake metadata parse. TOML node config parsing,
+  serialization and unknown-field rejection remain unchanged.
+- Added regression coverage for JSON null `build`, TOML parity, camelCase
+  node-config normalization and the captured NixOS-module host metadata shape
+  (`crates/nod-infrastructure/tests/fixtures/nod-module-host-metadata.json`).
+
+### Verification
+
+Verified at the 5.0.2 release commit (2026-12-26) on Linux x86_64 with the Nix
+development shell and optimized release package build:
+
+- `nix develop -c cargo fmt --all -- --check` — passed.
+- `nix develop -c cargo clippy --all-targets --offline -- -D warnings` — passed.
+- `nix develop -c cargo test --no-fail-fast --offline` — **1466 passed, 0 failed, 13 ignored** (including the four new node-config/flake-metadata regression tests).
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files.
+- `nix build .#default --no-link --print-out-paths` — produced `...-nod-5.0.2`;
+  `bin/nod --version` reports `nod 5.0.2`.
+- `nix flake check` — all 14 checks passed: `providers`, `module-eval` and the
+  12 offline NixOS VM checks.
+- `nix build .#default --override-input nixpkgs-unstable
+  github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575 --no-link
+  --print-out-paths` — produced `...-nod-5.0.2` (`bin/nod --version` reports
+  `nod 5.0.2`), confirming the package builds with the consumer
+  `nixpkgs-unstable` pin.
 
 ## 5.0.1 — 2026-12-26
 

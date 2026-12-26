@@ -1,6 +1,6 @@
 [package]
 name = "nod-application"
-version = "5.0.1"
+version = "5.0.2"
 edition = "2021"
 description = "nod application layer: use cases, governance, catalog and ports composition"
 license = "MIT OR Apache-2.0"

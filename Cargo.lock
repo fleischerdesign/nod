@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "nod"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "nod-application"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "nod-coordinator"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "nod-domain"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "nod-engine"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "nod-application",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "nod-infrastructure"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2925,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "nod-node"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "nod-protocol"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "nod-testkit"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "axum",
