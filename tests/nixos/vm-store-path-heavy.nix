@@ -136,79 +136,83 @@ in
     assert not target.succeed(f"test -e {large} && echo present || true").strip()
 
     source_config = f"""
-[identity]
-key_path = "/root/source-node.key"
-[trust]
-tenant = "vm"
-trust_domain = "default"
-trust_anchors = ["{target_id}"]
-[state]
-root = "/var/lib/nod-source"
-[capabilities]
-enabled = ["transport.iroh", "store.serve", "store.pull"]
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{source_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
-[artifacts]
-enabled = false
-max_blob_bytes = 1024
-[store.trust]
-trusted_nodes = ["{target_id}"]
-trusted_nix_keys = []
-require_nix_signatures = false
-[store.serve]
-enabled = true
-serve_paths = ["{large}"]
-[store.limits]
-max_nar_bytes = 0
-# Keep the 9 GiB path to a small number of chunk streams: the source
-# re-exports the NAR per chunk stream, so default 64-chunk requests would
-# mean hundreds of 9 GiB exports.
-max_chunk_request_entries = 4096
-[store.transfer]
-max_parallel_chunks = 1
-[peers.target]
-node_id = "{target_id}"
-store_serve = true
-"""
+    [identity]
+    key_path = "/root/source-node.key"
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{target_id}"]
+    [state]
+    root = "/var/lib/nod-source"
+    [capabilities]
+    enabled = ["transport.iroh", "store.serve", "store.pull"]
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{source_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    [artifacts]
+    enabled = false
+    max_blob_bytes = 1024
+    [store.trust]
+    trusted_nodes = ["{target_id}"]
+    trusted_nix_keys = []
+    require_nix_signatures = false
+    [store.serve]
+    enabled = true
+    serve_paths = ["{large}"]
+    [store.limits]
+    max_nar_bytes = 0
+    # Keep the 9 GiB path to a small number of chunk streams: the source
+    # re-exports the NAR per chunk stream, so default 64-chunk requests would
+    # mean hundreds of 9 GiB exports.
+    max_chunk_request_entries = 4096
+    [store.transfer]
+    max_parallel_chunks = 1
+    request_timeout_secs = 1800
+    path_timeout_secs = 7200
+    [peers.target]
+    node_id = "{target_id}"
+    store_serve = true
+    """
     target_config = f"""
-[identity]
-key_path = "/root/target-node.key"
-[trust]
-tenant = "vm"
-trust_domain = "default"
-trust_anchors = ["{source_id}"]
-[state]
-root = "/var/lib/nod-target"
-[capabilities]
-enabled = ["transport.iroh", "store.pull"]
-[transport.iroh]
-enabled = true
-relay_mode = "direct_only"
-bind_addr = "{target_ip}"
-ipv4 = true
-ipv6 = false
-port = 0
-[artifacts]
-enabled = false
-max_blob_bytes = 1024
-[store.trust]
-trusted_nodes = ["{source_id}"]
-trusted_nix_keys = ["{public_key}"]
-require_nix_signatures = true
-[store.limits]
-max_nar_bytes = 0
-# Keep the 9 GiB path to a small number of chunk streams: the source
-# re-exports the NAR per chunk stream, so default 64-chunk requests would
-# mean hundreds of 9 GiB exports.
-max_chunk_request_entries = 4096
-[store.transfer]
-max_parallel_chunks = 1
-"""
+    [identity]
+    key_path = "/root/target-node.key"
+    [trust]
+    tenant = "vm"
+    trust_domain = "default"
+    trust_anchors = ["{source_id}"]
+    [state]
+    root = "/var/lib/nod-target"
+    [capabilities]
+    enabled = ["transport.iroh", "store.pull"]
+    [transport.iroh]
+    enabled = true
+    relay_mode = "direct_only"
+    bind_addr = "{target_ip}"
+    ipv4 = true
+    ipv6 = false
+    port = 0
+    [artifacts]
+    enabled = false
+    max_blob_bytes = 1024
+    [store.trust]
+    trusted_nodes = ["{source_id}"]
+    trusted_nix_keys = ["{public_key}"]
+    require_nix_signatures = true
+    [store.limits]
+    max_nar_bytes = 0
+    # Keep the 9 GiB path to a small number of chunk streams: the source
+    # re-exports the NAR per chunk stream, so default 64-chunk requests would
+    # mean hundreds of 9 GiB exports.
+    max_chunk_request_entries = 4096
+    [store.transfer]
+    max_parallel_chunks = 1
+    request_timeout_secs = 1800
+    path_timeout_secs = 7200
+    """
     source.succeed(f"cat > /root/source.toml <<'EOF'\n{source_config}\nEOF")
     target.succeed(f"cat > /root/target.toml <<'EOF'\n{target_config}\nEOF")
     source.succeed(
@@ -229,9 +233,16 @@ max_parallel_chunks = 1
     assert status == 0, pulled
     report = pulled["data"]
     assert report["paths_imported"] == 1, report
-    assert report["bytes_downloaded"] > 8 * 1024 * 1024 * 1024, report
+    assert report["bytes_missing"] > 8 * 1024 * 1024 * 1024, report
+    # The fixture is a sparse all-zero 9 GiB file: FastCDC yields repeated
+    # identical chunks, so the target legitimately fetches only unique chunk
+    # bytes (bytes_downloaded) while the 64-bit NAR/manifest path is streamed
+    # and imported in full.
+    assert report["bytes_downloaded"] >= 1, report
     assert report["gc_root"], report
-    target.succeed(f"test -e {large}")
+    assert target.succeed(f"stat -c %s {large}").strip() == str(9 * 1024 * 1024 * 1024)
+    assert target.succeed(f"readlink -f {report['gc_root']}").strip() == large
+    target.succeed(f"nix-store --verify-path {large}")
     source.execute("systemctl stop nod-source 2>/dev/null || true")
   '';
 }
