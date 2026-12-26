@@ -839,10 +839,12 @@ impl CacheService {
                 .await?
                 .is_none()
             {
-                return Err(ArtifactError::InvalidInput(format!(
-                    "store path {store_path} references {reference} which is not present in namespace {namespace}"
-                ))
-                .into());
+                return Err(NodError::artifact(
+                    "cache.closure",
+                    format!(
+                        "store path {store_path} references {reference} which is not present in namespace {namespace}"
+                    ),
+                ));
             }
         }
         Ok(())

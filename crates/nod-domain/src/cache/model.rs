@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use crate::artifact::{ArtifactError, ArtifactHash};
 use crate::cache::build_through::{CacheBuildThroughMetrics, CacheBuildThroughStatus};
-use crate::cache::errors::{parse_nix_public_key, parse_nix_signature, validate_nix_store_path};
+use crate::cache::errors::{
+    cache_closure, cache_path, cache_trust_nix, parse_nix_public_key, parse_nix_signature,
+    validate_nix_store_path,
+};
 use crate::cache::nix::{
     store_path_fingerprint, validate_ca_field, validate_reference_basename, NarInfo, NixSha256,
 };
@@ -488,9 +491,7 @@ pub fn cache_error_from_store_path(error: crate::store_path::StorePathError) -> 
         },
         E::Cancelled => ArtifactError::Cancelled,
         E::NotFound(_) => ArtifactError::NotFound(error.detail()),
-        E::Closure(_) | E::ClosureMismatch(_) | E::ClosureStale(_) => {
-            ArtifactError::InvalidInput(error.detail())
-        }
+        E::Closure(_) | E::ClosureMismatch(_) | E::ClosureStale(_) => cache_closure(error.detail()),
         E::Unavailable(_) | E::UnavailableFeature(_) | E::RateLimited(_) | E::Busy(_) => {
             ArtifactError::Unavailable(error.detail())
         }
@@ -595,7 +596,7 @@ impl StorePathManifest {
                 validate_nix_store_path(deriver)?;
                 let base = deriver
                     .strip_prefix("/nix/store/")
-                    .ok_or_else(|| ArtifactError::InvalidInput(deriver.clone()))?;
+                    .ok_or_else(|| cache_path(deriver.clone()))?;
                 validate_reference_basename(base)?;
                 Ok(Some(base.to_string()))
             }
@@ -609,7 +610,7 @@ impl StorePathManifest {
         for reference in &self.references {
             let base = reference
                 .strip_prefix("/nix/store/")
-                .ok_or_else(|| ArtifactError::InvalidInput(reference.clone()))?;
+                .ok_or_else(|| cache_path(reference.clone()))?;
             validate_reference_basename(base)?;
             names.push(base.to_string());
         }
@@ -819,17 +820,14 @@ impl CacheTrustPolicy {
             &self.trusted_nix_keys,
             &revoked,
         )
-        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))?
+        .map_err(cache_error_from_store_path)?
         {
             crate::store_path::trust::NixSignatureVerification::Trusted => Ok(()),
-            crate::store_path::trust::NixSignatureVerification::Revoked => {
-                Err(ArtifactError::SignatureInvalid(format!(
-                    "signature for {} is revoked",
-                    manifest.store_path
-                )))
-            }
+            crate::store_path::trust::NixSignatureVerification::Revoked => Err(cache_trust_nix(
+                format!("signature for {} is revoked", manifest.store_path),
+            )),
             crate::store_path::trust::NixSignatureVerification::MissingOrUntrusted => {
-                Err(ArtifactError::SignatureInvalid(format!(
+                Err(cache_trust_nix(format!(
                     "no trusted Nix signature for {}",
                     manifest.store_path
                 )))

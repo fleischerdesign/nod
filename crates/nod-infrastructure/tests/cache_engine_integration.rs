@@ -433,7 +433,7 @@ async fn trust_and_proof_of_possession_and_closure_and_quota_rules_hold() {
     let error = fixture.service.push_nar(bad).await.unwrap_err();
     assert!(matches!(
         error,
-        NodError::Artifact { ref code, .. } if code == "artifact.trust"
+        NodError::Artifact { ref code, .. } if code == "cache.trust.nix"
     ));
 
     // Proof-of-possession required for metadata-only duplicate commit.
@@ -488,7 +488,7 @@ async fn trust_and_proof_of_possession_and_closure_and_quota_rules_hold() {
         .unwrap_err();
     assert!(matches!(
         error,
-        NodError::Artifact { ref code, .. } if code == "artifact.invalid"
+        NodError::Artifact { ref code, .. } if code == "cache.closure"
     ));
     // With the reference present, the closure is accepted.
     let base_nar = nar_with_file("base.txt", b"base content");

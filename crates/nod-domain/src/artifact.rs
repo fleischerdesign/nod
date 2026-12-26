@@ -93,6 +93,14 @@ pub enum ArtifactError {
     /// Local I/O failure.
     #[error("artifact I/O error: {0}")]
     Io(String),
+    /// Error carrying a caller-classified stable machine code.
+    #[error("{detail}")]
+    Classified {
+        /// Stable machine code chosen by the owning subsystem.
+        code: &'static str,
+        /// Safe failure detail.
+        detail: String,
+    },
 }
 
 impl ArtifactError {
@@ -112,6 +120,7 @@ impl ArtifactError {
             ArtifactError::Unavailable(_) => "artifact.unavailable",
             ArtifactError::Conflict(_) => "artifact.conflict",
             ArtifactError::Io(_) => "artifact.io",
+            ArtifactError::Classified { code, .. } => code,
         }
     }
 }
