@@ -158,6 +158,16 @@ impl FakeNix {
         self.inner.lock().unwrap().metadata.get(store_path).cloned()
     }
 
+    fn closure_queries(&self) -> usize {
+        self.inner.lock().unwrap().closure_queries
+    }
+
+    fn remove_path(&self, store_path: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.metadata.remove(store_path);
+        inner.nars.remove(store_path);
+    }
+
     fn insert_conflict(&self, metadata: StorePathMetadata, nar: Vec<u8>) {
         let path = metadata.store_path.clone();
         let mut inner = self.inner.lock().unwrap();
@@ -2382,6 +2392,165 @@ async fn parallel_chunk_streams_are_bounded_and_request_batches_resume() {
     );
     // base (1 chunk) + root (25 chunks at 4 per request -> 7 streams).
     assert_eq!(opened, 8, "opened chunk streams: {opened}");
+}
+
+#[tokio::test]
+async fn serving_membership_index_avoids_repeated_closure_queries_and_fails_closed_on_stale_roots()
+{
+    let source = NodeKit::new(11);
+    let peer = NodeKit::new(12);
+    let (base, root) = normal_fixture(&source);
+    let mut options = server_options(&source, &[], Vec::new());
+    options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    let service = source.service(options, None);
+    let reference = service.publish_closure(&root, "owner", None).await.unwrap();
+    let queries_after_publish = source.nix.closure_queries();
+    assert_eq!(queries_after_publish, 1);
+
+    let binding = nod_domain::store_path::StoreClosureBinding {
+        root: root.clone(),
+        closure_digest: reference.closure_digest,
+    };
+    // Repeated manifest and chunk requests use the derived membership index
+    // and must not re-query the full local closure.
+    for request_index in 0..3 {
+        let request = StorePathManifestRequest {
+            request_id: format!("m-{request_index}"),
+            scope: nod_domain::store_path::StorePathScope::Core,
+            store_path: base.clone(),
+            expected_nar_hash: None,
+            closure_binding: Some(binding.clone()),
+            deriver_hint: None,
+        };
+        let mut manifest_stream = service
+            .manifest_stream(peer.node_id, request)
+            .await
+            .unwrap();
+        let header = manifest_stream.header().clone();
+        while manifest_stream.next_page().await.unwrap().is_some() {}
+        manifest_stream.close().await.unwrap();
+        let mut chunks = service
+            .chunks(
+                peer.node_id,
+                StorePathChunkRequest {
+                    request_id: format!("c-{request_index}"),
+                    scope: nod_domain::store_path::StorePathScope::Core,
+                    store_path: base.clone(),
+                    manifest_hash: header.manifest_hash,
+                    chunks: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        while chunks.next_chunk().await.unwrap().is_some() {}
+        chunks.close().await.unwrap();
+    }
+    // Chunk request without a binding also uses the bounded membership index.
+    let mut bound_stream = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "m-root".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(binding),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let root_manifest_hash = bound_stream.header().manifest_hash;
+    bound_stream.close().await.unwrap();
+    let mut unbounded_chunks = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c-root".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                manifest_hash: root_manifest_hash,
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    while unbounded_chunks.next_chunk().await.unwrap().is_some() {}
+    unbounded_chunks.close().await.unwrap();
+    assert_eq!(
+        source.nix.closure_queries(),
+        queries_after_publish,
+        "manifest/chunk authorization must not scan the full closure"
+    );
+
+    // A changed member path invalidates the published membership and fails
+    // closed without falling back to a full closure scan.
+    source
+        .nix
+        .update_content(&base, b"changed-base-content-for-stale-root");
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c-stale".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: base.clone(),
+                manifest_hash: ArtifactHash::of_bytes(b"any"),
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.closure.stale");
+    assert_eq!(source.nix.closure_queries(), queries_after_publish);
+    // Invalidated membership stays fail-closed for manifest requests.
+    let err = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "m-after-stale".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: root.clone(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.closure.stale");
+    assert_eq!(source.nix.closure_queries(), queries_after_publish);
+
+    // Republishing rebuilds the index once; collection of the root is again
+    // detected fail-closed without a full closure scan.
+    let republished = service.publish_closure(&root, "owner", None).await.unwrap();
+    assert_ne!(republished.closure_digest, reference.closure_digest);
+    let queries_after_republish = source.nix.closure_queries();
+    assert_eq!(queries_after_republish, queries_after_publish + 1);
+    source.nix.remove_path(&root);
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c-collected".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                manifest_hash: ArtifactHash::of_bytes(b"any"),
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.closure.stale");
+    assert_eq!(source.nix.closure_queries(), queries_after_republish);
 }
 
 #[tokio::test]

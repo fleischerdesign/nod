@@ -19,8 +19,8 @@ use nod_domain::ports::identity::OperationJournalPort;
 use nod_domain::ports::store_path::{StorePathPorts, StorePathServiceLimits};
 use nod_domain::store_path::manifest::validate_label;
 use nod_domain::store_path::{
-    PublishedRoot, StoreCleanupLimits, StoreClosureRef, StorePathError, StorePathManifest,
-    StorePathMetadata, StoreTrustPolicy,
+    PublishedRoot, StoreCleanupLimits, StoreClosureEntry, StoreClosureRef, StorePathError,
+    StorePathManifest, StorePathMetadata, StoreTrustPolicy,
 };
 use nod_domain::time::{now, to_unix_secs, Timestamp};
 
@@ -243,6 +243,28 @@ impl Drop for ServeGuard {
     }
 }
 
+/// Expected closure membership derived once at publication/reload for a
+/// published root. Manifest/chunk authorization looks up paths here instead
+/// of re-querying the full local closure on every request.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishedMembership {
+    pub(crate) root_entry: StoreClosureEntry,
+    pub(crate) entries: BTreeMap<String, StoreClosureEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MembershipCandidate {
+    pub(crate) published: PublishedRoot,
+    pub(crate) root_entry: StoreClosureEntry,
+    pub(crate) entry: StoreClosureEntry,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PublishedState {
+    pub(crate) roots: BTreeMap<String, PublishedRoot>,
+    pub(crate) memberships: BTreeMap<String, PublishedMembership>,
+}
+
 /// Core store-path distribution service.
 pub struct StoreDistributionService {
     pub(crate) ports: StorePathPorts,
@@ -251,7 +273,7 @@ pub struct StoreDistributionService {
     journal_lock: tokio::sync::Mutex<()>,
     pub(crate) active_ops: StdMutex<BTreeSet<String>>,
     pub(crate) quarantine: StdMutex<BTreeMap<NodeId, (Timestamp, String)>>,
-    pub(crate) published: StdMutex<BTreeMap<String, PublishedRoot>>,
+    pub(crate) published: StdMutex<PublishedState>,
     pub(crate) manifest_cache: StdMutex<ManifestCache>,
     pub(crate) serve_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) peers: Arc<StdMutex<BTreeMap<NodeId, PeerServeState>>>,
@@ -279,7 +301,7 @@ impl StoreDistributionService {
             journal_lock: tokio::sync::Mutex::new(()),
             active_ops: StdMutex::new(BTreeSet::new()),
             quarantine: StdMutex::new(BTreeMap::new()),
-            published: StdMutex::new(BTreeMap::new()),
+            published: StdMutex::new(PublishedState::default()),
             manifest_cache: StdMutex::new(manifest_cache),
             serve_semaphore: Arc::new(tokio::sync::Semaphore::new(exports)),
             peers: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -329,7 +351,7 @@ impl StoreDistributionService {
         self.ports.gc_leases.cleanup_stale_leases().await?;
         let now_ts = now();
         let loaded = self.ports.state.load_published_roots().await?;
-        let mut valid: BTreeMap<String, PublishedRoot> = BTreeMap::new();
+        let mut state = PublishedState::default();
         for entry in loaded {
             if entry.validate().is_err() {
                 continue;
@@ -337,25 +359,33 @@ impl StoreDistributionService {
             if entry.is_expired(now_ts) {
                 continue;
             }
-            match self.local_closure_summary(&entry.root).await {
-                Ok(summary)
-                    if summary.digest == entry.closure_digest
-                        && summary.path_count == entry.path_count
-                        && summary.total_nar_bytes == entry.total_nar_bytes =>
+            match self.local_closure_index(&entry.root).await {
+                Ok(index)
+                    if index.summary.digest == entry.closure_digest
+                        && index.summary.path_count == entry.path_count
+                        && index.summary.total_nar_bytes == entry.total_nar_bytes =>
                 {
-                    valid.insert(entry.root.clone(), entry);
+                    let root_key = entry.root.clone();
+                    state.roots.insert(root_key.clone(), entry);
+                    state.memberships.insert(
+                        root_key,
+                        PublishedMembership {
+                            root_entry: index.root_entry,
+                            entries: index.entries,
+                        },
+                    );
                 }
                 _ => {}
             }
         }
-        let roots: Vec<PublishedRoot> = valid.values().cloned().collect();
+        let roots: Vec<PublishedRoot> = state.roots.values().cloned().collect();
         self.ports.state.save_published_roots(&roots).await?;
         {
             let mut published = self
                 .published
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *published = valid;
+            *published = state;
         }
         if self.options.serve_enabled {
             let static_paths = self.options.serve_paths.clone();
@@ -364,6 +394,7 @@ impl StoreDistributionService {
                     .published
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .roots
                     .contains_key(&path);
                 if !already {
                     self.publish_closure(&path, "static", None).await?;
@@ -383,7 +414,8 @@ impl StoreDistributionService {
     ) -> Result<StoreClosureRef, StorePathError> {
         nod_domain::store_path::validate_nix_store_path(root)?;
         validate_label("published root owner", owner)?;
-        let summary = self.local_closure_summary(root).await?;
+        let index = self.local_closure_index(root).await?;
+        let summary = &index.summary;
         let entry = PublishedRoot {
             root: root.to_string(),
             closure_digest: summary.digest,
@@ -401,7 +433,14 @@ impl StoreDistributionService {
                 .published
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            published.insert(root.to_string(), entry);
+            published.roots.insert(root.to_string(), entry);
+            published.memberships.insert(
+                root.to_string(),
+                PublishedMembership {
+                    root_entry: index.root_entry,
+                    entries: index.entries,
+                },
+            );
         }
         Ok(StoreClosureRef {
             root: root.to_string(),
@@ -414,10 +453,12 @@ impl StoreDistributionService {
     /// Removes a published root registration (idempotent).
     pub async fn unpublish_closure(&self, root: &str) -> Result<(), StorePathError> {
         self.ports.state.remove_published_root(root).await?;
-        self.published
+        let mut published = self
+            .published
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(root);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        published.roots.remove(root);
+        published.memberships.remove(root);
         Ok(())
     }
 
@@ -426,6 +467,7 @@ impl StoreDistributionService {
         self.published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
             .values()
             .cloned()
             .collect()
@@ -575,6 +617,7 @@ impl StoreDistributionService {
             .published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
             .get(root)
             .cloned();
         let Some(entry) = entry else {
@@ -583,10 +626,14 @@ impl StoreDistributionService {
             ));
         };
         if entry.is_expired(now()) {
-            self.published
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(root);
+            {
+                let mut published = self
+                    .published
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                published.roots.remove(root);
+                published.memberships.remove(root);
+            }
             let _ = self.ports.state.remove_published_root(root).await;
             return Err(StorePathError::Denied(
                 "requested root publication expired".into(),
@@ -595,32 +642,91 @@ impl StoreDistributionService {
         Ok(entry)
     }
 
-    /// Local closure summary used by publication/reload verification.
-    pub(crate) async fn local_closure_summary(
+    /// Membership lookup for one published root/path (bounded index lookup).
+    pub(crate) fn membership_entry(
         &self,
         root: &str,
-    ) -> Result<LocalClosureSummary, StorePathError> {
+        path: &str,
+    ) -> Result<Option<(StoreClosureEntry, Option<StoreClosureEntry>)>, StorePathError> {
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !published.roots.contains_key(root) {
+            return Err(StorePathError::Denied(
+                "requested root is not published for serving".into(),
+            ));
+        }
+        let Some(membership) = published.memberships.get(root) else {
+            return Err(StorePathError::ClosureStale(
+                "published root membership index is unavailable; republish or reload".into(),
+            ));
+        };
+        Ok(Some((
+            membership.root_entry.clone(),
+            membership.entries.get(path).cloned(),
+        )))
+    }
+
+    /// Finds published roots whose membership index contains `path`.
+    pub(crate) fn membership_candidates(&self, path: &str) -> (Vec<MembershipCandidate>, bool) {
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut candidates = Vec::new();
+        let mut missing_membership = false;
+        for (root, entry) in &published.roots {
+            let Some(membership) = published.memberships.get(root) else {
+                missing_membership = true;
+                continue;
+            };
+            if let Some(found) = membership.entries.get(path) {
+                candidates.push(MembershipCandidate {
+                    published: entry.clone(),
+                    root_entry: membership.root_entry.clone(),
+                    entry: found.clone(),
+                });
+            }
+        }
+        (candidates, missing_membership)
+    }
+
+    pub(crate) fn invalidate_membership(&self, root: &str) {
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .memberships
+            .remove(root);
+    }
+
+    /// Scans a local closure once, returning summary plus the membership index.
+    pub(crate) async fn local_closure_index(
+        &self,
+        root: &str,
+    ) -> Result<LocalClosureIndex, StorePathError> {
         let lease = self.ports.gc_leases.register_export_lease(root).await?;
-        let result = self.local_closure_summary_leased(root).await;
+        let result = self.local_closure_index_leased(root).await;
         let _ = self.ports.gc_leases.release_lease(&lease).await;
         result
     }
 
-    pub(crate) async fn local_closure_summary_leased(
+    async fn local_closure_index_leased(
         &self,
         root: &str,
-    ) -> Result<LocalClosureSummary, StorePathError> {
+    ) -> Result<LocalClosureIndex, StorePathError> {
         let limits = &self.options.limits.paths;
         let mut stream = self.ports.nix.query_closure(root, limits).await?;
         let mut accumulator = nod_domain::store_path::ClosureDigestAccumulator::new(root, limits)?;
         let mut path_count = 0u64;
         let mut total_nar_bytes = 0u64;
-        let mut root_seen = false;
+        let mut root_entry: Option<StoreClosureEntry> = None;
+        let mut entries: BTreeMap<String, StoreClosureEntry> = BTreeMap::new();
         let result: Result<(), StorePathError> = async {
             while let Some(batch) = stream.next_batch(256).await? {
                 for entry in batch {
                     if entry.path == root {
-                        root_seen = true;
+                        root_entry = Some(entry.clone());
                     }
                     path_count = path_count.saturating_add(1);
                     if path_count > limits.max_closure_paths as u64 {
@@ -634,6 +740,7 @@ impl StoreDistributionService {
                             StorePathError::Limit("closure total NAR bytes overflow".into())
                         })?;
                     accumulator.push_entry(&entry)?;
+                    entries.insert(entry.path.clone(), entry);
                 }
             }
             Ok(())
@@ -641,16 +748,20 @@ impl StoreDistributionService {
         .await;
         let _ = stream.close().await;
         result?;
-        if !root_seen {
+        let Some(root_entry) = root_entry else {
             return Err(StorePathError::Closure(format!(
                 "root `{root}` is missing from local closure"
             )));
-        }
+        };
         let digest = accumulator.finish()?;
-        Ok(LocalClosureSummary {
-            digest,
-            path_count,
-            total_nar_bytes,
+        Ok(LocalClosureIndex {
+            summary: LocalClosureSummary {
+                digest,
+                path_count,
+                total_nar_bytes,
+            },
+            root_entry,
+            entries,
         })
     }
 }
@@ -661,6 +772,14 @@ pub(crate) struct LocalClosureSummary {
     pub(crate) digest: ArtifactHash,
     pub(crate) path_count: u64,
     pub(crate) total_nar_bytes: u64,
+}
+
+/// One-shot local closure scan result carrying the derived membership index.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalClosureIndex {
+    pub(crate) summary: LocalClosureSummary,
+    pub(crate) root_entry: StoreClosureEntry,
+    pub(crate) entries: BTreeMap<String, StoreClosureEntry>,
 }
 
 fn combine_bandwidth(global: u64, per_peer: u64) -> u64 {

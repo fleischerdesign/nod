@@ -19,7 +19,7 @@ use nod_domain::store_path::{
     StoreClosureEntry, StoreClosurePage, StoreClosurePageRequest, StorePathChunkData,
     StorePathChunkRequest, StorePathError, StorePathGcLease, StorePathManifest,
     StorePathManifestChunkPage, StorePathManifestHeader, StorePathManifestRequest,
-    StorePathProvenance, StorePathScope,
+    StorePathProvenance, StorePathScope, StorePathValidity,
 };
 use nod_domain::time::from_unix_secs;
 
@@ -32,23 +32,18 @@ pub(crate) struct LocalClosureScan {
     pub(crate) path_count: u64,
     pub(crate) total_nar_bytes: u64,
     pub(crate) page_entries: Vec<StoreClosureEntry>,
-    pub(crate) contains_path: bool,
 }
 
 impl StoreDistributionService {
     /// Scans the local closure under a temporary root GC lease, accumulating
-    /// the deterministic digest/counts and optionally capturing a page slice
-    /// and/or checking membership of one path.
+    /// the deterministic digest/counts and optionally capturing a page slice.
     pub(crate) async fn scan_local_closure(
         &self,
         root: &str,
         page: Option<(u64, u64)>,
-        target_path: Option<&str>,
     ) -> Result<LocalClosureScan, StorePathError> {
         let lease = self.ports.gc_leases.register_export_lease(root).await?;
-        let result = self
-            .scan_local_closure_leased(root, page, target_path)
-            .await;
+        let result = self.scan_local_closure_leased(root, page).await;
         let _ = self.ports.gc_leases.release_lease(&lease).await;
         result
     }
@@ -57,7 +52,6 @@ impl StoreDistributionService {
         &self,
         root: &str,
         page: Option<(u64, u64)>,
-        target_path: Option<&str>,
     ) -> Result<LocalClosureScan, StorePathError> {
         let limits = &self.options.limits.paths;
         let mut stream = self.ports.nix.query_closure(root, limits).await?;
@@ -65,7 +59,6 @@ impl StoreDistributionService {
         let mut path_count = 0u64;
         let mut total_nar_bytes = 0u64;
         let mut root_seen = false;
-        let mut contains_path = false;
         let mut page_entries = Vec::new();
         let result: Result<(), StorePathError> = async {
             while let Some(batch) = stream.next_batch(256).await? {
@@ -84,9 +77,6 @@ impl StoreDistributionService {
                         })?;
                     if entry.path == root {
                         root_seen = true;
-                    }
-                    if target_path.is_some_and(|target| target == entry.path) {
-                        contains_path = true;
                     }
                     if let Some((offset, limit)) = page {
                         if index >= offset && index < offset.saturating_add(limit) {
@@ -112,13 +102,43 @@ impl StoreDistributionService {
             path_count,
             total_nar_bytes,
             page_entries,
-            contains_path,
         })
     }
 
-    /// Verifies that `path` belongs to a published core closure, either bound
-    /// explicitly by the manifest request or any currently published closure
-    /// for chunk requests (never a raw hash-only oracle).
+    async fn validate_membership_entry(
+        &self,
+        root: &str,
+        entry: &StoreClosureEntry,
+    ) -> Result<(), StorePathError> {
+        match self.ports.nix.path_validity(&entry.path, entry).await? {
+            StorePathValidity::Valid => Ok(()),
+            StorePathValidity::Missing
+            | StorePathValidity::Invalid
+            | StorePathValidity::Conflict => {
+                self.invalidate_membership(root);
+                Err(StorePathError::ClosureStale(format!(
+                    "published closure root `{root}` changed or a path was collected"
+                )))
+            }
+        }
+    }
+
+    async fn validate_membership_pair(
+        &self,
+        root: &str,
+        root_entry: &StoreClosureEntry,
+        entry: &StoreClosureEntry,
+    ) -> Result<(), StorePathError> {
+        self.validate_membership_entry(root, root_entry).await?;
+        if entry.path != root_entry.path {
+            self.validate_membership_entry(root, entry).await?;
+        }
+        Ok(())
+    }
+
+    /// Verifies that `path` belongs to a published core closure using the
+    /// membership index derived at publication/reload (never a full closure
+    /// query per request), then confirms local DB validity of the root/path.
     async fn ensure_published_membership(
         &self,
         path: &str,
@@ -131,60 +151,51 @@ impl StoreDistributionService {
                     "closure binding digest does not match published root".into(),
                 ));
             }
-            let scan = match self
-                .scan_local_closure(&binding.root, None, Some(path))
-                .await
-            {
-                Ok(scan) => scan,
-                Err(StorePathError::NotFound(detail)) => {
-                    return Err(StorePathError::NotFound(detail))
-                }
-                Err(error) => return Err(error),
-            };
-            if scan.digest != published.closure_digest
-                || scan.path_count != published.path_count
-                || scan.total_nar_bytes != published.total_nar_bytes
-            {
-                return Err(StorePathError::ClosureStale(
-                    "published closure content changed or was collected".into(),
-                ));
-            }
-            if !scan.contains_path {
-                return Err(StorePathError::Denied(
-                    "requested path is not in the published closure".into(),
-                ));
-            }
+            let (root_entry, entry) =
+                self.membership_entry(&binding.root, path)?.ok_or_else(|| {
+                    StorePathError::ClosureStale(
+                        "published root membership index is unavailable; republish or reload"
+                            .into(),
+                    )
+                })?;
+            let entry = entry.ok_or_else(|| {
+                StorePathError::Denied("requested path is not in the published closure".into())
+            })?;
+            self.validate_membership_pair(&binding.root, &root_entry, &entry)
+                .await?;
             return Ok(published);
         }
-        let candidates: Vec<nod_domain::store_path::PublishedRoot> = {
-            let published = self
-                .published
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            published.values().cloned().collect()
-        };
+        let (candidates, missing_membership) = self.membership_candidates(path);
         if candidates.is_empty() {
+            if missing_membership {
+                return Err(StorePathError::ClosureStale(
+                    "published root membership index is unavailable; republish or reload".into(),
+                ));
+            }
+            if self.published_roots().is_empty() {
+                return Err(StorePathError::Denied(
+                    "no closures are published for serving".into(),
+                ));
+            }
             return Err(StorePathError::Denied(
-                "no closures are published for serving".into(),
+                "requested path is not part of a published closure".into(),
             ));
         }
         for candidate in candidates {
-            let Ok(scan) = self
-                .scan_local_closure(&candidate.root, None, Some(path))
+            if self
+                .validate_membership_pair(
+                    &candidate.published.root,
+                    &candidate.root_entry,
+                    &candidate.entry,
+                )
                 .await
-            else {
-                continue;
-            };
-            if scan.digest == candidate.closure_digest
-                && scan.path_count == candidate.path_count
-                && scan.total_nar_bytes == candidate.total_nar_bytes
-                && scan.contains_path
+                .is_ok()
             {
-                return Ok(candidate);
+                return Ok(candidate.published);
             }
         }
-        Err(StorePathError::Denied(
-            "requested path is not part of a published closure".into(),
+        Err(StorePathError::ClosureStale(
+            "published closure roots containing the path changed or were collected".into(),
         ))
     }
 
@@ -493,11 +504,7 @@ impl StorePathServePort for StoreDistributionService {
             )));
         }
         let scan = match self
-            .scan_local_closure(
-                &request.root,
-                Some((request.offset, page_size as u64)),
-                None,
-            )
+            .scan_local_closure(&request.root, Some((request.offset, page_size as u64)))
             .await
         {
             Ok(scan) => scan,
@@ -508,6 +515,7 @@ impl StorePathServePort for StoreDistributionService {
             || scan.path_count != published.path_count
             || scan.total_nar_bytes != published.total_nar_bytes
         {
+            self.invalidate_membership(&request.root);
             return Err(StorePathError::ClosureStale(
                 "published closure content changed or was collected".into(),
             ));
