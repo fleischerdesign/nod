@@ -753,6 +753,9 @@
           ];
           buildInputs = [
             pkgs.openssl
+            # Newer nixpkgs cargo setup hooks export ZSTD_SYS_USE_PKG_CONFIG=1,
+            # so zstd-sys requires libzstd via pkg-config.
+            pkgs.zstd
           ];
           postInstall = ''
             helper="$(find target -maxdepth 4 -type f -name nod-test-harness -perm -u+x | head -n1)"
