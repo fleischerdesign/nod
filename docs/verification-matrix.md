@@ -84,7 +84,7 @@ nix develop -c cargo test --release -p nod-infrastructure \
   `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
   `vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
   `vm-cache-rollout`, `vm-cache-build`, `vm-cache-fleet`.
-- **Last recorded full gate (5.0.0 release commit, 2026-12-26)**: `cargo test
+- **Last recorded full gate (5.0.1 release commit, 2026-12-26)**: `cargo test
   --no-fail-fast --offline` = **1462 passed, 0 failed, 13 ignored** (including
   the three campaign-retention tests); the 5 ignored release
   benchmarks (`cargo test --release -p nod-infrastructure --test
@@ -94,8 +94,10 @@ nix develop -c cargo test --release -p nod-infrastructure \
   The 13 ignored tests include the manual release/cache benchmarks and
   Nix/network-gated suites; their commands are documented in the benchmark and
   test files. `nix build .#default --no-link --print-out-paths` produced
-  `...-nod-5.0.0` (`bin/nod --version` reports `nod 5.0.0`) and `nix flake
-  check` passed all 14 checks.
+  `...-nod-5.0.1` (`bin/nod --version` reports `nod 5.0.1`) and `nix flake
+  check` passed all 14 checks. The package also built with
+  `nixpkgs-unstable` rev `1e69be93f90631933f1b6cb823bc985c152d2575`
+  (`...-nod-5.0.1`).
 - **Distributed build coverage**: D0 spike evidence/classification, D1
   graph/plan/SPI/Nix local adapter, D2 protocol/leases/worker/campaign/
   CLI/catalog, D3 GitOps integration/RebuildVerify/federation and D4

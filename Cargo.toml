@@ -1,6 +1,6 @@
 [package]
 name = "nod"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2021"
 authors = ["Philipp <philipp@ancoris.ovh>"]
 description = "Universal Nix Orchestration & Deployment Engine"

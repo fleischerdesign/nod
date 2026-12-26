@@ -4,10 +4,10 @@
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079)
 > and Distributed Build D0–D4 (ADRs 080–083), with docs synchronized for the
-> 5.0.0 release notes in `CHANGELOG.md`. Historical SSH/agentless entries in
+> 5.0.1 release notes in `CHANGELOG.md`. Historical SSH/agentless entries in
 > older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 5.0.0 is released (2026-12-26). Nixfiles migration to the
+> **Next:** `nod` 5.0.1 is released (2026-12-26). Nixfiles migration to the
 > current `nod.node.gitops`/runtime-only/worker module options is in progress
 > as a consumer follow-up outside this repository; next features (F5→F9)
 > remain planned and not started. Nothing beyond the completed capabilities
@@ -234,7 +234,7 @@
   state, real distributed Nix graph campaigns/RebuildVerify/federation quotas,
   artifact transfer, TLS fallback, coordinator/gateway desired-state authority,
   cache HTTP/peer/rollout/build-through/fleet flows, policy/approvals/agent
-  auth/audit and no-SSH package checks. Last recorded full gate at the 5.0.0
+  auth/audit and no-SSH package checks. Last recorded full gate at the 5.0.1
   release commit (2026-12-26): 1462 passed, 0 failed, 13 ignored (`doCheck =
   false` package; full suite via `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,
@@ -255,11 +255,12 @@
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 5.0.0 (2026-12-26) releases GitOps 2.0 and
-  Distributed Build D0–D4. Nixfiles migration to the current
-  `nod.node.gitops`/runtime-only/worker module options is in progress as a
-  consumer follow-up outside this repository; next features (F5→F9) remain
-  planned and not started. Do not treat the items below as committed work.
+- **Current release status**: `nod` 5.0.1 (2026-12-26) releases GitOps 2.0 and
+  Distributed Build D0–D4 (packaging-only zstd fix over 5.0.0). Nixfiles
+  migration to the current `nod.node.gitops`/runtime-only/worker module options
+  is in progress as a consumer follow-up outside this repository; next features
+  (F5→F9) remain planned and not started. Do not treat the items below as
+  committed work.
 - **GitOps 2.0 follow-ups**: consuming Nixfiles migration to
   `nod.node.gitops` and runtime-only/worker module options is in progress as a
   consumer follow-up outside this repository. Multi-writer consensus/leader

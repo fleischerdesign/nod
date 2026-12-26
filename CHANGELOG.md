@@ -1,11 +1,45 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
-`v5.0.0` is the current release and `v4.0.0` is the first public tagged release.
+`v5.0.1` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (5.0.0):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (5.0.1):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 5.0.1 — 2026-12-26
+
+Packaging-only patch release. No runtime, behavior, configuration or API
+changes.
+
+### Fixes
+
+- **Default package links system zstd**: `packages.default` now includes
+  `pkgs.zstd` in `buildInputs`. Newer nixpkgs cargo setup hooks export
+  `ZSTD_SYS_USE_PKG_CONFIG=1`, causing `zstd-sys` to require `libzstd` via
+  pkg-config; without it, building the nod package against a newer
+  `nixpkgs-unstable` failed with `Package libzstd was not found`. Provider
+  packages are unchanged.
+
+### Verification
+
+Verified at the 5.0.1 release commit (2026-12-26) on Linux x86_64 with the Nix
+development shell and optimized release package build:
+
+- `nix develop -c cargo fmt --all -- --check` — passed.
+- `nix develop -c cargo clippy --all-targets --offline -- -D warnings` — passed.
+- `nix develop -c cargo test --no-fail-fast --offline` — **1462 passed, 0 failed, 13 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files.
+- `nix build .#default --no-link --print-out-paths` — produced `...-nod-5.0.1`;
+  `bin/nod --version` reports `nod 5.0.1`.
+- `nix flake check` — all 14 checks passed: `providers`, `module-eval` and the
+  12 offline NixOS VM checks.
+- `nix build .#default --override-input nixpkgs-unstable
+  github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575 --no-link
+  --print-out-paths` — produced `...-nod-5.0.1` (`bin/nod --version` reports
+  `nod 5.0.1`), confirming the package builds with the consumer
+  `nixpkgs-unstable` pin.
 
 ## 5.0.0 — 2026-12-26
 
