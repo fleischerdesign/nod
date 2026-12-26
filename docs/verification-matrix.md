@@ -34,7 +34,7 @@ root in the Nix dev shell unless noted.
 | VM daemon | systemd unit, socket/state permissions, node key 0600, ready direct Iroh transport, no `openssh` in package closure, TLS fallback harness path, event journal/follow, control operations, policy/approvals/audit, reader/agent auth, drain | `tests/nixos/vm-daemon.nix` |
 | VM fleet direct + relay + coordinator | Direct Iroh switch/rollback/lock (`host.busy`), local manual-TLS `iroh-relay` with loopback-bound endpoints forcing relay traffic, coordinator/gateway harness driving real target daemon desired-state authority | `tests/nixos/vm-fleet.nix` |
 | VM artifacts | Real two-VM core store-path transfer over direct-only Iroh (`store-path-v1`), signed Nix key verification, GC root, idempotent replay, cache/artifacts disabled assertions | `tests/nixos/vm-artifacts.nix` |
-| VM store path (slice 9) | Four-VM direct-only Iroh store-path suite with cache/artifacts disabled: cold and near-seeded delta pulls with source/destination byte metrics, trust/revocation denial, source offline/restart resume, source GC fallback to trusted earlier-wave peer, corrupt-source failover, target daemon restart, path conflict, >1 KiB closure under a 1 KiB `[artifacts].max_blob_bytes` limit, concurrent pulls, partly-GC'd rollback closure, target GC during pull and strict config rejection; optional >8 GiB heavy check under `legacyPackages` | `tests/nixos/vm-store-path.nix`, `tests/nixos/vm-store-path-heavy.nix`, `flake.nix` |
+| VM store path (slice 9) | Four-VM direct-only Iroh store-path suite with cache/artifacts disabled: cold and near-seeded delta pulls with source/destination byte metrics, trust/revocation denial, source offline/restart resume, source GC fallback to trusted earlier-wave peer, corrupt-source failover, target daemon restart, path conflict, >1 KiB closure under a 1 KiB `[artifacts].max_blob_bytes` limit, concurrent pulls, partly-GC'd rollback closure, target GC during pull and strict config rejection; optional >8 GiB heavy check under `legacyPackages` (9 GiB sparse path passed in 437.83 s, GC root and `nix-store --verify-path` verified) | `tests/nixos/vm-store-path.nix`, `tests/nixos/vm-store-path-heavy.nix`, `flake.nix` |
 | VM gitops build | Five VMs (controller, two runtime-only builders, two runtime-only targets) over direct Iroh: deterministic pool plan (`build_groups`, ordered candidates, direct `builder_store` closure distribution, plan hash), pinned source provisioning to both builders, real batched `exec.build` fan-out, direct target `store.pull` distribution/activation, stopping primary builder retries only its target on the second builder, typed pre-activation refusal when store trust is removed; artifacts and cache disabled; no public relays/SSH | `tests/nixos/vm-gitops-build.nix`, `flake.nix` |
 | Distributed build D0 (spike + ADR decisions) | Nix graph extraction surface (`nix derivation show -r`, `--store`), per-step local materialization proof with signed artifacts/iroh-blobs/GC roots, IFD/pure/impure/CA/dynamic/FOD/feature/multi-output classification, extraction/per-step/artifact overhead measurements, primitive validation (feature negotiation, message name conflict, signed permit pipeline, authority lease limits, policy/catalog/state/config gaps), ADR-080/081 decisions and binding brief refinements | `docs/performance/distributed-build-d0-spike.md`, `docs/adr/080-generic-build-graph-protocol-and-adapter-spi.md`, `docs/adr/081-distributed-build-leases-fencing-protocol-and-config.md` |
 | Distributed build D1 (graph/plan/SPI + Nix adapter local) | Domain graph/step/action/evidence/error/plan/hash/state/lease/scheduler/verify primitives and clean Nix-free boundary; strict `[build]` config/role validation; Nix planner IFD (`allow-import-from-derivation=false`+`eval-cache=false`)/pure/impure/CA/dynamic/FOD/feature/multi-output classification and no-build planning; local Nix executor input materialisation/output export/evidence/GC-root lease release; verifier TrustedBuilder/ContentAddressed/RebuildVerify eligibility and canonical digest comparison; deterministic plan preview/fallback selection without builds/activation; local custom adapter proof | `crates/nod-domain/src/build/*`, `crates/nod-domain/src/ports/build.rs`, `crates/nod-application/src/build.rs`, `crates/nod-infrastructure/src/build/nix.rs`, `crates/nod-infrastructure/tests/build_distributed.rs`, `docs/spec/build-system-adapter-contract.spec.md` |
@@ -89,25 +89,45 @@ nix develop -c cargo test --release -p nod-infrastructure \
   The optional >8 GiB `vm-store-path-heavy` check is exposed under
   `legacyPackages.<system>.vm-store-path-heavy` and is not built by the
   default `nix flake check` gate.
-- **Last recorded full gate (5.0.3 release commit, 2026-12-26)**: `cargo test
-  --no-fail-fast --offline` = **1468 passed, 0 failed, 13 ignored** (including
-  the three campaign-retention tests, four node-config/flake-metadata
-  regression tests and two source-snapshot prefetch materialization tests);
-  the 5 ignored release
-  benchmarks (`cargo test --release -p nod-infrastructure --test
-  build_benchmark -- --ignored --nocapture`) passed separately and are
+- **Last recorded full gate (slice 9, 2026-12-27, code commit `db4dca0`)**:
+  `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets
+  --offline -- -D warnings` passed. `cargo test --workspace --no-fail-fast
+  --offline -- --skip health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+  run in a private user/mount namespace with an empty `/etc/nod` and
+  `NIX_CONFIG="build-users-group =\nrequire-drop-supplementary-groups = false"`
+  = **1591 passed, 0 failed, 14 ignored**; the skipped
+  `health_lock_treats_a_missing_unwritable_lock_file_as_unlocked` test passed
+  separately outside the namespace (host CLI/daemon tests need an isolated
+  `/etc/nod`; custom-store ownership tests need the host user namespace).
+  Both schema snapshot suites (`schema_snapshots_match_committed_files` and
+  `protocol_schema_snapshots_match_committed_files`) passed with no schema
+  changes. The 14 ignored tests include the manual release/cache benchmarks
+  and Nix/network-gated suites; their commands are documented in the benchmark
+  and test files.
+  The release store-path benchmark (`cargo test --release -p nod-infrastructure
+  --test store_path_benchmark -- --ignored --nocapture`) passed and is
   recorded in
+  [store-path-benchmark.md](performance/store-path-benchmark.md); the 5
+  ignored distributed-build release benchmarks remain recorded in
   [distributed-build-benchmark.md](performance/distributed-build-benchmark.md).
-  The 13 ignored tests include the manual release/cache benchmarks and
-  Nix/network-gated suites; their commands are documented in the benchmark and
-  test files. `nix build .#default --no-link --print-out-paths` produced
-  `...-nod-5.0.3` (`bin/nod --version` reports `nod 5.0.3`) and `nix flake
-  check` passed all 14 checks. The package also built with
-  `nixpkgs-unstable` rev `1e69be93f90631933f1b6cb823bc985c152d2575`
-  (`...-nod-5.0.3`). The flake metadata regression test parses the captured
-  NixOS-module host metadata shape with camelCase `nod.node` keys and
-  `"build": null`; source-snapshot tests cover CppNix `nix flake prefetch`
-  materialization when `nix flake metadata` reports a missing path.
+  `nix build .#default --no-link --print-out-paths` produced
+  `/nix/store/7qczjhf8i2q05sq7lqg1fw3gkb26lf4w-nod-5.0.3` (`bin/nod --version`
+  reports `nod 5.0.3`), and `nix flake check --max-jobs 1` passed all 15
+  checks in 13m47s. All 13 VM checks booted and passed: `vm-daemon` 17.00 s,
+  `vm-fleet` 20.90 s, `vm-gitops-build` 34.69 s, `vm-gitops-pull` 27.34 s,
+  `vm-gitops-distributed` 324.32 s, `vm-gitops-federation` 51.84 s,
+  `vm-store-path` 55.38 s, `vm-artifacts` 11.64 s, `vm-cache` 22.49 s,
+  `vm-cache-peer` 25.25 s, `vm-cache-rollout` 25.11 s, `vm-cache-build`
+  14.49 s, `vm-cache-fleet` 39.97 s (test script times). The optional
+  >8 GiB `vm-store-path-heavy` check was also run with the pinned final nod
+  build and passed: a 9 GiB sparse store path (`bytes_missing` 9,663,676,528)
+  streamed/imported in 437.83 s (7m27s total) with `nix-store --verify-path`
+  passing and the GC root pointing at the imported path; FastCDC deduplication
+  meant only 1,098,166 unique chunk bytes were fetched. The flake metadata
+  regression test parses the captured NixOS-module host metadata shape with
+  camelCase `nod.node` keys and `"build": null`; source-snapshot tests cover
+  CppNix `nix flake prefetch` materialization when `nix flake metadata`
+  reports a missing path.
 - **Distributed build coverage**: D0 spike evidence/classification, D1
   graph/plan/SPI/Nix local adapter, D2 protocol/leases/worker/campaign/
   CLI/catalog, D3 GitOps integration/RebuildVerify/federation and D4
@@ -147,8 +167,9 @@ nix develop -c cargo test --release -p nod-infrastructure \
   and remain a future hardening item.
 - **VM disk-full and large artifact**: large transfer/resume and disk-full preflight
   are covered in integration tests with real Nix stores/custom roots; the VM
-  artifact test covers real VM Nix store export/import but does not fill a VM
-  disk.
+  artifact test covers real VM Nix store export/import, the optional
+  `vm-store-path-heavy` check validates a 9 GiB sparse store path, and no VM
+  check intentionally fills a VM disk.
 - **VM TLS fallback/coordinator harness**: both use the in-repo `nod-test-harness`
   binary installed under `$out/libexec/nod/` rather than a production service.
 - **Long-running soak/leak testing**: not part of the normal gate; the ignored
