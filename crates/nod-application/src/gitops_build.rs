@@ -1088,7 +1088,6 @@ enabled = ["build.execute", "store.serve", "store.pull"]
 enabled = true
 [store.serve]
 enabled = true
-namespaces = ["default"]
 [build]
 adapters = ["fake"]
 slots = 2

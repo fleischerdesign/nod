@@ -24,7 +24,6 @@ use nod_domain::audit::AuditEntry;
 use nod_domain::cache::config::{
     CacheBuildBuilderConfig, CacheBuildThroughConfig, CacheFetchConfig, CacheHttpReadPolicy,
     CachePeerCacheConfig, CachePrefetchConfig, CacheSeedingConfig, CacheStageConfig,
-    StoreServeConfig,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::NixSha256;
@@ -33,7 +32,7 @@ use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::identity::{NodeId, NodeKeypair};
-use nod_domain::node_config::{HttpCacheConfig, NodePeerConfig};
+use nod_domain::node_config::{HttpCacheConfig, NodePeerConfig, StoreServeConfig};
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::cache::{
     CacheClockPort, CacheDataPort, CacheNixExportPort, CacheNixSignerPort, CachePorts,
@@ -235,6 +234,7 @@ fn peer_config(
         endpoint: endpoint.map(ToOwned::to_owned),
         expected_capabilities: vec![NodeCapabilityId::parse(cap).unwrap()],
         namespaces: vec![namespace.to_string()],
+        store_serve: false,
         max_concurrent_requests: Some(8),
         max_bytes_per_sec: None,
     }
@@ -740,13 +740,12 @@ async fn tier0_manifest_and_chunk_stream_are_deterministic_zero_storage_and_gate
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
-            allow_store_paths: Vec::new(),
             max_concurrent_exports: 2,
             max_requests_per_sec: 0,
             max_bandwidth_bytes_per_sec: 0,
             manifest_cache_entries: 16,
             temp_dir: None,
+            ..Default::default()
         },
         CacheStageConfig::default(),
         CacheFetchConfig::default(),
@@ -926,7 +925,6 @@ async fn fetch_closure_from_peer_cleans_staging_and_skips_local_store() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 2,
             ..Default::default()
         },
@@ -1104,7 +1102,6 @@ async fn corrupt_primary_peer_falls_back_and_failed_fetch_resumes_from_staging()
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 2,
             ..Default::default()
         },
@@ -1224,7 +1221,6 @@ async fn corrupt_primary_peer_falls_back_and_failed_fetch_resumes_from_staging()
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 2,
             ..Default::default()
         },
@@ -1527,7 +1523,6 @@ async fn tier0_manifest_matches_upload_chunking_and_gc_root_lease_is_cleaned() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -1650,7 +1645,6 @@ async fn tier0_refuses_tampered_local_store_path() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -1762,7 +1756,6 @@ async fn tier0_enforces_rate_concurrency_and_export_caps() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 1,
             max_requests_per_sec: 3,
             ..Default::default()
@@ -2076,7 +2069,6 @@ async fn tier1b_prefetch_serves_without_import_quota_evicts_and_falls_back() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -2457,7 +2449,6 @@ async fn tier1b_corrupt_chunk_and_unauthorized_peer_are_denied_with_fallback() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -2727,7 +2718,6 @@ async fn wave_hints_prefer_earlier_tier0_peers_and_rollback_prefers_previous_gen
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -2745,7 +2735,6 @@ async fn wave_hints_prefer_earlier_tier0_peers_and_rollback_prefers_previous_gen
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -2941,7 +2930,6 @@ async fn wave_hints_prefer_earlier_tier0_peers_and_rollback_prefers_previous_gen
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -3093,7 +3081,6 @@ async fn benchmark_tier0_tier1b_tier2_and_upstream_fetch() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -3657,7 +3644,6 @@ async fn peer_manifest_miss_builds_through_trusted_builder_and_serves_tier2() {
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),
@@ -4269,7 +4255,6 @@ async fn local_fetch_miss_with_deriver_triggers_build_through_and_imports_locall
         false,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheStageConfig::default(),

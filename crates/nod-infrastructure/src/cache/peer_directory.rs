@@ -225,6 +225,7 @@ mod tests {
                 .map(|id| NodeCapabilityId::parse(id).unwrap())
                 .collect(),
             namespaces: namespaces.into_iter().map(String::from).collect(),
+            store_serve: false,
             max_concurrent_requests: Some(2),
             max_bytes_per_sec: Some(1024),
         }

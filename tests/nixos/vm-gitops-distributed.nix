@@ -213,12 +213,14 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
 
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
 
     [build]
     adapters = ["nix"]
@@ -311,9 +313,12 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
     {pull_section}
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     """
 
     def target_policy(control_id):
@@ -383,12 +388,14 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{", ".join(f'"{peer[1]}"' for peer in peers if peer[0].startswith("builder") or peer[0].startswith("target"))}]
 
+
+    [store.trust]
+    trusted_nodes = [{", ".join(f'"{peer[1]}"' for peer in peers if peer[0].startswith("builder") or peer[0].startswith("target"))}]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
 
     [build]
     adapters = ["nix"]
@@ -423,19 +430,19 @@ in
         control_meta = (
             '              capabilities.enabled = [ "desired.gitops" "transport.iroh" "store.serve" "store.pull" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{builder_a_id}" "{builder_b_id}" "{target_a_id}" "{target_b_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{builder_a_id}" "{builder_b_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{builder_a_id}" "{builder_b_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
-            '              store.serve.namespaces = [ "default" ];\n'
             '              gitops = { tag = "target"; flake_path = "/srv/nod"; };\n'
         )
         builder_meta = lambda: (
             '              capabilities.enabled = [ "build.execute" "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
-            '              store.serve.namespaces = [ "default" ];\n'
             '              build = { adapters = [ "nix" ]; slots = 1; platforms = [ "x86_64-linux" ]; };\n'
         )
         target_meta = lambda pull: (
@@ -443,8 +450,8 @@ in
             + ('"desired.gitops" ' if pull else "")
             + '"store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              store.trust.trustedNodes = [ "{control_id}" "{builder_a_id}" "{builder_b_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             + ('              gitops.pull = { enabled = true; actions = [ "switch" "boot" "rollback" ]; };\n' if pull else "")
             + ('              authority = { kind = "local_gitops"; };\n' if pull else "")
         )

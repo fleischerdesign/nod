@@ -967,10 +967,9 @@ async fn run(
                 .await?;
             }
             StoreCommands::Pull {
-                source,
-                transport,
-                manifest_file,
-                manifest_hash,
+                root,
+                sources,
+                closure_digest,
                 idempotency_key,
                 approval_id,
                 flake,
@@ -980,10 +979,9 @@ async fn run(
                 nod::commands::artifacts::execute_pull(
                     governance,
                     &flake_path,
-                    &source,
-                    transport.as_deref(),
-                    manifest_file.as_deref(),
-                    manifest_hash,
+                    &root,
+                    sources,
+                    closure_digest,
                     idempotency_key,
                     approval_id,
                     node_config.as_deref(),
@@ -992,8 +990,7 @@ async fn run(
                 .await?;
             }
             StoreCommands::Serve {
-                paths,
-                artifact_id,
+                roots,
                 approval_id,
                 flake,
                 node_config,
@@ -1002,8 +999,7 @@ async fn run(
                 nod::commands::artifacts::execute_serve(
                     governance,
                     &flake_path,
-                    paths,
-                    artifact_id,
+                    roots,
                     approval_id,
                     node_config.as_deref(),
                     output,

@@ -44,7 +44,8 @@ use crate::operations::provider::{
     ProviderRollbackOutput, ProviderStatusInput, ProviderStatusOutput,
 };
 use crate::operations::store::{
-    CacheServeInput, CacheServeOutput, StorePullInput, StoreServeInput, StoreServeOutput,
+    CacheServeInput, CacheServeOutput, StorePullInput, StorePullReport, StoreServeInput,
+    StoreServeOutput,
 };
 use crate::operations::sync::{PullStatusInput, SyncStatusInput};
 use nod_domain::capability::NodeCapabilityId;
@@ -624,9 +625,9 @@ define_catalog! {
     }, handler: crate::operations::approval::approval_request, input: ApprovalRequestInput, output: ApprovalRequest;
     StorePull => "store_pull", {
         approval: ApprovalTargetPolicy::unsupported(),
-        title: "Pull store artifact",
+        title: "Pull store closure",
         description:
-        "Pull a content-addressed artifact or Nix store closure over Iroh blobs, verify hashes, signatures and closure completeness, and import it into the local Nix store.",
+        "Pull a pinned Nix store closure path-by-path from ordered Iroh sources over store-path-v1, verify signed closure pages/manifests/chunks and Nix trust, import only missing paths, register a GC root and return the delta report.",
         group: CapabilityGroup::Store,
         effect: Effect::StateChanging,
         scope: ScopeRequirement::None,
@@ -637,13 +638,13 @@ define_catalog! {
         mcp_exposed: true,
         required_node_capabilities: &["store.pull"],
         input_schema: || schema_of::<StorePullInput>(),
-        output_schema: || envelope_schema::<nod_domain::artifact::ArtifactPullReport>(),
-    }, handler: crate::operations::store::store_pull, input: StorePullInput, output: nod_domain::artifact::ArtifactPullReport;
+        output_schema: || envelope_schema::<StorePullReport>(),
+    }, handler: crate::operations::store::store_pull, input: StorePullInput, output: StorePullReport;
     StoreServe => "store_serve", {
         approval: ApprovalTargetPolicy::unsupported(),
-        title: "Serve store artifact",
+        title: "Serve store closure",
         description:
-        "Export explicit Nix store closures into the content-addressed cache and allow trusted peers to fetch them over Iroh blobs.",
+        "Publish explicit Nix store closure roots from the local store for path-by-path serving to explicitly granted peers over store-path-v1 and return closure digests and the local endpoint ticket.",
         group: CapabilityGroup::Store,
         effect: Effect::StateChanging,
         scope: ScopeRequirement::None,

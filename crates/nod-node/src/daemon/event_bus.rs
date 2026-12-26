@@ -528,6 +528,57 @@ impl EventBus {
                     .build_verification_failures
                     .saturating_add(1);
             }
+            Event::StorePathPullCompleted {
+                paths_total,
+                paths_imported,
+                paths_already_present,
+                bytes_missing,
+                bytes_downloaded,
+                chunks_downloaded,
+                chunks_reused,
+                ..
+            } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.pulls_completed = metrics.pulls_completed.saturating_add(1);
+                metrics.paths_total = metrics.paths_total.saturating_add(*paths_total);
+                metrics.paths_imported = metrics.paths_imported.saturating_add(*paths_imported);
+                metrics.paths_already_present = metrics
+                    .paths_already_present
+                    .saturating_add(*paths_already_present);
+                metrics.bytes_missing = metrics.bytes_missing.saturating_add(*bytes_missing);
+                metrics.bytes_downloaded =
+                    metrics.bytes_downloaded.saturating_add(*bytes_downloaded);
+                metrics.chunks_downloaded =
+                    metrics.chunks_downloaded.saturating_add(*chunks_downloaded);
+                metrics.chunks_reused = metrics.chunks_reused.saturating_add(*chunks_reused);
+            }
+            Event::StorePathPullFailed { .. } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.pulls_failed = metrics.pulls_failed.saturating_add(1);
+            }
+            Event::StorePathServed { bytes, .. } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.served_requests = metrics.served_requests.saturating_add(1);
+                metrics.served_bytes = metrics.served_bytes.saturating_add(*bytes);
+            }
+            Event::StorePathDenied { .. } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.denied = metrics.denied.saturating_add(1);
+            }
+            Event::StorePathPublicationChanged {
+                published: true, ..
+            } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.publications = metrics.publications.saturating_add(1);
+            }
+            Event::StorePathSourceQuarantined { .. } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.quarantines = metrics.quarantines.saturating_add(1);
+            }
+            Event::StorePathFallback { .. } => {
+                let metrics = &mut snapshot.metrics.store_distribution;
+                metrics.fallbacks = metrics.fallbacks.saturating_add(1);
+            }
             _ => {}
         }
     }
@@ -1000,6 +1051,82 @@ mod tests {
         assert_eq!(metrics.rollout_resumes, 1);
         assert_eq!(metrics.rollout_resets, 1);
         assert_eq!(metrics.events_emitted, 7);
+    }
+
+    #[tokio::test]
+    async fn event_bus_updates_store_distribution_metrics() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot = snapshot();
+        let bus = bus_with(log, broadcast, snapshot.clone());
+        bus.emit(Event::StorePathPullCompleted {
+            root_hash: "a".repeat(64),
+            closure_digest: "b".repeat(64),
+            source_node_id: None,
+            paths_total: 5,
+            paths_missing: 3,
+            paths_imported: 3,
+            paths_already_present: 2,
+            bytes_missing: 1000,
+            bytes_downloaded: 900,
+            chunks_downloaded: 4,
+            chunks_reused: 1,
+            idempotent_replay: false,
+        });
+        bus.emit(Event::StorePathPullFailed {
+            root_hash: "c".repeat(64),
+            closure_digest: None,
+            code: "store.unavailable".into(),
+            reason: None,
+        });
+        bus.emit(Event::StorePathServed {
+            scope: "core".into(),
+            store_path_hash: Some("d".repeat(64)),
+            chunks: 2,
+            bytes: 512,
+        });
+        bus.emit(Event::StorePathDenied {
+            peer_node_id: "e".repeat(64),
+            scope: "core".into(),
+            reason: "peer_not_granted".into(),
+        });
+        bus.emit(Event::StorePathPublicationChanged {
+            root_hash: "f".repeat(64),
+            closure_digest: "b".repeat(64),
+            published: true,
+            reason: Some("published".into()),
+        });
+        bus.emit(Event::StorePathPublicationChanged {
+            root_hash: "f".repeat(64),
+            closure_digest: "b".repeat(64),
+            published: false,
+            reason: Some("unpublished".into()),
+        });
+        bus.emit(Event::StorePathSourceQuarantined {
+            peer_node_id: "e".repeat(64),
+            reason: "store.hash_mismatch".into(),
+        });
+        bus.emit(Event::StorePathFallback {
+            reason: "store.unavailable".into(),
+        });
+        let current = snapshot.read().unwrap();
+        let metrics = &current.metrics.store_distribution;
+        assert_eq!(metrics.pulls_completed, 1);
+        assert_eq!(metrics.pulls_failed, 1);
+        assert_eq!(metrics.paths_total, 5);
+        assert_eq!(metrics.paths_imported, 3);
+        assert_eq!(metrics.paths_already_present, 2);
+        assert_eq!(metrics.bytes_missing, 1000);
+        assert_eq!(metrics.bytes_downloaded, 900);
+        assert_eq!(metrics.chunks_downloaded, 4);
+        assert_eq!(metrics.chunks_reused, 1);
+        assert_eq!(metrics.served_requests, 1);
+        assert_eq!(metrics.served_bytes, 512);
+        assert_eq!(metrics.denied, 1);
+        assert_eq!(metrics.publications, 1);
+        assert_eq!(metrics.quarantines, 1);
+        assert_eq!(metrics.fallbacks, 1);
+        assert_eq!(current.metrics.events_emitted, 8);
     }
 
     #[tokio::test]

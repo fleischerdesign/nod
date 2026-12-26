@@ -2,7 +2,7 @@
   "$defs": {
     "ArtifactsConfig": {
       "additionalProperties": false,
-      "description": "Artifact/store transfer and local cache configuration.",
+      "description": "Generic artifact transfer and local cache configuration.",
       "properties": {
         "cache_dir": {
           "default": null,
@@ -14,7 +14,7 @@
         },
         "enabled": {
           "default": false,
-          "description": "Whether the artifact/blob service and artifact capabilities are enabled.",
+          "description": "Whether the generic artifact/blob service is enabled.",
           "type": "boolean"
         },
         "http_cache": {
@@ -50,13 +50,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "max_closure_paths": {
-          "default": 100000,
-          "description": "Maximum Nix closure paths per manifest.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
         "max_manifest_bytes": {
           "default": 67108864,
           "description": "Maximum canonical manifest size in bytes.",
@@ -71,39 +64,10 @@
           "minimum": 0,
           "type": "integer"
         },
-        "nix_store_root": {
-          "default": null,
-          "description": "Optional local Nix store root passed as `--store` (defaults to the\nsystem Nix store).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "require_manifest_signature": {
           "default": true,
           "description": "Require a valid manifest signature by a trusted serving node.",
           "type": "boolean"
-        },
-        "require_nix_signatures": {
-          "default": true,
-          "description": "Require every non-content-addressed Nix path to carry a trusted Nix signature.",
-          "type": "boolean"
-        },
-        "serve_store_paths": {
-          "default": [],
-          "description": "Explicit Nix store paths that may be exported and served at startup.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "trusted_nix_public_keys": {
-          "default": [],
-          "description": "Trusted Nix public keys (`<name>:<base64>`).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         },
         "trusted_nodes": {
           "default": [],
@@ -2541,7 +2505,7 @@
         },
         "max_concurrent_requests": {
           "default": null,
-          "description": "Per-peer concurrent cache request cap (`None` uses the default).",
+          "description": "Per-peer concurrent store/cache request cap (`None` uses the default).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2551,7 +2515,7 @@
         },
         "namespaces": {
           "default": [],
-          "description": "Explicit cache namespace grants exchanged with this peer. Empty means\nno cache access (default deny).",
+          "description": "Explicit cache namespace grants exchanged with this peer. Empty means\nno cache access (default deny). Cache-only; `[store.serve]` no longer\ncarries namespaces.",
           "items": {
             "type": "string"
           },
@@ -2560,6 +2524,11 @@
         "node_id": {
           "description": "Peer node identity (64 lowercase hex Ed25519 public key).",
           "type": "string"
+        },
+        "store_serve": {
+          "default": false,
+          "description": "Explicit core store-path serving grant for this authenticated peer\n(default deny).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2726,75 +2695,233 @@
       },
       "type": "object"
     },
+    "StoreCleanupLimits": {
+      "additionalProperties": false,
+      "description": "Cleanup TTLs for temp files, stale leases and published roots.",
+      "properties": {
+        "published_root_ttl_secs": {
+          "default": 86400,
+          "description": "Published root registration TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_lease_ttl_secs": {
+          "default": 86400,
+          "description": "Stale GC-root lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temp_ttl_secs": {
+          "default": 3600,
+          "description": "Temporary file TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "StoreConfig": {
       "additionalProperties": false,
-      "description": "Local-store serving configuration (`[store.serve]`).",
+      "description": "Core store-path distribution configuration (`[store]`).",
       "properties": {
+        "cleanup": {
+          "$ref": "#/$defs/StoreCleanupLimits",
+          "default": {
+            "published_root_ttl_secs": 86400,
+            "stale_lease_ttl_secs": 86400,
+            "temp_ttl_secs": 3600
+          },
+          "description": "Temp/lease/publication cleanup TTLs."
+        },
+        "limits": {
+          "$ref": "#/$defs/StorePathLimits",
+          "default": {
+            "max_chunk_bytes": 1048576,
+            "max_chunk_request_entries": 64,
+            "max_chunks": 16000000,
+            "max_closure_page_entries": 1024,
+            "max_closure_paths": 1000000,
+            "max_manifest_bytes": 268435456,
+            "max_nar_bytes": 0,
+            "max_references_per_path": 100000
+          },
+          "description": "Path/manifest/protocol limits."
+        },
+        "nix_store_root": {
+          "default": null,
+          "description": "Optional local Nix store root passed as `--store` (defaults to the\nsystem Nix store).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "serve": {
           "$ref": "#/$defs/StoreServeConfig",
           "default": {
-            "allow_store_paths": [],
             "enabled": false,
             "manifest_cache_entries": 256,
             "max_bandwidth_bytes_per_sec": 0,
             "max_concurrent_exports": 4,
             "max_requests_per_sec": 0,
-            "namespaces": [],
+            "serve_paths": [],
             "temp_dir": null
           },
-          "description": "Tier 0 on-demand serving policy."
+          "description": "Core store serving policy."
+        },
+        "staging": {
+          "$ref": "#/$defs/StoreStagingLimits",
+          "default": {
+            "cleanup_interval_secs": 30,
+            "max_bytes": 0,
+            "max_concurrent_transfers": 4,
+            "max_disk_percent": 50,
+            "min_free_bytes": 1073741824,
+            "ttl_secs": 3600
+          },
+          "description": "Shared staging quota/cleanup policy."
+        },
+        "state_dir": {
+          "default": null,
+          "description": "Optional shared store-path state directory (defaults to\n`<state.root>/shared/store`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transfer": {
+          "$ref": "#/$defs/StoreTransferLimits",
+          "default": {
+            "max_parallel_chunks": 8,
+            "max_parallel_paths": 2,
+            "max_sources": 8,
+            "path_timeout_secs": 3600,
+            "quarantine_secs": 60,
+            "request_timeout_secs": 30,
+            "retry_attempts": 2
+          },
+          "description": "Transfer/flight policy."
+        },
+        "trust": {
+          "$ref": "#/$defs/StoreTrustPolicy",
+          "default": {
+            "content_addressed_exempt": true,
+            "require_manifest_signature": true,
+            "require_nix_signatures": true,
+            "revoked_nix_keys": [],
+            "trusted_nix_keys": [],
+            "trusted_nodes": []
+          },
+          "description": "Pull/serve trust policy."
+        }
+      },
+      "type": "object"
+    },
+    "StorePathLimits": {
+      "additionalProperties": false,
+      "description": "Per-path/manifest/protocol bounds. There is deliberately no total-closure\nbyte cap: per-path and per-chunk bounds are 64-bit and configurable.",
+      "properties": {
+        "max_chunk_bytes": {
+          "default": 1048576,
+          "description": "Maximum raw chunk size (hard <= 1 MiB on the wire).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunk_request_entries": {
+          "default": 64,
+          "description": "Maximum chunk indices in one chunk request.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 16000000,
+          "description": "Maximum chunks in one path manifest.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_closure_page_entries": {
+          "default": 1024,
+          "description": "Maximum entries in one closure page.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_closure_paths": {
+          "default": 1000000,
+          "description": "Maximum paths in one closure graph.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_manifest_bytes": {
+          "default": 268435456,
+          "description": "Maximum canonical manifest size in bytes.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nar_bytes": {
+          "default": 0,
+          "description": "Optional per-path NAR size guardrail; `0` means unlimited.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_references_per_path": {
+          "default": 100000,
+          "description": "Maximum references per store path.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
     },
     "StoreServeConfig": {
       "additionalProperties": false,
-      "description": "`[store.serve]` Tier 0 on-demand serving from the local Nix store.\n\nDisabled by default and default-deny: peers need explicit namespace grants\nunder `[peers.<name>]` and the namespace must be enabled here.",
+      "description": "`[store.serve]` core store-path serving policy.",
       "properties": {
-        "allow_store_paths": {
-          "default": [],
-          "description": "Optional explicit store-path allowlist; empty allows any valid local\nstore path in an enabled namespace (still authorization-gated).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "enabled": {
           "default": false,
-          "description": "Enable Tier 0 on-demand serving from the local Nix store.",
+          "description": "Enable core store-path serving (`store.serve` capability also required).",
           "type": "boolean"
         },
         "manifest_cache_entries": {
           "default": 256,
-          "description": "Bounded in-memory Tier 0 manifest metadata cache entries.",
+          "description": "Bounded in-memory served manifest metadata cache entries (1..=4096).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
         "max_bandwidth_bytes_per_sec": {
           "default": 0,
-          "description": "Per-peer bandwidth cap in bytes/sec (0 = unlimited).",
+          "description": "Bandwidth cap in bytes/sec (0 = unlimited).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "max_concurrent_exports": {
           "default": 4,
-          "description": "Maximum concurrent on-demand NAR exports/chunk streams.",
+          "description": "Maximum concurrent on-demand NAR exports/chunk streams (1..=64).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
         "max_requests_per_sec": {
           "default": 0,
-          "description": "Per-peer request rate cap (0 = unlimited).",
+          "description": "Request rate cap (0 = unlimited).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
-        "namespaces": {
+        "serve_paths": {
           "default": [],
-          "description": "Namespaces this node may serve from Tier 0 (required when enabled).",
+          "description": "Static roots published for serving at startup.",
           "items": {
             "type": "string"
           },
@@ -2802,11 +2929,165 @@
         },
         "temp_dir": {
           "default": null,
-          "description": "Optional absolute temporary directory for Tier 0 export files.",
+          "description": "Optional absolute temporary directory for NAR export/assembly.",
           "type": [
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "StoreStagingLimits": {
+      "additionalProperties": false,
+      "description": "Staging quota/cleanup bounds (core store-path staging, independent of cache).",
+      "properties": {
+        "cleanup_interval_secs": {
+          "default": 30,
+          "description": "Periodic cleanup interval in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_bytes": {
+          "default": 0,
+          "description": "Hard staging byte quota (`0` = use disk-percent budget only).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent_transfers": {
+          "default": 4,
+          "description": "Maximum concurrent staging transfers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_disk_percent": {
+          "default": 50,
+          "description": "Disk-percent budget (1..=90).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_free_bytes": {
+          "default": 1073741824,
+          "description": "Minimum free bytes preserved on the filesystem.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl_secs": {
+          "default": 3600,
+          "description": "Staging operation/chunk TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "StoreTransferLimits": {
+      "additionalProperties": false,
+      "description": "Transfer/flight policy for parallel paths/chunks, timeouts and quarantine.",
+      "properties": {
+        "max_parallel_chunks": {
+          "default": 8,
+          "description": "Maximum chunk streams/fetches in flight per path.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel_paths": {
+          "default": 2,
+          "description": "Maximum paths imported concurrently.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_sources": {
+          "default": 8,
+          "description": "Maximum ordered sources per pull request.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path_timeout_secs": {
+          "default": 3600,
+          "description": "Per-path timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quarantine_secs": {
+          "default": 60,
+          "description": "Quarantine TTL for failed sources in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_timeout_secs": {
+          "default": 30,
+          "description": "Per-request timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retry_attempts": {
+          "default": 2,
+          "description": "Retry attempts per source/operation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "StoreTrustPolicy": {
+      "additionalProperties": false,
+      "description": "Pulling/serving trust policy for core store-path distribution.\n\n`trusted_nodes` empty denies all pulls by default. Revoked Nix keys always\nwin over trusted keys (including while a rotation overlap is configured).",
+      "properties": {
+        "content_addressed_exempt": {
+          "default": true,
+          "description": "Exempt content-addressed (`ca` present) paths from Nix signatures.",
+          "type": "boolean"
+        },
+        "require_manifest_signature": {
+          "default": true,
+          "description": "Require a valid node signature on closure pages and manifests.",
+          "type": "boolean"
+        },
+        "require_nix_signatures": {
+          "default": true,
+          "description": "Require a trusted Nix signature on non-CA paths.",
+          "type": "boolean"
+        },
+        "revoked_nix_keys": {
+          "default": [],
+          "description": "Revoked Nix keys: `<name>` (all matching) or `<name>:<base64>` pinned.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trusted_nix_keys": {
+          "default": [],
+          "description": "Trusted Nix public keys (`<name>:<base64>`), unique names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trusted_nodes": {
+          "default": [],
+          "description": "Explicit node ids allowed as pull sources (empty denies all).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -2972,17 +3253,12 @@
         "max_blob_bytes": 8589934592,
         "max_chunk_bytes": 1048576,
         "max_chunks": 100000,
-        "max_closure_paths": 100000,
         "max_manifest_bytes": 67108864,
         "max_parallel_pulls": 4,
-        "nix_store_root": null,
         "require_manifest_signature": true,
-        "require_nix_signatures": true,
-        "serve_store_paths": [],
-        "trusted_nix_public_keys": [],
         "trusted_nodes": []
       },
-      "description": "Artifact/store transfer, cache and Nix import configuration."
+      "description": "Generic artifact transfer configuration (opaque content only)."
     },
     "audit": {
       "$ref": "#/$defs/AuditConfig",
@@ -3306,18 +3582,59 @@
     "store": {
       "$ref": "#/$defs/StoreConfig",
       "default": {
+        "cleanup": {
+          "published_root_ttl_secs": 86400,
+          "stale_lease_ttl_secs": 86400,
+          "temp_ttl_secs": 3600
+        },
+        "limits": {
+          "max_chunk_bytes": 1048576,
+          "max_chunk_request_entries": 64,
+          "max_chunks": 16000000,
+          "max_closure_page_entries": 1024,
+          "max_closure_paths": 1000000,
+          "max_manifest_bytes": 268435456,
+          "max_nar_bytes": 0,
+          "max_references_per_path": 100000
+        },
+        "nix_store_root": null,
         "serve": {
-          "allow_store_paths": [],
           "enabled": false,
           "manifest_cache_entries": 256,
           "max_bandwidth_bytes_per_sec": 0,
           "max_concurrent_exports": 4,
           "max_requests_per_sec": 0,
-          "namespaces": [],
+          "serve_paths": [],
           "temp_dir": null
+        },
+        "staging": {
+          "cleanup_interval_secs": 30,
+          "max_bytes": 0,
+          "max_concurrent_transfers": 4,
+          "max_disk_percent": 50,
+          "min_free_bytes": 1073741824,
+          "ttl_secs": 3600
+        },
+        "state_dir": null,
+        "transfer": {
+          "max_parallel_chunks": 8,
+          "max_parallel_paths": 2,
+          "max_sources": 8,
+          "path_timeout_secs": 3600,
+          "quarantine_secs": 60,
+          "request_timeout_secs": 30,
+          "retry_attempts": 2
+        },
+        "trust": {
+          "content_addressed_exempt": true,
+          "require_manifest_signature": true,
+          "require_nix_signatures": true,
+          "revoked_nix_keys": [],
+          "trusted_nix_keys": [],
+          "trusted_nodes": []
         }
       },
-      "description": "Local-store serving policy (Tier 0 peer serving)."
+      "description": "Core store-path distribution configuration (`[store]`)."
     },
     "tags": {
       "default": [],

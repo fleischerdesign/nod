@@ -494,6 +494,108 @@ pub enum Event {
         /// Bytes reclaimed.
         bytes_reclaimed: u64,
     },
+    /// Store-path pull progress with safe bounded fields only.
+    StorePathPullProgress {
+        /// Bounded phase label.
+        phase: String,
+        /// SHA-256 hash key of the closure root, when known.
+        #[serde(default)]
+        root_hash: Option<String>,
+        /// Total closure paths known so far.
+        paths_total: u64,
+        /// Paths processed so far.
+        paths_done: u64,
+        /// Total bytes known so far.
+        bytes_total: u64,
+        /// Bytes processed so far.
+        bytes_done: u64,
+    },
+    /// Store-path pull completed and verified.
+    StorePathPullCompleted {
+        /// SHA-256 hash key of the closure root.
+        root_hash: String,
+        /// Verified closure digest hex.
+        closure_digest: String,
+        /// Last serving source node id hex.
+        #[serde(default)]
+        source_node_id: Option<String>,
+        /// Total closure paths.
+        paths_total: u64,
+        /// Paths missing before the pull.
+        paths_missing: u64,
+        /// Paths imported during the pull.
+        paths_imported: u64,
+        /// Paths already present locally.
+        paths_already_present: u64,
+        /// Missing raw NAR bytes.
+        bytes_missing: u64,
+        /// Raw bytes downloaded.
+        bytes_downloaded: u64,
+        /// Chunks downloaded.
+        chunks_downloaded: u64,
+        /// Chunks reused from staging.
+        chunks_reused: u64,
+        /// Whether a recorded idempotent result was replayed.
+        idempotent_replay: bool,
+    },
+    /// Store-path pull failed.
+    StorePathPullFailed {
+        /// SHA-256 hash key of the closure root.
+        root_hash: String,
+        /// Expected closure digest hex, when supplied.
+        #[serde(default)]
+        closure_digest: Option<String>,
+        /// Stable `store.*` failure code.
+        code: String,
+        /// Bounded safe failure detail.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Store-path chunks were served to an authorized peer.
+    StorePathServed {
+        /// Store-path protocol scope (`core` or `cache`).
+        scope: String,
+        /// SHA-256 hash key of the served store path.
+        #[serde(default)]
+        store_path_hash: Option<String>,
+        /// Chunks sent.
+        chunks: u64,
+        /// Raw bytes sent.
+        bytes: u64,
+    },
+    /// Store-path peer request was denied before serving.
+    StorePathDenied {
+        /// Requester node id hex.
+        peer_node_id: String,
+        /// Store-path protocol scope (`core` or `cache`).
+        scope: String,
+        /// Safe denial reason label.
+        reason: String,
+    },
+    /// Published store closure root registration changed.
+    StorePathPublicationChanged {
+        /// SHA-256 hash key of the closure root.
+        root_hash: String,
+        /// Closure digest hex.
+        closure_digest: String,
+        /// Whether the root is now published.
+        published: bool,
+        /// Safe reason label.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// A store-path source was quarantined after a source-attributable failure.
+    StorePathSourceQuarantined {
+        /// Source node id hex.
+        peer_node_id: String,
+        /// Stable failure code/reason label.
+        reason: String,
+    },
+    /// A store-path pull fell back to another source/attempt.
+    StorePathFallback {
+        /// Stable failure code/reason label.
+        reason: String,
+    },
     /// A signed pull permit was sent by the rollout coordinator.
     GitOpsPermitSent {
         /// Permit id.
@@ -868,6 +970,14 @@ impl Event {
             Event::CacheKeyRevoked { .. } => "cache_key_revoked",
             Event::CacheScrubCompleted { .. } => "cache_scrub_completed",
             Event::CacheRepairCompleted { .. } => "cache_repair_completed",
+            Event::StorePathPullProgress { .. } => "store_path_pull_progress",
+            Event::StorePathPullCompleted { .. } => "store_path_pull_completed",
+            Event::StorePathPullFailed { .. } => "store_path_pull_failed",
+            Event::StorePathServed { .. } => "store_path_served",
+            Event::StorePathDenied { .. } => "store_path_denied",
+            Event::StorePathPublicationChanged { .. } => "store_path_publication_changed",
+            Event::StorePathSourceQuarantined { .. } => "store_path_source_quarantined",
+            Event::StorePathFallback { .. } => "store_path_fallback",
             Event::GitOpsPermitSent { .. } => "gitops_permit_sent",
             Event::GitOpsPermitAccepted { .. } => "gitops_permit_accepted",
             Event::GitOpsPermitRejected { .. } => "gitops_permit_rejected",

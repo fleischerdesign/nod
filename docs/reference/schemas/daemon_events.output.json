@@ -2327,6 +2327,400 @@
           "type": "object"
         },
         {
+          "description": "Store-path pull progress with safe bounded fields only.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_done": {
+                  "description": "Bytes processed so far.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytes_total": {
+                  "description": "Total bytes known so far.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paths_done": {
+                  "description": "Paths processed so far.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paths_total": {
+                  "description": "Total closure paths known so far.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "description": "Bounded phase label.",
+                  "type": "string"
+                },
+                "root_hash": {
+                  "default": null,
+                  "description": "SHA-256 hash key of the closure root, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "paths_total",
+                "paths_done",
+                "bytes_total",
+                "bytes_done"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_pull_progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Store-path pull completed and verified.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes_downloaded": {
+                  "description": "Raw bytes downloaded.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytes_missing": {
+                  "description": "Missing raw NAR bytes.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_downloaded": {
+                  "description": "Chunks downloaded.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks_reused": {
+                  "description": "Chunks reused from staging.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "closure_digest": {
+                  "description": "Verified closure digest hex.",
+                  "type": "string"
+                },
+                "idempotent_replay": {
+                  "description": "Whether a recorded idempotent result was replayed.",
+                  "type": "boolean"
+                },
+                "paths_already_present": {
+                  "description": "Paths already present locally.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paths_imported": {
+                  "description": "Paths imported during the pull.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paths_missing": {
+                  "description": "Paths missing before the pull.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paths_total": {
+                  "description": "Total closure paths.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "root_hash": {
+                  "description": "SHA-256 hash key of the closure root.",
+                  "type": "string"
+                },
+                "source_node_id": {
+                  "default": null,
+                  "description": "Last serving source node id hex.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "root_hash",
+                "closure_digest",
+                "paths_total",
+                "paths_missing",
+                "paths_imported",
+                "paths_already_present",
+                "bytes_missing",
+                "bytes_downloaded",
+                "chunks_downloaded",
+                "chunks_reused",
+                "idempotent_replay"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_pull_completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Store-path pull failed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "closure_digest": {
+                  "default": null,
+                  "description": "Expected closure digest hex, when supplied.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "description": "Stable `store.*` failure code.",
+                  "type": "string"
+                },
+                "reason": {
+                  "default": null,
+                  "description": "Bounded safe failure detail.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "root_hash": {
+                  "description": "SHA-256 hash key of the closure root.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "root_hash",
+                "code"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_pull_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Store-path chunks were served to an authorized peer.",
+          "properties": {
+            "data": {
+              "properties": {
+                "bytes": {
+                  "description": "Raw bytes sent.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "chunks": {
+                  "description": "Chunks sent.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "description": "Store-path protocol scope (`core` or `cache`).",
+                  "type": "string"
+                },
+                "store_path_hash": {
+                  "default": null,
+                  "description": "SHA-256 hash key of the served store path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "scope",
+                "chunks",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_served",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Store-path peer request was denied before serving.",
+          "properties": {
+            "data": {
+              "properties": {
+                "peer_node_id": {
+                  "description": "Requester node id hex.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Safe denial reason label.",
+                  "type": "string"
+                },
+                "scope": {
+                  "description": "Store-path protocol scope (`core` or `cache`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "peer_node_id",
+                "scope",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_denied",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Published store closure root registration changed.",
+          "properties": {
+            "data": {
+              "properties": {
+                "closure_digest": {
+                  "description": "Closure digest hex.",
+                  "type": "string"
+                },
+                "published": {
+                  "description": "Whether the root is now published.",
+                  "type": "boolean"
+                },
+                "reason": {
+                  "default": null,
+                  "description": "Safe reason label.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "root_hash": {
+                  "description": "SHA-256 hash key of the closure root.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "root_hash",
+                "closure_digest",
+                "published"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_publication_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A store-path source was quarantined after a source-attributable failure.",
+          "properties": {
+            "data": {
+              "properties": {
+                "peer_node_id": {
+                  "description": "Source node id hex.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Stable failure code/reason label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "peer_node_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_source_quarantined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A store-path pull fell back to another source/attempt.",
+          "properties": {
+            "data": {
+              "properties": {
+                "reason": {
+                  "description": "Stable failure code/reason label.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "store_path_fallback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A signed pull permit was sent by the rollout coordinator.",
           "properties": {
             "data": {

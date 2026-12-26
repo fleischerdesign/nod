@@ -1247,23 +1247,19 @@ pub enum StoreCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Pull and verify a content-addressed store artifact over Iroh blobs
+    /// Pull and verify a Nix store closure path-by-path over Iroh
     Pull {
-        /// Source Iroh endpoint ticket or HTTP cache base URL
-        #[arg(long)]
-        source: String,
+        /// Root store path to materialize (its reference closure is pulled)
+        #[arg(long, value_name = "STORE_PATH")]
+        root: String,
 
-        /// Explicit source transport (`iroh` or `http`); inferred when omitted
-        #[arg(long)]
-        transport: Option<String>,
+        /// Ordered source `<node-id>=<ticket>` (repeatable)
+        #[arg(long = "source", value_name = "NODE_ID=TICKET", action = clap::ArgAction::Append)]
+        sources: Vec<String>,
 
-        /// File containing a signed artifact manifest JSON document
-        #[arg(long, value_name = "PATH")]
-        manifest_file: Option<PathBuf>,
-
-        /// Hash of the canonical signed manifest blob to fetch from the source
+        /// Expected closure digest (64 lowercase hex BLAKE3)
         #[arg(long)]
-        manifest_hash: Option<String>,
+        closure_digest: Option<String>,
 
         /// Idempotency key for safe retries
         #[arg(long)]
@@ -1277,19 +1273,15 @@ pub enum StoreCommands {
         #[arg(long, default_value = ".")]
         flake: String,
 
-        /// Strict node configuration TOML file (artifacts, identity, transport)
+        /// Strict node configuration TOML file (store, identity, transport)
         #[arg(long, value_name = "PATH")]
         node_config: Option<PathBuf>,
     },
-    /// Export explicit Nix store closures and expose them for serving
+    /// Publish explicit Nix store roots for path-by-path serving
     Serve {
-        /// Explicit Nix store path to export (repeatable)
-        #[arg(long = "path", value_name = "PATH")]
-        paths: Vec<String>,
-
-        /// Artifact id override (single path only)
-        #[arg(long)]
-        artifact_id: Option<String>,
+        /// Explicit Nix store root to publish (repeatable)
+        #[arg(long = "root", value_name = "STORE_PATH")]
+        roots: Vec<String>,
 
         /// Approval id when policy requires one
         #[arg(long)]
@@ -1299,7 +1291,7 @@ pub enum StoreCommands {
         #[arg(long, default_value = ".")]
         flake: String,
 
-        /// Strict node configuration TOML file (artifacts, identity, transport)
+        /// Strict node configuration TOML file (store, identity, transport)
         #[arg(long, value_name = "PATH")]
         node_config: Option<PathBuf>,
     },

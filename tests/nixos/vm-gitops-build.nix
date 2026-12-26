@@ -201,22 +201,26 @@ in
         builder_meta = lambda control_id: (
             '              capabilities.enabled = [ "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
             f'              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{control_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{control_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{control_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
-            '              store.serve.namespaces = [ "default" ];\n'
         )
         target_meta = (
             '              capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
             + (
-                '              artifacts.trusted_nodes = [ ];\n'
+                '              artifacts.trustedNodes = [ ];\n'
+                '              store.trust.trustedNodes = [ ];\n'
                 if untrusted
-                else '              artifacts.trusted_nodes = [ '
+                else '              artifacts.trustedNodes = [ '
+                + " ".join(f'"{item}"' for item in trusted_nodes)
+                + ' ];\n'
+                + '              store.trust.trustedNodes = [ '
                 + " ".join(f'"{item}"' for item in trusted_nodes)
                 + ' ];\n'
             )
-            + '              artifacts.require_nix_signatures = false;\n'
+            + '              store.trust.requireNixSignatures = false;\n'
         )
         blocks = []
         for name, node_id, ticket in [
@@ -328,12 +332,14 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
 
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     """
 
     def target_config(name, key, ip, trusted):
@@ -371,8 +377,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     """
 
     control_config = f"""
@@ -399,7 +408,6 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [
       "{builder_a_id}",
       "{builder_b_id}",
@@ -407,9 +415,18 @@ in
       "{target_b_id}",
     ]
 
+
+    [store.trust]
+    trusted_nodes = [
+      "{builder_a_id}",
+      "{builder_b_id}",
+      "{target_a_id}",
+      "{target_b_id}",
+    ]
+    require_nix_signatures = false
+
     [store.serve]
     enabled = true
-    namespaces = ["default"]
 
     [gitops]
     all = true

@@ -3113,6 +3113,29 @@
           "minimum": 0,
           "type": "integer"
         },
+        "store_distribution": {
+          "$ref": "#/$defs/StoreDistributionMetrics",
+          "default": {
+            "active_exports": 0,
+            "bytes_downloaded": 0,
+            "bytes_missing": 0,
+            "chunks_downloaded": 0,
+            "chunks_reused": 0,
+            "denied": 0,
+            "fallbacks": 0,
+            "paths_already_present": 0,
+            "paths_imported": 0,
+            "paths_total": 0,
+            "publications": 0,
+            "pulls_completed": 0,
+            "pulls_failed": 0,
+            "quarantines": 0,
+            "served_bytes": 0,
+            "served_requests": 0,
+            "staging_bytes": 0
+          },
+          "description": "Core store-path distribution counters and gauges."
+        },
         "uptime_secs": {
           "default": 0,
           "description": "Daemon uptime in seconds, computed when the snapshot is read.",
@@ -3238,6 +3261,25 @@
             "provider_runs": 0,
             "rollout_resets": 0,
             "rollout_resumes": 0,
+            "store_distribution": {
+              "active_exports": 0,
+              "bytes_downloaded": 0,
+              "bytes_missing": 0,
+              "chunks_downloaded": 0,
+              "chunks_reused": 0,
+              "denied": 0,
+              "fallbacks": 0,
+              "paths_already_present": 0,
+              "paths_imported": 0,
+              "paths_total": 0,
+              "publications": 0,
+              "pulls_completed": 0,
+              "pulls_failed": 0,
+              "quarantines": 0,
+              "served_bytes": 0,
+              "served_requests": 0,
+              "staging_bytes": 0
+            },
             "uptime_secs": 0
           },
           "description": "Runtime counters updated from events and activities."
@@ -3553,6 +3595,131 @@
     "StepId": {
       "description": "Open validated step id identifier.",
       "type": "string"
+    },
+    "StoreDistributionMetrics": {
+      "description": "Core store-path distribution counters and gauges (bounded labels only).",
+      "properties": {
+        "active_exports": {
+          "default": 0,
+          "description": "Current active store-path exports gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_downloaded": {
+          "default": 0,
+          "description": "Raw NAR/chunk bytes downloaded by pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_missing": {
+          "default": 0,
+          "description": "Missing raw NAR bytes in completed pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_downloaded": {
+          "default": 0,
+          "description": "Chunks downloaded by pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_reused": {
+          "default": 0,
+          "description": "Chunks reused from staging by pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "denied": {
+          "default": 0,
+          "description": "Store-path peer requests denied by authorization.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallbacks": {
+          "default": 0,
+          "description": "Source/attempt fallbacks after failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_already_present": {
+          "default": 0,
+          "description": "Paths already present locally during pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_imported": {
+          "default": 0,
+          "description": "Paths imported by pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_total": {
+          "default": 0,
+          "description": "Total closure paths observed in completed pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "publications": {
+          "default": 0,
+          "description": "Published closure root registrations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pulls_completed": {
+          "default": 0,
+          "description": "Completed store-path pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pulls_failed": {
+          "default": 0,
+          "description": "Failed store-path pulls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quarantines": {
+          "default": 0,
+          "description": "Sources quarantined after failures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "served_bytes": {
+          "default": 0,
+          "description": "Raw bytes served to peers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "served_requests": {
+          "default": 0,
+          "description": "Store-path serving requests/streams completed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "staging_bytes": {
+          "default": 0,
+          "description": "Current staging bytes used + reserved gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     },
     "SuccessEnvelope": {
       "description": "Success envelope body.",

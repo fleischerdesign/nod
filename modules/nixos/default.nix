@@ -84,6 +84,7 @@ let
       endpoint = peer.endpoint;
       expected_capabilities = peer.expectedCapabilities;
       namespaces = peer.namespaces;
+      store_serve = peer.storeServe;
       max_concurrent_requests = peer.maxConcurrentRequests;
       max_bytes_per_sec = peer.maxBytesPerSec;
     }) node.peers;
@@ -143,18 +144,13 @@ let
     artifacts = {
       enabled = node.artifacts.enabled;
       cache_dir = node.artifacts.cacheDir;
-      nix_store_root = node.artifacts.nixStoreRoot;
       max_blob_bytes = node.artifacts.maxBlobBytes;
       max_chunk_bytes = node.artifacts.maxChunkBytes;
       max_chunks = node.artifacts.maxChunks;
-      max_closure_paths = node.artifacts.maxClosurePaths;
       max_parallel_pulls = node.artifacts.maxParallelPulls;
       max_manifest_bytes = node.artifacts.maxManifestBytes;
       require_manifest_signature = node.artifacts.requireManifestSignature;
-      require_nix_signatures = node.artifacts.requireNixSignatures;
       trusted_nodes = node.artifacts.trustedNodes;
-      trusted_nix_public_keys = node.artifacts.trustedNixPublicKeys;
-      serve_store_paths = node.artifacts.serveStorePaths;
       http_cache =
         if node.artifacts.httpCache == null
         then null
@@ -193,6 +189,7 @@ let
         max_bytes = node.cache.peer.maxBytes;
         max_disk_percent = node.cache.peer.maxDiskPercent;
         namespaces = node.cache.peer.namespaces;
+        allow_store_paths = node.cache.peer.allowStorePaths;
         ttl_secs = node.cache.peer.ttlSecs;
         max_concurrent_requests = node.cache.peer.maxConcurrentRequests;
         max_requests_per_sec = node.cache.peer.maxRequestsPerSec;
@@ -317,15 +314,56 @@ let
       };
     };
     store = {
+      nix_store_root = node.store.nixStoreRoot;
+      state_dir = node.store.stateDir;
       serve = {
         enabled = node.store.serve.enabled;
-        namespaces = node.store.serve.namespaces;
-        allow_store_paths = node.store.serve.allowStorePaths;
+        serve_paths = node.store.serve.servePaths;
         max_concurrent_exports = node.store.serve.maxConcurrentExports;
         max_requests_per_sec = node.store.serve.maxRequestsPerSec;
         max_bandwidth_bytes_per_sec = node.store.serve.maxBandwidthBytesPerSec;
         manifest_cache_entries = node.store.serve.manifestCacheEntries;
         temp_dir = node.store.serve.tempDir;
+      };
+      trust = {
+        trusted_nodes = node.store.trust.trustedNodes;
+        trusted_nix_keys = node.store.trust.trustedNixKeys;
+        revoked_nix_keys = node.store.trust.revokedNixKeys;
+        require_manifest_signature = node.store.trust.requireManifestSignature;
+        require_nix_signatures = node.store.trust.requireNixSignatures;
+        content_addressed_exempt = node.store.trust.contentAddressedExempt;
+      };
+      limits = {
+        max_chunk_bytes = node.store.limits.maxChunkBytes;
+        max_chunks = node.store.limits.maxChunks;
+        max_manifest_bytes = node.store.limits.maxManifestBytes;
+        max_nar_bytes = node.store.limits.maxNarBytes;
+        max_closure_paths = node.store.limits.maxClosurePaths;
+        max_references_per_path = node.store.limits.maxReferencesPerPath;
+        max_closure_page_entries = node.store.limits.maxClosurePageEntries;
+        max_chunk_request_entries = node.store.limits.maxChunkRequestEntries;
+      };
+      transfer = {
+        max_parallel_paths = node.store.transfer.maxParallelPaths;
+        max_parallel_chunks = node.store.transfer.maxParallelChunks;
+        max_sources = node.store.transfer.maxSources;
+        request_timeout_secs = node.store.transfer.requestTimeoutSecs;
+        path_timeout_secs = node.store.transfer.pathTimeoutSecs;
+        quarantine_secs = node.store.transfer.quarantineSecs;
+        retry_attempts = node.store.transfer.retryAttempts;
+      };
+      staging = {
+        max_bytes = node.store.staging.maxBytes;
+        max_disk_percent = node.store.staging.maxDiskPercent;
+        min_free_bytes = node.store.staging.minFreeBytes;
+        ttl_secs = node.store.staging.ttlSecs;
+        max_concurrent_transfers = node.store.staging.maxConcurrentTransfers;
+        cleanup_interval_secs = node.store.staging.cleanupIntervalSecs;
+      };
+      cleanup = {
+        temp_ttl_secs = node.store.cleanup.tempTtlSecs;
+        stale_lease_ttl_secs = node.store.cleanup.staleLeaseTtlSecs;
+        published_root_ttl_secs = node.store.cleanup.publishedRootTtlSecs;
       };
     };
     audit = {
@@ -1024,7 +1062,16 @@ in
                     default = [ ];
                     description = ''
                       Explicit cache namespace grants exchanged with this peer
-                      (empty = default deny).
+                      (empty = default deny; cache-only, separate from core
+                      `[store.serve]`).
+                    '';
+                  };
+                  storeServe = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = ''
+                      Explicit server authorization for this authenticated peer
+                      to request core store-path serving (default deny).
                     '';
                   };
                   maxConcurrentRequests = lib.mkOption {
@@ -1431,10 +1478,10 @@ in
                   type = lib.types.bool;
                   default = false;
                   description = ''
-                    Enable the content-addressed artifact cache, Iroh blobs
-                    data plane and Nix store export/import service. Required
-                    by the `store.pull`, `store.push`, `store.serve` and
-                    `cache.serve` capabilities.
+                    Enable the generic content-addressed artifact cache and
+                    Iroh blobs data plane for opaque content (graphs, blobs).
+                    Core store-path transfer and `store.pull`/`store.serve`
+                    do not require artifacts.
                   '';
                 };
                 cacheDir = lib.mkOption {
@@ -1444,14 +1491,6 @@ in
                     Absolute cache root (defaults to
                     `<state.root>/shared/artifacts`). Stores content-addressed
                     blobs, manifest index, temporary payloads and GC roots.
-                  '';
-                };
-                nixStoreRoot = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  description = ''
-                    Optional local Nix store root passed as `--store` (for
-                    tests or custom stores); unset uses the system store.
                   '';
                 };
                 maxBlobBytes = lib.mkOption {
@@ -1473,13 +1512,6 @@ in
                   default = 100000;
                   description = ''
                     Maximum chunks per manifest.
-                  '';
-                };
-                maxClosurePaths = lib.mkOption {
-                  type = lib.types.ints.positive;
-                  default = 100000;
-                  description = ''
-                    Maximum Nix closure paths per manifest.
                   '';
                 };
                 maxParallelPulls = lib.mkOption {
@@ -1504,38 +1536,12 @@ in
                     node before pulling.
                   '';
                 };
-                requireNixSignatures = lib.mkOption {
-                  type = lib.types.bool;
-                  default = true;
-                  description = ''
-                    Require every non-content-addressed Nix store path in a
-                    pulled closure to carry a signature by a trusted Nix public
-                    key.
-                  '';
-                };
                 trustedNodes = lib.mkOption {
                   type = lib.types.listOf nodeIdType;
                   default = [ ];
                   description = ''
                     Trusted serving node ids allowed to serve artifacts to this
                     node (default-deny when empty).
-                  '';
-                };
-                trustedNixPublicKeys = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                  description = ''
-                    Trusted Nix public keys in `<name>:<base64>` form used to
-                    verify Nix store path signatures on import.
-                  '';
-                };
-                serveStorePaths = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                  description = ''
-                    Explicit Nix store paths exported and allowed for serving
-                    when the runtime starts (default-deny: only listed paths
-                    and explicitly served artifacts are exposed).
                   '';
                 };
                 httpCache = lib.mkOption {
@@ -1727,6 +1733,11 @@ in
                         type = lib.types.listOf lib.types.str;
                         default = [ ];
                         description = "Namespaces allowed to be cached/served by Tier 1b (required when enabled).";
+                      };
+                      allowStorePaths = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Explicit Tier 0 cache store-path allowlist (cache-only; empty allows any valid local path in an authorized namespace grant).";
                       };
                       ttlSecs = lib.mkOption {
                         type = lib.types.ints.positive;
@@ -2326,6 +2337,22 @@ in
           store = lib.mkOption {
             type = lib.types.submodule {
               options = {
+                nixStoreRoot = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Optional local Nix store root passed as `--store` (for
+                    tests or custom stores); unset uses the system store.
+                  '';
+                };
+                stateDir = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Optional absolute shared store-path state directory
+                    (defaults to `<state.root>/shared/store`).
+                  '';
+                };
                 serve = lib.mkOption {
                   type = lib.types.submodule {
                     options = {
@@ -2333,62 +2360,242 @@ in
                         type = lib.types.bool;
                         default = false;
                         description = ''
-                          Enable Tier 0 on-demand serving from the local Nix
-                          store (explicit namespace grants and `store.serve`
-                          capability still required).
+                          Enable core store-path serving (also requires the
+                          `store.serve` capability).
                         '';
                       };
-                      namespaces = lib.mkOption {
+                      servePaths = lib.mkOption {
                         type = lib.types.listOf lib.types.str;
                         default = [ ];
                         description = ''
-                          Cache namespaces this node may serve from Tier 0
-                          (required when enabled).
-                        '';
-                      };
-                      allowStorePaths = lib.mkOption {
-                        type = lib.types.listOf lib.types.str;
-                        default = [ ];
-                        description = ''
-                          Optional explicit local store-path allowlist (empty
-                          allows any valid path in an enabled namespace).
+                          Static roots published for serving at startup.
                         '';
                       };
                       maxConcurrentExports = lib.mkOption {
                         type = lib.types.ints.between 1 64;
                         default = 4;
-                        description = "Maximum concurrent on-demand NAR exports.";
+                        description = "Maximum concurrent on-demand NAR exports/chunk streams.";
                       };
                       maxRequestsPerSec = lib.mkOption {
                         type = lib.types.ints.unsigned;
                         default = 0;
-                        description = "Per-peer Tier 0 request rate cap (0 = unlimited).";
+                        description = "Request rate cap (0 = unlimited).";
                       };
                       maxBandwidthBytesPerSec = lib.mkOption {
                         type = lib.types.ints.unsigned;
                         default = 0;
-                        description = "Per-peer Tier 0 bandwidth cap in bytes/second (0 = unlimited).";
+                        description = "Bandwidth cap in bytes/second (0 = unlimited).";
                       };
                       manifestCacheEntries = lib.mkOption {
                         type = lib.types.ints.between 1 4096;
                         default = 256;
-                        description = "Bounded Tier 0 manifest metadata cache entries.";
+                        description = "Bounded served manifest metadata cache entries.";
                       };
                       tempDir = lib.mkOption {
                         type = lib.types.nullOr lib.types.str;
                         default = null;
-                        description = "Optional absolute temporary directory for Tier 0 exports.";
+                        description = "Optional absolute temporary directory for NAR export/assembly.";
                       };
                     };
                   };
                   default = { };
-                  description = "Tier 0 local-store peer serving policy.";
+                  description = "Core store-path serving policy.";
+                };
+                trust = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      trustedNodes = lib.mkOption {
+                        type = lib.types.listOf nodeIdType;
+                        default = [ ];
+                        description = "Explicit node ids allowed as pull sources (empty denies all).";
+                      };
+                      trustedNixKeys = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Trusted Nix public keys in `<name>:<base64>` form (unique names).";
+                      };
+                      revokedNixKeys = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                        description = "Revoked Nix keys: `<name>` or `<name>:<base64>` pinned (wins over trust).";
+                      };
+                      requireManifestSignature = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Require signed closure pages and path manifests from the source node.";
+                      };
+                      requireNixSignatures = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Require a trusted, non-revoked Nix signature on non-CA paths.";
+                      };
+                      contentAddressedExempt = lib.mkOption {
+                        type = lib.types.bool;
+                        default = true;
+                        description = "Exempt content-addressed (`ca` present) paths from Nix signature requirements.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Pull/serve trust policy.";
+                };
+                limits = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxChunkBytes = lib.mkOption {
+                        type = lib.types.ints.between 1 1048576;
+                        default = 1048576;
+                        description = "Maximum raw chunk size (at most 1 MiB).";
+                      };
+                      maxChunks = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 16000000;
+                        description = "Maximum chunks per path manifest.";
+                      };
+                      maxManifestBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 268435456;
+                        description = "Maximum canonical manifest size in bytes.";
+                      };
+                      maxNarBytes = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Optional per-path NAR size guardrail (0 = unlimited; never a closure cap).";
+                      };
+                      maxClosurePaths = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 1000000;
+                        description = "Maximum paths in one closure graph.";
+                      };
+                      maxReferencesPerPath = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 100000;
+                        description = "Maximum references per store path.";
+                      };
+                      maxClosurePageEntries = lib.mkOption {
+                        type = lib.types.ints.between 1 4096;
+                        default = 1024;
+                        description = "Maximum entries in one closure page.";
+                      };
+                      maxChunkRequestEntries = lib.mkOption {
+                        type = lib.types.ints.between 1 4096;
+                        default = 64;
+                        description = "Maximum chunk indices in one chunk request.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Path/manifest/protocol limits.";
+                };
+                transfer = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxParallelPaths = lib.mkOption {
+                        type = lib.types.ints.between 1 16;
+                        default = 2;
+                        description = "Maximum paths imported concurrently.";
+                      };
+                      maxParallelChunks = lib.mkOption {
+                        type = lib.types.ints.between 1 64;
+                        default = 8;
+                        description = "Maximum chunk streams/fetches in flight per path.";
+                      };
+                      maxSources = lib.mkOption {
+                        type = lib.types.ints.between 1 8;
+                        default = 8;
+                        description = "Maximum ordered sources per pull request.";
+                      };
+                      requestTimeoutSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 30;
+                        description = "Per-request timeout in seconds.";
+                      };
+                      pathTimeoutSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 3600;
+                        description = "Per-path timeout in seconds.";
+                      };
+                      quarantineSecs = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 60;
+                        description = "Quarantine TTL for failed sources in seconds.";
+                      };
+                      retryAttempts = lib.mkOption {
+                        type = lib.types.ints.between 0 16;
+                        default = 2;
+                        description = "Retry attempts per source/operation.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Transfer/flight policy.";
+                };
+                staging = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      maxBytes = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 0;
+                        description = "Hard staging byte quota (0 = use disk-percent budget only).";
+                      };
+                      maxDiskPercent = lib.mkOption {
+                        type = lib.types.ints.between 1 90;
+                        default = 50;
+                        description = "Disk-percent budget (1..=90).";
+                      };
+                      minFreeBytes = lib.mkOption {
+                        type = lib.types.ints.unsigned;
+                        default = 1073741824;
+                        description = "Minimum free bytes preserved on the filesystem.";
+                      };
+                      ttlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 3600;
+                        description = "Staging operation/chunk TTL in seconds.";
+                      };
+                      maxConcurrentTransfers = lib.mkOption {
+                        type = lib.types.ints.between 1 256;
+                        default = 4;
+                        description = "Maximum concurrent staging transfers.";
+                      };
+                      cleanupIntervalSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 30;
+                        description = "Periodic cleanup interval in seconds.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Shared bounded store-path staging policy.";
+                };
+                cleanup = lib.mkOption {
+                  type = lib.types.submodule {
+                    options = {
+                      tempTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 3600;
+                        description = "Temporary file TTL in seconds.";
+                      };
+                      staleLeaseTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 86400;
+                        description = "Stale GC-root lease TTL in seconds.";
+                      };
+                      publishedRootTtlSecs = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 86400;
+                        description = "Published root registration TTL in seconds.";
+                      };
+                    };
+                  };
+                  default = { };
+                  description = "Cleanup TTLs for temp files, stale leases and published roots.";
                 };
               };
             };
             default = { };
             description = ''
-              Local-store serving configuration (`[store.serve]`).
+              Core store-path distribution configuration (`[store]`).
             '';
           };
           audit = lib.mkOption {
@@ -3222,12 +3429,24 @@ in
         message = "options.nod.node.build requires at least one adapter in node.build.adapters";
       }
       {
-        assertion = node.build == null || node.artifacts.enabled;
-        message = "options.nod.node.build requires node.artifacts.enabled = true";
-      }
-      {
         assertion = node.build == null || node.store.serve.enabled;
         message = "options.nod.node.build requires node.store.serve.enabled = true";
+      }
+      {
+        assertion = !node.store.serve.enabled || builtins.elem "store.serve" nodeCapabilitiesEnabled;
+        message = "options.nod.node.store.serve.enabled requires the store.serve capability";
+      }
+      {
+        assertion = node.gitops == null || !node.gitops.pull.enabled || builtins.elem "store.pull" nodeCapabilitiesEnabled;
+        message = "options.nod.node.gitops.pull.enabled requires the store.pull capability";
+      }
+      {
+        assertion = node.gitops == null || !node.gitops.pull.enabled || node.identity.keyPath != null || node.identity.nodeId != null;
+        message = "options.nod.node.gitops.pull.enabled requires node identity configuration";
+      }
+      {
+        assertion = node.gitops == null || !node.gitops.pull.enabled || node.transport.iroh.enabled;
+        message = "options.nod.node.gitops.pull.enabled requires transport.iroh.enabled = true";
       }
       {
         assertion = node.gitops == null || node.gitops.build.distributed == "off" || node.build != null;

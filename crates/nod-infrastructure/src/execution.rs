@@ -363,12 +363,14 @@ impl LocalCapabilityHandler {
             }
             builtin::PROVIDER_RUN => self.provider_run(args, progress, request).await,
             builtin::STORE_PULL => {
+                self.authorize_request(request, builtin::STORE_PULL)?;
                 let input: StorePullInput = parse_args(args)?;
                 let ops = self.operations_context_for(request);
                 let output = store_pull(&ops, input).await.map_err(api_to_nod_error)?;
                 serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
             }
             builtin::STORE_SERVE => {
+                self.authorize_request(request, builtin::STORE_SERVE)?;
                 let input: StoreServeInput = parse_args(args)?;
                 let ops = self.operations_context_for(request);
                 let output = store_serve(&ops, input).await.map_err(api_to_nod_error)?;
@@ -1466,6 +1468,7 @@ mod tests {
             ..Default::default()
         };
         environment.features.insert("artifacts".into());
+        environment.transports.insert("iroh".into());
         let mut node_descriptor = config.descriptor(
             env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".into()],

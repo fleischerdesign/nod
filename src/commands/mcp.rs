@@ -24,6 +24,7 @@ use crate::application::operations::dispatch::execute_capability;
 use crate::application::operations::OperationsContext;
 use crate::commands::wiring;
 use crate::commands::wiring::default_state_dir;
+use crate::commands::wiring::{CliArtifactRuntime, CliStorePathRuntime};
 use crate::domain::actor::Actor;
 use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::event::Event;
@@ -48,6 +49,20 @@ pub struct NodMcpServer {
     flake_path: PathBuf,
     read_only: bool,
     governance: Option<wiring::Governance>,
+}
+
+enum McpRuntime {
+    Artifacts(CliArtifactRuntime),
+    Store(CliStorePathRuntime),
+}
+
+impl McpRuntime {
+    async fn shutdown(self) {
+        match self {
+            McpRuntime::Artifacts(runtime) => runtime.shutdown().await,
+            McpRuntime::Store(runtime) => runtime.shutdown().await,
+        }
+    }
 }
 
 impl NodMcpServer {
@@ -82,11 +97,11 @@ impl NodMcpServer {
 
     async fn build_context_inner(
         &self,
-        _id: CapabilityId,
+        id: CapabilityId,
         _args: &Value,
         event_sink: Option<Arc<dyn EventSink>>,
         with_artifacts: bool,
-    ) -> Result<(OperationsContext, Option<wiring::CliArtifactRuntime>), ApiError> {
+    ) -> Result<(OperationsContext, Option<McpRuntime>), ApiError> {
         // MCP always uses the resolved governance/global state directory.
         // Sync input cannot choose the state dir or lock location.
         let mut governance = self.governance.clone();
@@ -113,22 +128,42 @@ impl NodMcpServer {
             .as_ref()
             .map(|governance| governance.state_dir.clone())
             .unwrap_or_else(default_state_dir);
-        let (mut app, artifact_runtime) = match &governance {
-            Some(governance) if with_artifacts => governance
-                .production_with_node_config_and_artifacts(&self.flake_path, None)
-                .await
-                .map_err(ApiError::from)?,
-            Some(governance) => (
-                governance
-                    .production(&self.flake_path)
-                    .map_err(ApiError::from)?,
-                None,
-            ),
-            None => (
-                wiring::production(&self.flake_path).map_err(ApiError::from)?,
-                None,
-            ),
-        };
+        let (mut app, artifact_runtime) =
+            if matches!(id, CapabilityId::StorePull | CapabilityId::StoreServe) {
+                let node_config = wiring::load_node_config(None).map_err(ApiError::from)?;
+                let require_iroh = id == CapabilityId::StorePull;
+                let store_runtime = wiring::start_store_path_runtime(&node_config, require_iroh)
+                    .await
+                    .map_err(ApiError::from)?;
+                let app = match &governance {
+                    Some(governance) => governance
+                        .production_with_node_config(&self.flake_path, None)
+                        .map_err(ApiError::from)?,
+                    None => wiring::production(&self.flake_path).map_err(ApiError::from)?,
+                }
+                .with_store_path_service(store_runtime.service());
+                (app, Some(McpRuntime::Store(store_runtime)))
+            } else {
+                match &governance {
+                    Some(governance) if with_artifacts => {
+                        let (app, runtime) = governance
+                            .production_with_node_config_and_artifacts(&self.flake_path, None)
+                            .await
+                            .map_err(ApiError::from)?;
+                        (app, runtime.map(McpRuntime::Artifacts))
+                    }
+                    Some(governance) => (
+                        governance
+                            .production(&self.flake_path)
+                            .map_err(ApiError::from)?,
+                        None,
+                    ),
+                    None => (
+                        wiring::production(&self.flake_path).map_err(ApiError::from)?,
+                        None,
+                    ),
+                }
+            };
         if let Some(actor) = resolved_actor {
             app = app.with_actor(actor);
         }

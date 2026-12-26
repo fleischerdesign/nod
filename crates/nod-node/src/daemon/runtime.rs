@@ -73,6 +73,7 @@ use nod_domain::ports::daemon_control::DaemonControlError;
 use nod_domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::provider_runtime::ProviderStatePort;
+use nod_domain::ports::store_path::StorePathServePort;
 use nod_domain::ports::sync_lock::LockGuard;
 use nod_domain::provider::{ProviderOrder, RollbackPlan};
 use nod_domain::sync::{now_secs, SyncReport};
@@ -86,6 +87,8 @@ use nod_infrastructure::build::{
 use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
+use nod_infrastructure::store_path::runtime::RuntimeStorePath;
+use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
 /// Configuration for one daemon runtime.
@@ -1233,9 +1236,56 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let store_capability_enabled = config.node_config.capabilities.enabled.iter().any(|id| {
+            id.as_str() == nod_domain::capability::builtin::STORE_PULL
+                || id.as_str() == nod_domain::capability::builtin::STORE_SERVE
+        });
+        let store_path_runtime = if config.node_config.store.serve.enabled
+            || store_capability_enabled
+        {
+            match RuntimeStorePath::start(
+                &config.node_config,
+                config.node_keypair.clone(),
+                transports.iroh(),
+                Some(event_bus.clone() as Arc<dyn EventSink>),
+            )
+            .await
+            {
+                Ok(runtime) => Some(Arc::new(runtime)),
+                Err(error) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    if let Err(flush_error) = event_bus.flush() {
+                        tracing::warn!(%flush_error, "cannot flush daemon journal after store-path startup refusal");
+                    }
+                    if let Some(artifacts) = &artifacts {
+                        artifacts.shutdown().await;
+                    }
+                    if let Some(cache) = &cache_runtime {
+                        cache.shutdown().await;
+                    }
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let mut runtime_ctx = ctx.as_ref().clone();
         if let Some(artifacts) = &artifacts {
             runtime_ctx = runtime_ctx.with_artifact_service(artifacts.service());
+        }
+        if let Some(store_path) = &store_path_runtime {
+            runtime_ctx = runtime_ctx.with_store_path_service(store_path.service());
+            if let Ok(stats) = store_path.service().staging_stats().await {
+                let active_exports = u64::from(store_path.service().active_exports());
+                let staging_bytes = stats.used_bytes.saturating_add(stats.reserved_bytes);
+                update_snapshot_runtime(&snapshot, |current| {
+                    current.metrics.store_distribution.staging_bytes = staging_bytes;
+                    current.metrics.store_distribution.active_exports = active_exports;
+                });
+            }
         }
         if !config.node_config.build.adapters.is_empty() {
             let (registry, transfer) = rebuild_build_runtime(
@@ -1349,6 +1399,9 @@ impl DaemonRuntime {
         if let Some(artifacts) = &artifacts {
             handler_app = handler_app.with_artifact_service(artifacts.service());
         }
+        if let Some(store_path) = &store_path_runtime {
+            handler_app = handler_app.with_store_path_service(store_path.service());
+        }
         if let Some(cache) = &cache_runtime {
             handler_app = handler_app
                 .with_cache_service(cache.service())
@@ -1448,6 +1501,9 @@ impl DaemonRuntime {
                     if let Some(cache) = &cache_runtime {
                         cache.shutdown().await;
                     }
+                    if let Some(store_path) = &store_path_runtime {
+                        store_path.shutdown().await;
+                    }
                     transports.shutdown().await;
                     event_bus.shutdown();
                     drain_event_notifications(&event_bus).await;
@@ -1467,6 +1523,17 @@ impl DaemonRuntime {
                     cache.peer_service()
                         as Arc<dyn nod_domain::ports::store_path::StorePathServePort>
                 });
+                let store_path_handler: Option<Arc<dyn StorePathServePort>> =
+                    if store_path_runtime.is_some() || cache_peer.is_some() {
+                        Some(Arc::new(StorePathServeRouter::new(
+                            store_path_runtime
+                                .as_ref()
+                                .map(|runtime| runtime.serve_port()),
+                            cache_peer,
+                        )))
+                    } else {
+                        None
+                    };
                 match NodeProtocolServer::start(
                     iroh.clone(),
                     config.node_config.clone(),
@@ -1474,7 +1541,7 @@ impl DaemonRuntime {
                     runtime_descriptor,
                     handler.clone(),
                     security,
-                    cache_peer,
+                    store_path_handler,
                 )
                 .await
                 {
@@ -1489,6 +1556,9 @@ impl DaemonRuntime {
                         }
                         if let Some(cache) = &cache_runtime {
                             cache.shutdown().await;
+                        }
+                        if let Some(store_path) = &store_path_runtime {
+                            store_path.shutdown().await;
                         }
                         transports.shutdown().await;
                         event_bus.shutdown();
@@ -1773,6 +1843,9 @@ impl DaemonRuntime {
                 }
                 if let Some(cache) = &cache_runtime {
                     cache.shutdown().await;
+                }
+                if let Some(store_path) = &store_path_runtime {
+                    store_path.shutdown().await;
                 }
                 transports.shutdown().await;
                 event_bus.shutdown();
@@ -2419,7 +2492,7 @@ fn rebuild_build_runtime(
         .resolved_cache_dir(&config.state)
         .join("gcroots");
     let nix_store = Arc::new(LocalNixStoreAdapter::new(
-        config.artifacts.nix_store_root.clone(),
+        config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
     let local_transfer =
@@ -2438,7 +2511,7 @@ fn rebuild_build_runtime(
             )));
         }
         let nix_config = NixAdapterConfig::new(build_gc_roots.clone())
-            .with_store_root(config.artifacts.nix_store_root.clone());
+            .with_store_root(config.store.nix_store_root.clone());
         let mut adapter = NixBuildAdapter::new(nix_config);
         if let (Some(service), Some(keypair)) = (&artifact_service, keypair) {
             adapter = adapter.with_execution(service.clone(), keypair.clone());
@@ -5238,14 +5311,21 @@ effect = "require_approval"
 [state]
 root = "{}"
 
+[identity]
+key_path = "/tmp/nod-pull-only-test.key"
+
+[transport.iroh]
+enabled = true
+bind_addr = "127.0.0.1"
+ipv4 = true
+ipv6 = false
+port = 0
+
 [capabilities]
 enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.health", "exec.status"]
 
 [authority]
 kind = "local_gitops"
-
-[artifacts]
-enabled = true
 
 [gitops.pull]
 enabled = true
@@ -5307,8 +5387,34 @@ actions = ["switch"]
         .with_provider_declarations(ports.declarations.clone())
         .with_provider_state(ports.provider_state.clone())
         .with_pull_permit_state(store.clone());
+        let identity_store = Arc::new(
+            nod_infrastructure::identity_store::FileIdentityStateStore::for_state(&state_dir),
+        );
+        let authority_store = Arc::new(nod_infrastructure::state::PrivateAuthorityStore::new(
+            &state_dir,
+        ));
+        let approval_store = Arc::new(nod_infrastructure::state::PrivateApprovalStore::new(
+            &state_dir,
+        ));
+        let platform_policy_store = Arc::new(
+            nod_infrastructure::state::PrivatePlatformPolicyStore::new(&state_dir),
+        );
+        let remote_security = Arc::new(
+            RemoteSecurityService::new(
+                identity_store,
+                authority_store,
+                approval_store,
+                platform_policy_store,
+                None,
+                &node_config,
+            )
+            .unwrap()
+            .with_pull_permits(runtime.clone()),
+        );
         let config = DaemonConfig::new("", opts)
             .with_node_config(node_config)
+            .with_node_keypair(Some(Arc::new(NodeKeypair::from_secret_bytes([78; 32]))))
+            .with_remote_security(Some(remote_security))
             .with_pull_runtime(Some(runtime));
         let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
         let handle = runtime.handle();

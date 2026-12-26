@@ -418,6 +418,52 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     let ownership_annotations = ownership.annotations.as_ref().unwrap();
     assert_eq!(ownership_annotations.read_only_hint, Some(true));
     assert_eq!(ownership_annotations.open_world_hint, Some(true));
+    let pull = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "store_pull")
+        .unwrap();
+    let pull_properties = pull
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap();
+    assert!(pull_properties.contains_key("sources"));
+    assert!(pull_properties.contains_key("root"));
+    assert!(pull_properties.contains_key("closure_digest"));
+    for removed in ["source", "transport", "manifest", "manifest_hash"] {
+        assert!(
+            !pull_properties.contains_key(removed),
+            "stale field {removed}"
+        );
+    }
+    let pull_required = pull
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(pull_required.iter().any(|field| field == "sources"));
+    assert!(pull_required.iter().any(|field| field == "root"));
+    let pull_output = serde_json::to_string(pull.output_schema.as_ref().unwrap()).unwrap();
+    assert!(pull_output.contains("StorePullReport"));
+    assert!(pull_output.contains("paths_imported"));
+    assert!(pull_output.contains("closure_digest"));
+    assert!(!pull_output.contains("artifact_id"));
+    let serve = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "store_serve")
+        .unwrap();
+    assert!(serve
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key("roots")
+            && !properties.contains_key("paths")
+            && !properties.contains_key("artifact_id")));
+    let serve_output = serde_json::to_string(serve.output_schema.as_ref().unwrap()).unwrap();
+    assert!(serve_output.contains("source_ticket"));
+    assert!(serve_output.contains("ServedStoreClosure"));
 
     let result = client
         .call_tool(

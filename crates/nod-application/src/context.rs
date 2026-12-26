@@ -10,6 +10,7 @@ use crate::artifacts::ArtifactService;
 use crate::cache::CacheService;
 use crate::cache_peer::CachePeerService;
 use crate::execution::ExecutionRouter;
+use crate::store_path::StoreDistributionService;
 use nod_domain::actor::Actor;
 use nod_domain::cache::CacheNamespace;
 use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
@@ -84,6 +85,7 @@ pub struct AppContext {
     approvals: Option<Arc<dyn ApprovalStorePort>>,
     coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     artifact_service: Option<Arc<ArtifactService>>,
+    store_path_service: Option<Arc<StoreDistributionService>>,
     cache_service: Option<Arc<CacheService>>,
     cache_peer_service: Option<Arc<CachePeerService>>,
     cache_namespace: Option<CacheNamespace>,
@@ -142,6 +144,7 @@ impl AppContext {
             approvals: None,
             coordinator_snapshot_store: None,
             artifact_service: None,
+            store_path_service: None,
             cache_service: None,
             cache_peer_service: None,
             cache_namespace: None,
@@ -938,6 +941,24 @@ impl AppContext {
     /// The local artifact/store service, when bound.
     pub fn artifact_service_opt(&self) -> Option<Arc<ArtifactService>> {
         self.artifact_service.clone()
+    }
+
+    /// Binds the core store-path distribution service.
+    pub fn with_store_path_service(mut self, service: Arc<StoreDistributionService>) -> Self {
+        self.store_path_service = Some(service);
+        self
+    }
+
+    /// Resolves the bound core store-path distribution service.
+    pub fn store_path_service(&self) -> Result<Arc<StoreDistributionService>, NodError> {
+        self.store_path_service
+            .clone()
+            .ok_or_else(|| NodError::missing_binding("StoreDistributionService"))
+    }
+
+    /// The bound core store-path distribution service, when present.
+    pub fn store_path_service_opt(&self) -> Option<Arc<StoreDistributionService>> {
+        self.store_path_service.clone()
     }
 
     /// Binds the local cache engine service.

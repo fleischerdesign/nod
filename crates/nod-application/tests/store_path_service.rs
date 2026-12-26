@@ -9,13 +9,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nod_application::context::AppContext;
+use nod_application::operations::store::{
+    store_pull, store_serve, StorePathSource as InputStorePathSource, StorePullInput,
+    StoreServeInput,
+};
+use nod_application::operations::OperationsContext;
 use nod_application::store_path::{
     StoreDistributionOptions, StoreDistributionService, StorePeerGrant,
 };
+use nod_domain::actor::Actor;
 use nod_domain::artifact::ArtifactHash;
+use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::cache::nix::NixSigningKey;
+use nod_domain::errors::NodError;
+use nod_domain::event::Event;
+use nod_domain::governance::{PolicyDocument, PolicySet};
+use nod_domain::host::{BuilderHost, HostEntity};
 use nod_domain::idempotency::OperationJournal;
 use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::ports::approval_store::{
+    validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
+};
+use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::deployer::DeployerPort;
+use nod_domain::ports::evaluator::EvaluatorPort;
+use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::OperationJournalPort;
 use nod_domain::ports::store_path::{
     StoreClosureStream, StorePathChunkStream, StorePathGcLeasePort, StorePathListStream,
@@ -2922,4 +2941,326 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
         )
         .await
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Catalog operation mapping (policy/approval/audit/events)
+// ---------------------------------------------------------------------------
+
+struct OpsNoEvaluator;
+
+#[async_trait]
+impl EvaluatorPort for OpsNoEvaluator {
+    async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+        Ok(Vec::new())
+    }
+
+    async fn build_toplevel<'a>(
+        &self,
+        _: &Path,
+        _: &str,
+        _: Option<String>,
+        _: Option<&'a BuilderHost>,
+        _: bool,
+    ) -> Result<PathBuf, NodError> {
+        Err(NodError::internal("not used"))
+    }
+}
+
+struct OpsNoDeployer;
+
+#[async_trait]
+impl DeployerPort for OpsNoDeployer {
+    async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+        Err(NodError::internal("not used"))
+    }
+
+    async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+        Err(NodError::internal("not used"))
+    }
+
+    async fn deploy_and_activate(
+        &self,
+        _: &HostEntity,
+        _: &Path,
+        _: &str,
+        _: bool,
+    ) -> Result<nod_domain::health::DeploymentReport, NodError> {
+        Err(NodError::internal("not used"))
+    }
+
+    async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+        Err(NodError::internal("not used"))
+    }
+}
+
+#[derive(Default)]
+struct OpsRecordingAudit {
+    entries: Mutex<Vec<AuditEntry>>,
+}
+
+#[async_trait]
+impl AuditStorePort for OpsRecordingAudit {
+    async fn record(&self, entry: AuditEntry) -> Result<(), NodError> {
+        self.entries.lock().unwrap().push(entry);
+        Ok(())
+    }
+
+    async fn entries(
+        &self,
+        _host: Option<String>,
+        _limit: Option<usize>,
+    ) -> Result<Vec<AuditEntry>, NodError> {
+        Ok(self.entries.lock().unwrap().clone())
+    }
+}
+
+#[derive(Default)]
+struct OpsRecordingEvents {
+    events: Mutex<Vec<Event>>,
+}
+
+impl EventSink for OpsRecordingEvents {
+    fn emit(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+#[derive(Default)]
+struct OpsMemoryApprovals {
+    approvals: Mutex<Vec<Approval>>,
+}
+
+#[async_trait]
+impl ApprovalStorePort for OpsMemoryApprovals {
+    async fn create(&self, approval: Approval) -> Result<(), NodError> {
+        self.approvals.lock().unwrap().push(approval);
+        Ok(())
+    }
+
+    async fn consume(&self, check: ApprovalCheck) -> Result<Approval, ApprovalError> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let approval = approvals
+            .iter_mut()
+            .find(|entry| entry.id == check.approval_id)
+            .ok_or_else(|| ApprovalError::NotFound(check.approval_id.to_string()))?;
+        validate_approval(approval, &check)?;
+        approval.used_at = Some(check.now);
+        Ok(approval.clone())
+    }
+
+    async fn list(&self) -> Result<Vec<Approval>, NodError> {
+        Ok(self.approvals.lock().unwrap().clone())
+    }
+}
+
+fn ops_actor(uid: u32, user: &str) -> Actor {
+    Actor {
+        uid,
+        user: user.to_string(),
+        groups: Vec::new(),
+        agent: None,
+    }
+}
+
+fn ops_policy(raw: &str) -> Arc<PolicySet> {
+    Arc::new(PolicySet::from_document(
+        PolicyDocument::from_toml_str(raw).unwrap(),
+    ))
+}
+
+fn ops_app(
+    service: Arc<StoreDistributionService>,
+    audit: Arc<OpsRecordingAudit>,
+    events: Arc<OpsRecordingEvents>,
+) -> Arc<AppContext> {
+    Arc::new(
+        AppContext::new(
+            Arc::new(OpsNoEvaluator),
+            Arc::new(OpsNoDeployer),
+            Arc::new(OpsNoDeployer),
+        )
+        .with_store_path_service(service)
+        .with_audit_store(audit)
+        .with_event_sink(events),
+    )
+}
+
+#[tokio::test]
+async fn operations_store_serve_and_pull_map_approval_audit_and_events_without_ticket_leaks() {
+    let source = NodeKit::new(21);
+    let target = NodeKit::new(22);
+    let (_base, root) = normal_fixture(&source);
+
+    let source_events = Arc::new(OpsRecordingEvents::default());
+    let source_audit = Arc::new(OpsRecordingAudit::default());
+    let source_service = {
+        let mut options = server_options(&source, &[target.node_id], Vec::new());
+        options
+            .peer_grants
+            .insert(target.node_id, StorePeerGrant::default());
+        Arc::new(
+            StoreDistributionService::new(source.ports(None), options)
+                .with_journal(Arc::new(source.journal.clone()))
+                .with_event_sink(source_events.clone()),
+        )
+    };
+
+    let approver = ops_actor(1001, "approver");
+    let requester = ops_actor(1000, "alice");
+    let now_ts = now();
+    let approval = Approval {
+        id: uuid::Uuid::new_v4(),
+        capability: "store_serve".into(),
+        plan_hash: None,
+        created_by: approver,
+        created_at: now_ts,
+        expires_at: now_ts + chrono::Duration::seconds(300),
+        used_at: None,
+    };
+    let approvals = Arc::new(OpsMemoryApprovals::default());
+    approvals.create(approval.clone()).await.unwrap();
+    let source_ctx = OperationsContext::new(
+        ops_app(source_service.clone(), source_audit.clone(), source_events.clone()),
+        ".",
+    )
+    .with_actor(requester.clone())
+    .with_policy(Some(ops_policy(
+        "version = 1\ndefault = \"deny\"\napprovers = [\"user:approver\"]\n[[rules]]\nid = \"serve\"\nactors = [\"user:alice\"]\ncapabilities = [\"store_serve\"]\neffect = \"require_approval\"\n",
+    )))
+    .with_approvals(Some(approvals.clone()));
+    let served = store_serve(
+        &source_ctx,
+        StoreServeInput {
+            roots: vec![root.clone()],
+            approval_id: Some(approval.id.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(served.roots.len(), 1);
+    assert_eq!(served.roots[0].root, root);
+    assert_eq!(served.roots[0].signer_node_id, source.node_id);
+    assert_eq!(
+        served.source_ticket,
+        Some(format!("fake-ticket-{}", source.node_id))
+    );
+    assert!(approvals.list().await.unwrap()[0].used_at.is_some());
+    let source_entries = source_audit.entries.lock().unwrap().clone();
+    let serve_detail = source_entries
+        .iter()
+        .find(|entry| entry.operation == AuditOperation::store() && entry.outcome == "completed")
+        .and_then(|entry| entry.detail.as_deref())
+        .expect("store_serve audit entry");
+    assert!(
+        serve_detail.contains("store_serve roots=1"),
+        "{serve_detail}"
+    );
+    assert!(
+        serve_detail.contains(&served.roots[0].closure_digest.to_hex()),
+        "{serve_detail}"
+    );
+    assert!(!serve_detail.contains("fake-ticket"), "{serve_detail}");
+    let source_events_snapshot = source_events.events.lock().unwrap().clone();
+    assert!(source_events_snapshot.iter().any(|event| matches!(
+        event,
+        Event::StorePathPublicationChanged {
+            published: true,
+            ..
+        }
+    )));
+    assert!(source_events_snapshot.iter().any(|event| matches!(
+        event,
+        Event::OperationFinished {
+            operation,
+            ok: true,
+            ..
+        } if operation == "store_serve"
+    )));
+    let source_serialized = serde_json::to_string(&source_events_snapshot).unwrap();
+    assert!(
+        !source_serialized.contains("fake-ticket"),
+        "ticket leaked in source events: {source_serialized}"
+    );
+
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_events = Arc::new(OpsRecordingEvents::default());
+    let target_audit = Arc::new(OpsRecordingAudit::default());
+    let target_service = Arc::new(
+        StoreDistributionService::new(
+            target.ports(Some(source_port.clone() as Arc<dyn StorePathSourcePort>)),
+            target_options(&target, &[source.node_id]),
+        )
+        .with_journal(Arc::new(target.journal.clone()))
+        .with_event_sink(target_events.clone()),
+    );
+    let target_ctx = OperationsContext::new(
+        ops_app(target_service, target_audit.clone(), target_events.clone()),
+        ".",
+    )
+    .with_actor(ops_actor(1000, "bob"))
+    .with_policy(Some(ops_policy("version = 1\ndefault = \"allow\"\n")));
+    let pull_ticket = format!("fake-ticket-{}", source.node_id);
+    let report = store_pull(
+        &target_ctx,
+        StorePullInput {
+            sources: vec![InputStorePathSource {
+                node_id: source.node_id.to_hex(),
+                ticket: pull_ticket.clone(),
+            }],
+            root: root.clone(),
+            closure_digest: Some(served.roots[0].closure_digest.to_hex()),
+            idempotency_key: Some("ops-pull-1".into()),
+            approval_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.root, root);
+    assert_eq!(report.closure_digest, served.roots[0].closure_digest);
+    assert_eq!(report.source_node_id, Some(source.node_id));
+    assert_eq!(report.paths_total, 2);
+    assert_eq!(report.paths_imported, 2);
+    assert_eq!(report.paths_already_present, 0);
+    let target_entries = target_audit.entries.lock().unwrap().clone();
+    let pull_detail = target_entries
+        .iter()
+        .find(|entry| entry.operation == AuditOperation::store() && entry.outcome == "completed")
+        .and_then(|entry| entry.detail.as_deref())
+        .expect("store_pull audit entry");
+    assert!(
+        pull_detail.contains("store_pull root_hash="),
+        "{pull_detail}"
+    );
+    assert!(
+        pull_detail.contains(&report.closure_digest.to_hex()),
+        "{pull_detail}"
+    );
+    assert!(!pull_detail.contains("fake-ticket"), "{pull_detail}");
+    let target_events_snapshot = target_events.events.lock().unwrap().clone();
+    assert!(target_events_snapshot
+        .iter()
+        .any(|event| matches!(event, Event::StorePathPullProgress { .. })));
+    assert!(target_events_snapshot
+        .iter()
+        .any(|event| matches!(event, Event::StorePathPullCompleted { .. })));
+    assert!(target_events_snapshot.iter().any(|event| matches!(
+        event,
+        Event::OperationFinished {
+            operation,
+            ok: true,
+            ..
+        } if operation == "store_pull"
+    )));
+    let target_serialized = serde_json::to_string(&target_events_snapshot).unwrap();
+    assert!(
+        !target_serialized.contains(&pull_ticket),
+        "ticket leaked in target events: {target_serialized}"
+    );
+    let source_events_snapshot = source_events.events.lock().unwrap().clone();
+    assert!(source_events_snapshot.iter().any(|event| matches!(
+        event,
+        Event::StorePathServed { bytes, .. } if *bytes > 0
+    )));
 }

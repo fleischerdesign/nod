@@ -1384,24 +1384,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Builds a self-contained service for operation tests and returns a
-    /// pre-exported artifact plus the tempdir that owns its cache.
-    pub(crate) async fn operation_service() -> (ArtifactService, ServedArtifact, tempfile::TempDir)
-    {
-        let temp = tempfile::tempdir().unwrap();
-        let key = NodeKeypair::from_secret_bytes([7; 32]);
-        let cache = FakeCache::new(temp.path().join("ops"));
-        let nix = FakeNix::new(b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec(), metadata());
-        let service = ArtifactService::new(cache.clone(), cache, nix)
-            .with_signer(Arc::new(key))
-            .with_limits(limits());
-        let served = service
-            .export_store_path(ROOT, Some("artifact-1".into()), true, None)
-            .await
-            .unwrap();
-        (service, served, temp)
-    }
-
     #[tokio::test]
     async fn export_manifest_is_signed_bounded_and_chunked() {
         let fixture = fixture().await;

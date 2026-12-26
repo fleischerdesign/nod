@@ -377,7 +377,6 @@ in
     {canary_peers}
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     max_concurrent_exports = 2
     manifest_cache_entries = 64
 

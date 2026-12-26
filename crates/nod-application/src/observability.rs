@@ -67,6 +67,13 @@ impl OperationEvents {
         }
     }
 
+    /// Emits one arbitrary typed event through the bound sink.
+    pub fn emit(&self, event: Event) {
+        if let Some(sink) = &self.sink {
+            sink.emit(event);
+        }
+    }
+
     /// Emits the terminal event for the operation.
     pub fn finish(&self, ok: bool, error: Option<String>) {
         if let Some(sink) = &self.sink {

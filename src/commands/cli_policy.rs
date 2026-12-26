@@ -654,6 +654,26 @@ mod tests {
                 &["store", "push", "--dry-run"],
                 cli("cli_store", Effect::ReadOnly),
             ),
+            (
+                &[
+                    "store",
+                    "pull",
+                    "--root",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                    "--source",
+                    "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c=nod-iroh:v1:ticket",
+                ],
+                enforced("store_pull"),
+            ),
+            (
+                &[
+                    "store",
+                    "serve",
+                    "--root",
+                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
+                ],
+                enforced("store_serve"),
+            ),
             (&["cache", "status"], enforced("cache_status")),
             (
                 &[
@@ -828,6 +848,8 @@ mod tests {
             &["reconcile", "--rollback"][..],
             &["provider", "status"][..],
             &["daemon", "status"][..],
+            &["store", "pull", "--root", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root", "--source", "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c=nod-iroh:v1:ticket"][..],
+            &["store", "serve", "--root", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"][..],
             &["audit"][..],
             &["approve"][..],
             &["agent", "add", "ci"][..],

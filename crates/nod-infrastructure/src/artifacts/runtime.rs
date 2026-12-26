@@ -46,7 +46,7 @@ impl RuntimeArtifacts {
         let cache_dir = config.artifacts.resolved_cache_dir(&config.state);
         let cache = Arc::new(LocalArtifactCache::open(&cache_dir).await?);
         let nix = Arc::new(LocalNixStoreAdapter::new(
-            config.artifacts.nix_store_root.clone(),
+            config.store.nix_store_root.clone(),
             cache_dir.join("gcroots"),
         ));
         let trust = config.artifacts.trust_policy()?;
@@ -79,17 +79,6 @@ impl RuntimeArtifacts {
             service = service.with_source(http_source as Arc<dyn ArtifactSourcePort>);
         }
         let service = Arc::new(service);
-        for path in &config.artifacts.serve_store_paths {
-            service
-                .export_store_path(path, None, true, None)
-                .await
-                .map_err(|error| {
-                    NodError::artifact(
-                        "artifact.serve",
-                        format!("cannot export configured serve path `{path}`: {error}"),
-                    )
-                })?;
-        }
         Ok(Self {
             cache,
             data_plane,

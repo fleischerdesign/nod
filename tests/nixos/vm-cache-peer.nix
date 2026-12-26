@@ -261,7 +261,6 @@ in
 
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     max_concurrent_exports = 2
     max_requests_per_sec = 0
     max_bandwidth_bytes_per_sec = 524288
@@ -348,7 +347,6 @@ in
 
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     max_concurrent_exports = 2
     max_requests_per_sec = 0
     max_bandwidth_bytes_per_sec = 0

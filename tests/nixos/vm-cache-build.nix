@@ -234,7 +234,7 @@ in
         "\n[cache]\nenabled = true\nnamespace = \"default\"\ndefault_compression = \"zstd\"\n"
         "\n[cache.trust]\nallow_unsigned = true\nrequire_manifest_signature = true\n"
         "require_nix_signatures = false\nrequire_closure_complete = true\n"
-        "\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n"
+        "\n[store.serve]\nenabled = true\n"
         "max_concurrent_exports = 2\nmax_requests_per_sec = 0\nmax_bandwidth_bytes_per_sec = 0\n"
         "manifest_cache_entries = 64\n"
     )

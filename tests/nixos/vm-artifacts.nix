@@ -190,9 +190,19 @@ in
     [artifacts]
     enabled = true
     trusted_nodes = ["{target_id}"]
-    trusted_nix_public_keys = ["{public_key}"]
     require_manifest_signature = true
+
+    [store.serve]
+    enabled = true
+    serve_paths = []
+
+    [store.trust]
+    trusted_nodes = ["{target_id}"]
     require_nix_signatures = true
+
+    [peers.target]
+    node_id = "{target_id}"
+    store_serve = true
     """
     target_config = f"""
     [identity]
@@ -215,24 +225,28 @@ in
     [artifacts]
     enabled = true
     trusted_nodes = ["{source_id}"]
-    trusted_nix_public_keys = ["{public_key}"]
     require_manifest_signature = true
+
+    [store.trust]
+    trusted_nodes = ["{source_id}"]
+    trusted_nix_keys = ["{public_key}"]
     require_nix_signatures = true
     """
     source.succeed(f"cat > /root/source-node.toml <<'EOF'\n{source_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
 
-    # Export and register the artifact in the source state cache before the
-    # daemon starts; the daemon loads the persisted allowlist and serves it.
+    # Publish the closure root in shared state before the daemon starts; the
+    # daemon reloads published.json and serves it over store-path-v1.
     served = run_json(
         source,
-        f"{nod} store serve --node-config /root/source-node.toml --flake {flake} --path {artifact} --json",
+        f"{nod} store serve --node-config /root/source-node.toml --flake {flake} --root {artifact} --json",
         timeout=180,
     )
     assert served["ok"], served
-    served_artifact = served["data"]["artifacts"][0]
-    manifest_hash = served_artifact["manifest_hash"]
-    assert len(manifest_hash) == 64, manifest_hash
+    served_closure = served["data"]["roots"][0]
+    assert served_closure["root"] == artifact, served_closure
+    closure_digest = served_closure["closure_digest"]
+    assert len(closure_digest) == 64, closure_digest
 
     source.succeed(
         f"systemd-run --unit=nod-source --collect --setenv=PATH=/run/current-system/sw/bin --setenv=HOME=/root {nod} daemon --flake {flake} --node-config /root/source-node.toml --socket /run/nod-source.sock --state-dir /var/lib/nod-source"
@@ -252,17 +266,20 @@ in
 
     pull_cmd = (
         f"{nod} store pull --node-config /root/target-node.toml --flake {flake} "
-        f"--source '{ticket}' --manifest-hash {manifest_hash} --idempotency-key vm-pull-1 --json"
+        f"--root {artifact} --source '{source_id}={ticket}' --closure-digest {closure_digest} "
+        f"--idempotency-key vm-pull-1 --json"
     )
     pulled = run_json(target, pull_cmd, timeout=300)
     assert pulled["ok"], pulled
     report = pulled["data"]
-    assert report["artifact_id"] == served_artifact["artifact_id"], report
-    assert report["nix_store_path"] == artifact, report
-    assert artifact in report["imported_paths"], report
+    assert report["root"] == artifact, report
+    assert report["closure_digest"] == closure_digest, report
+    assert report["source_node_id"] == source_id, report
+    assert report["paths_total"] >= 1, report
+    assert report["paths_imported"] >= 1, report
+    assert report["paths_already_present"] == 0, report
     assert report["gc_root"], report
     assert report["chunks_downloaded"] >= 1, report
-    assert report["already_present"] is False, report
     assert report["idempotent_replay"] is False, report
 
     target.succeed(f"test -e {artifact}/data.txt")

@@ -14,11 +14,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::{
-    parse_nix_public_key, validate_nix_store_path, ArtifactLimits, ArtifactTrustPolicy,
-    DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS, DEFAULT_MAX_CLOSURE_PATHS,
-    DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
+    ArtifactLimits, ArtifactTrustPolicy, DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_CHUNKS,
+    DEFAULT_MAX_CLOSURE_PATHS, DEFAULT_MAX_MANIFEST_BYTES, MAX_ARTIFACT_CHUNK_BYTES,
 };
-use crate::cache::config::StoreServeConfig;
 use crate::cache::CacheConfig;
 use crate::capability::{
     CapabilityDescriptor, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
@@ -28,6 +26,10 @@ use crate::errors::NodError;
 use crate::host::validate_role_labels;
 use crate::identity::{NodeId, TrustAnchors};
 use crate::plan::RolloutStrategy;
+use crate::store_path::{
+    validate_nix_store_path, StoreCleanupLimits, StorePathLimits, StoreStagingLimits,
+    StoreTransferLimits, StoreTrustPolicy,
+};
 
 /// Complete node configuration document (`node.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -84,13 +86,13 @@ pub struct NodeConfig {
     /// Optional command execution capability (disabled by default).
     #[serde(default)]
     pub exec: ExecConfig,
-    /// Artifact/store transfer, cache and Nix import configuration.
+    /// Generic artifact transfer configuration (opaque content only).
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
     /// Namespace-scoped cache engine and opt-in HTTP binary-cache listener.
     #[serde(default)]
     pub cache: CacheConfig,
-    /// Local-store serving policy (Tier 0 peer serving).
+    /// Core store-path distribution configuration (`[store]`).
     #[serde(default)]
     pub store: StoreConfig,
     /// Optional distributed build adapter/builder/coordinator configuration.
@@ -148,6 +150,17 @@ impl NodeConfig {
         self.artifacts.validate()?;
         self.cache.validate()?;
         self.store.validate()?;
+        if self.store.serve.enabled
+            && !self
+                .capabilities
+                .enabled
+                .iter()
+                .any(|id| id.as_str() == crate::capability::builtin::STORE_SERVE)
+        {
+            return Err(NodError::config(
+                "store.serve.enabled requires capabilities.enabled to include store.serve",
+            ));
+        }
         self.build.validate()?;
         self.validate_build_role()?;
         if let Some(gitops) = &self.gitops {
@@ -198,9 +211,9 @@ impl NodeConfig {
     }
 
     /// Role-aware `[build]` validation. A builder node requires `build.execute`,
-    /// at least one configured adapter, `[artifacts].enabled` and Tier 0
-    /// output serving (`store.serve` capability + `[store.serve].enabled`).
-    /// Coordinator-only nodes need no builder capability.
+    /// at least one configured adapter and core store serving (`store.serve`
+    /// capability + `[store.serve].enabled`). Coordinator-only nodes need no
+    /// builder capability.
     fn validate_build_role(&self) -> Result<(), NodError> {
         if !self.is_build_builder() {
             return Ok(());
@@ -218,11 +231,6 @@ impl NodeConfig {
         if self.build.adapters.is_empty() {
             return Err(NodError::config(
                 "builder nodes require at least one adapter in [build].adapters",
-            ));
-        }
-        if !self.artifacts.enabled {
-            return Err(NodError::config(
-                "builder nodes require [artifacts].enabled = true",
             ));
         }
         if !self
@@ -244,9 +252,14 @@ impl NodeConfig {
     }
 
     fn validate_pull_executor(&self, gitops: &GitOpsConfig) -> Result<(), NodError> {
-        if !self.artifacts.enabled {
+        if !self.transport.iroh.enabled {
             return Err(NodError::config(
-                "gitops.pull.enabled requires [artifacts].enabled = true",
+                "gitops.pull.enabled requires [transport.iroh] enabled = true",
+            ));
+        }
+        if !self.identity_enabled() {
+            return Err(NodError::config(
+                "gitops.pull.enabled requires node identity configuration ([identity])",
             ));
         }
         let mut required = vec![
@@ -558,10 +571,15 @@ pub struct NodePeerConfig {
     #[serde(default)]
     pub expected_capabilities: Vec<NodeCapabilityId>,
     /// Explicit cache namespace grants exchanged with this peer. Empty means
-    /// no cache access (default deny).
+    /// no cache access (default deny). Cache-only; `[store.serve]` no longer
+    /// carries namespaces.
     #[serde(default)]
     pub namespaces: Vec<String>,
-    /// Per-peer concurrent cache request cap (`None` uses the default).
+    /// Explicit core store-path serving grant for this authenticated peer
+    /// (default deny).
+    #[serde(default)]
+    pub store_serve: bool,
+    /// Per-peer concurrent store/cache request cap (`None` uses the default).
     #[serde(default)]
     pub max_concurrent_requests: Option<u32>,
     /// Per-peer cache bandwidth cap in bytes/sec (`None`/0 = unlimited).
@@ -917,35 +935,166 @@ impl TlsFallbackConfig {
     }
 }
 
-/// Local-store serving configuration (`[store.serve]`).
+/// Core store-path distribution configuration (`[store]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StoreConfig {
-    /// Tier 0 on-demand serving policy.
+    /// Optional local Nix store root passed as `--store` (defaults to the
+    /// system Nix store).
+    #[serde(default)]
+    pub nix_store_root: Option<PathBuf>,
+    /// Optional shared store-path state directory (defaults to
+    /// `<state.root>/shared/store`).
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Core store serving policy.
     #[serde(default)]
     pub serve: StoreServeConfig,
+    /// Pull/serve trust policy.
+    #[serde(default)]
+    pub trust: StoreTrustPolicy,
+    /// Path/manifest/protocol limits.
+    #[serde(default)]
+    pub limits: StorePathLimits,
+    /// Transfer/flight policy.
+    #[serde(default)]
+    pub transfer: StoreTransferLimits,
+    /// Shared staging quota/cleanup policy.
+    #[serde(default)]
+    pub staging: StoreStagingLimits,
+    /// Temp/lease/publication cleanup TTLs.
+    #[serde(default)]
+    pub cleanup: StoreCleanupLimits,
 }
 
 impl StoreConfig {
     fn validate(&self) -> Result<(), NodError> {
-        self.serve.validate()
+        if let Some(path) = &self.nix_store_root {
+            validate_absolute_path("store.nix_store_root", path)?;
+        }
+        if let Some(path) = &self.state_dir {
+            validate_absolute_path("store.state_dir", path)?;
+        }
+        self.serve.validate()?;
+        self.trust
+            .validate()
+            .map_err(|error| NodError::config(format!("store.trust: {error}")))?;
+        self.limits
+            .validate()
+            .map_err(|error| NodError::config(format!("store.limits: {error}")))?;
+        self.transfer
+            .validate()
+            .map_err(|error| NodError::config(format!("store.transfer: {error}")))?;
+        self.staging
+            .validate()
+            .map_err(|error| NodError::config(format!("store.staging: {error}")))?;
+        self.cleanup
+            .validate()
+            .map_err(|error| NodError::config(format!("store.cleanup: {error}")))?;
+        Ok(())
+    }
+
+    /// Resolved shared store-path state directory for a state configuration.
+    pub fn resolved_state_dir(&self, state: &StateConfig) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| {
+            state
+                .shared_dir
+                .clone()
+                .unwrap_or_else(|| state.root.join("shared"))
+                .join("store")
+        })
     }
 }
 
-/// Artifact/store transfer and local cache configuration.
+/// `[store.serve]` core store-path serving policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoreServeConfig {
+    /// Enable core store-path serving (`store.serve` capability also required).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Static roots published for serving at startup.
+    #[serde(default)]
+    pub serve_paths: Vec<String>,
+    /// Maximum concurrent on-demand NAR exports/chunk streams (1..=64).
+    #[serde(default = "default_store_serve_concurrency")]
+    pub max_concurrent_exports: u32,
+    /// Request rate cap (0 = unlimited).
+    #[serde(default)]
+    pub max_requests_per_sec: u32,
+    /// Bandwidth cap in bytes/sec (0 = unlimited).
+    #[serde(default)]
+    pub max_bandwidth_bytes_per_sec: u64,
+    /// Bounded in-memory served manifest metadata cache entries (1..=4096).
+    #[serde(default = "default_store_manifest_cache_entries")]
+    pub manifest_cache_entries: u32,
+    /// Optional absolute temporary directory for NAR export/assembly.
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
+}
+
+fn default_store_serve_concurrency() -> u32 {
+    4
+}
+
+fn default_store_manifest_cache_entries() -> u32 {
+    256
+}
+
+impl Default for StoreServeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            serve_paths: Vec::new(),
+            max_concurrent_exports: default_store_serve_concurrency(),
+            max_requests_per_sec: 0,
+            max_bandwidth_bytes_per_sec: 0,
+            manifest_cache_entries: default_store_manifest_cache_entries(),
+            temp_dir: None,
+        }
+    }
+}
+
+impl StoreServeConfig {
+    /// Validates core serving configuration.
+    pub fn validate(&self) -> Result<(), NodError> {
+        let mut paths = std::collections::BTreeSet::new();
+        for path in &self.serve_paths {
+            validate_nix_store_path(path)
+                .map_err(|error| NodError::config(format!("store.serve.serve_paths: {error}")))?;
+            if !paths.insert(path.as_str()) {
+                return Err(NodError::config(format!(
+                    "store.serve.serve_paths contains duplicate path `{path}`"
+                )));
+            }
+        }
+        if self.max_concurrent_exports == 0 || self.max_concurrent_exports > 64 {
+            return Err(NodError::config(
+                "store.serve.max_concurrent_exports must be 1..=64",
+            ));
+        }
+        if self.manifest_cache_entries == 0 || self.manifest_cache_entries > 4096 {
+            return Err(NodError::config(
+                "store.serve.manifest_cache_entries must be 1..=4096",
+            ));
+        }
+        if let Some(path) = &self.temp_dir {
+            validate_absolute_path("store.serve.temp_dir", path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Generic artifact transfer and local cache configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactsConfig {
-    /// Whether the artifact/blob service and artifact capabilities are enabled.
+    /// Whether the generic artifact/blob service is enabled.
     #[serde(default)]
     pub enabled: bool,
     /// Content-addressed cache root (defaults to `<state.root>/shared/artifacts`).
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
-    /// Optional local Nix store root passed as `--store` (defaults to the
-    /// system Nix store).
-    #[serde(default)]
-    pub nix_store_root: Option<PathBuf>,
     /// Maximum artifact payload size in bytes.
     #[serde(default = "default_max_artifact_bytes")]
     pub max_blob_bytes: u64,
@@ -955,9 +1104,6 @@ pub struct ArtifactsConfig {
     /// Maximum chunks per manifest.
     #[serde(default = "default_max_artifact_chunks")]
     pub max_chunks: u32,
-    /// Maximum Nix closure paths per manifest.
-    #[serde(default = "default_max_closure_paths")]
-    pub max_closure_paths: u32,
     /// Maximum parallel chunk pulls.
     #[serde(default = "default_max_parallel_pulls")]
     pub max_parallel_pulls: u32,
@@ -967,18 +1113,9 @@ pub struct ArtifactsConfig {
     /// Require a valid manifest signature by a trusted serving node.
     #[serde(default = "default_true")]
     pub require_manifest_signature: bool,
-    /// Require every non-content-addressed Nix path to carry a trusted Nix signature.
-    #[serde(default = "default_true")]
-    pub require_nix_signatures: bool,
     /// Trusted serving node ids allowed to serve artifacts to this node.
     #[serde(default)]
     pub trusted_nodes: Vec<String>,
-    /// Trusted Nix public keys (`<name>:<base64>`).
-    #[serde(default)]
-    pub trusted_nix_public_keys: Vec<String>,
-    /// Explicit Nix store paths that may be exported and served at startup.
-    #[serde(default)]
-    pub serve_store_paths: Vec<String>,
     /// Optional read-only HTTP content-addressed cache source.
     #[serde(default)]
     pub http_cache: Option<HttpCacheConfig>,
@@ -996,10 +1133,6 @@ fn default_max_artifact_chunks() -> u32 {
     DEFAULT_MAX_ARTIFACT_CHUNKS as u32
 }
 
-fn default_max_closure_paths() -> u32 {
-    DEFAULT_MAX_CLOSURE_PATHS as u32
-}
-
 fn default_max_parallel_pulls() -> u32 {
     4
 }
@@ -1013,18 +1146,13 @@ impl Default for ArtifactsConfig {
         Self {
             enabled: false,
             cache_dir: None,
-            nix_store_root: None,
             max_blob_bytes: default_max_artifact_bytes(),
             max_chunk_bytes: default_max_artifact_chunk_bytes(),
             max_chunks: default_max_artifact_chunks(),
-            max_closure_paths: default_max_closure_paths(),
             max_parallel_pulls: default_max_parallel_pulls(),
             max_manifest_bytes: default_max_manifest_bytes(),
             require_manifest_signature: true,
-            require_nix_signatures: true,
             trusted_nodes: Vec::new(),
-            trusted_nix_public_keys: Vec::new(),
-            serve_store_paths: Vec::new(),
             http_cache: None,
         }
     }
@@ -1035,9 +1163,6 @@ impl ArtifactsConfig {
     pub fn validate(&self) -> Result<(), NodError> {
         if let Some(path) = &self.cache_dir {
             validate_absolute_path("artifacts.cache_dir", path)?;
-        }
-        if let Some(path) = &self.nix_store_root {
-            validate_absolute_path("artifacts.nix_store_root", path)?;
         }
         if self.max_blob_bytes == 0 {
             return Err(NodError::config(
@@ -1054,11 +1179,6 @@ impl ArtifactsConfig {
                 "artifacts.max_chunks must be greater than zero",
             ));
         }
-        if self.max_closure_paths == 0 {
-            return Err(NodError::config(
-                "artifacts.max_closure_paths must be greater than zero",
-            ));
-        }
         if self.max_parallel_pulls == 0 || self.max_parallel_pulls > 64 {
             return Err(NodError::config(
                 "artifacts.max_parallel_pulls must be between 1 and 64",
@@ -1070,28 +1190,6 @@ impl ArtifactsConfig {
             ));
         }
         validate_node_ids("artifacts.trusted_nodes", &self.trusted_nodes)?;
-        let mut key_names = std::collections::BTreeSet::new();
-        for key in &self.trusted_nix_public_keys {
-            let (name, _) = parse_nix_public_key(key).map_err(|error| {
-                NodError::config(format!("artifacts.trusted_nix_public_keys: {error}"))
-            })?;
-            if !key_names.insert(name.clone()) {
-                return Err(NodError::config(format!(
-                    "artifacts.trusted_nix_public_keys contains duplicate key `{name}`"
-                )));
-            }
-        }
-        let mut paths = std::collections::BTreeSet::new();
-        for path in &self.serve_store_paths {
-            validate_nix_store_path(path).map_err(|error| {
-                NodError::config(format!("artifacts.serve_store_paths: {error}"))
-            })?;
-            if !paths.insert(path.as_str()) {
-                return Err(NodError::config(format!(
-                    "artifacts.serve_store_paths contains duplicate path `{path}`"
-                )));
-            }
-        }
         if let Some(http) = &self.http_cache {
             http.validate()?;
         }
@@ -1104,13 +1202,13 @@ impl ArtifactsConfig {
             max_blob_bytes: self.max_blob_bytes,
             max_chunk_bytes: self.max_chunk_bytes,
             max_chunks: self.max_chunks as usize,
-            max_closure_paths: self.max_closure_paths as usize,
+            max_closure_paths: DEFAULT_MAX_CLOSURE_PATHS,
             max_manifest_bytes: self.max_manifest_bytes as usize,
             max_parallel_pulls: self.max_parallel_pulls as usize,
         }
     }
 
-    /// Effective trust policy.
+    /// Effective trust policy for generic artifact transfer.
     pub fn trust_policy(&self) -> Result<ArtifactTrustPolicy, NodError> {
         let trusted_nodes = self
             .trusted_nodes
@@ -1122,9 +1220,9 @@ impl ArtifactsConfig {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ArtifactTrustPolicy {
             trusted_nodes,
-            trusted_nix_public_keys: self.trusted_nix_public_keys.clone(),
+            trusted_nix_public_keys: Vec::new(),
             require_manifest_signature: self.require_manifest_signature,
-            require_nix_signatures: self.require_nix_signatures,
+            require_nix_signatures: false,
         })
     }
 
@@ -2294,6 +2392,13 @@ timeout_secs = 30
             "[cache]\nbogus = 1",
             "[cache.http]\nbogus = 1",
             "[cache.trust]\nbogus = 1",
+            "[store]\nbogus = 1",
+            "[store.serve]\nbogus = 1",
+            "[store.trust]\nbogus = 1",
+            "[store.limits]\nbogus = 1",
+            "[store.transfer]\nbogus = 1",
+            "[store.staging]\nbogus = 1",
+            "[store.cleanup]\nbogus = 1",
             "[capabilities]\nenabled = [\"exec.eval\"]\nbogus = 1",
         ] {
             assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
@@ -2547,37 +2652,49 @@ max_streams = 64
     }
 
     #[test]
-    fn artifacts_capabilities_follow_runtime_feature_and_transport_preconditions() {
+    fn store_capabilities_follow_transport_preconditions_without_artifacts_or_cache() {
         let config = NodeConfig::parse(
             r#"
 [capabilities]
-enabled = ["store.pull", "store.serve", "cache.serve"]
+enabled = ["store.pull", "store.serve", "cache.serve", "build.execute"]
 
 [transport.iroh]
 enabled = true
 
-[artifacts]
+[build]
+adapters = ["nix"]
+
+[store.serve]
 enabled = true
+serve_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
+
+[store.trust]
 trusted_nodes = ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]
-trusted_nix_public_keys = ["cache.example.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
-serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
+trusted_nix_keys = ["cache.example.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
 "#,
         )
         .unwrap();
-        let mut environment = env();
-        environment.features.insert("artifacts".to_string());
-        environment.features.insert("cache".to_string());
+        assert!(!config.artifacts.enabled);
+        assert!(!config.cache.enabled);
+        assert!(config.store.serve.enabled);
+        let environment = env();
         let descriptor = config.descriptor(
             env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
             &environment,
         );
-        for id in ["store.pull", "store.serve", "cache.serve"] {
+        for id in ["store.pull", "store.serve", "build.execute"] {
             assert!(descriptor.has_capability(&NodeCapabilityId::parse(id).unwrap()));
         }
-        environment.features.remove("artifacts");
-        environment.features.remove("cache");
+        for capability in &descriptor.capabilities {
+            if capability.id.as_str() == "store.pull" || capability.id.as_str() == "store.serve" {
+                assert_eq!(capability.version, "2");
+            }
+        }
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("cache.serve").unwrap()));
+        let mut environment = env();
+        environment.transports.remove("iroh");
         let descriptor = config.descriptor(
             env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
@@ -2585,16 +2702,158 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
             &environment,
         );
         assert!(!descriptor.has_capability(&NodeCapabilityId::parse("store.pull").unwrap()));
-        assert!(config.artifacts.enabled);
-        assert_eq!(config.artifacts.limits().max_parallel_pulls, 4);
+        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("store.serve").unwrap()));
         assert_eq!(
-            config.artifacts.resolved_cache_dir(&config.state),
-            PathBuf::from("/var/lib/nod/shared/artifacts")
+            config.store.resolved_state_dir(&config.state),
+            PathBuf::from("/var/lib/nod/shared/store")
         );
-        let policy = config.artifacts.trust_policy().unwrap();
-        assert_eq!(policy.trusted_nodes.len(), 1);
-        assert!(policy.require_manifest_signature);
-        assert!(policy.require_nix_signatures);
+    }
+
+    #[test]
+    fn store_config_defaults_and_bounds_validate_strictly() {
+        let default = NodeConfig::default();
+        default.validate().unwrap();
+        assert!(default.store.nix_store_root.is_none());
+        assert!(default.store.state_dir.is_none());
+        assert!(!default.store.serve.enabled);
+        assert!(default.store.serve.serve_paths.is_empty());
+        assert_eq!(default.store.serve.max_concurrent_exports, 4);
+        assert_eq!(default.store.serve.max_requests_per_sec, 0);
+        assert_eq!(default.store.serve.max_bandwidth_bytes_per_sec, 0);
+        assert_eq!(default.store.serve.manifest_cache_entries, 256);
+        assert!(default.store.trust.trusted_nodes.is_empty());
+        assert!(default.store.trust.require_manifest_signature);
+        assert!(default.store.trust.require_nix_signatures);
+        assert!(default.store.trust.content_addressed_exempt);
+        assert_eq!(default.store.limits.max_chunk_bytes, 1_048_576);
+        assert_eq!(default.store.limits.max_closure_paths, 1_000_000);
+        assert_eq!(default.store.transfer.max_parallel_paths, 2);
+        assert_eq!(default.store.staging.max_disk_percent, 50);
+        assert_eq!(default.store.cleanup.published_root_ttl_secs, 86_400);
+
+        let valid = NodeConfig::parse(
+            r#"
+[capabilities]
+enabled = ["store.serve"]
+
+[store]
+nix_store_root = "/var/lib/nod/custom-store"
+state_dir = "/var/lib/nod/store-state"
+
+[store.serve]
+enabled = true
+serve_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"]
+max_concurrent_exports = 2
+max_requests_per_sec = 10
+max_bandwidth_bytes_per_sec = 4096
+manifest_cache_entries = 32
+temp_dir = "/var/tmp/nod-store"
+
+[store.trust]
+trusted_nodes = ["8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]
+trusted_nix_keys = ["node-test-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+revoked_nix_keys = ["retired-1", "pinned-2:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+require_manifest_signature = false
+require_nix_signatures = false
+content_addressed_exempt = false
+
+[store.limits]
+max_chunk_bytes = 65536
+max_chunks = 128
+max_manifest_bytes = 1048576
+max_nar_bytes = 1048576
+max_closure_paths = 64
+max_references_per_path = 32
+max_closure_page_entries = 16
+max_chunk_request_entries = 8
+
+[store.transfer]
+max_parallel_paths = 4
+max_parallel_chunks = 16
+max_sources = 2
+request_timeout_secs = 10
+path_timeout_secs = 120
+quarantine_secs = 30
+retry_attempts = 1
+
+[store.staging]
+max_bytes = 1048576
+max_disk_percent = 40
+min_free_bytes = 1048576
+ttl_secs = 120
+max_concurrent_transfers = 2
+cleanup_interval_secs = 15
+
+[store.cleanup]
+temp_ttl_secs = 120
+stale_lease_ttl_secs = 3600
+published_root_ttl_secs = 7200
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            valid.store.nix_store_root,
+            Some(PathBuf::from("/var/lib/nod/custom-store"))
+        );
+        assert_eq!(
+            valid.store.resolved_state_dir(&valid.state),
+            PathBuf::from("/var/lib/nod/store-state")
+        );
+        assert_eq!(valid.store.trust.trusted_nodes.len(), 1);
+        assert_eq!(valid.store.transfer.max_sources, 2);
+        assert_eq!(valid.store.cleanup.published_root_ttl_secs, 7200);
+
+        for raw in [
+            "[artifacts]\nnix_store_root = \"/nix/store\"\n",
+            "[artifacts]\nmax_closure_paths = 10\n",
+            "[artifacts]\nrequire_nix_signatures = true\n",
+            "[artifacts]\ntrusted_nix_public_keys = []\n",
+            "[artifacts]\nserve_store_paths = []\n",
+            "[store.serve]\nnamespaces = [\"default\"]\n",
+            "[store.serve]\nallow_store_paths = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root\"]\n",
+            "[store.serve]\nenabled = true\n",
+            "[store.serve]\nserve_paths = [\"relative\"]\n",
+            "[store.serve]\nserve_paths = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root\", \"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root\"]\n",
+            "[store.serve]\nmax_concurrent_exports = 0\n",
+            "[store.serve]\nmax_concurrent_exports = 65\n",
+            "[store.serve]\nmanifest_cache_entries = 0\n",
+            "[store.serve]\nmanifest_cache_entries = 4097\n",
+            "[store.serve]\ntemp_dir = \"relative\"\n",
+            "[store]\nnix_store_root = \"relative\"\n",
+            "[store]\nstate_dir = \"relative\"\n",
+            "[store.trust]\ntrusted_nodes = [\"not-a-node-id\"]\n",
+            "[store.trust]\ntrusted_nodes = [\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\", \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"]\n",
+            "[store.trust]\ntrusted_nix_keys = [\"missing-colon\"]\n",
+            "[store.trust]\ntrusted_nix_keys = [\"dup-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\", \"dup-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"]\n",
+            "[store.trust]\nrevoked_nix_keys = [\"bad:key:extra\"]\n",
+            "[store.limits]\nmax_chunk_bytes = 0\n",
+            "[store.limits]\nmax_chunk_bytes = 1048577\n",
+            "[store.limits]\nmax_chunks = 0\n",
+            "[store.limits]\nmax_manifest_bytes = 0\n",
+            "[store.limits]\nmax_closure_paths = 0\n",
+            "[store.limits]\nmax_references_per_path = 0\n",
+            "[store.limits]\nmax_closure_page_entries = 0\n",
+            "[store.limits]\nmax_chunk_request_entries = 0\n",
+            "[store.transfer]\nmax_parallel_paths = 0\n",
+            "[store.transfer]\nmax_parallel_paths = 17\n",
+            "[store.transfer]\nmax_parallel_chunks = 0\n",
+            "[store.transfer]\nmax_parallel_chunks = 65\n",
+            "[store.transfer]\nmax_sources = 0\n",
+            "[store.transfer]\nmax_sources = 9\n",
+            "[store.transfer]\nrequest_timeout_secs = 0\n",
+            "[store.transfer]\npath_timeout_secs = 0\n",
+            "[store.transfer]\nretry_attempts = 17\n",
+            "[store.staging]\nmax_disk_percent = 0\n",
+            "[store.staging]\nmax_disk_percent = 91\n",
+            "[store.staging]\nttl_secs = 0\n",
+            "[store.staging]\nmax_concurrent_transfers = 0\n",
+            "[store.staging]\ncleanup_interval_secs = 0\n",
+            "[store.cleanup]\ntemp_ttl_secs = 0\n",
+            "[store.cleanup]\nstale_lease_ttl_secs = 0\n",
+            "[store.cleanup]\npublished_root_ttl_secs = 0\n",
+        ] {
+            assert!(NodeConfig::parse(raw).is_err(), "accepted: {raw}");
+        }
     }
 
     #[test]
@@ -2606,13 +2865,9 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
             "[artifacts]\nmax_parallel_pulls = 65\n",
             "[artifacts]\nmax_blob_bytes = 0\n",
             "[artifacts]\nmax_chunks = 0\n",
-            "[artifacts]\nmax_closure_paths = 0\n",
             "[artifacts]\nmax_manifest_bytes = 0\n",
             "[artifacts]\ncache_dir = \"relative\"\n",
             "[artifacts]\ntrusted_nodes = [\"not-a-node-id\"]\n",
-            "[artifacts]\ntrusted_nix_public_keys = [\"missing-colon\"]\n",
-            "[artifacts]\nserve_store_paths = [\"/etc/passwd\"]\n",
-            "[artifacts]\nserve_store_paths = [\"/nix/store/../../etc/passwd\"]\n",
             "[artifacts.http_cache]\nbase_url = \"ftp://cache\"\n",
             "[artifacts.http_cache]\nbase_url = \"http://cache\"\ntimeout_secs = 0\n",
         ] {
@@ -2622,6 +2877,20 @@ serve_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello"]
             "[artifacts]\nenabled = true\nhttp_cache = { base_url = \"https://cache.example.org\", timeout_secs = 5 }\n"
         )
         .is_ok());
+        let config = NodeConfig::parse(
+            "[artifacts]\nenabled = true\ntrusted_nodes = [\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"]\n",
+        )
+        .unwrap();
+        assert!(config.artifacts.enabled);
+        assert_eq!(config.artifacts.limits().max_parallel_pulls, 4);
+        assert_eq!(
+            config.artifacts.resolved_cache_dir(&config.state),
+            PathBuf::from("/var/lib/nod/shared/artifacts")
+        );
+        let policy = config.artifacts.trust_policy().unwrap();
+        assert_eq!(policy.trusted_nodes.len(), 1);
+        assert!(policy.require_manifest_signature);
+        assert!(!policy.require_nix_signatures);
     }
 
     #[test]
@@ -2675,21 +2944,24 @@ max_backoff_secs = 30
     fn store_serve_and_peer_cache_grants_parse_and_validate() {
         let valid = NodeConfig::parse(
             r#"
+[capabilities]
+enabled = ["store.serve"]
+
 [peers.cache]
 node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 endpoint = "nod-iroh:v1:ticket"
 expected_capabilities = ["store.serve"]
 namespaces = ["default"]
+store_serve = true
 max_concurrent_requests = 4
 max_bytes_per_sec = 1048576
 
 [store.serve]
 enabled = true
-namespaces = ["default"]
+serve_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"]
 max_concurrent_exports = 2
 max_requests_per_sec = 10
 max_bandwidth_bytes_per_sec = 4096
-allow_store_paths = ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"]
 manifest_cache_entries = 32
 temp_dir = "/var/tmp/nod-tier0"
 "#,
@@ -2697,6 +2969,7 @@ temp_dir = "/var/tmp/nod-tier0"
         .unwrap();
         let peer = &valid.peers["cache"];
         assert_eq!(peer.namespaces, vec!["default".to_string()]);
+        assert!(peer.store_serve);
         assert_eq!(peer.max_concurrent_requests, Some(4));
         assert_eq!(peer.max_bytes_per_sec, Some(1048576));
         assert!(valid
@@ -2704,21 +2977,29 @@ temp_dir = "/var/tmp/nod-tier0"
             .unwrap()
             .contains(&peer.node_id().unwrap()));
         assert!(valid.store.serve.enabled);
-        assert_eq!(valid.store.serve.namespaces, vec!["default".to_string()]);
+        assert_eq!(
+            valid.store.serve.serve_paths,
+            vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".to_string()]
+        );
         assert_eq!(valid.store.serve.max_concurrent_exports, 2);
         assert_eq!(valid.store.serve.manifest_cache_entries, 32);
         assert_eq!(
             valid.store.serve.temp_dir,
             Some(PathBuf::from("/var/tmp/nod-tier0"))
         );
+        // store_serve grant defaults to false (default deny).
+        let default_peer = NodeConfig::parse(
+            "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n",
+        )
+        .unwrap();
+        assert!(!default_peer.peers["cache"].store_serve);
         for raw in [
             "[store.serve]\nenabled = true\n",
-            "[store.serve]\nenabled = true\nnamespaces = [\"bad namespace\"]\n",
-            "[store.serve]\nnamespaces = [\"default\", \"default\"]\n",
-            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nmax_concurrent_exports = 0\n",
-            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nmanifest_cache_entries = 0\n",
-            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"relative\"]\n",
-            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\ntemp_dir = \"relative\"\n",
+            "[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n",
+            "[store.serve]\nenabled = true\nallow_store_paths = [\"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root\"]\n",
+            "[store.serve]\nmax_concurrent_exports = 0\n",
+            "[store.serve]\nmanifest_cache_entries = 0\n",
+            "[store.serve]\ntemp_dir = \"relative\"\n",
             "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nnamespaces = [\"default\", \"default\"]\n",
             "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nnamespaces = [\"bad namespace\"]\n",
             "[peers.cache]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nmax_concurrent_requests = 0\n",
@@ -2782,58 +3063,70 @@ targets = ["all"]
         )
         .unwrap_err();
         assert!(error.to_string().contains("authority"), "{error}");
-        let config = NodeConfig::parse(
-            r#"
+        let pull_base = r#"
+[identity]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[transport.iroh]
+enabled = true
+
 [capabilities]
 enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.status"]
+
 [authority]
 kind = "local_gitops"
-[artifacts]
-enabled = true
+
 [gitops.pull]
 enabled = true
 actions = ["switch", "rollback"]
-"#,
-        )
-        .unwrap();
+"#;
+        let config = NodeConfig::parse(pull_base).unwrap();
+        assert!(!config.artifacts.enabled);
         assert!(config.gitops.as_ref().unwrap().pull.enabled);
         assert_eq!(
             config.gitops.as_ref().unwrap().pull.actions,
             vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback]
         );
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"destroy\"]\n"
-        )
+        let without_identity = pull_base.replace(
+            "[identity]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n",
+            "",
+        );
+        assert!(NodeConfig::parse(&without_identity).is_err());
+        let without_iroh = pull_base.replace("[transport.iroh]\nenabled = true\n", "");
+        assert!(NodeConfig::parse(&without_iroh).is_err());
+        for (from, to) in [
+            ("\"store.pull\", ", ""),
+            ("\"exec.activate\", ", ""),
+            ("\"exec.health\", ", ""),
+            ("\"exec.status\"", "\"exec.health\""),
+        ] {
+            assert!(NodeConfig::parse(&pull_base.replace(from, to)).is_err());
+        }
+        assert!(NodeConfig::parse(&pull_base.replace(
+            "actions = [\"switch\", \"rollback\"]",
+            "actions = [\"destroy\"]"
+        ))
         .is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"switch\", \"switch\"]\n"
-        )
+        assert!(NodeConfig::parse(&pull_base.replace(
+            "actions = [\"switch\", \"rollback\"]",
+            "actions = [\"switch\", \"switch\"]"
+        ))
         .is_err());
-        // Exact failure paths: artifacts disabled, missing store.pull, missing
-        // exec.status, and rollback-only action missing exec.rollback.
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[gitops.pull]\nenabled = true\n"
-        )
-        .is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
-        )
-        .is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
-        )
-        .is_err());
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.rollback\", \"exec.health\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\n"
-        )
-        .is_err());
+        assert!(NodeConfig::parse(&pull_base.replace(
+            "actions = [\"switch\", \"rollback\"]",
+            "actions = [\"rollback\"]"
+        ))
+        .is_ok());
+        assert!(NodeConfig::parse(&pull_base.replace("\"exec.rollback\", ", "")).is_err());
         // Rollback-only pull execution requires exec.rollback.
-        assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.health\", \"exec.status\"]\n[authority]\nkind = \"local_gitops\"\n[artifacts]\nenabled = true\n[gitops.pull]\nenabled = true\nactions = [\"rollback\"]\n"
-        )
-        .is_err());
+        assert!(
+            NodeConfig::parse(&pull_base.replace("\"exec.rollback\", ", "").replace(
+                "actions = [\"switch\", \"rollback\"]",
+                "actions = [\"rollback\"]"
+            ))
+            .is_err()
+        );
     }
-
     #[test]
     fn providers_reconcile_parses_and_defaults_false() {
         assert!(!NodeConfig::default().providers.reconcile);
@@ -2841,15 +3134,12 @@ actions = ["switch", "rollback"]
         assert!(config.providers.reconcile);
     }
     #[test]
-    fn build_role_config_validation_requires_builder_capability_artifacts_and_store_serve() {
+    fn build_role_config_validation_requires_builder_capability_and_store_serve() {
         let builder = r#"
 [capabilities]
 enabled = ["build.execute", "store.serve", "exec.status"]
-[artifacts]
-enabled = true
 [store.serve]
 enabled = true
-namespaces = ["default"]
 [build]
 adapters = ["nix"]
 slots = 2
@@ -2860,48 +3150,39 @@ lease_renew_interval_secs = 30
 "#;
         let config = NodeConfig::parse(builder).unwrap();
         assert!(config.is_build_builder());
+        assert!(!config.artifacts.enabled);
         assert_eq!(config.build.coordinator_quota("node:coordinator"), Some(2));
-        let mut environment = env();
         let descriptor = config.descriptor(
             env!("CARGO_PKG_VERSION"),
             vec!["nod-node/1".to_string()],
             &NodeCapabilitySet::builtin(),
-            &environment,
-        );
-        // build.execute declares the artifacts feature precondition.
-        assert!(!descriptor.has_capability(&NodeCapabilityId::parse("build.execute").unwrap()));
-        environment.features.insert("artifacts".to_string());
-        let descriptor = config.descriptor(
-            env!("CARGO_PKG_VERSION"),
-            vec!["nod-node/1".to_string()],
-            &NodeCapabilitySet::builtin(),
-            &environment,
+            &env(),
         );
         assert!(descriptor.has_capability(&NodeCapabilityId::parse("build.execute").unwrap()));
 
         // Missing capability for pull mode.
         assert!(NodeConfig::parse(
-            "[build]\npull_mode = true\nadapters = [\"nix\"]\n[artifacts]\nenabled = true\n[capabilities]\nenabled = [\"store.serve\"]\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n"
+            "[build]\npull_mode = true\nadapters = [\"nix\"]\n[capabilities]\nenabled = [\"store.serve\"]\n[store.serve]\nenabled = true\n"
         )
         .is_err());
         // Missing adapters.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n"
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n"
         )
         .is_err());
-        // Missing artifacts.
+        // Artifacts are not required for a builder node.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n[build]\nadapters = [\"nix\"]\n"
         )
-        .is_err());
+        .is_ok());
         // Missing store.serve capability.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+            "[capabilities]\nenabled = [\"build.execute\"]\n[build]\nadapters = [\"nix\"]\n"
         )
         .is_err());
         // Missing store.serve.enabled.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n"
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[build]\nadapters = [\"nix\"]\n"
         )
         .is_err());
         // Coordinator-only node needs no builder capability.
@@ -2909,12 +3190,12 @@ lease_renew_interval_secs = 30
         assert!(!coordinator.is_build_builder());
         // Coordinator quota bounds and key validation.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\n[build.coordinator_quotas]\n\"node:a\" = 0\n"
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n[build]\nadapters = [\"nix\"]\n[build.coordinator_quotas]\n\"node:a\" = 0\n"
         )
         .is_err());
         // Invalid lease renewal timing under [build] fails closed.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[artifacts]\nenabled = true\n[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n[build]\nadapters = [\"nix\"]\nlease_ttl_secs = 30\nlease_renew_interval_secs = 30\n"
+            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n[build]\nadapters = [\"nix\"]\nlease_ttl_secs = 30\nlease_renew_interval_secs = 30\n"
         )
         .is_err());
     }

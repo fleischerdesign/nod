@@ -886,10 +886,7 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
             builtin::BUILD_EXECUTE,
             "1",
             "Accept, execute and prove distributed build-graph steps locally.",
-            CapabilityRequirements {
-                features: vec!["artifacts".to_string()],
-                ..Default::default()
-            },
+            CapabilityRequirements::default(),
             limits(Some(16), None, Some(3600), None),
             &["progress"],
             &["operation_progress"],
@@ -1036,12 +1033,12 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
         ),
         descriptor(
             builtin::STORE_PULL,
-            "1",
-            "Pull and verify content-addressed store artifacts.",
+            "2",
+            "Pull and verify a Nix store closure path-by-path from ordered Iroh sources.",
             CapabilityRequirements {
                 nix: true,
                 network: true,
-                features: vec!["artifacts".to_string()],
+                transports: vec!["iroh".to_string()],
                 ..Default::default()
             },
             limits(Some(4), Some(8 * 1024 * 1024 * 1024), Some(3600), None),
@@ -1068,13 +1065,12 @@ pub fn builtin_descriptors() -> Vec<CapabilityDescriptor> {
         ),
         descriptor(
             builtin::STORE_SERVE,
-            "1",
-            "Serve local Nix store paths/artifacts to authorized peers on demand.",
+            "2",
+            "Serve published Nix store closures and paths to authorized peers on demand.",
             CapabilityRequirements {
                 nix: true,
                 network: true,
                 transports: vec!["iroh".to_string()],
-                features: vec!["cache".to_string()],
                 ..Default::default()
             },
             limits(Some(8), Some(8 * 1024 * 1024 * 1024), Some(3600), None),

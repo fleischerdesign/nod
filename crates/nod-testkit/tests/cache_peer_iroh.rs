@@ -26,7 +26,7 @@ use nod_application::remote_security::RemoteSecurityService;
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::cache::config::{
     CacheBuildBuilderConfig, CacheBuildThroughConfig, CacheFetchConfig, CachePeerCacheConfig,
-    CachePrefetchConfig, CacheSeedingConfig, CacheStageConfig, StoreServeConfig,
+    CachePrefetchConfig, CacheSeedingConfig, CacheStageConfig,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::peer::*;
@@ -36,7 +36,9 @@ use nod_domain::capability::{
 use nod_domain::errors::NodError;
 use nod_domain::governance::{PolicyDocument, PolicySet};
 use nod_domain::identity::{IdentityState, NodeId, NodeKeypair, TrustState};
-use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, NodeConfig, NodePeerConfig};
+use nod_domain::node_config::{
+    IrohRelayMode, IrohTransportConfig, NodeConfig, NodePeerConfig, StoreServeConfig,
+};
 use nod_domain::ports::cache::{
     CacheClockPort, CacheNixExportPort, CacheNixSignerPort, CachePorts, CacheStoragePort,
     CacheUsageSinkPort, SystemCacheClock,
@@ -186,6 +188,7 @@ fn peer_config(
         namespaces: namespace
             .map(|value| vec![value.to_string()])
             .unwrap_or_default(),
+        store_serve: false,
         max_concurrent_requests: Some(8),
         max_bytes_per_sec: None,
     }
@@ -624,7 +627,6 @@ async fn iroh_direct_tier0_fetch_authorization_and_zero_duplication() {
         source_peers,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 2,
             ..Default::default()
         },
@@ -842,7 +844,6 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             )]),
             StoreServeConfig {
                 enabled: true,
-                namespaces: vec!["default".into()],
                 ..Default::default()
             },
             CacheFetchConfig::default(),
@@ -980,7 +981,6 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             )]),
             StoreServeConfig {
                 enabled: true,
-                namespaces: vec!["default".into()],
                 ..Default::default()
             },
             CacheFetchConfig::default(),
@@ -1006,7 +1006,6 @@ async fn iroh_offline_and_corrupt_peers_fall_back_to_good_tier0_source() {
             )]),
             StoreServeConfig {
                 enabled: true,
-                namespaces: vec!["default".into()],
                 ..Default::default()
             },
             CacheFetchConfig::default(),
@@ -1172,7 +1171,6 @@ async fn iroh_local_relay_tier0_fetch_works_without_direct_path() {
         )]),
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheFetchConfig::default(),
@@ -1373,7 +1371,6 @@ async fn iroh_tier1b_prefetch_serves_without_import_and_wave_hints_prefer_earlie
         source_peers,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             max_concurrent_exports: 2,
             ..Default::default()
         },
@@ -1773,7 +1770,6 @@ async fn benchmark_direct_vs_local_relay_tier0_fetch() {
             )]),
             StoreServeConfig {
                 enabled: true,
-                namespaces: vec!["default".into()],
                 ..Default::default()
             },
             CacheFetchConfig::default(),
@@ -1848,7 +1844,6 @@ async fn benchmark_direct_vs_local_relay_tier0_fetch() {
             )]),
             StoreServeConfig {
                 enabled: true,
-                namespaces: vec!["default".into()],
                 ..Default::default()
             },
             CacheFetchConfig::default(),
@@ -2282,7 +2277,6 @@ async fn iroh_build_through_executes_capability_fetches_output_and_rejects_untru
         builder_peers,
         StoreServeConfig {
             enabled: true,
-            namespaces: vec!["default".into()],
             ..Default::default()
         },
         CacheFetchConfig::default(),

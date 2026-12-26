@@ -14,13 +14,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::canonical::canonical_json;
+use nod_domain::event::Event;
 use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::OperationJournalPort;
 use nod_domain::ports::store_path::{StorePathPorts, StorePathServiceLimits};
 use nod_domain::store_path::manifest::validate_label;
+use nod_domain::store_path::path::path_hash_key;
 use nod_domain::store_path::{
     PublishedRoot, StoreCleanupLimits, StoreClosureEntry, StoreClosureRef, StorePathError,
-    StorePathManifest, StorePathMetadata, StoreTrustPolicy,
+    StorePathManifest, StorePathMetadata, StorePathStageStats, StoreTrustPolicy,
 };
 use nod_domain::time::{now, to_unix_secs, Timestamp};
 
@@ -279,6 +282,7 @@ pub struct StoreDistributionService {
     pub(crate) peers: Arc<StdMutex<BTreeMap<NodeId, PeerServeState>>>,
     global_rate: Arc<StdMutex<GlobalRateState>>,
     pub(crate) request_seq: AtomicU64,
+    events: Option<Arc<dyn EventSink>>,
 }
 
 impl std::fmt::Debug for StoreDistributionService {
@@ -307,7 +311,32 @@ impl StoreDistributionService {
             peers: Arc::new(StdMutex::new(BTreeMap::new())),
             global_rate: Arc::new(StdMutex::new(GlobalRateState::default())),
             request_seq: AtomicU64::new(0),
+            events: None,
         }
+    }
+
+    /// Binds an event sink for typed store-path distribution events.
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.events = Some(sink);
+        self
+    }
+
+    pub(crate) fn emit_event(&self, event: Event) {
+        if let Some(sink) = &self.events {
+            sink.emit(event);
+        }
+    }
+
+    /// Current active export-stream count (gauge).
+    pub fn active_exports(&self) -> u32 {
+        let total = self.options.max_concurrent_exports.max(1);
+        let available = self.serve_semaphore.available_permits();
+        u32::try_from(total.saturating_sub(available)).unwrap_or(u32::MAX)
+    }
+
+    /// Current persistent staging usage snapshot.
+    pub async fn staging_stats(&self) -> Result<StorePathStageStats, StorePathError> {
+        self.ports.staging.stats().await
     }
 
     /// Binds a persisted operation journal for pull idempotency/resume.
@@ -352,6 +381,7 @@ impl StoreDistributionService {
         let now_ts = now();
         let loaded = self.ports.state.load_published_roots().await?;
         let mut state = PublishedState::default();
+        let mut reloaded = Vec::new();
         for entry in loaded {
             if entry.validate().is_err() {
                 continue;
@@ -366,6 +396,10 @@ impl StoreDistributionService {
                         && index.summary.total_nar_bytes == entry.total_nar_bytes =>
                 {
                     let root_key = entry.root.clone();
+                    reloaded.push((
+                        path_hash_key(&entry.root).unwrap_or_default(),
+                        entry.closure_digest,
+                    ));
                     state.roots.insert(root_key.clone(), entry);
                     state.memberships.insert(
                         root_key,
@@ -386,6 +420,14 @@ impl StoreDistributionService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *published = state;
+        }
+        for (root_hash, digest) in reloaded {
+            self.emit_event(Event::StorePathPublicationChanged {
+                root_hash,
+                closure_digest: digest.to_hex(),
+                published: true,
+                reason: Some("reloaded".into()),
+            });
         }
         if self.options.serve_enabled {
             let static_paths = self.options.serve_paths.clone();
@@ -442,6 +484,12 @@ impl StoreDistributionService {
                 },
             );
         }
+        self.emit_event(Event::StorePathPublicationChanged {
+            root_hash: path_hash_key(root).unwrap_or_default(),
+            closure_digest: summary.digest.to_hex(),
+            published: true,
+            reason: Some("published".into()),
+        });
         Ok(StoreClosureRef {
             root: root.to_string(),
             closure_digest: summary.digest,
@@ -452,13 +500,27 @@ impl StoreDistributionService {
 
     /// Removes a published root registration (idempotent).
     pub async fn unpublish_closure(&self, root: &str) -> Result<(), StorePathError> {
+        let digest = {
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let digest = published
+                .roots
+                .remove(root)
+                .map(|entry| entry.closure_digest);
+            published.memberships.remove(root);
+            digest
+        };
         self.ports.state.remove_published_root(root).await?;
-        let mut published = self
-            .published
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        published.roots.remove(root);
-        published.memberships.remove(root);
+        if let Some(digest) = digest {
+            self.emit_event(Event::StorePathPublicationChanged {
+                root_hash: path_hash_key(root).unwrap_or_default(),
+                closure_digest: digest.to_hex(),
+                published: false,
+                reason: Some("unpublished".into()),
+            });
+        }
         Ok(())
     }
 
@@ -494,7 +556,20 @@ impl StoreDistributionService {
         self.quarantine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(node, (until, reason));
+            .insert(node, (until, reason.clone()));
+        self.emit_event(Event::StorePathSourceQuarantined {
+            peer_node_id: node.to_hex(),
+            reason,
+        });
+    }
+
+    pub(crate) fn record_source_failure(&self, node: NodeId, error: &StorePathError) {
+        self.emit_event(Event::StorePathFallback {
+            reason: error.code().to_string(),
+        });
+        if crate::store_path::fetch_plan::should_quarantine(error) {
+            self.quarantine_source(node, error);
+        }
     }
 
     pub(crate) fn quarantine_snapshot(&self) -> BTreeMap<NodeId, (Timestamp, String)> {
@@ -508,13 +583,13 @@ impl StoreDistributionService {
     /// request rate + concurrency caps.
     pub(crate) fn authorize_peer(&self, peer: NodeId) -> Result<ServeGuard, StorePathError> {
         if !self.options.serve_enabled {
-            self.record_denied(peer);
+            self.record_denied(peer, "serving_disabled");
             return Err(StorePathError::Denied(
                 "store serving is disabled on this node".into(),
             ));
         }
         let Some(grant) = self.options.peer_grants.get(&peer).cloned() else {
-            self.record_denied(peer);
+            self.record_denied(peer, "peer_not_granted");
             return Err(StorePathError::Denied(
                 "peer is not granted store_serve".into(),
             ));
@@ -591,13 +666,19 @@ impl StoreDistributionService {
         })
     }
 
-    fn record_denied(&self, peer: NodeId) {
+    fn record_denied(&self, peer: NodeId, reason: &str) {
         let mut peers = self
             .peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = peers.entry(peer).or_default();
         state.denied = state.denied.saturating_add(1);
+        drop(peers);
+        self.emit_event(Event::StorePathDenied {
+            peer_node_id: peer.to_hex(),
+            scope: "core".into(),
+            reason: reason.to_string(),
+        });
     }
 
     pub(crate) fn try_acquire_export_permit(

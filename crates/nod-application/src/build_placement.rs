@@ -806,7 +806,6 @@ enabled = ["exec.build", "store.serve"]
 enabled = true
 [store.serve]
 enabled = true
-namespaces = ["default"]
 "#,
         )
         .unwrap();

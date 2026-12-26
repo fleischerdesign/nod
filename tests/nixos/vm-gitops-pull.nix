@@ -232,12 +232,14 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{target_id}"]
 
+
+    [store.trust]
+    trusted_nodes = ["{target_id}"]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
 
     [gitops]
     all = true
@@ -282,9 +284,12 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{control_id}"]
 
+
+    [store.trust]
+    trusted_nodes = ["{control_id}"]
+    require_nix_signatures = false
     [authority]
     kind = "local_gitops"
 
@@ -387,8 +392,9 @@ in
             "            node = {\n"
             '              capabilities.enabled = [ "desired.gitops" "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
             "              artifacts.enabled = true;\n"
-            f'              artifacts.trusted_nodes = [ "{control_id}" ];\n'
-            "              artifacts.require_nix_signatures = false;\n"
+            f'              artifacts.trustedNodes = [ "{control_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{control_id}" ];\n'
+            "              store.trust.requireNixSignatures = false;\n"
             '              gitops.pull = { enabled = true; actions = [ "switch" "boot" "rollback" ]; };\n'
             '              authority = { kind = "local_gitops"; };\n'
             "            };\n"

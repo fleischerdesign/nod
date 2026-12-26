@@ -6,10 +6,13 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use nod_domain::artifact::ArtifactHash;
+use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
+use nod_domain::ports::events::EventSink;
 use nod_domain::ports::store_path::{
     StorePathChunkStream, StorePathGcLeasePort, StorePathManifestStream, StorePathServePort,
     StorePathStagingPort,
@@ -380,6 +383,8 @@ struct CoreChunkStream {
     chunks_sent: u32,
     bytes_sent: u64,
     closed: bool,
+    events: Option<Arc<dyn EventSink>>,
+    store_path_hash: String,
 }
 
 #[async_trait]
@@ -455,6 +460,16 @@ impl StorePathChunkStream for CoreChunkStream {
             drop(guard);
         }
         self.permit = None;
+        if self.chunks_sent > 0 {
+            if let Some(events) = &self.events {
+                events.emit(Event::StorePathServed {
+                    scope: "core".into(),
+                    store_path_hash: Some(self.store_path_hash.clone()),
+                    chunks: u64::from(self.chunks_sent),
+                    bytes: self.bytes_sent,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -751,6 +766,8 @@ impl StorePathServePort for StoreDistributionService {
                     )));
                 }
             };
+            let store_path_hash =
+                nod_domain::store_path::path_hash_key(&request.store_path).unwrap_or_default();
             Ok(Box::new(CoreChunkStream {
                 manifest,
                 request_id: request.request_id,
@@ -769,6 +786,8 @@ impl StorePathServePort for StoreDistributionService {
                 chunks_sent: 0,
                 bytes_sent: 0,
                 closed: false,
+                events: self.events.clone(),
+                store_path_hash,
             }) as Box<dyn StorePathChunkStream>)
         }
         .await;

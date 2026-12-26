@@ -838,7 +838,7 @@ fn pull_status_json_and_human_output_read_the_target_queue() {
     std::fs::write(
         &node_config,
         format!(
-            "[state]\nroot = \"{}\"\n\n[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n\n[authority]\nkind = \"local_gitops\"\n\n[artifacts]\nenabled = true\n\n[gitops.pull]\nenabled = true\nactions = [\"switch\"]\n",
+            "[state]\nroot = \"{}\"\n\n[identity]\nkey_path = \"/tmp/nod-cli-test-node.key\"\n\n[transport.iroh]\nenabled = true\n\n[capabilities]\nenabled = [\"desired.gitops\", \"store.pull\", \"exec.activate\", \"exec.health\", \"exec.status\"]\n\n[authority]\nkind = \"local_gitops\"\n\n[gitops.pull]\nenabled = true\nactions = [\"switch\"]\n",
             state_dir.display()
         ),
     )

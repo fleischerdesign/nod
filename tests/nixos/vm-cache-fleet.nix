@@ -523,7 +523,6 @@ in
         "require_closure_complete = true\n"
         "\n[store.serve]\n"
         "enabled = true\n"
-        'namespaces = ["default"]\n'
         "max_concurrent_exports = 2\n"
         "max_requests_per_sec = 0\n"
         "max_bandwidth_bytes_per_sec = 0\n"

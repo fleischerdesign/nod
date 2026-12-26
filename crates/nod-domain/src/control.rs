@@ -270,6 +270,62 @@ pub struct GateSnapshot {
     pub head: String,
 }
 
+/// Core store-path distribution counters and gauges (bounded labels only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreDistributionMetrics {
+    /// Completed store-path pulls.
+    #[serde(default)]
+    pub pulls_completed: u64,
+    /// Failed store-path pulls.
+    #[serde(default)]
+    pub pulls_failed: u64,
+    /// Total closure paths observed in completed pulls.
+    #[serde(default)]
+    pub paths_total: u64,
+    /// Paths imported by pulls.
+    #[serde(default)]
+    pub paths_imported: u64,
+    /// Paths already present locally during pulls.
+    #[serde(default)]
+    pub paths_already_present: u64,
+    /// Missing raw NAR bytes in completed pulls.
+    #[serde(default)]
+    pub bytes_missing: u64,
+    /// Raw NAR/chunk bytes downloaded by pulls.
+    #[serde(default)]
+    pub bytes_downloaded: u64,
+    /// Chunks downloaded by pulls.
+    #[serde(default)]
+    pub chunks_downloaded: u64,
+    /// Chunks reused from staging by pulls.
+    #[serde(default)]
+    pub chunks_reused: u64,
+    /// Store-path serving requests/streams completed.
+    #[serde(default)]
+    pub served_requests: u64,
+    /// Raw bytes served to peers.
+    #[serde(default)]
+    pub served_bytes: u64,
+    /// Store-path peer requests denied by authorization.
+    #[serde(default)]
+    pub denied: u64,
+    /// Published closure root registrations.
+    #[serde(default)]
+    pub publications: u64,
+    /// Sources quarantined after failures.
+    #[serde(default)]
+    pub quarantines: u64,
+    /// Source/attempt fallbacks after failures.
+    #[serde(default)]
+    pub fallbacks: u64,
+    /// Current staging bytes used + reserved gauge.
+    #[serde(default)]
+    pub staging_bytes: u64,
+    /// Current active store-path exports gauge.
+    #[serde(default)]
+    pub active_exports: u64,
+}
+
 /// Runtime counters updated from daemon events and activities.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeMetrics {
@@ -408,6 +464,9 @@ pub struct RuntimeMetrics {
     /// Configured builder slots gauge.
     #[serde(default)]
     pub build_total_slots: u64,
+    /// Core store-path distribution counters and gauges.
+    #[serde(default)]
+    pub store_distribution: StoreDistributionMetrics,
     /// Daemon uptime in seconds, computed when the snapshot is read.
     #[serde(default)]
     pub uptime_secs: u64,

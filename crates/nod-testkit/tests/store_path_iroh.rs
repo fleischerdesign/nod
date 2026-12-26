@@ -140,6 +140,7 @@ fn peer(node_id: NodeId) -> NodePeerConfig {
         endpoint: None,
         expected_capabilities: vec![NodeCapabilityId::parse("store.serve").unwrap()],
         namespaces: Vec::new(),
+        store_serve: false,
         max_concurrent_requests: Some(8),
         max_bytes_per_sec: None,
     }

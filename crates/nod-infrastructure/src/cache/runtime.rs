@@ -120,7 +120,7 @@ impl RuntimeCache {
             )
         };
         let nix_export = Arc::new(LocalCacheNixExport::new(
-            config.artifacts.nix_store_root.clone(),
+            config.store.nix_store_root.clone(),
             cache_dir.join("gc-roots"),
             cache_dir.join("tier0-gc-root-leases"),
         ));

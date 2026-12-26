@@ -7,13 +7,13 @@ use colored::Colorize;
 
 use crate::application::contract::ApiError;
 use crate::application::operations::store::{
-    cache_serve, store_pull, store_serve, CacheServeInput, StorePullInput, StoreServeInput,
+    cache_serve, store_pull, store_serve, CacheServeInput, StorePathSource, StorePullInput,
+    StoreServeInput,
 };
 use crate::application::operations::OperationsContext;
+use crate::application::store_path::StoreDistributionService;
 use crate::commands::output::OutputOptions;
 use crate::commands::wiring;
-use crate::domain::artifact::ArtifactManifest;
-use crate::domain::errors::NodError;
 use crate::domain::node_config::NodeConfig;
 use crate::domain::ports::transport::TransportPort;
 use crate::infrastructure::artifacts::RuntimeArtifacts;
@@ -42,7 +42,7 @@ fn load_node_config(path: Option<&Path>) -> Result<NodeConfig, ApiError> {
     }
 }
 
-async fn start_runtime(
+async fn start_artifact_runtime(
     config: &NodeConfig,
     require_iroh: bool,
 ) -> Result<ArtifactRuntimeGuard, ApiError> {
@@ -78,10 +78,10 @@ async fn start_runtime(
     }
 }
 
-fn build_operations_context(
+fn build_store_operations_context(
     governance: &wiring::Governance,
     flake_path: &Path,
-    runtime: &RuntimeArtifacts,
+    service: Arc<StoreDistributionService>,
     output: &OutputOptions,
     node_config_path: Option<&Path>,
     node_config: &NodeConfig,
@@ -91,6 +91,23 @@ fn build_operations_context(
     // `/var/lib/nod`.
     let bound = governance.with_state_dir(node_config.state.root.clone());
     let app = bound.production_with_node_config(flake_path, node_config_path)?;
+    let app = app.with_store_path_service(service);
+    let app = wiring::with_stream_sink(app, output);
+    Ok(OperationsContext::new(Arc::new(app), flake_path)
+        .with_verbose(output.verbose)
+        .with_state_dir(node_config.state.root.clone()))
+}
+
+fn build_artifact_operations_context(
+    governance: &wiring::Governance,
+    flake_path: &Path,
+    runtime: &RuntimeArtifacts,
+    output: &OutputOptions,
+    node_config_path: Option<&Path>,
+    node_config: &NodeConfig,
+) -> Result<OperationsContext, ApiError> {
+    let bound = governance.with_state_dir(node_config.state.root.clone());
+    let app = bound.production_with_node_config(flake_path, node_config_path)?;
     let app = app.with_artifact_service(runtime.service());
     let app = wiring::with_stream_sink(app, output);
     Ok(OperationsContext::new(Arc::new(app), flake_path)
@@ -98,46 +115,48 @@ fn build_operations_context(
         .with_state_dir(node_config.state.root.clone()))
 }
 
+fn parse_source_arg(raw: &str) -> Result<StorePathSource, ApiError> {
+    let (node_id, ticket) = raw.split_once('=').ok_or_else(|| {
+        ApiError::invalid_input_code(
+            "store.invalid",
+            "--source must use `<node-id>=<ticket>` syntax",
+        )
+    })?;
+    if node_id.is_empty() || ticket.is_empty() {
+        return Err(ApiError::invalid_input_code(
+            "store.invalid",
+            "--source must use `<node-id>=<ticket>` syntax",
+        ));
+    }
+    Ok(StorePathSource {
+        node_id: node_id.to_string(),
+        ticket: ticket.to_string(),
+    })
+}
+
 /// Executes `nod store pull`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_pull(
     governance: &wiring::Governance,
     flake_path: &Path,
-    source: &str,
-    transport: Option<&str>,
-    manifest_file: Option<&Path>,
-    manifest_hash: Option<String>,
+    root: &str,
+    sources: Vec<String>,
+    closure_digest: Option<String>,
     idempotency_key: Option<String>,
     approval_id: Option<String>,
     node_config_path: Option<&Path>,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let config = load_node_config(node_config_path)?;
-    let manifest = match manifest_file {
-        Some(path) => {
-            let raw = std::fs::read_to_string(path).map_err(|error| {
-                NodError::config(format!(
-                    "cannot read artifact manifest {}: {error}",
-                    path.display()
-                ))
-            })?;
-            let manifest: ArtifactManifest = serde_json::from_str(&raw).map_err(|error| {
-                NodError::config(format!(
-                    "invalid artifact manifest {}: {error}",
-                    path.display()
-                ))
-            })?;
-            Some(manifest)
-        }
-        None => None,
-    };
-    let source_transport = crate::domain::artifact::ArtifactSource::resolve(source, transport)?;
-    let require_iroh = source_transport.transport == "iroh";
-    let guard = start_runtime(&config, require_iroh).await?;
-    let ctx = build_operations_context(
+    let sources = sources
+        .iter()
+        .map(|source| parse_source_arg(source))
+        .collect::<Result<Vec<_>, _>>()?;
+    let runtime = wiring::start_store_path_runtime(&config, true).await?;
+    let ctx = build_store_operations_context(
         governance,
         flake_path,
-        &guard.runtime,
+        runtime.service(),
         output,
         node_config_path,
         &config,
@@ -145,16 +164,15 @@ pub async fn execute_pull(
     let result = store_pull(
         &ctx,
         StorePullInput {
-            source: source.to_string(),
-            transport: transport.map(ToOwned::to_owned),
-            manifest,
-            manifest_hash,
+            sources,
+            root: root.to_string(),
+            closure_digest,
             idempotency_key,
             approval_id,
         },
     )
     .await;
-    guard.shutdown().await;
+    runtime.shutdown().await;
     let report = result?;
     if output.is_machine() {
         output.emit_success(
@@ -165,18 +183,26 @@ pub async fn execute_pull(
         println!(
             "{} {} ({})",
             "pulled".green().bold(),
-            report.artifact_id.bold(),
-            report.content_hash
+            report.root.bold(),
+            report.closure_digest
         );
-        if let Some(root) = &report.nix_store_path {
-            println!("  store path: {root}");
+        if let Some(source) = &report.source_node_id {
+            println!("  source node: {source}");
         }
         if let Some(gc_root) = &report.gc_root {
             println!("  gc root: {gc_root}");
         }
         println!(
-            "  chunks: {} downloaded, {} deduplicated ({} bytes)",
-            report.chunks_downloaded, report.chunks_deduplicated, report.bytes_downloaded
+            "  paths: {} total, {} imported, {} already present ({} missing bytes, {} bytes downloaded)",
+            report.paths_total,
+            report.paths_imported,
+            report.paths_already_present,
+            report.bytes_missing,
+            report.bytes_downloaded
+        );
+        println!(
+            "  chunks: {} downloaded, {} reused",
+            report.chunks_downloaded, report.chunks_reused
         );
         if report.idempotent_replay {
             println!("  idempotent replay of a recorded result");
@@ -190,37 +216,28 @@ pub async fn execute_pull(
 pub async fn execute_serve(
     governance: &wiring::Governance,
     flake_path: &Path,
-    paths: Vec<String>,
-    artifact_id: Option<String>,
+    roots: Vec<String>,
     approval_id: Option<String>,
     node_config_path: Option<&Path>,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let config = load_node_config(node_config_path)?;
-    let paths = if paths.is_empty() {
-        config.artifacts.serve_store_paths.clone()
+    let roots = if roots.is_empty() {
+        config.store.serve.serve_paths.clone()
     } else {
-        paths
+        roots
     };
-    let guard = start_runtime(&config, false).await?;
-    let ctx = build_operations_context(
+    let runtime = wiring::start_store_path_runtime(&config, false).await?;
+    let ctx = build_store_operations_context(
         governance,
         flake_path,
-        &guard.runtime,
+        runtime.service(),
         output,
         node_config_path,
         &config,
     )?;
-    let result = store_serve(
-        &ctx,
-        StoreServeInput {
-            paths,
-            artifact_id,
-            approval_id,
-        },
-    )
-    .await;
-    guard.shutdown().await;
+    let result = store_serve(&ctx, StoreServeInput { roots, approval_id }).await;
+    runtime.shutdown().await;
     let served = result?;
     if output.is_machine() {
         output.emit_success(
@@ -228,13 +245,15 @@ pub async fn execute_serve(
             &served,
         )?;
     } else {
-        for artifact in &served.artifacts {
+        for root in &served.roots {
             println!(
-                "{} {} manifest={} root={}",
+                "{} {} closure={} paths={} bytes={} signer={}",
                 "serving".green().bold(),
-                artifact.artifact_id.bold(),
-                artifact.manifest_hash,
-                artifact.nix_store_path.as_deref().unwrap_or("-")
+                root.root.bold(),
+                root.closure_digest,
+                root.path_count,
+                root.total_nar_bytes,
+                root.signer_node_id
             );
         }
         if let Some(ticket) = &served.source_ticket {
@@ -256,8 +275,8 @@ pub async fn execute_cache_serve(
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
     let config = load_node_config(node_config_path)?;
-    let guard = start_runtime(&config, false).await?;
-    let ctx = build_operations_context(
+    let guard = start_artifact_runtime(&config, false).await?;
+    let ctx = build_artifact_operations_context(
         governance,
         flake_path,
         &guard.runtime,

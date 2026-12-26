@@ -62,8 +62,10 @@ use nod_infrastructure::state::{
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::provider_state::FileProviderState;
+use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_infrastructure::system::OsSystemPort;
 use nod_infrastructure::topology_render::TopologyRendererRegistry;
+use nod_infrastructure::transport::IrohBindOptions;
 use nod_infrastructure::transport::IrohTransport;
 
 /// Loads the node configuration for embedded/CLI execution: explicit
@@ -102,6 +104,66 @@ impl CliArtifactRuntime {
         }
         self.artifacts.shutdown().await;
     }
+}
+
+/// Core store-path runtime started for one-shot CLI/MCP store commands. Kept
+/// alive for the duration of the command; independent of `[cache]`/`[artifacts]`.
+pub struct CliStorePathRuntime {
+    runtime: RuntimeStorePath,
+    iroh: Option<Arc<IrohTransport>>,
+}
+
+impl CliStorePathRuntime {
+    /// The running core store-path distribution service.
+    pub fn service(&self) -> Arc<nod_application::store_path::StoreDistributionService> {
+        self.runtime.service()
+    }
+
+    /// Stops the runtime and closes the standalone endpoint, if any.
+    pub async fn shutdown(self) {
+        self.runtime.shutdown().await;
+        if let Some(iroh) = &self.iroh {
+            let _ = iroh.close().await;
+        }
+    }
+}
+
+/// Starts the core store-path runtime for a one-shot CLI/MCP command using the
+/// strict node configuration. When `require_iroh` is true a standalone
+/// `nod-node/1` endpoint is bound (no new ALPN/listener) and attached.
+pub async fn start_store_path_runtime(
+    config: &NodeConfig,
+    require_iroh: bool,
+) -> Result<CliStorePathRuntime, NodError> {
+    config.validate()?;
+    let keypair =
+        nod_infrastructure::identity_store::load_or_generate_node_identity(config)?.map(Arc::new);
+    let use_iroh = require_iroh || config.transport.iroh.enabled;
+    if require_iroh && !config.transport.iroh.enabled {
+        return Err(NodError::config(
+            "store pull requires [transport.iroh] enabled = true",
+        ));
+    }
+    let iroh = if use_iroh {
+        let keypair = keypair.clone().ok_or_else(|| {
+            NodError::config(
+                "store-path Iroh transfer requires a node identity key (configure identity.key_path)",
+            )
+        })?;
+        Some(
+            IrohTransport::bind_with_options(
+                &config.transport.iroh,
+                &keypair,
+                IrohBindOptions::default(),
+            )
+            .await
+            .map_err(|error| NodError::config(format!("cannot start Iroh endpoint: {error}")))?,
+        )
+    } else {
+        None
+    };
+    let runtime = RuntimeStorePath::start(config, keypair, iroh.as_ref(), None).await?;
+    Ok(CliStorePathRuntime { runtime, iroh })
 }
 
 /// Composition root: binds the real local providers, the Iroh node-peer
@@ -241,7 +303,7 @@ fn production_with_config(
         .resolved_cache_dir(&node_config.state)
         .join("gcroots");
     let nix_store = Arc::new(LocalNixStoreAdapter::new(
-        node_config.artifacts.nix_store_root.clone(),
+        node_config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
     let local_build_artifacts =
@@ -260,7 +322,7 @@ fn production_with_config(
     for adapter_id in &node_config.build.adapters {
         if adapter_id.as_str() == nod_infrastructure::build::NIX_ADAPTER_ID {
             let mut nix_config = NixAdapterConfig::new(build_gc_roots.clone())
-                .with_store_root(node_config.artifacts.nix_store_root.clone());
+                .with_store_root(node_config.store.nix_store_root.clone());
             let mut adapter = NixBuildAdapter::new(nix_config.clone());
             if let Some(service) = &artifact_service {
                 adapter = adapter.with_execution(service.clone(), keypair.clone());
@@ -611,7 +673,7 @@ pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodErr
         .resolved_cache_dir(&node_config.state)
         .join("gcroots");
     let nix_store = Arc::new(LocalNixStoreAdapter::new(
-        node_config.artifacts.nix_store_root.clone(),
+        node_config.store.nix_store_root.clone(),
         &build_gc_roots,
     ));
     let local_build_artifacts =

@@ -128,15 +128,12 @@ fn store_serve_node_config_binds_configured_state_root() {
 [state]
 root = "{}"
 
-[artifacts]
-enabled = true
-
 [capabilities]
 enabled = ["store.serve"]
 
 [store.serve]
 enabled = true
-namespaces = ["default"]
+serve_paths = []
 "#,
             state_root.display()
         ),
@@ -151,7 +148,7 @@ namespaces = ["default"]
             config.to_str().unwrap(),
             "--flake",
             flake.to_str().unwrap(),
-            "--path",
+            "--root",
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root",
         ])
         .output()

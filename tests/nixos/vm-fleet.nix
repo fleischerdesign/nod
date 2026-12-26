@@ -333,8 +333,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{target_id}"]
+
+    [store.trust]
+    trusted_nodes = ["{target_id}"]
+    require_nix_signatures = false
     """
     target_config = f"""
     [identity]
@@ -370,8 +373,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{control_id}"]
+
+    [store.trust]
+    trusted_nodes = ["{control_id}"]
+    require_nix_signatures = false
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
@@ -571,8 +577,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{control_id}"]
+
+    [store.trust]
+    trusted_nodes = ["{control_id}"]
+    require_nix_signatures = false
     """
     relay_ticket, _ = start_target_daemon(target_relay_config, "relay target daemon running")
     control_relay_config = f"""
@@ -605,8 +614,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{target_id}"]
+
+    [store.trust]
+    trusted_nodes = ["{target_id}"]
+    require_nix_signatures = false
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_relay_config}\nEOF")
     relay_flake = fleet_flake(relay_ticket, control_id)
@@ -663,8 +675,11 @@ in
 
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = ["{control_id}"]
+
+    [store.trust]
+    trusted_nodes = ["{control_id}"]
+    require_nix_signatures = false
     """
     stop_target_daemon()
     # The coordinator phase adds a gateway trust anchor; persisted identity

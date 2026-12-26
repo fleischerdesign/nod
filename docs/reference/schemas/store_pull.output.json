@@ -1,108 +1,5 @@
 {
   "$defs": {
-    "ArtifactPullReport": {
-      "additionalProperties": false,
-      "description": "Operator-facing result of pulling one artifact.",
-      "properties": {
-        "already_present": {
-          "default": false,
-          "description": "Whether the root was already present before import.",
-          "type": "boolean"
-        },
-        "artifact_id": {
-          "description": "Artifact identifier.",
-          "type": "string"
-        },
-        "bytes_downloaded": {
-          "description": "Payload bytes downloaded.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "chunks_deduplicated": {
-          "description": "Chunks reused from the local cache.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "chunks_downloaded": {
-          "description": "Chunks fetched over the network.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "chunks_total": {
-          "description": "Total chunks in the manifest.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "closure_paths": {
-          "default": [],
-          "description": "Closure paths, when the artifact is a Nix closure.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "content_hash": {
-          "description": "Content hash.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "gc_root": {
-          "default": null,
-          "description": "GC root link created for the root path.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "idempotent_replay": {
-          "default": false,
-          "description": "Whether a recorded idempotent result was returned.",
-          "type": "boolean"
-        },
-        "imported_paths": {
-          "default": [],
-          "description": "Paths imported or verified in the Nix store.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "manifest_hash": {
-          "description": "Hash of the canonical signed manifest blob.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "nix_store_path": {
-          "default": null,
-          "description": "Root Nix store path, when the artifact is a Nix closure.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "size_bytes": {
-          "description": "Payload size in bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "artifact_id",
-        "content_hash",
-        "manifest_hash",
-        "size_bytes",
-        "chunks_total",
-        "chunks_downloaded",
-        "chunks_deduplicated",
-        "bytes_downloaded"
-      ],
-      "type": "object"
-    },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
       "properties": {
@@ -275,11 +172,109 @@
         }
       ]
     },
+    "StorePullReport": {
+      "additionalProperties": false,
+      "description": "Operator-facing result of pulling one store closure (never includes\ntickets or secrets).",
+      "properties": {
+        "bytes_downloaded": {
+          "description": "Raw bytes downloaded from sources during the pull.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_missing": {
+          "description": "Raw NAR bytes for missing paths.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_downloaded": {
+          "description": "Chunks downloaded from sources.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_reused": {
+          "description": "Chunks reused from local staging.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "closure_digest": {
+          "description": "Verified deterministic closure digest.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "gc_root": {
+          "default": null,
+          "description": "Persistent GC root link created for the root path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idempotent_replay": {
+          "default": false,
+          "description": "Whether a recorded idempotent result was returned.",
+          "type": "boolean"
+        },
+        "paths_already_present": {
+          "description": "Paths already present and valid locally.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_imported": {
+          "description": "Paths imported during the pull.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_missing": {
+          "description": "Paths missing locally before the pull.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths_total": {
+          "description": "Total paths in the closure.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "root": {
+          "description": "Root store path materialized.",
+          "type": "string"
+        },
+        "source_node_id": {
+          "default": null,
+          "description": "Last serving source node, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root",
+        "closure_digest",
+        "paths_total",
+        "paths_missing",
+        "paths_imported",
+        "paths_already_present",
+        "bytes_missing",
+        "bytes_downloaded",
+        "chunks_downloaded",
+        "chunks_reused"
+      ],
+      "type": "object"
+    },
     "SuccessEnvelope": {
       "description": "Success envelope body.",
       "properties": {
         "data": {
-          "$ref": "#/$defs/ArtifactPullReport",
+          "$ref": "#/$defs/StorePullReport",
           "description": "Operation output."
         },
         "ok": {

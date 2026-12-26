@@ -25,9 +25,7 @@ use nod_domain::store_path::{
 };
 use nod_domain::time::now;
 
-use super::fetch_plan::{
-    chunk_batches, ordered_sources, should_quarantine, staging_overhead, sum_missing_bytes,
-};
+use super::fetch_plan::{chunk_batches, ordered_sources, staging_overhead, sum_missing_bytes};
 use super::verify::{fetch_verified_manifest, validate_verified_closure, verify_local_closure};
 use super::StoreDistributionService;
 
@@ -583,9 +581,7 @@ impl StoreDistributionService {
                 Ok(verified) => return Ok(verified),
                 Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
                 Err(error) => {
-                    if should_quarantine(&error) {
-                        self.quarantine_source(source.node_id, &error);
-                    }
+                    self.record_source_failure(source.node_id, &error);
                     if matches!(
                         error,
                         StorePathError::TrustNode(_) | StorePathError::TrustSignature(_)
@@ -678,9 +674,7 @@ impl StoreDistributionService {
                     Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
                     Err(error) => {
                         failed_sources.insert(source.node_id);
-                        if should_quarantine(&error) {
-                            self.quarantine_source(source.node_id, &error);
-                        }
+                        self.record_source_failure(source.node_id, &error);
                         last_error = Some(error);
                     }
                 }
@@ -855,9 +849,7 @@ impl StoreDistributionService {
                                 return Err(StorePathError::Cancelled)
                             }
                             Err(error) => {
-                                if should_quarantine(&error) {
-                                    self.quarantine_source(source.node_id, &error);
-                                }
+                                self.record_source_failure(source.node_id, &error);
                                 last_chunk_error = Some(error);
                                 break;
                             }
@@ -943,9 +935,7 @@ impl StoreDistributionService {
                             return Err(StorePathError::Cancelled);
                         }
                         if let Some(error) = failures.into_iter().next() {
-                            if should_quarantine(&error) {
-                                self.quarantine_source(source.node_id, &error);
-                            }
+                            self.record_source_failure(source.node_id, &error);
                             last_chunk_error = Some(error);
                             break;
                         }

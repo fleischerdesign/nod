@@ -1,224 +1,5 @@
 {
   "$defs": {
-    "ArtifactChunk": {
-      "additionalProperties": false,
-      "description": "One contiguous chunk descriptor in an artifact manifest.",
-      "properties": {
-        "hash": {
-          "description": "BLAKE3-256 hash of the chunk bytes.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "index": {
-          "description": "Chunk index.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "length": {
-          "description": "Byte length of the chunk.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "offset": {
-          "description": "Byte offset in the payload.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "index",
-        "offset",
-        "length",
-        "hash"
-      ],
-      "type": "object"
-    },
-    "ArtifactKind": {
-      "description": "Open validated artifact kind identifier.\n\nThe core understands `generic` and `nix_store_closure`; other validated\nkind ids are carried through manifests and validated by the consuming\nadapter.",
-      "type": "string"
-    },
-    "ArtifactManifest": {
-      "additionalProperties": false,
-      "description": "Canonical, signed artifact manifest.",
-      "properties": {
-        "artifact_id": {
-          "description": "Stable artifact identifier.",
-          "type": "string"
-        },
-        "chunks": {
-          "description": "Contiguous chunk descriptors.",
-          "items": {
-            "$ref": "#/$defs/ArtifactChunk"
-          },
-          "type": "array"
-        },
-        "content_hash": {
-          "description": "BLAKE3-256 hash of the complete payload.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "created_at": {
-          "description": "Creation time.",
-          "format": "date-time",
-          "type": "string"
-        },
-        "kind": {
-          "$ref": "#/$defs/ArtifactKind",
-          "default": "generic",
-          "description": "Artifact kind."
-        },
-        "manifest_signature": {
-          "default": null,
-          "description": "Ed25519 signature over the canonical manifest without this field.",
-          "pattern": "^[0-9a-f]{128}$",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "metadata": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "Opaque non-secret metadata.",
-          "type": "object"
-        },
-        "nix": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ArtifactNixMetadata"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Nix closure metadata, when the artifact is a Nix store closure."
-        },
-        "nix_store_path": {
-          "default": null,
-          "description": "Root Nix store path, when the artifact is a Nix store closure.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "serving_node_id": {
-          "description": "Node identity that signed and serves the manifest.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "size_bytes": {
-          "description": "Total payload size in bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "version": {
-          "description": "Manifest format version (must be [`ARTIFACT_MANIFEST_VERSION`]).",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "artifact_id",
-        "version",
-        "content_hash",
-        "size_bytes",
-        "chunks",
-        "serving_node_id",
-        "created_at"
-      ],
-      "type": "object"
-    },
-    "ArtifactNixMetadata": {
-      "additionalProperties": false,
-      "description": "Nix store closure metadata carried by a manifest.",
-      "properties": {
-        "paths": {
-          "description": "Every path in the closure, sorted by path, including the root.",
-          "items": {
-            "$ref": "#/$defs/ArtifactNixPath"
-          },
-          "type": "array"
-        },
-        "root": {
-          "description": "Root store path of the closure.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "root",
-        "paths"
-      ],
-      "type": "object"
-    },
-    "ArtifactNixPath": {
-      "additionalProperties": false,
-      "description": "One Nix store path in an artifact closure.",
-      "properties": {
-        "content_addressed": {
-          "default": false,
-          "description": "Whether Nix considers the path content-addressed (inherently trusted).",
-          "type": "boolean"
-        },
-        "deriver": {
-          "default": null,
-          "description": "Store derivation that produced the path, when known.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nar_hash": {
-          "default": null,
-          "description": "NAR hash (`sha256-<base64>`) recorded by Nix.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nar_size": {
-          "default": null,
-          "description": "NAR size in bytes recorded by Nix.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "path": {
-          "description": "Full store path (`/nix/store/<hash>-<name>`).",
-          "type": "string"
-        },
-        "references": {
-          "default": [],
-          "description": "Direct references of the store path, sorted and unique.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "signatures": {
-          "default": [],
-          "description": "Nix signatures (`<key-name>:<base64>`).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "path"
-      ],
-      "type": "object"
-    },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
       "properties": {
@@ -391,80 +172,60 @@
         }
       ]
     },
-    "ServedArtifact": {
+    "ServedStoreClosure": {
       "additionalProperties": false,
-      "description": "One artifact exposed for serving.",
+      "description": "One served closure root returned by `store_serve`.",
       "properties": {
-        "artifact_id": {
-          "description": "Artifact identifier.",
-          "type": "string"
-        },
-        "chunks": {
-          "description": "Chunk descriptors.",
-          "items": {
-            "$ref": "#/$defs/ArtifactChunk"
-          },
-          "type": "array"
-        },
-        "content_hash": {
-          "description": "Content hash.",
+        "closure_digest": {
+          "description": "Deterministic closure digest.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
-        "manifest": {
-          "$ref": "#/$defs/ArtifactManifest",
-          "description": "Canonical signed manifest."
+        "path_count": {
+          "description": "Number of paths in the closure.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
-        "manifest_hash": {
-          "description": "Hash of the canonical signed manifest blob.",
+        "root": {
+          "description": "Root store path published for serving.",
+          "type": "string"
+        },
+        "signer_node_id": {
+          "description": "Node id signing served pages/manifests.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
-        "nix_store_path": {
-          "default": null,
-          "description": "Root Nix store path, when present.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "serving_node_id": {
-          "description": "Signing/serving node id.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "size_bytes": {
-          "description": "Payload size in bytes.",
+        "total_nar_bytes": {
+          "description": "Total raw NAR bytes across the closure.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "artifact_id",
-        "content_hash",
-        "manifest_hash",
-        "manifest",
-        "size_bytes",
-        "chunks",
-        "serving_node_id"
+        "root",
+        "closure_digest",
+        "path_count",
+        "total_nar_bytes",
+        "signer_node_id"
       ],
       "type": "object"
     },
     "StoreServeOutput": {
       "additionalProperties": false,
-      "description": "Output for `store_serve`.",
+      "description": "Result of `store_serve` publication.",
       "properties": {
-        "artifacts": {
-          "description": "Signed manifests stored and allowed for serving.",
+        "roots": {
+          "description": "Published closure roots.",
           "items": {
-            "$ref": "#/$defs/ServedArtifact"
+            "$ref": "#/$defs/ServedStoreClosure"
           },
           "type": "array"
         },
         "source_ticket": {
           "default": null,
-          "description": "Local Iroh endpoint ticket, when an endpoint is attached.",
+          "description": "Local Iroh endpoint ticket, when a transport is attached.",
           "type": [
             "string",
             "null"
@@ -472,7 +233,7 @@
         }
       },
       "required": [
-        "artifacts"
+        "roots"
       ],
       "type": "object"
     },

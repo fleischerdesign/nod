@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use nod_domain::artifact::{ArtifactError, ArtifactHash};
 use nod_domain::cache::config::{
     CacheBuildThroughConfig, CacheFetchConfig, CachePeerCacheConfig, CachePrefetchConfig,
-    CacheSeedingConfig, CacheStageConfig, StoreServeConfig,
+    CacheSeedingConfig, CacheStageConfig,
 };
 use nod_domain::cache::model::*;
 use nod_domain::cache::nix::store_path_hash;
@@ -22,7 +22,7 @@ use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
-use nod_domain::node_config::{HttpCacheConfig, NodeConfig};
+use nod_domain::node_config::{HttpCacheConfig, NodeConfig, StoreServeConfig};
 use nod_domain::ports::cache::{CacheNixExportPort, CachePeerDiscoveryPort};
 use nod_domain::ports::cache_peer::{
     CacheAvailabilityHintPort, CacheBuildExecutorPort, CachePeerCachePort, CachePeerChunkStream,
@@ -2534,7 +2534,7 @@ mod tests {
             .to_hex();
         let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
         let raw = format!(
-            "[cache]\nenabled = true\n[cache.peer]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"{root}\"]\n[store.serve]\nenabled = true\nnamespaces = [\"legacy-only\"]\n[capabilities]\nenabled = [\"store.serve\", \"cache.serve\"]\n[peers.edge]\nnode_id = \"{peer_id}\"\nendpoint = \"nod-iroh:v1:test\"\nnamespaces = [\"edge\"]\n"
+            "[cache]\nenabled = true\n[cache.peer]\nenabled = true\nnamespaces = [\"default\"]\nallow_store_paths = [\"{root}\"]\n[store.serve]\nenabled = true\n[capabilities]\nenabled = [\"store.serve\", \"cache.serve\"]\n[peers.edge]\nnode_id = \"{peer_id}\"\nendpoint = \"nod-iroh:v1:test\"\nnamespaces = [\"edge\"]\n"
         );
         let config = NodeConfig::parse(&raw).unwrap();
         let options = CachePeerServiceOptions::from_node_config(&config).unwrap();
@@ -2544,9 +2544,14 @@ mod tests {
             .contains(&CacheNamespace::parse("edge").unwrap()));
         assert!(!options
             .serve_namespaces
-            .contains(&CacheNamespace::parse("legacy-only").unwrap()));
+            .contains(&CacheNamespace::parse("default").unwrap()));
         assert!(options.allow_store_paths.contains(root));
         assert!(options.tier2_serving_enabled);
+        // `[store.serve]` no longer accepts cache namespaces.
+        assert!(
+            NodeConfig::parse("[store.serve]\nenabled = true\nnamespaces = [\"default\"]\n")
+                .is_err()
+        );
 
         let disabled = NodeConfig::parse(&raw.replace(
             "enabled = true\n[cache.peer]",

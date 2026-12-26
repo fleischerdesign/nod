@@ -179,11 +179,13 @@ in
     port = {port}
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     [build]
     adapters = ["nix"]
     slots = 2
@@ -230,8 +232,11 @@ in
     port = {port}
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     """
 
     def target_policy(control_ids):
@@ -284,11 +289,13 @@ in
     port = {port}
     [artifacts]
     enabled = true
-    require_nix_signatures = false
     trusted_nodes = [{trusted_toml}]
+
+    [store.trust]
+    trusted_nodes = [{trusted_toml}]
+    require_nix_signatures = false
     [store.serve]
     enabled = true
-    namespaces = ["default"]
     [build]
     adapters = ["nix"]
     slots = 1
@@ -349,26 +356,27 @@ in
         controller_meta = lambda flake_path, target_name: (
             '              capabilities.enabled = [ "desired.gitops" "transport.iroh" "store.serve" "store.pull" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{builder_id}" "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
-            '              store.serve.namespaces = [ "default" ];\n'
             f'              gitops = {{ targets = [ "{target_name}" ]; flake_path = "{flake_path}"; }};\n'
         )
         builder_meta = (
             '              capabilities.enabled = [ "build.execute" "exec.build" "store.pull" "store.serve" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{control1_id}" "{control2_id}" "{target_a_id}" "{target_b_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
             '              store.serve.enabled = true;\n'
-            '              store.serve.namespaces = [ "default" ];\n'
             '              build = { adapters = [ "nix" ]; slots = 2; platforms = [ "x86_64-linux" ]; };\n'
         )
         target_meta = (
             '              capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.probe" "exec.status" "transport.iroh" ];\n'
             '              artifacts.enabled = true;\n'
-            f'              artifacts.trusted_nodes = [ "{builder_id}" "{control1_id}" "{control2_id}" ];\n'
-            '              artifacts.require_nix_signatures = false;\n'
+            f'              artifacts.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" ];\n'
+            f'              store.trust.trustedNodes = [ "{builder_id}" "{control1_id}" "{control2_id}" ];\n'
+            '              store.trust.requireNixSignatures = false;\n'
         )
         blocks = [
             host_block("control-a", control1_id, control1_ticket, '"controller"',
