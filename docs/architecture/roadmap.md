@@ -1,15 +1,17 @@
 # nod — Architecture Roadmap
 
-> **Status:** Current — implemented `nod` v4 capabilities: I1–I10 engineering,
+> **Status:** Current — implemented `nod` v5 capabilities: I1–I10 engineering,
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079)
 > and Distributed Build D0–D4 (ADRs 080–083), with docs synchronized for the
-> release notes in `CHANGELOG.md`. Historical SSH/agentless entries in older
-> ADRs/specs are annotated as superseded.
+> 5.0.0 release notes in `CHANGELOG.md`. Historical SSH/agentless entries in
+> older ADRs/specs are annotated as superseded.
 >
-> **Next:** PAUSE here until the user authorizes the Nixfiles migration,
-> `nod` release and any next features. Nothing beyond the completed
-> capabilities below is claimed.
+> **Next:** `nod` 5.0.0 is released (2026-12-26). Nixfiles migration to the
+> current `nod.node.gitops`/runtime-only/worker module options is in progress
+> as a consumer follow-up outside this repository; next features (F5→F9)
+> remain planned and not started. Nothing beyond the completed capabilities
+> below is claimed.
 
 ## Implemented capabilities
 
@@ -232,9 +234,9 @@
   state, real distributed Nix graph campaigns/RebuildVerify/federation quotas,
   artifact transfer, TLS fallback, coordinator/gateway desired-state authority,
   cache HTTP/peer/rollout/build-through/fleet flows, policy/approvals/agent
-  auth/audit and no-SSH package checks. Last recorded full gate at baseline
-  `796e195`: 1462 passed, 0 failed, 13 ignored (`doCheck = false` package; full
-  suite via `cargo test --no-fail-fast --offline`).
+  auth/audit and no-SSH package checks. Last recorded full gate at the 5.0.0
+  release commit (2026-12-26): 1462 passed, 0 failed, 13 ignored (`doCheck =
+  false` package; full suite via `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,
   coordinator operations, audit/policy overhead, large `iroh-blobs` transfer,
   distributed build orchestration/planner/transfer/GC-root/protocol overhead
@@ -253,15 +255,16 @@
 
 ## Deferred / future roadmap
 
-- **Paused until user authorization**: Nixfiles migration to the current
-  `nod.node.gitops`/runtime-only/worker module options, `nod` release
-  procedures/tagging, and any next features are pending explicit user
-  authorization. Distributed Build D0–D4 is complete; do not treat the items
-  below as committed work.
-- **GitOps 2.0 follow-ups**: consuming Nixfiles must migrate to
-  `nod.node.gitops` and runtime-only/worker module options in a separate
-  follow-up. Multi-writer consensus/leader election and shared rollout
-  authority remain explicitly out of scope; a closure's derivation DAG can now
+- **Current release status**: `nod` 5.0.0 (2026-12-26) releases GitOps 2.0 and
+  Distributed Build D0–D4. Nixfiles migration to the current
+  `nod.node.gitops`/runtime-only/worker module options is in progress as a
+  consumer follow-up outside this repository; next features (F5→F9) remain
+  planned and not started. Do not treat the items below as committed work.
+- **GitOps 2.0 follow-ups**: consuming Nixfiles migration to
+  `nod.node.gitops` and runtime-only/worker module options is in progress as a
+  consumer follow-up outside this repository. Multi-writer consensus/leader
+  election and shared rollout authority remain explicitly out of scope; a
+  closure's derivation DAG can now
   be distributed across builders via Distributed Build, while one atomic step
   is not split and no Nix remote-store wire protocol is added. GitOps artifact
   transfer stays on the artifact data plane (`store.serve`/`store.pull`), not

@@ -19,7 +19,7 @@ nix profile install github:fleischerdesign/nod#default
 nix build github:fleischerdesign/nod#default
 ```
 
-Releases are tagged `v4.x`; `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+Releases are tagged `v5.x`; `v5.0.0` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
 
 Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
 
@@ -158,10 +158,11 @@ nix flake check
 
 `nix build .#default` builds the release `nod` binary with `doCheck = false`
 (the full test suite runs through `cargo test --no-fail-fast --offline`; the
-package avoids recompiling every test binary in the Nix sandbox). At baseline
-`796e195` the last full gate recorded 1462 passed, 0 failed, 13 ignored (5
-ignored release benchmarks pass separately). `nix flake check` runs the 14
-checks: `providers`, `module-eval` and the deterministic offline `vm-daemon`,
+package avoids recompiling every test binary in the Nix sandbox). At the 5.0.0
+release commit (2026-12-26) the full gate recorded 1462 passed, 0 failed, 13
+ignored (5 ignored release benchmarks pass separately); `nix build .#default
+--no-link --print-out-paths` produced `...-nod-5.0.0`. `nix flake check` runs
+the 14 checks: `providers`, `module-eval` and the deterministic offline `vm-daemon`,
 `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
 `vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
 `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` VM tests

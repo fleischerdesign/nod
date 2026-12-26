@@ -1,6 +1,6 @@
 [package]
 name = "nod-infrastructure"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 description = "nod infrastructure adapters: Nix, deployment, state, transports and provider runtime"
 license = "MIT OR Apache-2.0"

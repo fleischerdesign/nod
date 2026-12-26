@@ -734,7 +734,7 @@
       packages.${system} = {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "nod";
-          version = "4.0.0";
+          version = "5.0.0";
           # The full test suite runs via `cargo test --no-fail-fast --offline`
           # in the milestone gate. Skipping checkPhase on this package avoids
           # recompiling every test binary in the release profile inside the

@@ -84,16 +84,18 @@ nix develop -c cargo test --release -p nod-infrastructure \
   `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
   `vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
   `vm-cache-rollout`, `vm-cache-build`, `vm-cache-fleet`.
-- **Last recorded full gate (baseline `796e195`)**: `cargo test --no-fail-fast
-  --offline` = **1462 passed, 0 failed, 13 ignored** (including the three
-  campaign-retention tests); the 5 ignored release
+- **Last recorded full gate (5.0.0 release commit, 2026-12-26)**: `cargo test
+  --no-fail-fast --offline` = **1462 passed, 0 failed, 13 ignored** (including
+  the three campaign-retention tests); the 5 ignored release
   benchmarks (`cargo test --release -p nod-infrastructure --test
   build_benchmark -- --ignored --nocapture`) passed separately and are
   recorded in
   [distributed-build-benchmark.md](performance/distributed-build-benchmark.md).
   The 13 ignored tests include the manual release/cache benchmarks and
   Nix/network-gated suites; their commands are documented in the benchmark and
-  test files.
+  test files. `nix build .#default --no-link --print-out-paths` produced
+  `...-nod-5.0.0` (`bin/nod --version` reports `nod 5.0.0`) and `nix flake
+  check` passed all 14 checks.
 - **Distributed build coverage**: D0 spike evidence/classification, D1
   graph/plan/SPI/Nix local adapter, D2 protocol/leases/worker/campaign/
   CLI/catalog, D3 GitOps integration/RebuildVerify/federation and D4
@@ -177,7 +179,8 @@ nix develop -c cargo test --release -p nod-infrastructure \
   (`nod_*_total`); full `nod sync` Git remote cycles and canary promotion
   gates remain in-process tests, and VM tests do not cover public relays/WAN,
   real cloud S3 or a production gateway/SaaS control plane. The Nixfiles
-  adaptation of GitOps 2.0 is a separate follow-up.
+  adaptation of GitOps 2.0 is in progress as a consumer follow-up outside this
+  repository.
 - **Distributed build limits (D0–D4)**: no splitting one atomic step or
   derivation across machines (a graph is distributed over its DAG); no Nix
   remote-store/daemon wire protocol or public DHT; no straggler speculation
@@ -206,8 +209,9 @@ nix develop -c cargo test --release -p nod-infrastructure \
   rollout authority. Future work (not claimed complete): CppNix fixture
   validation/CA adapter support, periodic/background campaign-retention
   pruning, production
-  federation/SaaS control plane (separate service), Nixfiles migration and
-  `nod` release follow-ups pending user authorization.
+  federation/SaaS control plane (separate service). Nixfiles migration to
+  `nod.node.gitops` and runtime-only/worker module options is in progress as a
+  consumer follow-up outside this repository.
 - **Cache benchmark notes (manual/ignored, release build)**: Measured on
   `hom-wrk-01` (Linux 6.18.68, 8 logical CPUs, Rust 1.97.1, Lix 2.95.4,
   loopback, 2026-12-24) and documented with methodology/limits in

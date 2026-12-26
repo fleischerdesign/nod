@@ -1,6 +1,6 @@
 # nod — Architecture Overview
 
-> **Status:** Current — describes the hexagonal architecture of `nod` v4 with
+> **Status:** Current — describes the hexagonal architecture of `nod` v5 with
 > the unified node runtime and optional GitOps/provider/pull/build workers,
 > capability catalog, Iroh-only node transport, signed audit/policy/authority
 > foundation, coordinator worker library, the completed I10 self-hosted

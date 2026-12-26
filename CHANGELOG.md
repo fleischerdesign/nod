@@ -1,187 +1,20 @@
 # Changelog
 
-All notable changes to `nod` are documented here. Releases are tagged `v4.x`;
-`v4.0.0` is the first public tagged release.
+All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
+`v5.0.0` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (after Distributed Build):** 58 catalog
-> operations, 57 MCP tools, 29 read-only tools, 17 streaming operations.
-> Counts cited in older release sections below are historical for those
-> releases.
+> **Current machine surface (5.0.0):** 58 catalog operations, 57 MCP tools, 29
+> read-only tools, 17 streaming operations. Counts cited in older release
+> sections below are historical for those releases.
 
-## Unreleased — Distributed Build (D0–D4)
+## 5.0.0 — 2026-12-26
 
-Distributed build turns one pinned closure into a deterministic,
-build-system-agnostic `BuildGraph` and builds its independent steps across a
-configured builder pool using signed leases/fencing, verified artifact
-transfer, policy/trust/verification and crash-safe campaign state. No new
-binaries, transports or inbound listeners are added; everything is controlled
-through the single `nod` CLI/catalog/MCP and node config/module.
+`nod` 5.0.0 releases GitOps 2.0 and the Distributed Build (D0–D4)
+capability on the unified node runtime. Both are controlled through the
+single `nod` CLI/catalog/MCP and node config/module; no new binaries,
+transports or inbound listeners are added.
 
-### Highlights
-
-- **Graph, plan and adapter SPI**: open `BuildSystemDescriptor`/adapter
-  registry with `BuildPlannerPort`/`BuildStepExecutorPort`/
-  `BuildStepVerifierPort`; content-addressed `BuildGraph`/steps/opaque action
-  envelopes/evidence/canonical digests; deterministic `BuildPlan` and
-  `sha256:` `plan_hash` over source/adapter/graph/targets/verification/pool/
-  candidates/trust/authority/limits (excluding timestamps/live load/
-  assignments); deterministic `off`/`auto`/`required` mode with typed fallback
-  rules; Nix adapter planner (IFD detection with
-  `allow-import-from-derivation=false` + `eval-cache=false`, pure-only
-  evaluation, explicit CA/dynamic/impure/FOD/feature/multi-output
-  classification), local sandbox executor (per-output artifacts/evidence,
-  canonical NAR digests, explicit GC-root lease/release, leaves final closure
-  in local store) and verifier. A second non-Nix test adapter proves the SPI
-  and a vendor-isolation guard keeps Nix specifics out of
-  `nod-domain`/`nod-application`.
-- **Protocol, leases, fencing and workers**: optional node-protocol feature
-  `build-graph-v1` with signed `BuildLease`/`BuildLeaseAck`, `BuildClaim`,
-  `BuildProgress`, `BuildCancel`, `BuildStepResult`/`BuildStepResultAck`
-  (distinct wire tags from legacy `build_request`/`build_result`), canonical
-  bounds/schemas, typed `capability.version_mismatch` refusal and no silent
-  downgrade. Coordinator campaign authority/epoch/sequence/fencing,
-  deterministic scheduler/candidate selection/batching/cache presence/
-  failover/retry/resume/epoch takeover; builder worker admission with slots,
-  disk preflight, duplicate/replay/stale fencing/cancel handling, write-ahead
-  private state and idempotent unacked result resend; outbound pull/claim
-  mode without an inbound listener; atomic campaign state + per-campaign
-  lock + private builder state.
-- **Verification modes and `RebuildVerify`**: closed policy
-  `TrustedBuilder`/`ContentAddressed`/`RebuildVerify` with policy strengthening
-  only; explicit trusted builder ids/evidence/provenance; content-addressed
-  expected identities (FOD on Lix; CA unsupported typed); `RebuildVerify`
-  requires explicit adapter/step metadata (Nix `rebuild_verify_names` opt-in
-  or fixed-output `ContentAddressed`; never inferred), an independent second
-  eligible builder, remote payload/manifest verification and exact equality of
-  canonical content/NAR digests (never timestamped `manifest_hash`); mismatch/
-  tamper/missing metadata/builder fails typed and quarantines without
-  activation; persisted rebuild state/resume validation.
-- **Federation and shared builders**: explicit `[build].coordinator_quotas`
-  grants/quotas with authoritative local admission, fail-closed unlisted
-  coordinator, global slot ceiling, one-slot idle-coordinator fairness
-  reservation, no double booking/oversubscription/consensus, shared capacity
-  without rollout authority; disjoint deployment scopes unchanged.
-- **GitOps integration**: `[gitops.build].distributed` (`off|auto|required`,
-  default `off`) and `verification`; deterministic per-target
-  `GitOpsDistributedBuild` embedded in `GitOpsPlan`/plan hash/approval binding;
-  apply recomputes/verifies summary before build/transfer/activation; `auto`
-  fallback limited to trusted-builder; verified outputs convert to G2/G3
-  `RealizedClosure` distribution/pull-permit/rollout provenance; `off` omits
-  the field and keeps existing plan hashes unchanged.
-- **CLI, catalog, MCP and module**: `nod build` adds `--distributed`, `--plan`,
-  `--status`, `--cancel`, `--campaign`, `--verification`, `--node-config`,
-  `--adapter`, `--pool`, `--approval-id` and `--reason`; catalog/MCP adds
-  `build_plan` (read-only streaming preview), `build_status`, `build_cancel`
-  (destructive/open approval), `build_builders`, `build_queue`, `build_leases`
-  (catalog 58 operations, 57 MCP tools, 29 read-only, 17 streaming); strict
-  `[build]` node config and `nod.node.build` module mirror (distinct from the
-  per-host flake `options.nod.build`) appending `build.execute`/`store.serve`/
-  `store.pull` with assertions and module-eval fixtures; `nod build
-  --node-config` and artifact CLI state-root binding fixed; daemon
-  status/metrics/events expose build worker/campaign/slot/queue fields,
-  lifecycle events, `nod_build_*` Prometheus counters/gauges and per-campaign/
-  step/builder usage; signed audit operation `build`.
-- **D4 hardening, proof and benchmarks**: failure-injection/crash-consistency
-  matrices (corrupt/cross-schema state, coordinator crash/resume/takeover,
-  builder restart/save-failure rollback, duplicate/lost results, cancel
-  races, policy reload denial, input/output/verifier corruption, disk/quota/
-  GC-root/transport failures, wrong-peer/wrong-target admission), campaign
-  retention pruning on new campaign creation (terminal age/boundary,
-  active/recent/missing-timestamp/future/locked retention, idempotent re-run
-  and cleanup failure logged without blocking start), domain
-  property/model tests, protocol codec/fuzz/feature-hardening tests, second
-  non-Nix adapter proof, ignored release benchmark baseline
-  (`docs/performance/distributed-build-benchmark.md`), and real-Nix VM checks
-  `vm-gitops-distributed` and `vm-gitops-federation`.
-
-### Configuration, protocol and state additions
-
-- `[build]`: `adapters`, `slots`, `lease_ttl_secs`,
-  `lease_renew_interval_secs`, `max_parallel`, `max_retries`,
-  `step_timeout_secs`, `min_free_bytes`, `campaign_retention_secs` (on new
-  campaign creation, terminal campaigns whose `updated_at.or(started_at)` is
-  strictly older than this window are pruned fail-closed; active/recent/
-  boundary/missing/future/locked campaigns and the id being created are
-  retained; no periodic background pruner), `pull_mode`,
-  `default_verification`, `batching`, `coordinator_quotas`,
-  `platforms`, `features`, `adapter_settings`; builder role validation requires
-  `build.execute`, adapters, artifacts and `store.serve`.
-- `[gitops.build]`: `distributed`, `verification`.
-- State: `<state>/shared/build-campaigns/<campaign-id>.json` + lock (`0660`,
-  schema v1), `<state>/private/build/state.json` (`0600`, schema v1),
-  `<state>/shared/build-artifacts/{graphs,blobs}`; GC-root lease/release port.
-- Protocol: optional `build-graph-v1` feature; new protocol schemas under
-  `docs/reference/schemas/protocol/` and operation schemas under
-  `docs/reference/schemas/`.
-
-- **Campaign retention**: creating a new campaign in `start_campaign` prunes
-  persisted terminal campaigns (`completed`/`failed`/`cancelled`) whose
-  `updated_at.or(started_at)` is strictly older than `[build].campaign_retention_secs`
-  using per-campaign locks where configured; active phases, recent/at-boundary
-  terminal campaigns, missing/future timestamps, the campaign id being created
-  and busy-locked campaigns are retained fail-closed; already-deleted
-  documents are ignored; cleanup errors are logged via `warn` without blocking
-  creation. No pruning runs on resume/load, status reads or every tick; there
-  is no periodic background pruner.
-
-### Verification
-
-Coverage is tracked in [docs/verification-matrix.md](docs/verification-matrix.md).
-The current D4 gate recorded 1462 passed, 0 failed, 13 ignored (`cargo test
---no-fail-fast --offline` at baseline `796e195`), the 5 ignored release
-benchmarks passing separately, `nix build .#default` proving the release
-binary with `doCheck = false`, and `nix flake check` covering 14 checks
-including `vm-gitops-distributed` and `vm-gitops-federation`.
-
-### Breaking changes and migration
-
-- **New strict `[build]` node config**: old daemons reading a new `node.toml`
-  containing `[build]` fail closed via `deny_unknown_fields`; upgrade/deploy
-  the daemon and node config in a compatible order.
-- **Default package `doCheck = false`**: `nix build .#default` builds the
-  release binary only; run the full test suite via
-  `cargo test --no-fail-fast --offline` and the VM checks via
-  `nix flake check` (see verification matrix).
-- **No silent verification downgrade**: `gitops.build.verification` non-default
-  with `distributed = "off"` is rejected; `auto` fallback only for
-  trusted-builder policy; unsupported adapter/verification combinations fail
-  typed.
-- **New state documents only**: build campaign/builder state and artifact
-  graphs/blobs use the paths above with schema v1; no migration from legacy/
-  placeholder state is provided. Existing `off` GitOps plans/hashes,
-  single-builder builds and artifact formats are unchanged.
-- **Expanded machine surface**: catalog 58 operations (57 MCP tools, 29
-  read-only, 17 streaming); schema snapshots regenerated for both suites.
-
-### Known limits
-
-- No splitting one atomic step/derivation across machines and no Nix
-  remote-store/daemon wire protocol over Iroh; no straggler speculation (only
-  intentional `RebuildVerify` second execution).
-- No consensus/leader election/CRDT/global fair-share scheduler; one campaign
-  authority, static builder grants/quotas and a local one-slot fairness
-  reservation; shared builders never grant rollout authority.
-- Lix 2.95.x rejects CA/dynamic/impure derivations; CppNix fixtures remain a
-  CI/future constraint and unsupported shapes fail typed. `RebuildVerify`
-  requires explicit adapter/step metadata and two distinct eligible builders.
-- Campaign GC-root release is best-effort (logged failure; roots may remain
-  for manual cleanup). `[build].campaign_retention_secs` pruning is enforced
-  only when a new campaign is created: persisted terminal campaigns
-  (`completed`/`failed`/`cancelled`) strictly older than the window are
-  deleted under per-campaign locks; active/recent/at-boundary/missing-timestamp/
-  future/locked campaigns and the id being created are retained fail-closed,
-  already-deleted documents are ignored, and cleanup errors are logged without
-  blocking creation. No pruning runs on resume/load, status reads or ticks,
-  and there is no periodic background pruner. Release benchmarks are
-  single-host loopback baselines using a mock/non-Nix
-  campaign and trivial Nix fixtures; batched comparison used larger slot/
-  max_parallel capacity as documented, so only lease counts isolate batching.
-  No WAN/public relay, real cloud S3, production SaaS/gateway or public DHT
-  is claimed.
-- Nixfiles migration and `nod` release/tagging are paused until user
-  authorization.
-
-## Unreleased — GitOps 2.0
+### GitOps 2.0
 
 GitOps becomes an explicit, deterministic, capability-routed pipeline on the
 unified node runtime: **revision/source -> plan -> build fan-out -> artifact
@@ -189,7 +22,7 @@ distribution -> rollout/authority -> local activation -> verification/report**.
 No new binaries or transports are added; everything is controlled through the
 single `nod` CLI/catalog/MCP.
 
-### Highlights
+#### Highlights
 
 - **Node runtime default with optional workers**: `nod daemon` always starts
   the unified node runtime (control socket, events/audit, approvals, agent
@@ -275,7 +108,7 @@ single `nod` CLI/catalog/MCP.
   pull worker and coordinator flows. See
   [docs/verification-matrix.md](docs/verification-matrix.md).
 
-### Breaking changes and migration
+#### Breaking changes and migration
 
 - **`nod daemon` is the node runtime**: starting `nod daemon` without a GitOps
   scope/config runs runtime-only; it no longer requires or automatically
@@ -298,17 +131,7 @@ single `nod` CLI/catalog/MCP.
   private `private/pull-permits.json` (schema v1) are written by new rollouts;
   no migration from pre-4.x/placeholder state is provided.
 
-### Verification
-
-Coverage is tracked in [docs/verification-matrix.md](docs/verification-matrix.md).
-GitOps 2.0 adds the GitOps rows, module-eval runtime/worker fixtures,
-`vm-gitops-build`, `vm-gitops-pull`, catalog/CLI/MCP/daemon tests and
-regenerated main/protocol schema snapshots; the documented gate remains
-`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
-`cargo test --no-fail-fast`, `nix build .#default --no-link` and
-`nix flake check`.
-
-### Known limits and deferrals
+#### Known limits and deferrals
 
 - **No consensus or multi-writer coordination**: single writer per
   `(repo, branch, scope)` is declared `node.gitops` scope + ownership preflight
@@ -317,7 +140,7 @@ regenerated main/protocol schema snapshots; the documented gate remains
 - **One Nix closure was not split across multiple builders in GitOps 2.0**:
   fan-out was across closures, build groups and builders (Nix parallelizes
   within a closure) and there was no Nix remote-store protocol over Iroh.
-  *Amended by Distributed Build above*: a closure's derivation DAG can now be
+  *Amended by Distributed Build below*: a closure's derivation DAG can now be
   built across builders through the generic graph protocol; one atomic step
   is still not split and no Nix remote-store wire protocol is added.
 - **Artifact plane only for GitOps**: closure/source distribution uses
@@ -330,8 +153,204 @@ regenerated main/protocol schema snapshots; the documented gate remains
   and Prometheus (`nod_*_total`) plus events; VM checks do not cover a full Git
   remote sync cycle or canary promotion gates (in-process tests) and remain
   offline/direct-Iroh without public relays or real cloud S3.
-- **Nixfiles adaptation**: consuming Nixfiles must migrate to `nod.node.gitops`
-  and runtime-only/worker module options in a separate follow-up.
+- **Nixfiles adaptation**: consuming Nixfiles migration to `nod.node.gitops`
+  and runtime-only/worker module options is in progress as a consumer follow-up
+  outside this repository.
+
+### Distributed Build (D0–D4)
+
+Distributed build turns one pinned closure into a deterministic,
+build-system-agnostic `BuildGraph` and builds its independent steps across a
+configured builder pool using signed leases/fencing, verified artifact
+transfer, policy/trust/verification and crash-safe campaign state. No new
+binaries, transports or inbound listeners are added; everything is controlled
+through the single `nod` CLI/catalog/MCP and node config/module.
+
+#### Highlights
+
+- **Graph, plan and adapter SPI**: open `BuildSystemDescriptor`/adapter
+  registry with `BuildPlannerPort`/`BuildStepExecutorPort`/
+  `BuildStepVerifierPort`; content-addressed `BuildGraph`/steps/opaque action
+  envelopes/evidence/canonical digests; deterministic `BuildPlan` and
+  `sha256:` `plan_hash` over source/adapter/graph/targets/verification/pool/
+  candidates/trust/authority/limits (excluding timestamps/live load/
+  assignments); deterministic `off`/`auto`/`required` mode with typed fallback
+  rules; Nix adapter planner (IFD detection with
+  `allow-import-from-derivation=false` + `eval-cache=false`, pure-only
+  evaluation, explicit CA/dynamic/impure/FOD/feature/multi-output
+  classification), local sandbox executor (per-output artifacts/evidence,
+  canonical NAR digests, explicit GC-root lease/release, leaves final closure
+  in local store) and verifier. A second non-Nix test adapter proves the SPI
+  and a vendor-isolation guard keeps Nix specifics out of
+  `nod-domain`/`nod-application`.
+- **Protocol, leases, fencing and workers**: optional node-protocol feature
+  `build-graph-v1` with signed `BuildLease`/`BuildLeaseAck`, `BuildClaim`,
+  `BuildProgress`, `BuildCancel`, `BuildStepResult`/`BuildStepResultAck`
+  (distinct wire tags from legacy `build_request`/`build_result`), canonical
+  bounds/schemas, typed `capability.version_mismatch` refusal and no silent
+  downgrade. Coordinator campaign authority/epoch/sequence/fencing,
+  deterministic scheduler/candidate selection/batching/cache presence/
+  failover/retry/resume/epoch takeover; builder worker admission with slots,
+  disk preflight, duplicate/replay/stale fencing/cancel handling, write-ahead
+  private state and idempotent unacked result resend; outbound pull/claim
+  mode without an inbound listener; atomic campaign state + per-campaign
+  lock + private builder state.
+- **Verification modes and `RebuildVerify`**: closed policy
+  `TrustedBuilder`/`ContentAddressed`/`RebuildVerify` with policy strengthening
+  only; explicit trusted builder ids/evidence/provenance; content-addressed
+  expected identities (FOD on Lix; CA unsupported typed); `RebuildVerify`
+  requires explicit adapter/step metadata (Nix `rebuild_verify_names` opt-in
+  or fixed-output `ContentAddressed`; never inferred), an independent second
+  eligible builder, remote payload/manifest verification and exact equality of
+  canonical content/NAR digests (never timestamped `manifest_hash`); mismatch/
+  tamper/missing metadata/builder fails typed and quarantines without
+  activation; persisted rebuild state/resume validation.
+- **Federation and shared builders**: explicit `[build].coordinator_quotas`
+  grants/quotas with authoritative local admission, fail-closed unlisted
+  coordinator, global slot ceiling, one-slot idle-coordinator fairness
+  reservation, no double booking/oversubscription/consensus, shared capacity
+  without rollout authority; disjoint deployment scopes unchanged.
+- **GitOps integration**: `[gitops.build].distributed` (`off|auto|required`,
+  default `off`) and `verification`; deterministic per-target
+  `GitOpsDistributedBuild` embedded in `GitOpsPlan`/plan hash/approval binding;
+  apply recomputes/verifies summary before build/transfer/activation; `auto`
+  fallback limited to trusted-builder; verified outputs convert to G2/G3
+  `RealizedClosure` distribution/pull-permit/rollout provenance; `off` omits
+  the field and keeps existing plan hashes unchanged.
+- **CLI, catalog, MCP and module**: `nod build` adds `--distributed`, `--plan`,
+  `--status`, `--cancel`, `--campaign`, `--verification`, `--node-config`,
+  `--adapter`, `--pool`, `--approval-id` and `--reason`; catalog/MCP adds
+  `build_plan` (read-only streaming preview), `build_status`, `build_cancel`
+  (destructive/open approval), `build_builders`, `build_queue`, `build_leases`
+  (catalog 58 operations, 57 MCP tools, 29 read-only, 17 streaming); strict
+  `[build]` node config and `nod.node.build` module mirror (distinct from the
+  per-host flake `options.nod.build`) appending `build.execute`/`store.serve`/
+  `store.pull` with assertions and module-eval fixtures; `nod build
+  --node-config` and artifact CLI state-root binding fixed; daemon
+  status/metrics/events expose build worker/campaign/slot/queue fields,
+  lifecycle events, `nod_build_*` Prometheus counters/gauges and per-campaign/
+  step/builder usage; signed audit operation `build`.
+- **D4 hardening, proof and benchmarks**: failure-injection/crash-consistency
+  matrices (corrupt/cross-schema state, coordinator crash/resume/takeover,
+  builder restart/save-failure rollback, duplicate/lost results, cancel
+  races, policy reload denial, input/output/verifier corruption, disk/quota/
+  GC-root/transport failures, wrong-peer/wrong-target admission), campaign
+  retention pruning on new campaign creation (terminal age/boundary,
+  active/recent/missing-timestamp/future/locked retention, idempotent re-run
+  and cleanup failure logged without blocking start), domain
+  property/model tests, protocol codec/fuzz/feature-hardening tests, second
+  non-Nix adapter proof, ignored release benchmark baseline
+  (`docs/performance/distributed-build-benchmark.md`), and real-Nix VM checks
+  `vm-gitops-distributed` and `vm-gitops-federation`.
+
+#### Configuration, protocol and state additions
+
+- `[build]`: `adapters`, `slots`, `lease_ttl_secs`,
+  `lease_renew_interval_secs`, `max_parallel`, `max_retries`,
+  `step_timeout_secs`, `min_free_bytes`, `campaign_retention_secs` (on new
+  campaign creation, terminal campaigns whose `updated_at.or(started_at)` is
+  strictly older than this window are pruned fail-closed; active/recent/
+  boundary/missing/future/locked campaigns and the id being created are
+  retained; no periodic background pruner), `pull_mode`,
+  `default_verification`, `batching`, `coordinator_quotas`,
+  `platforms`, `features`, `adapter_settings`; builder role validation requires
+  `build.execute`, adapters, artifacts and `store.serve`.
+- `[gitops.build]`: `distributed`, `verification`.
+- State: `<state>/shared/build-campaigns/<campaign-id>.json` + lock (`0660`,
+  schema v1), `<state>/private/build/state.json` (`0600`, schema v1),
+  `<state>/shared/build-artifacts/{graphs,blobs}`; GC-root lease/release port.
+- Protocol: optional `build-graph-v1` feature; new protocol schemas under
+  `docs/reference/schemas/protocol/` and operation schemas under
+  `docs/reference/schemas/`.
+
+- **Campaign retention**: creating a new campaign in `start_campaign` prunes
+  persisted terminal campaigns (`completed`/`failed`/`cancelled`) whose
+  `updated_at.or(started_at)` is strictly older than `[build].campaign_retention_secs`
+  using per-campaign locks where configured; active phases, recent/at-boundary
+  terminal campaigns, missing/future timestamps, the campaign id being created
+  and busy-locked campaigns are retained fail-closed; already-deleted
+  documents are ignored; cleanup errors are logged via `warn` without blocking
+  creation. No pruning runs on resume/load, status reads or every tick; there
+  is no periodic background pruner.
+
+#### Breaking changes and migration
+
+- **New strict `[build]` node config**: old daemons reading a new `node.toml`
+  containing `[build]` fail closed via `deny_unknown_fields`; upgrade/deploy
+  the daemon and node config in a compatible order.
+- **Default package `doCheck = false`**: `nix build .#default` builds the
+  release binary only; run the full test suite via
+  `cargo test --no-fail-fast --offline` and the VM checks via
+  `nix flake check` (see verification matrix).
+- **No silent verification downgrade**: `gitops.build.verification` non-default
+  with `distributed = "off"` is rejected; `auto` fallback only for
+  trusted-builder policy; unsupported adapter/verification combinations fail
+  typed.
+- **New state documents only**: build campaign/builder state and artifact
+  graphs/blobs use the paths above with schema v1; no migration from legacy/
+  placeholder state is provided. Existing `off` GitOps plans/hashes,
+  single-builder builds and artifact formats are unchanged.
+- **Expanded machine surface**: catalog 58 operations (57 MCP tools, 29
+  read-only, 17 streaming); schema snapshots regenerated for both suites.
+
+#### Known limits
+
+- No splitting one atomic step/derivation across machines and no Nix
+  remote-store/daemon wire protocol over Iroh; no straggler speculation (only
+  intentional `RebuildVerify` second execution).
+- No consensus/leader election/CRDT/global fair-share scheduler; one campaign
+  authority, static builder grants/quotas and a local one-slot fairness
+  reservation; shared builders never grant rollout authority.
+- Lix 2.95.x rejects CA/dynamic/impure derivations; CppNix fixtures remain a
+  CI/future constraint and unsupported shapes fail typed. `RebuildVerify`
+  requires explicit adapter/step metadata and two distinct eligible builders.
+- Campaign GC-root release is best-effort (logged failure; roots may remain
+  for manual cleanup). `[build].campaign_retention_secs` pruning is enforced
+  only when a new campaign is created: persisted terminal campaigns
+  (`completed`/`failed`/`cancelled`) strictly older than the window are
+  deleted under per-campaign locks; active/recent/at-boundary/missing-timestamp/
+  future/locked campaigns and the id being created are retained fail-closed,
+  already-deleted documents are ignored, and cleanup errors are logged without
+  blocking creation. No pruning runs on resume/load, status reads or ticks,
+  and there is no periodic background pruner. Release benchmarks are
+  single-host loopback baselines using a mock/non-Nix
+  campaign and trivial Nix fixtures; batched comparison used larger slot/
+  max_parallel capacity as documented, so only lease counts isolate batching.
+  No WAN/public relay, real cloud S3, production SaaS/gateway or public DHT
+  is claimed.
+
+### Verification
+
+Coverage is tracked in [docs/verification-matrix.md](docs/verification-matrix.md).
+GitOps 2.0 adds the GitOps rows, module-eval runtime/worker fixtures,
+`vm-gitops-build`, `vm-gitops-pull`, catalog/CLI/MCP/daemon tests and
+regenerated main/protocol schema snapshots; Distributed Build adds D4
+hardening/property/fuzz/agnosticism/benchmarks and the real multi-node checks
+`vm-gitops-distributed` and `vm-gitops-federation`. Verified at the 5.0.0
+release commit (2026-12-26) on Linux x86_64 with the Nix development shell and
+optimized release package build:
+
+- `nix develop -c cargo fmt --all -- --check` — passed.
+- `nix develop -c cargo clippy --all-targets --offline -- -D warnings` — passed.
+- `nix develop -c cargo test --no-fail-fast --offline` — **1462 passed, 0 failed,
+  13 ignored** (including the three campaign-retention tests); the 5 ignored
+  release benchmarks (`cargo test --release -p nod-infrastructure --test
+  build_benchmark -- --ignored --nocapture`) passed separately and are
+  recorded in
+  [distributed-build-benchmark.md](docs/performance/distributed-build-benchmark.md).
+  The 13 ignored tests include the manual release/cache benchmarks and
+  Nix/network-gated suites; their commands are documented in the benchmark and
+  test files.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files.
+- `nix build .#default --no-link --print-out-paths` — produced
+  `...-nod-5.0.0` (release binary with `doCheck = false`); `bin/nod --version`
+  reports `nod 5.0.0`.
+- `nix flake check` — all 14 checks passed: `providers`, `module-eval` and the
+  12 offline NixOS VM checks (`vm-daemon`, `vm-fleet`, `vm-gitops-build`,
+  `vm-gitops-pull`, `vm-gitops-distributed`, `vm-gitops-federation`,
+  `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+  `vm-cache-build`, `vm-cache-fleet`).
 
 ## 4.0.0 — 2026-12-24
 
