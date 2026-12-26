@@ -335,9 +335,10 @@ impl ExecutionRouter {
                     &digest,
                     &sources,
                     &format!(
-                        "gitops-pull:{}:{}",
+                        "gitops-pull:{}:{}:{}",
                         self.path_token(&closure_str)?,
-                        &digest[..16]
+                        &digest[..16],
+                        sources_idempotency_token(&sources)
                     ),
                 )
                 .await?;
@@ -358,10 +359,11 @@ impl ExecutionRouter {
                         &closure_str,
                         &reference.closure_digest.to_hex(),
                         &format!(
-                            "gitops-deploy:{}:{}:{}",
+                            "gitops-deploy:{}:{}:{}:{}",
                             host.name,
                             self.path_token(&closure_str)?,
-                            &reference.closure_digest.to_hex()[..16]
+                            &reference.closure_digest.to_hex()[..16],
+                            sources_idempotency_token(&sources)
                         ),
                         "builder",
                     )
@@ -441,14 +443,16 @@ impl ExecutionRouter {
         }
         let builder_source = closure_source_from_ref(reference)?;
         let digest = reference.closure_digest.to_hex();
+        let sources = [builder_source];
         self.pull_closure_locally(
             &closure_str,
             &digest,
-            &[builder_source],
+            &sources,
             &format!(
-                "gitops-pull:{}:{}",
+                "gitops-pull:{}:{}:{}",
                 self.path_token(&closure_str)?,
-                &digest[..16]
+                &digest[..16],
+                sources_idempotency_token(&sources)
             ),
         )
         .await?;
@@ -484,10 +488,11 @@ impl ExecutionRouter {
             closure,
             &digest,
             &format!(
-                "gitops-deploy:{}:{}:{}",
+                "gitops-deploy:{}:{}:{}:{}",
                 host.name,
                 self.path_token(closure)?,
-                &digest[..16]
+                &digest[..16],
+                sources_idempotency_token(&sources)
             ),
             "executor",
         )
@@ -702,7 +707,12 @@ impl ExecutionRouter {
             })?;
         let source = closure_source_from_ref(&reference)?;
         let digest = reference.closure_digest.to_hex();
-        let idempotency_key = format!("source:{}:{}", self.path_token(source_path)?, &digest[..16]);
+        let idempotency_key = format!(
+            "source:{}:{}:{}",
+            self.path_token(source_path)?,
+            &digest[..16],
+            sources_idempotency_token(std::slice::from_ref(&source))
+        );
         let pull = NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id");
         let result = self
             .execute_for_host(
@@ -841,14 +851,16 @@ impl ExecutionRouter {
                     let fallback = async {
                         let builder_source = closure_source_from_ref(reference)?;
                         let digest = reference.closure_digest.to_hex();
+                        let sources = [builder_source];
                         self.pull_closure_locally(
                             &closure_str,
                             &digest,
-                            &[builder_source],
+                            &sources,
                             &format!(
-                                "gitops-pull:{}:{}",
+                                "gitops-pull:{}:{}:{}",
                                 self.path_token(&closure_str)?,
-                                &digest[..16]
+                                &digest[..16],
+                                sources_idempotency_token(&sources)
                             ),
                         )
                         .await?;
@@ -1344,6 +1356,17 @@ fn closure_source_from_ref(reference: &StoreClosureRef) -> Result<StoreClosureSo
             detail: error.to_string(),
         })?;
     Ok(source)
+}
+
+fn sources_idempotency_token(sources: &[StoreClosureSource]) -> String {
+    let mut material = Vec::new();
+    for source in sources {
+        material.extend_from_slice(source.node_id.to_hex().as_bytes());
+        material.push(0);
+        material.extend_from_slice(source.source_ticket.as_bytes());
+        material.push(0);
+    }
+    ArtifactHash::of_bytes(&material).to_hex()[..16].to_string()
 }
 
 fn store_pull_arguments(
@@ -2792,5 +2815,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("expected declared output"));
+    }
+    #[test]
+    fn internal_pull_idempotency_tokens_track_source_endpoints() {
+        let node = nod_domain::identity::NodeId::parse_hex(&"a".repeat(64)).unwrap();
+        let first = StoreClosureSource {
+            node_id: node,
+            source_ticket: "nod-iroh:v1:first".into(),
+        };
+        let same = first.clone();
+        let moved = StoreClosureSource {
+            node_id: node,
+            source_ticket: "nod-iroh:v1:second".into(),
+        };
+        assert_eq!(
+            sources_idempotency_token(std::slice::from_ref(&first)),
+            sources_idempotency_token(std::slice::from_ref(&same))
+        );
+        assert_ne!(
+            sources_idempotency_token(std::slice::from_ref(&first)),
+            sources_idempotency_token(std::slice::from_ref(&moved))
+        );
     }
 }
