@@ -1239,6 +1239,7 @@ pub fn manifest_from_chunks(
 mod tests {
     use super::*;
     use crate::time::from_unix_secs;
+    use base64::Engine as _;
 
     fn key() -> NodeKeypair {
         NodeKeypair::from_secret_bytes([7; 32])

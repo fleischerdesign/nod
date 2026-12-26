@@ -14,6 +14,9 @@ pub use codec::{
 
 /// Optional protocol feature advertising signed target-side pull permits.
 pub const GIT_OPS_PERMIT_FEATURE: &str = "gitops-permit-v1";
+/// Optional protocol feature advertising core/cache store-path distribution
+/// (`store-path-v1`) messages.
+pub const STORE_PATH_FEATURE: &str = "store-path-v1";
 /// Optional protocol feature advertising distributed build-graph messages.
 pub const BUILD_GRAPH_FEATURE: &str = "build-graph-v1";
 pub use error::{ProtocolErrorBody, ProtocolErrorKind, ProtocolFailure};

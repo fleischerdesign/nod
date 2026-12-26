@@ -1,0 +1,233 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "StorePathProvenance": {
+      "additionalProperties": false,
+      "description": "Non-secret provenance attached to a store-path manifest.",
+      "properties": {
+        "builder": {
+          "default": null,
+          "description": "Builder label or agent name, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Building node identity, when known (evidence only; never grants trust).",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "built_at": {
+          "default": null,
+          "description": "Build/publication timestamp, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "derivation": {
+          "default": null,
+          "description": "Derivation store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs_hash": {
+          "default": null,
+          "description": "Hash of build inputs, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Additional small, non-secret metadata.",
+          "type": "object"
+        },
+        "source": {
+          "default": null,
+          "description": "Source label (`local`, `http`, `cli`, ...).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Header of a streamed manifest (all fields except chunks and signature).",
+  "properties": {
+    "ca": {
+      "default": null,
+      "description": "Optional CA field.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chunk_count": {
+      "description": "Total number of chunk descriptors.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "chunking": {
+      "description": "Versioned chunking identifier.",
+      "type": "string"
+    },
+    "created_at": {
+      "description": "Manifest creation time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "deriver": {
+      "default": null,
+      "description": "Deriver store path, when known.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "manifest_hash": {
+      "description": "Canonical manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "nar_hash": {
+      "description": "SHA-256 of the raw uncompressed NAR.",
+      "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+      "type": "string"
+    },
+    "nar_size": {
+      "description": "Size of the raw uncompressed NAR.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "provenance": {
+      "$ref": "#/$defs/StorePathProvenance",
+      "default": {
+        "builder": null,
+        "builder_node_id": null,
+        "built_at": null,
+        "derivation": null,
+        "inputs_hash": null,
+        "metadata": {},
+        "source": null
+      },
+      "description": "Provenance metadata."
+    },
+    "references": {
+      "default": [],
+      "description": "Sorted unique references.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "request_id": {
+      "description": "Request id echoed in response.",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/StorePathScope",
+      "description": "Authorization scope (core or cache namespace)."
+    },
+    "serving_node_id": {
+      "description": "Serving node identity.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Ed25519 signature over canonical manifest bytes without signature.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sigs": {
+      "default": [],
+      "description": "Nix signatures.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "store_path": {
+      "description": "Full store path this NAR belongs to.",
+      "type": "string"
+    },
+    "version": {
+      "description": "Manifest format version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "version",
+    "store_path",
+    "nar_hash",
+    "nar_size",
+    "chunking",
+    "serving_node_id",
+    "created_at",
+    "manifest_hash",
+    "chunk_count"
+  ],
+  "title": "StorePathManifestHeader",
+  "type": "object"
+}

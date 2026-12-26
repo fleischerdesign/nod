@@ -1,0 +1,119 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "NarChunk": {
+      "additionalProperties": false,
+      "description": "One contiguous raw NAR chunk descriptor in a manifest.",
+      "properties": {
+        "content_hash": {
+          "description": "BLAKE3-256 hash of the raw chunk bytes.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Byte offset in the uncompressed NAR.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw_len": {
+          "description": "Raw chunk length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "offset",
+        "raw_len"
+      ],
+      "type": "object"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One page of streamed manifest chunk descriptors.",
+  "properties": {
+    "chunks": {
+      "description": "Chunk descriptors in this page (contiguous, ordered).",
+      "items": {
+        "$ref": "#/$defs/NarChunk"
+      },
+      "type": "array"
+    },
+    "complete": {
+      "description": "Whether this is the final descriptor page.",
+      "type": "boolean"
+    },
+    "manifest_hash": {
+      "description": "Canonical manifest hash from the header.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "page_index": {
+      "description": "Monotonic zero-based page index.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id echoed from the header.",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/StorePathScope",
+      "description": "Authorization scope echoed from the header."
+    },
+    "store_path": {
+      "description": "Store path of the streamed manifest.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "store_path",
+    "manifest_hash",
+    "page_index",
+    "chunks",
+    "complete"
+  ],
+  "title": "StorePathManifestChunkPage",
+  "type": "object"
+}

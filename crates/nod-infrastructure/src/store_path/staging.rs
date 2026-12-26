@@ -1388,7 +1388,7 @@ impl StorePathStagingPort for LocalStorePathStaging {
         destination: &Path,
         limits: &StorePathLimits,
     ) -> Result<(), StorePathError> {
-        manifest.validate(limits).map_err(StorePathError::from)?;
+        manifest.validate(limits)?;
         let descriptors: Vec<(ArtifactHash, u64)> = manifest
             .chunks
             .iter()

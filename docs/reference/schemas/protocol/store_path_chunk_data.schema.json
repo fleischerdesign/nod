@@ -1,0 +1,95 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One verified raw chunk in a store-path chunk stream (wire base64 form).",
+  "properties": {
+    "chunk_index": {
+      "description": "Chunk index in the manifest.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "content_hash": {
+      "description": "Raw BLAKE3 chunk content hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "data_base64": {
+      "description": "Base64-encoded raw chunk bytes.",
+      "type": "string"
+    },
+    "manifest_hash": {
+      "description": "Authorized manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "raw_len": {
+      "description": "Raw chunk length in bytes.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id.",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/StorePathScope",
+      "description": "Authorization scope of the authorized manifest."
+    },
+    "store_path": {
+      "description": "Store path of the authorized manifest.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "store_path",
+    "manifest_hash",
+    "chunk_index",
+    "content_hash",
+    "raw_len",
+    "data_base64"
+  ],
+  "title": "StorePathChunkData",
+  "type": "object"
+}

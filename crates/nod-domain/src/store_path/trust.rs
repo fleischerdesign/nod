@@ -504,8 +504,10 @@ mod tests {
         let (_, public) = nix_key("test-1");
         policy.trusted_nix_keys = vec![public.clone(), public];
         assert!(policy.validate().is_err());
-        let mut policy = StoreTrustPolicy::default();
-        policy.revoked_nix_keys = vec!["bad name".into()];
+        let policy = StoreTrustPolicy {
+            revoked_nix_keys: vec!["bad name".into()],
+            ..Default::default()
+        };
         assert!(policy.validate().is_err());
     }
 

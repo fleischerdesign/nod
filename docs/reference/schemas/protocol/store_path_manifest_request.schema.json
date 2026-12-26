@@ -1,0 +1,112 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "StoreClosureBinding": {
+      "additionalProperties": false,
+      "description": "Published root/closure binding carried by manifest requests.",
+      "properties": {
+        "closure_digest": {
+          "description": "Published deterministic closure digest.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "root": {
+          "description": "Published root store path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "closure_digest"
+      ],
+      "type": "object"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Closure binding inside a core-scope manifest request.",
+  "properties": {
+    "closure_binding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoreClosureBinding"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Published root/closure binding (required for core scope)."
+    },
+    "deriver_hint": {
+      "default": null,
+      "description": "Optional derivation store path hint (used by cache build-through\npolicy; ignored for core without authorization).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expected_nar_hash": {
+      "default": null,
+      "description": "Optional expected NAR hash to detect stale source metadata.",
+      "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "request_id": {
+      "description": "Request id echoed in response messages.",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/StorePathScope",
+      "description": "Authorization scope (core requires closure binding)."
+    },
+    "store_path": {
+      "description": "Requested store path.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "store_path"
+  ],
+  "title": "StorePathManifestRequest",
+  "type": "object"
+}

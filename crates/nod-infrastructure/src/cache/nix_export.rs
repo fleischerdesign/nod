@@ -213,7 +213,7 @@ impl CacheNixExportPort for LocalCacheNixExport {
     async fn release_gc_root(&self, lease: &CacheGcRootLease) -> Result<(), NodError> {
         if !lease
             .link_path
-            .starts_with(&self.gc_roots_dir.parent().unwrap_or(&self.gc_roots_dir))
+            .starts_with(self.gc_roots_dir.parent().unwrap_or(&self.gc_roots_dir))
             && !lease
                 .link_path
                 .starts_with(self.shared.gc_roots().leases_dir())

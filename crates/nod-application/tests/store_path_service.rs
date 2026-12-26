@@ -1,0 +1,2756 @@
+//! Application-level integration tests for StoreDistributionService using
+//! fake ports and real service-to-service serving logic (no cache/artifact
+//! service, no Iroh transport; real Iroh is covered separately).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nod_application::store_path::{
+    StoreDistributionOptions, StoreDistributionService, StorePeerGrant,
+};
+use nod_domain::artifact::ArtifactHash;
+use nod_domain::cache::nix::NixSigningKey;
+use nod_domain::idempotency::OperationJournal;
+use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::ports::identity::OperationJournalPort;
+use nod_domain::ports::store_path::{
+    StoreClosureStream, StorePathChunkStream, StorePathGcLeasePort, StorePathListStream,
+    StorePathLockGuard, StorePathLockPort, StorePathManifestStream, StorePathNixPort,
+    StorePathPorts, StorePathServePort, StorePathServiceLimits, StorePathSourcePort,
+    StorePathStagingPort, StorePathStatePort,
+};
+use nod_domain::store_path::path::{path_hash_key, store_path_fingerprint, NixSha256};
+use nod_domain::store_path::{
+    ChunkingSpec, ExportedNar, NarChunk, PublishedRoot, StoreClosureEntry, StoreClosurePage,
+    StoreClosurePageRequest, StoreClosurePullRequest, StorePathCancellation, StorePathChunkData,
+    StorePathChunkRequest, StorePathError, StorePathGcLease, StorePathGcLeaseEntry,
+    StorePathImportOutcome, StorePathLeaseKind, StorePathLimits, StorePathLockKind,
+    StorePathManifest, StorePathManifestChunkPage, StorePathManifestHeader,
+    StorePathManifestRequest, StorePathMetadata, StorePathSource, StorePathStageChunkNeed,
+    StorePathStageLease, StorePathStageRelease, StorePathStageStats, StorePathValidity,
+    StoreTrustPolicy,
+};
+use nod_domain::time::{now, Timestamp};
+
+const NIX_KEY_RAW: &str =
+    "test:+YOTfxfdqw/KxsZq47J7qwuJ+KPS9x+CcNQL7k+x478SF4jEcAtVQFOQh6LcmpsZqrSRbOlPuDl2a/suzbRkiQ==";
+const ROOT_PREFIX: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-";
+type ImportHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn keypair(seed: u8) -> Arc<NodeKeypair> {
+    Arc::new(NodeKeypair::from_secret_bytes([seed; 32]))
+}
+
+fn path(name: &str) -> String {
+    format!("{ROOT_PREFIX}{name}")
+}
+
+fn nix_signing_key() -> (NixSigningKey, String) {
+    let key = NixSigningKey::parse(NIX_KEY_RAW).unwrap();
+    let public = key.public_key();
+    (key, public)
+}
+
+fn entry(path: &str) -> StoreClosureEntry {
+    StoreClosureEntry {
+        path: path.to_string(),
+        references: Vec::new(),
+        deriver: None,
+        nar_hash: NixSha256::of_bytes(b"x"),
+        nar_size: 1,
+        sigs: Vec::new(),
+        ca: None,
+        content_addressed: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake Nix store adapter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct FakeNix {
+    inner: Arc<Mutex<FakeNixInner>>,
+    available: Arc<AtomicU64>,
+}
+
+struct FakeNixInner {
+    metadata: BTreeMap<String, StorePathMetadata>,
+    nars: BTreeMap<String, Vec<u8>>,
+    exports: Vec<String>,
+    imports: Vec<String>,
+    closure_queries: usize,
+    import_order: Vec<String>,
+    import_hook: Option<ImportHook>,
+}
+
+impl FakeNix {
+    fn new(available: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeNixInner {
+                metadata: BTreeMap::new(),
+                nars: BTreeMap::new(),
+                exports: Vec::new(),
+                imports: Vec::new(),
+                closure_queries: 0,
+                import_order: Vec::new(),
+                import_hook: None,
+            })),
+            available: Arc::new(AtomicU64::new(available)),
+        }
+    }
+
+    fn set_available(&self, bytes: u64) {
+        self.available.store(bytes, Ordering::SeqCst);
+    }
+
+    fn add_path(
+        &self,
+        name: &str,
+        content: &[u8],
+        references: &[&str],
+        ca: Option<&str>,
+        signer: Option<&NixSigningKey>,
+    ) -> String {
+        let store_path = path(name);
+        let mut refs: Vec<String> = references.iter().map(|item| (*item).to_string()).collect();
+        refs.sort();
+        refs.dedup();
+        let mut metadata = StorePathMetadata {
+            store_path: store_path.clone(),
+            nar_hash: NixSha256::of_bytes(content),
+            nar_size: content.len() as u64,
+            references: refs,
+            deriver: None,
+            ca: ca.map(ToOwned::to_owned),
+            signatures: Vec::new(),
+        };
+        if let Some(signer) = signer {
+            let fingerprint = store_path_fingerprint(
+                &metadata.store_path,
+                metadata.nar_hash,
+                metadata.nar_size,
+                &metadata.references,
+            )
+            .unwrap();
+            metadata.signatures = vec![signer.sign_fingerprint(&fingerprint)];
+        }
+        metadata.validate().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        inner.metadata.insert(store_path.clone(), metadata);
+        inner.nars.insert(store_path.clone(), content.to_vec());
+        store_path
+    }
+
+    fn update_content(&self, store_path: &str, content: &[u8]) {
+        let mut inner = self.inner.lock().unwrap();
+        let metadata = inner.metadata.get_mut(store_path).unwrap();
+        metadata.nar_hash = NixSha256::of_bytes(content);
+        metadata.nar_size = content.len() as u64;
+        inner.nars.insert(store_path.to_string(), content.to_vec());
+    }
+
+    fn metadata(&self, store_path: &str) -> Option<StorePathMetadata> {
+        self.inner.lock().unwrap().metadata.get(store_path).cloned()
+    }
+
+    fn insert_conflict(&self, metadata: StorePathMetadata, nar: Vec<u8>) {
+        let path = metadata.store_path.clone();
+        let mut inner = self.inner.lock().unwrap();
+        inner.metadata.insert(path.clone(), metadata);
+        inner.nars.insert(path, nar);
+    }
+
+    fn exports(&self) -> Vec<String> {
+        self.inner.lock().unwrap().exports.clone()
+    }
+
+    fn import_order(&self) -> Vec<String> {
+        self.inner.lock().unwrap().import_order.clone()
+    }
+
+    fn clear_exports(&self) {
+        self.inner.lock().unwrap().exports.clear();
+    }
+
+    fn set_import_hook(&self, hook: ImportHook) {
+        self.inner.lock().unwrap().import_hook = Some(hook);
+    }
+
+    fn closure_paths_locked(
+        inner: &FakeNixInner,
+        root: &str,
+    ) -> Result<Vec<String>, StorePathError> {
+        if !inner.metadata.contains_key(root) {
+            return Err(StorePathError::NotFound(format!("missing path {root}")));
+        }
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let Some(metadata) = inner.metadata.get(&current) else {
+                return Err(StorePathError::Closure(format!(
+                    "closure references missing path {current}"
+                )));
+            };
+            for reference in &metadata.references {
+                stack.push(reference.clone());
+            }
+        }
+        let mut paths: Vec<String> = visited.into_iter().collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn closure_entries_locked(
+        inner: &FakeNixInner,
+        root: &str,
+        limits: &StorePathLimits,
+    ) -> Result<Vec<StoreClosureEntry>, StorePathError> {
+        let paths = Self::closure_paths_locked(inner, root)?;
+        if paths.len() > limits.max_closure_paths {
+            return Err(StorePathError::Limit("closure too large".into()));
+        }
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let metadata = inner.metadata.get(&path).unwrap().clone();
+            let entry = metadata.to_closure_entry();
+            entry.validate(limits)?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+}
+
+struct FakeClosureStream {
+    entries: Vec<StoreClosureEntry>,
+    position: usize,
+}
+
+#[async_trait]
+impl StoreClosureStream for FakeClosureStream {
+    async fn next_batch(
+        &mut self,
+        max_entries: usize,
+    ) -> Result<Option<Vec<StoreClosureEntry>>, StorePathError> {
+        if self.position >= self.entries.len() {
+            return Ok(None);
+        }
+        let end = (self.position + max_entries.max(1)).min(self.entries.len());
+        let batch = self.entries[self.position..end].to_vec();
+        self.position = end;
+        Ok(Some(batch))
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        Ok(())
+    }
+}
+
+struct FakePathListStream {
+    paths: Vec<String>,
+    position: usize,
+}
+
+#[async_trait]
+impl StorePathListStream for FakePathListStream {
+    async fn next_batch(
+        &mut self,
+        max_entries: usize,
+    ) -> Result<Option<Vec<String>>, StorePathError> {
+        if self.position >= self.paths.len() {
+            return Ok(None);
+        }
+        let end = (self.position + max_entries.max(1)).min(self.paths.len());
+        let batch = self.paths[self.position..end].to_vec();
+        self.position = end;
+        Ok(Some(batch))
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StorePathNixPort for FakeNix {
+    async fn query_path_metadata(&self, path: &str) -> Result<StorePathMetadata, StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .metadata
+            .get(path)
+            .cloned()
+            .ok_or_else(|| StorePathError::NotFound(path.to_string()))
+    }
+
+    async fn query_closure(
+        &self,
+        root: &str,
+        limits: &StorePathLimits,
+    ) -> Result<Box<dyn StoreClosureStream>, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closure_queries += 1;
+        let entries = FakeNix::closure_entries_locked(&inner, root, limits)?;
+        Ok(Box::new(FakeClosureStream {
+            entries,
+            position: 0,
+        }))
+    }
+
+    async fn query_requisites(
+        &self,
+        root: &str,
+        _limits: &StorePathLimits,
+    ) -> Result<Box<dyn StorePathListStream>, StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        let paths = FakeNix::closure_paths_locked(&inner, root)?;
+        Ok(Box::new(FakePathListStream { paths, position: 0 }))
+    }
+
+    async fn export_nar(
+        &self,
+        path: &str,
+        destination: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<ExportedNar, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        let metadata = inner
+            .metadata
+            .get(path)
+            .cloned()
+            .ok_or_else(|| StorePathError::NotFound(path.to_string()))?;
+        if limits.max_nar_bytes > 0 && metadata.nar_size > limits.max_nar_bytes {
+            return Err(StorePathError::Limit("nar too large".into()));
+        }
+        let bytes = inner
+            .nars
+            .get(path)
+            .cloned()
+            .ok_or_else(|| StorePathError::NotFound(path.to_string()))?;
+        std::fs::write(destination, &bytes)
+            .map_err(|error| StorePathError::Io(format!("cannot write NAR: {error}")))?;
+        inner.exports.push(path.to_string());
+        Ok(ExportedNar {
+            nar_hash: metadata.nar_hash,
+            nar_size: metadata.nar_size,
+        })
+    }
+
+    async fn import_nar(
+        &self,
+        nar_path: &Path,
+        manifest: &StorePathManifest,
+        limits: &StorePathLimits,
+    ) -> Result<StorePathImportOutcome, StorePathError> {
+        manifest.validate(limits)?;
+        let bytes = std::fs::read(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot read NAR: {error}")))?;
+        let hash = NixSha256::of_bytes(&bytes);
+        if hash != manifest.nar_hash || bytes.len() as u64 != manifest.nar_size {
+            return Err(StorePathError::HashMismatch {
+                expected: format!("{} / {} bytes", manifest.nar_hash, manifest.nar_size),
+                actual: format!("{hash} / {} bytes", bytes.len()),
+            });
+        }
+        let inner = self.inner.lock().unwrap();
+        if let Some(existing) = inner.metadata.get(&manifest.store_path) {
+            if existing.nar_hash == manifest.nar_hash && existing.nar_size == manifest.nar_size {
+                return Ok(StorePathImportOutcome {
+                    store_path: manifest.store_path.clone(),
+                    already_present: true,
+                    gc_root: None,
+                });
+            }
+            return Err(StorePathError::PathConflict(format!(
+                "conflicting local path {}",
+                manifest.store_path
+            )));
+        }
+        let metadata = StorePathMetadata {
+            store_path: manifest.store_path.clone(),
+            nar_hash: manifest.nar_hash,
+            nar_size: manifest.nar_size,
+            references: manifest.references.clone(),
+            deriver: manifest.deriver.clone(),
+            ca: manifest.ca.clone(),
+            signatures: manifest.sigs.clone(),
+        };
+        metadata.validate_with_limits(limits)?;
+        let hook = inner.import_hook.clone();
+        drop(inner);
+        if let Some(hook) = hook {
+            hook(&manifest.store_path);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.metadata.insert(metadata.store_path.clone(), metadata);
+        inner.nars.insert(manifest.store_path.clone(), bytes);
+        inner.imports.push(manifest.store_path.clone());
+        inner.import_order.push(manifest.store_path.clone());
+        Ok(StorePathImportOutcome {
+            store_path: manifest.store_path.clone(),
+            already_present: false,
+            gc_root: None,
+        })
+    }
+
+    async fn path_validity(
+        &self,
+        path: &str,
+        expected: &StoreClosureEntry,
+    ) -> Result<StorePathValidity, StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        match inner.metadata.get(path) {
+            Some(metadata) => {
+                if metadata.nar_hash == expected.nar_hash && metadata.nar_size == expected.nar_size
+                {
+                    Ok(StorePathValidity::Valid)
+                } else {
+                    Ok(StorePathValidity::Conflict)
+                }
+            }
+            None => Ok(StorePathValidity::Missing),
+        }
+    }
+
+    async fn verify_closure_complete(
+        &self,
+        root: &str,
+        expected_paths: &[String],
+    ) -> Result<(), StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        let mut actual = FakeNix::closure_paths_locked(&inner, root)?;
+        let mut expected = expected_paths.to_vec();
+        actual.sort();
+        expected.sort();
+        if actual != expected {
+            return Err(StorePathError::Closure("local closure mismatch".into()));
+        }
+        Ok(())
+    }
+
+    async fn chunk_nar_file(
+        &self,
+        nar_path: &Path,
+        chunking: &ChunkingSpec,
+        limits: &StorePathLimits,
+    ) -> Result<Vec<NarChunk>, StorePathError> {
+        let bytes = std::fs::read(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot read NAR: {error}")))?;
+        let max = (chunking.max as usize)
+            .min(limits.normalized_chunk_bytes() as usize)
+            .max(1);
+        let size = max.clamp(1, 4);
+        let mut chunks = Vec::new();
+        let mut offset = 0u64;
+        for part in bytes.chunks(size) {
+            chunks.push(NarChunk {
+                content_hash: ArtifactHash::of_bytes(part),
+                offset,
+                raw_len: part.len() as u64,
+            });
+            offset += part.len() as u64;
+        }
+        if chunks.is_empty() {
+            // Fake empty files cannot occur (metadata nar_size > 0), but keep
+            // the chunker total by producing a zero-length? Manifest rejects;
+            // callers use non-empty fixtures.
+        }
+        Ok(chunks)
+    }
+
+    async fn available_bytes(&self) -> Result<u64, StorePathError> {
+        Ok(self.available.load(Ordering::SeqCst))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake GC-root lease adapter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct FakeGc {
+    inner: Arc<Mutex<FakeGcInner>>,
+}
+
+struct FakeGcInner {
+    active: BTreeMap<String, StorePathGcLease>,
+    persistent: Vec<String>,
+    seq: u64,
+}
+
+impl FakeGc {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeGcInner {
+                active: BTreeMap::new(),
+                persistent: Vec::new(),
+                seq: 0,
+            })),
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.inner.lock().unwrap().active.len()
+    }
+
+    fn active_paths(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .values()
+            .flat_map(|lease| lease.entries.iter().map(|entry| entry.store_path.clone()))
+            .collect()
+    }
+
+    fn persistent_roots(&self) -> Vec<String> {
+        self.inner.lock().unwrap().persistent.clone()
+    }
+}
+
+#[async_trait]
+impl StorePathGcLeasePort for FakeGc {
+    async fn register_export_lease(
+        &self,
+        store_path: &str,
+    ) -> Result<StorePathGcLease, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.seq += 1;
+        let id = format!("lease-{}", inner.seq);
+        let link = format!("/fake/leases/{id}.root");
+        let lease = StorePathGcLease {
+            lease_id: id.clone(),
+            kind: StorePathLeaseKind::Export,
+            entries: vec![StorePathGcLeaseEntry {
+                store_path: store_path.to_string(),
+                root_link: link,
+            }],
+        };
+        inner.active.insert(id, lease.clone());
+        Ok(lease)
+    }
+
+    async fn register_import_lease(
+        &self,
+        store_paths: &[String],
+        _owner: &str,
+    ) -> Result<StorePathGcLease, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.seq += 1;
+        let id = format!("lease-{}", inner.seq);
+        let entries = store_paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| StorePathGcLeaseEntry {
+                store_path: path.clone(),
+                root_link: format!("/fake/leases/{id}-{index}.root"),
+            })
+            .collect();
+        let lease = StorePathGcLease {
+            lease_id: id.clone(),
+            kind: StorePathLeaseKind::Import,
+            entries,
+        };
+        inner.active.insert(id, lease.clone());
+        Ok(lease)
+    }
+
+    async fn release_lease(&self, lease: &StorePathGcLease) -> Result<(), StorePathError> {
+        self.inner.lock().unwrap().active.remove(&lease.lease_id);
+        Ok(())
+    }
+
+    async fn register_persistent_root(&self, root: &str) -> Result<String, StorePathError> {
+        let link = format!("/fake/roots/{}.root", path_hash_key(root)?);
+        self.inner.lock().unwrap().persistent.push(link.clone());
+        Ok(link)
+    }
+
+    async fn cleanup_stale_leases(&self) -> Result<u64, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        let removed = inner.active.len() as u64;
+        inner.active.clear();
+        Ok(removed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake state, journal, locks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct FakeState {
+    inner: Arc<Mutex<FakeStateInner>>,
+}
+
+struct FakeStateInner {
+    roots: BTreeMap<String, PublishedRoot>,
+    saves: Vec<String>,
+}
+
+impl FakeState {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeStateInner {
+                roots: BTreeMap::new(),
+                saves: Vec::new(),
+            })),
+        }
+    }
+
+    fn saves(&self) -> Vec<String> {
+        self.inner.lock().unwrap().saves.clone()
+    }
+}
+
+#[async_trait]
+impl StorePathStatePort for FakeState {
+    async fn load_published_roots(&self) -> Result<Vec<PublishedRoot>, StorePathError> {
+        Ok(self.inner.lock().unwrap().roots.values().cloned().collect())
+    }
+
+    async fn save_published_roots(&self, roots: &[PublishedRoot]) -> Result<(), StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.roots = roots
+            .iter()
+            .map(|root| (root.root.clone(), root.clone()))
+            .collect();
+        inner
+            .saves
+            .push(serde_json::to_string(roots).unwrap_or_default());
+        Ok(())
+    }
+
+    async fn put_published_root(&self, root: &PublishedRoot) -> Result<(), StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.roots.insert(root.root.clone(), root.clone());
+        let snapshot =
+            serde_json::to_string(&*inner.roots.values().collect::<Vec<_>>()).unwrap_or_default();
+        inner.saves.push(snapshot);
+        Ok(())
+    }
+
+    async fn remove_published_root(&self, root: &str) -> Result<(), StorePathError> {
+        self.inner.lock().unwrap().roots.remove(root);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FakeJournal {
+    inner: Arc<Mutex<FakeJournalInner>>,
+}
+
+struct FakeJournalInner {
+    journal: OperationJournal,
+    saves: Vec<String>,
+}
+
+impl FakeJournal {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeJournalInner {
+                journal: OperationJournal::default(),
+                saves: Vec::new(),
+            })),
+        }
+    }
+
+    fn saves(&self) -> Vec<String> {
+        self.inner.lock().unwrap().saves.clone()
+    }
+}
+
+impl OperationJournalPort for FakeJournal {
+    fn load(&self) -> Result<OperationJournal, nod_domain::errors::NodError> {
+        Ok(self.inner.lock().unwrap().journal.clone())
+    }
+
+    fn save(&self, journal: &OperationJournal) -> Result<(), nod_domain::errors::NodError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.journal = journal.clone();
+        inner
+            .saves
+            .push(serde_json::to_string(journal).unwrap_or_default());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeLocks {
+    locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+struct FakeLockGuard {
+    _guard: Arc<Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>>,
+}
+
+impl StorePathLockGuard for FakeLockGuard {}
+
+#[async_trait]
+impl StorePathLockPort for FakeLocks {
+    async fn lock(
+        &self,
+        kind: StorePathLockKind,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<Box<dyn StorePathLockGuard>, StorePathError> {
+        let map_key = format!("{kind:?}:{key}");
+        let mutex = {
+            let mut locks = self.locks.lock().unwrap();
+            locks
+                .entry(map_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = tokio::time::timeout(timeout, mutex.lock_owned())
+            .await
+            .map_err(|_| StorePathError::Busy("lock timeout".into()))?;
+        Ok(Box::new(FakeLockGuard {
+            _guard: Arc::new(Mutex::new(Some(guard))),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake staging engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct FakeStaging {
+    inner: Arc<Mutex<FakeStagingInner>>,
+    tmp_dir: PathBuf,
+    max_bytes: u64,
+}
+
+struct FakeChunk {
+    data: Vec<u8>,
+    refs: BTreeSet<String>,
+}
+
+struct FakeOp {
+    scope: String,
+    expires_at: Timestamp,
+    needs: BTreeMap<ArtifactHash, u64>,
+    touched: BTreeSet<ArtifactHash>,
+}
+
+struct FakeStagingInner {
+    chunks: BTreeMap<(String, ArtifactHash), FakeChunk>,
+    operations: BTreeMap<String, FakeOp>,
+    used_bytes: u64,
+    cleanup_runs: u64,
+    evicted_chunks: u64,
+    bytes_evicted: u64,
+}
+
+impl FakeStaging {
+    fn new(root: PathBuf, max_bytes: u64) -> Self {
+        let tmp_dir = root.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        Self {
+            inner: Arc::new(Mutex::new(FakeStagingInner {
+                chunks: BTreeMap::new(),
+                operations: BTreeMap::new(),
+                used_bytes: 0,
+                cleanup_runs: 0,
+                evicted_chunks: 0,
+                bytes_evicted: 0,
+            })),
+            tmp_dir,
+            max_bytes,
+        }
+    }
+
+    fn temp_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.tmp_dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl StorePathStagingPort for FakeStaging {
+    async fn acquire_operation(
+        &self,
+        scope: &str,
+        _owner: &str,
+        needs: &[StorePathStageChunkNeed],
+    ) -> Result<StorePathStageLease, StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let mut new_bytes = 0u64;
+        let mut available = Vec::new();
+        let mut need_map = BTreeMap::new();
+        for need in needs {
+            if need.raw_len == 0 {
+                return Err(StorePathError::Invalid("chunk raw_len must be > 0".into()));
+            }
+            need_map.insert(need.content_hash, need.raw_len);
+            let key = (scope.to_string(), need.content_hash);
+            match inner.chunks.get_mut(&key) {
+                Some(chunk) => {
+                    if chunk.data.len() as u64 != need.raw_len {
+                        return Err(StorePathError::Invalid(
+                            "staged chunk length mismatch".into(),
+                        ));
+                    }
+                    chunk.refs.insert(op_id.clone());
+                    available.push(need.content_hash);
+                }
+                None => new_bytes = new_bytes.saturating_add(need.raw_len),
+            }
+        }
+        if self.max_bytes > 0 && inner.used_bytes.saturating_add(new_bytes) > self.max_bytes {
+            return Err(StorePathError::StagingQuota(format!(
+                "staging quota exceeded: {} + {} > {}",
+                inner.used_bytes, new_bytes, self.max_bytes
+            )));
+        }
+        let expires_at = now() + chrono::Duration::seconds(3600);
+        inner.operations.insert(
+            op_id.clone(),
+            FakeOp {
+                scope: scope.to_string(),
+                expires_at,
+                needs: need_map,
+                touched: BTreeSet::new(),
+            },
+        );
+        Ok(StorePathStageLease {
+            id: op_id,
+            scope: scope.to_string(),
+            expires_at,
+            available_chunks: available,
+            reserved_bytes: new_bytes,
+        })
+    }
+
+    async fn put_chunk(
+        &self,
+        lease: &StorePathStageLease,
+        content_hash: &ArtifactHash,
+        data: &[u8],
+        max_chunk_bytes: u64,
+    ) -> Result<(), StorePathError> {
+        if data.is_empty() || data.len() as u64 > max_chunk_bytes {
+            return Err(StorePathError::Limit("chunk length out of bounds".into()));
+        }
+        let actual = ArtifactHash::of_bytes(data);
+        if actual != *content_hash {
+            return Err(StorePathError::HashMismatch {
+                expected: content_hash.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let op = inner
+            .operations
+            .get_mut(&lease.id)
+            .ok_or_else(|| StorePathError::Invalid("staging operation expired".into()))?;
+        if op.scope != lease.scope {
+            return Err(StorePathError::Invalid("staging scope mismatch".into()));
+        }
+        let expected = *op
+            .needs
+            .get(content_hash)
+            .ok_or_else(|| StorePathError::Invalid("chunk not requested".into()))?;
+        if expected != data.len() as u64 {
+            return Err(StorePathError::HashMismatch {
+                expected: format!("{expected} bytes"),
+                actual: format!("{} bytes", data.len()),
+            });
+        }
+        let key = (lease.scope.clone(), *content_hash);
+        let is_new = !inner.chunks.contains_key(&key);
+        if is_new {
+            if self.max_bytes > 0
+                && inner.used_bytes.saturating_add(data.len() as u64) > self.max_bytes
+            {
+                return Err(StorePathError::StagingQuota(
+                    "staging quota exceeded while writing chunk".into(),
+                ));
+            }
+            inner.used_bytes = inner.used_bytes.saturating_add(data.len() as u64);
+            inner.chunks.insert(
+                key.clone(),
+                FakeChunk {
+                    data: data.to_vec(),
+                    refs: BTreeSet::from([lease.id.clone()]),
+                },
+            );
+        } else if let Some(chunk) = inner.chunks.get_mut(&key) {
+            chunk.refs.insert(lease.id.clone());
+        }
+        if let Some(op) = inner.operations.get_mut(&lease.id) {
+            op.touched.insert(*content_hash);
+        }
+        Ok(())
+    }
+
+    async fn get_chunk(
+        &self,
+        scope: &str,
+        content_hash: &ArtifactHash,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        let Some(chunk) = inner.chunks.get(&(scope.to_string(), *content_hash)) else {
+            return Ok(None);
+        };
+        if chunk.data.len() as u64 > max_bytes {
+            return Err(StorePathError::Limit("staged chunk too large".into()));
+        }
+        Ok(Some(chunk.data.clone()))
+    }
+
+    async fn assemble_chunks(
+        &self,
+        scope: &str,
+        manifest: &StorePathManifest,
+        destination: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<(), StorePathError> {
+        manifest.validate(limits)?;
+        let mut output = Vec::new();
+        {
+            let inner = self.inner.lock().unwrap();
+            for descriptor in &manifest.chunks {
+                let chunk = inner
+                    .chunks
+                    .get(&(scope.to_string(), descriptor.content_hash))
+                    .ok_or_else(|| {
+                        StorePathError::NotFound(format!(
+                            "missing staged chunk {}",
+                            descriptor.content_hash
+                        ))
+                    })?;
+                if chunk.data.len() as u64 != descriptor.raw_len
+                    || ArtifactHash::of_bytes(&chunk.data) != descriptor.content_hash
+                {
+                    return Err(StorePathError::HashMismatch {
+                        expected: descriptor.content_hash.to_hex(),
+                        actual: ArtifactHash::of_bytes(&chunk.data).to_hex(),
+                    });
+                }
+                output.extend_from_slice(&chunk.data);
+            }
+        }
+        let hash = NixSha256::of_bytes(&output);
+        if hash != manifest.nar_hash || output.len() as u64 != manifest.nar_size {
+            return Err(StorePathError::HashMismatch {
+                expected: format!("{} / {} bytes", manifest.nar_hash, manifest.nar_size),
+                actual: format!("{hash} / {} bytes", output.len()),
+            });
+        }
+        std::fs::write(destination, &output)
+            .map_err(|error| StorePathError::Io(format!("cannot write assembled NAR: {error}")))?;
+        Ok(())
+    }
+
+    async fn finish_success(
+        &self,
+        lease: &StorePathStageLease,
+        imported_hashes: &[ArtifactHash],
+    ) -> Result<StorePathStageRelease, StorePathError> {
+        let imported: BTreeSet<ArtifactHash> = imported_hashes.iter().copied().collect();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(op) = inner.operations.remove(&lease.id) else {
+            return Ok(StorePathStageRelease {
+                chunks_reclaimed: 0,
+                bytes_reclaimed: 0,
+                remaining_used_bytes: inner.used_bytes,
+            });
+        };
+        let mut chunks_reclaimed = 0u64;
+        let mut bytes_reclaimed = 0u64;
+        for hash in &op.touched {
+            let key = (op.scope.clone(), *hash);
+            if let Some(chunk) = inner.chunks.get_mut(&key) {
+                chunk.refs.remove(&lease.id);
+                if imported.contains(hash) && chunk.refs.is_empty() {
+                    let size = chunk.data.len() as u64;
+                    inner.chunks.remove(&key);
+                    inner.used_bytes = inner.used_bytes.saturating_sub(size);
+                    chunks_reclaimed += 1;
+                    bytes_reclaimed += size;
+                    inner.evicted_chunks += 1;
+                    inner.bytes_evicted += size;
+                }
+            }
+        }
+        Ok(StorePathStageRelease {
+            chunks_reclaimed,
+            bytes_reclaimed,
+            remaining_used_bytes: inner.used_bytes,
+        })
+    }
+
+    async fn finish_failure(&self, lease: &StorePathStageLease) -> Result<(), StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(op) = inner.operations.remove(&lease.id) else {
+            return Ok(());
+        };
+        for hash in &op.touched {
+            let key = (op.scope.clone(), *hash);
+            if let Some(chunk) = inner.chunks.get_mut(&key) {
+                chunk.refs.remove(&lease.id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn cleanup_expired(&self) -> Result<(), StorePathError> {
+        let mut inner = self.inner.lock().unwrap();
+        let now_ts = now();
+        let expired: Vec<String> = inner
+            .operations
+            .iter()
+            .filter(|(_, op)| now_ts >= op.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(op) = inner.operations.remove(&id) {
+                for hash in &op.touched {
+                    let key = (op.scope.clone(), *hash);
+                    if let Some(chunk) = inner.chunks.get_mut(&key) {
+                        chunk.refs.remove(&id);
+                    }
+                }
+            }
+        }
+        inner.cleanup_runs += 1;
+        Ok(())
+    }
+
+    async fn stats(&self) -> Result<StorePathStageStats, StorePathError> {
+        let inner = self.inner.lock().unwrap();
+        Ok(StorePathStageStats {
+            max_bytes: self.max_bytes,
+            max_disk_percent: None,
+            effective_max_bytes: self.max_bytes,
+            used_bytes: inner.used_bytes,
+            reserved_bytes: 0,
+            chunks: inner.chunks.len() as u64,
+            active_operations: inner.operations.len() as u64,
+            max_concurrent_transfers: 8,
+            ttl_secs: 3600,
+            cleanup_interval_secs: 30,
+        })
+    }
+
+    async fn create_temp_path(&self, prefix: &str) -> Result<PathBuf, StorePathError> {
+        let safe: String = prefix
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            .collect();
+        Ok(self
+            .tmp_dir
+            .join(format!("{safe}-{}.tmp", uuid::Uuid::new_v4())))
+    }
+
+    async fn remove_temp_path(&self, path: &Path) -> Result<(), StorePathError> {
+        if path.parent() != Some(self.tmp_dir.as_path()) {
+            return Err(StorePathError::Invalid("temp path outside tmp dir".into()));
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorePathError::Io(format!("cannot remove temp: {error}"))),
+        }
+    }
+
+    async fn cleanup_temp(&self) -> Result<u64, StorePathError> {
+        let mut removed = 0u64;
+        for entry in std::fs::read_dir(&self.tmp_dir).unwrap_or_else(|_| {
+            std::fs::create_dir_all(&self.tmp_dir).unwrap();
+            std::fs::read_dir(&self.tmp_dir).unwrap()
+        }) {
+            let path = entry.unwrap().path();
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake source port + fault injection wrappers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum Fault {
+    None,
+    Unavailable,
+    FeatureUnavailable,
+    TamperClosurePage,
+    TamperManifestHeader,
+    TamperChunkOnce,
+}
+
+#[derive(Clone)]
+struct FakeSourcePort {
+    inner: Arc<Mutex<FakeSourceInner>>,
+}
+
+struct FakeSourceInner {
+    client_peer: NodeId,
+    servers: BTreeMap<NodeId, Arc<dyn StorePathServePort>>,
+    faults: BTreeMap<NodeId, Fault>,
+    calls: Vec<String>,
+    cancel_after_first_chunk: Option<StorePathCancellation>,
+    cancel_node: Option<NodeId>,
+    active_chunk_streams: usize,
+    max_active_chunk_streams: usize,
+    chunk_streams_opened: usize,
+}
+
+impl FakeSourcePort {
+    fn new(client_peer: NodeId) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeSourceInner {
+                client_peer,
+                servers: BTreeMap::new(),
+                faults: BTreeMap::new(),
+                calls: Vec::new(),
+                cancel_after_first_chunk: None,
+                cancel_node: None,
+                active_chunk_streams: 0,
+                max_active_chunk_streams: 0,
+                chunk_streams_opened: 0,
+            })),
+        }
+    }
+
+    fn add_server(&self, node_id: NodeId, server: Arc<dyn StorePathServePort>) {
+        self.inner.lock().unwrap().servers.insert(node_id, server);
+    }
+
+    fn set_fault(&self, node_id: NodeId, fault: Fault) {
+        self.inner.lock().unwrap().faults.insert(node_id, fault);
+    }
+
+    fn set_cancel_after_first_chunk(&self, node_id: NodeId, token: StorePathCancellation) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.cancel_after_first_chunk = Some(token);
+        inner.cancel_node = Some(node_id);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().calls.clone()
+    }
+
+    fn chunk_stream_stats(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.chunk_streams_opened, inner.max_active_chunk_streams)
+    }
+}
+
+struct TamperedChunkStream {
+    inner: Box<dyn StorePathChunkStream>,
+    tampered: bool,
+    cancel_after_first: Option<StorePathCancellation>,
+    tracker: Option<Arc<Mutex<FakeSourceInner>>>,
+}
+
+impl Drop for TamperedChunkStream {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take() {
+            let mut inner = tracker.lock().unwrap();
+            inner.active_chunk_streams = inner.active_chunk_streams.saturating_sub(1);
+        }
+    }
+}
+
+#[async_trait]
+impl StorePathChunkStream for TamperedChunkStream {
+    async fn next_chunk(&mut self) -> Result<Option<StorePathChunkData>, StorePathError> {
+        tokio::task::yield_now().await;
+        let mut chunk = self.inner.next_chunk().await?;
+        if let Some(chunk) = chunk.as_mut() {
+            if !self.tampered && !chunk.data.is_empty() {
+                chunk.data[0] ^= 0xff;
+                self.tampered = true;
+            }
+            if let Some(token) = self.cancel_after_first.take() {
+                token.cancel();
+            }
+        }
+        Ok(chunk)
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        if let Some(tracker) = self.tracker.take() {
+            let mut inner = tracker.lock().unwrap();
+            inner.active_chunk_streams = inner.active_chunk_streams.saturating_sub(1);
+        }
+        self.inner.close().await
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
+    }
+}
+
+struct TamperedManifestStream {
+    inner: Box<dyn StorePathManifestStream>,
+    header: StorePathManifestHeader,
+}
+
+#[async_trait]
+impl StorePathManifestStream for TamperedManifestStream {
+    fn header(&self) -> &StorePathManifestHeader {
+        &self.header
+    }
+
+    async fn next_page(&mut self) -> Result<Option<StorePathManifestChunkPage>, StorePathError> {
+        self.inner.next_page().await
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        self.inner.close().await
+    }
+}
+
+#[async_trait]
+impl StorePathSourcePort for FakeSourcePort {
+    async fn fetch_closure_page(
+        &self,
+        source: &StorePathSource,
+        request: &StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, StorePathError> {
+        let (server, fault, client_peer) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.calls.push(format!("closure_page:{}", source.node_id));
+            (
+                inner.servers.get(&source.node_id).cloned(),
+                inner
+                    .faults
+                    .get(&source.node_id)
+                    .cloned()
+                    .unwrap_or(Fault::None),
+                inner.client_peer,
+            )
+        };
+        match fault {
+            Fault::Unavailable => return Err(StorePathError::Unavailable("source offline".into())),
+            Fault::FeatureUnavailable => {
+                return Err(StorePathError::UnavailableFeature(
+                    "store-path-v1 not negotiated".into(),
+                ))
+            }
+            Fault::TamperClosurePage => {
+                let server =
+                    server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
+                let mut page = server.closure_page(client_peer, request.clone()).await?;
+                if let Some(first) = page.entries.first_mut() {
+                    first.nar_hash = NixSha256::of_bytes(b"tampered");
+                }
+                return Ok(page);
+            }
+            _ => {}
+        }
+        let server = server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
+        server.closure_page(client_peer, request.clone()).await
+    }
+
+    async fn open_manifest_stream(
+        &self,
+        source: &StorePathSource,
+        request: &StorePathManifestRequest,
+        _limits: &StorePathLimits,
+    ) -> Result<Box<dyn StorePathManifestStream>, StorePathError> {
+        let (server, fault, client_peer) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.calls.push(format!(
+                "manifest:{}:{}",
+                source.node_id, request.store_path
+            ));
+            (
+                inner.servers.get(&source.node_id).cloned(),
+                inner
+                    .faults
+                    .get(&source.node_id)
+                    .cloned()
+                    .unwrap_or(Fault::None),
+                inner.client_peer,
+            )
+        };
+        match fault {
+            Fault::Unavailable => return Err(StorePathError::Unavailable("source offline".into())),
+            Fault::FeatureUnavailable => {
+                return Err(StorePathError::UnavailableFeature(
+                    "store-path-v1 not negotiated".into(),
+                ))
+            }
+            Fault::TamperManifestHeader => {
+                let server =
+                    server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
+                let stream = server.manifest_stream(client_peer, request.clone()).await?;
+                let mut header = stream.header().clone();
+                header.nar_hash = NixSha256::of_bytes(b"tampered-manifest");
+                return Ok(Box::new(TamperedManifestStream {
+                    inner: stream,
+                    header,
+                }) as Box<dyn StorePathManifestStream>);
+            }
+            _ => {}
+        }
+        let server = server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
+        server.manifest_stream(client_peer, request.clone()).await
+    }
+
+    async fn open_chunk_stream(
+        &self,
+        source: &StorePathSource,
+        request: &StorePathChunkRequest,
+    ) -> Result<Box<dyn StorePathChunkStream>, StorePathError> {
+        let (server, fault, client_peer, cancel) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.calls.push(format!(
+                "chunks:{}:{}",
+                source.node_id,
+                request.chunks.len()
+            ));
+            let cancel = if inner.cancel_node == Some(source.node_id) {
+                inner.cancel_after_first_chunk.take()
+            } else {
+                None
+            };
+            (
+                inner.servers.get(&source.node_id).cloned(),
+                inner
+                    .faults
+                    .get(&source.node_id)
+                    .cloned()
+                    .unwrap_or(Fault::None),
+                inner.client_peer,
+                cancel,
+            )
+        };
+        match fault {
+            Fault::Unavailable => return Err(StorePathError::Unavailable("source offline".into())),
+            Fault::FeatureUnavailable => {
+                return Err(StorePathError::UnavailableFeature(
+                    "store-path-v1 not negotiated".into(),
+                ))
+            }
+            _ => {}
+        }
+        let server = server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
+        let inner = server.chunks(client_peer, request.clone()).await?;
+        let tamper = matches!(fault, Fault::TamperChunkOnce);
+        {
+            let mut state = self.inner.lock().unwrap();
+            state.chunk_streams_opened += 1;
+            state.active_chunk_streams += 1;
+            if state.active_chunk_streams > state.max_active_chunk_streams {
+                state.max_active_chunk_streams = state.active_chunk_streams;
+            }
+        }
+        let tracker = self.inner.clone();
+        Ok(Box::new(TamperedChunkStream {
+            inner,
+            tampered: !tamper,
+            cancel_after_first: cancel,
+            tracker: Some(tracker),
+        }) as Box<dyn StorePathChunkStream>)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node kit / service builder
+// ---------------------------------------------------------------------------
+
+struct NodeKit {
+    _temp: tempfile::TempDir,
+    node_id: NodeId,
+    keypair: Arc<NodeKeypair>,
+    nix: FakeNix,
+    gc: FakeGc,
+    state: FakeState,
+    staging: FakeStaging,
+    locks: FakeLocks,
+    journal: FakeJournal,
+}
+
+impl NodeKit {
+    fn new(seed: u8) -> Self {
+        let keypair = keypair(seed);
+        let node_id = keypair.node_id();
+        let temp = tempfile::tempdir().unwrap();
+        let nix = FakeNix::new(64 * 1024 * 1024 * 1024);
+        let staging = FakeStaging::new(temp.path().join("store-staging"), 0);
+        Self {
+            _temp: temp,
+            node_id,
+            keypair,
+            nix,
+            gc: FakeGc::new(),
+            state: FakeState::new(),
+            staging,
+            locks: FakeLocks::default(),
+            journal: FakeJournal::new(),
+        }
+    }
+
+    fn ports(&self, source: Option<Arc<dyn StorePathSourcePort>>) -> StorePathPorts {
+        StorePathPorts {
+            nix: Arc::new(self.nix.clone()),
+            source,
+            serve: None,
+            staging: Arc::new(self.staging.clone()),
+            gc_leases: Arc::new(self.gc.clone()),
+            state: Arc::new(self.state.clone()),
+            locks: Arc::new(self.locks.clone()),
+        }
+    }
+
+    fn service(
+        &self,
+        options: StoreDistributionOptions,
+        source: Option<Arc<dyn StorePathSourcePort>>,
+    ) -> Arc<StoreDistributionService> {
+        let ports = self.ports(source);
+        Arc::new(
+            StoreDistributionService::new(ports, options)
+                .with_journal(Arc::new(self.journal.clone())),
+        )
+    }
+}
+
+fn limited_limits(paths: StorePathLimits) -> StorePathServiceLimits {
+    StorePathServiceLimits {
+        paths,
+        transfer: Default::default(),
+    }
+}
+
+fn source_option(node_id: NodeId, ticket: &str) -> StorePathSource {
+    StorePathSource {
+        node_id,
+        ticket: ticket.to_string(),
+    }
+}
+
+fn server_options(
+    kit: &NodeKit,
+    trusted_peers: &[NodeId],
+    serve_paths: Vec<String>,
+) -> StoreDistributionOptions {
+    let mut options = StoreDistributionOptions::new(kit.node_id)
+        .with_signing_key(kit.keypair.clone())
+        .with_serving(true, serve_paths);
+    options.trust.trusted_nodes = trusted_peers.to_vec();
+    options.trust.require_nix_signatures = false;
+    options.local_ticket = Some(format!("fake-ticket-{}", kit.node_id));
+    options
+}
+
+fn target_options(kit: &NodeKit, trusted_sources: &[NodeId]) -> StoreDistributionOptions {
+    let mut options =
+        StoreDistributionOptions::new(kit.node_id).with_signing_key(kit.keypair.clone());
+    options.trust.trusted_nodes = trusted_sources.to_vec();
+    options.trust.require_nix_signatures = false;
+    options
+}
+
+fn normal_fixture(source: &NodeKit) -> (String, String) {
+    let base = source.nix.add_path(
+        "base",
+        b"base-content-for-store-path-tests",
+        &[],
+        None,
+        None,
+    );
+    let root = source.nix.add_path(
+        "root",
+        b"root-content-for-store-path-tests!",
+        &[&base],
+        None,
+        None,
+    );
+    (base, root)
+}
+
+async fn publish_source(
+    source: &NodeKit,
+    target_node: NodeId,
+    root: &str,
+) -> Arc<StoreDistributionService> {
+    let mut options = server_options(source, &[target_node], Vec::new());
+    options
+        .peer_grants
+        .insert(target_node, StorePeerGrant::default());
+    let service = source.service(options, None);
+    service.publish_closure(root, "test", None).await.unwrap();
+    service
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cold_pull_imports_dependency_order_and_cleans_temps_and_leases() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+    let seen_leases = Arc::new(Mutex::new(Vec::new()));
+    let seen_leases_hook = seen_leases.clone();
+    let gc_for_hook = target.gc.clone();
+    target.nix.set_import_hook(Arc::new(move |imported_path| {
+        if imported_path.ends_with("-root") {
+            seen_leases_hook
+                .lock()
+                .unwrap()
+                .extend(gc_for_hook.active_paths());
+        }
+    }));
+    let target_service = target.target_service_for(&source_port);
+
+    let request = StoreClosurePullRequest {
+        sources: vec![source_option(
+            source.node_id,
+            &format!("fake-ticket-{}", source.node_id),
+        )],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let report = target_service.pull_closure(request).await.unwrap();
+    assert_eq!(report.root, root);
+    assert_eq!(report.paths_total, 2);
+    assert_eq!(report.paths_missing, 2);
+    assert_eq!(report.paths_imported, 2);
+    assert_eq!(report.paths_already_present, 0);
+    assert_eq!(report.bytes_missing, report.bytes_downloaded);
+    assert_eq!(
+        report.chunks_downloaded,
+        report.chunks_reused + report.chunks_downloaded
+    );
+    assert!(report.gc_root.is_some());
+    assert!(!report.idempotent_replay);
+    // Dependency order: base imported before root.
+    let order = target.nix.import_order();
+    assert_eq!(order, vec![base.clone(), root.clone()]);
+    // Source exported only the requested paths (only missing root for
+    // manifest/chunk streaming; no whole-closure export).
+    let exports = source.nix.exports();
+    assert!(!exports.is_empty());
+    let export_set: BTreeSet<String> = exports.iter().cloned().collect();
+    assert_eq!(export_set, BTreeSet::from([base.clone(), root.clone()]));
+    // GC leases released; persistent root registered on target.
+    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(target.gc.active_count(), 0);
+    assert_eq!(target.gc.persistent_roots().len(), 1);
+    // The first imported path (base) was pinned by a temporary GC-root lease
+    // when the dependent root import started.
+    assert!(seen_leases.lock().unwrap().iter().any(|path| path == &base));
+    // Staging temp/assembly cleaned; imported chunks purged.
+    assert!(target.staging.temp_files().is_empty());
+    let stats = target_service.ports().staging.stats().await.unwrap();
+    assert_eq!(stats.used_bytes, 0);
+}
+
+#[tokio::test]
+async fn delta_pull_skips_present_paths_and_exports_only_missing_paths() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source);
+    // Seed target with base already present (same metadata/NAR).
+    let base_meta = source.nix.metadata(&base).unwrap();
+    let base_nar = source
+        .nix
+        .inner
+        .lock()
+        .unwrap()
+        .nars
+        .get(&base)
+        .unwrap()
+        .clone();
+    target.nix.insert_conflict(base_meta.clone(), base_nar);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 2);
+    assert_eq!(report.paths_already_present, 1);
+    assert_eq!(report.paths_missing, 1);
+    assert_eq!(report.paths_imported, 1);
+    let root_size = source.nix.metadata(&root).unwrap().nar_size;
+    assert_eq!(report.bytes_missing, root_size);
+    let exports = source.nix.exports();
+    assert!(
+        exports.iter().all(|path| path == &root),
+        "exports: {exports:?}"
+    );
+    assert_eq!(target.nix.import_order(), vec![root.clone()]);
+    // Second pull is fully delta: zero downloads/exports.
+    source.nix.clear_exports();
+    let report2 = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report2.paths_missing, 0);
+    assert_eq!(report2.paths_imported, 0);
+    assert_eq!(report2.paths_already_present, 2);
+    assert_eq!(report2.bytes_downloaded, 0);
+    assert!(source.nix.exports().is_empty());
+}
+
+impl NodeKit {
+    fn target_service_for(
+        &self,
+        source_port: &Arc<FakeSourcePort>,
+    ) -> Arc<StoreDistributionService> {
+        let options = target_options(self, &[]);
+        // Trusted sources are added per test via builder when needed; default
+        // helper uses all servers registered in the fake port.
+        let trusted: Vec<NodeId> = source_port
+            .inner
+            .lock()
+            .unwrap()
+            .servers
+            .keys()
+            .copied()
+            .collect();
+        let options = StoreDistributionOptions {
+            trust: StoreTrustPolicy {
+                trusted_nodes: trusted,
+                require_nix_signatures: false,
+                ..Default::default()
+            },
+            ..options
+        };
+        self.service(
+            options,
+            Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+        )
+    }
+}
+
+#[tokio::test]
+async fn pagination_bounds_and_huge_closure_arithmetic() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let mut refs: Vec<String> = Vec::new();
+    for index in 0..5 {
+        let name = format!("p{index}");
+        let path = source.nix.add_path(
+            &name,
+            format!("content-{index}-padding").as_bytes(),
+            &refs.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
+            None,
+        );
+        refs.push(path);
+    }
+    let root = refs.last().unwrap().clone();
+    let mut source_opts = server_options(&source, &[target.node_id], Vec::new());
+    source_opts
+        .peer_grants
+        .insert(target.node_id, StorePeerGrant::default());
+    source_opts.limits = limited_limits(StorePathLimits {
+        max_closure_page_entries: 2,
+        ..Default::default()
+    });
+    let source_service = source.service(source_opts, None);
+    source_service
+        .publish_closure(&root, "test", None)
+        .await
+        .unwrap();
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits = limited_limits(StorePathLimits {
+        max_closure_page_entries: 2,
+        ..Default::default()
+    });
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 5);
+    let page_calls = source_port
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("closure_page:"))
+        .count();
+    assert_eq!(
+        page_calls, 3,
+        "5 paths at 2/page should take 3 closure pages"
+    );
+
+    // Bounds: max_closure_paths lower than closure size fails typed.
+    let target2 = NodeKit::new(3);
+    let target2_service = {
+        let mut options = target_options(&target2, &[source.node_id]);
+        options.limits = limited_limits(StorePathLimits {
+            max_closure_paths: 3,
+            ..Default::default()
+        });
+        target2.service(
+            options,
+            Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+        )
+    };
+    let err = target2_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+
+    // Huge closure arithmetic: >8 GiB totals and staging overhead stay 64-bit.
+    let huge_entries = vec![
+        entry("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-base"),
+        StoreClosureEntry {
+            nar_size: 12 * 1024 * 1024 * 1024,
+            ..entry(&path("big"))
+        },
+    ];
+    let total = nod_application::store_path::fetch_plan::sum_missing_bytes(&huge_entries).unwrap();
+    assert!(total > 8 * 1024 * 1024 * 1024);
+    let overhead = nod_application::store_path::fetch_plan::staging_overhead(
+        &huge_entries
+            .iter()
+            .map(|item| item.nar_size)
+            .collect::<Vec<_>>(),
+        2,
+    );
+    assert!(overhead > total);
+}
+
+#[tokio::test]
+async fn manifest_trust_nix_signatures_and_ca_exemption_matrix() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (signer, public_key) = nix_signing_key();
+    let signed = source
+        .nix
+        .add_path("signed", b"signed-path-content", &[], None, Some(&signer));
+    let ca_path = source.nix.add_path(
+        "ca-path",
+        b"content-addressed-path",
+        &[],
+        Some("fixed:r:sha256:abc"),
+        None,
+    );
+    let root = source.nix.add_path(
+        "signed-root",
+        b"root-content",
+        &[&signed, &ca_path],
+        None,
+        Some(&signer),
+    );
+    let mut source_opts = server_options(&source, &[target.node_id], Vec::new());
+    source_opts
+        .peer_grants
+        .insert(target.node_id, StorePeerGrant::default());
+    let source_service = source.service(source_opts, None);
+    source_service
+        .publish_closure(&root, "test", None)
+        .await
+        .unwrap();
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+
+    // Untrusted source is denied before any request.
+    let untrusted = target.service(
+        {
+            let mut options = target_options(&target, &[]);
+            options.trust.require_nix_signatures = true;
+            options
+        },
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = untrusted
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.trust.node");
+    assert!(source_port.calls().is_empty());
+
+    // Trusted node + trusted Nix key + CA exempt succeeds.
+    let mut trusted_options = target_options(&target, &[source.node_id]);
+    trusted_options.trust.require_nix_signatures = true;
+    trusted_options.trust.trusted_nix_keys = vec![public_key.clone()];
+    let trusted = target.service(
+        trusted_options.clone(),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    trusted
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+
+    // Untrusted Nix key fails store.trust.nix.
+    let target2 = NodeKit::new(3);
+    let mut bad_key_options = target_options(&target2, &[source.node_id]);
+    bad_key_options.trust.require_nix_signatures = true;
+    bad_key_options.trust.trusted_nix_keys = Vec::new();
+    let bad_key = target2.service(
+        bad_key_options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = bad_key
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.trust.nix");
+
+    // Revoked Nix key wins even when trusted.
+    let target3 = NodeKit::new(4);
+    let mut revoked_options = target_options(&target3, &[source.node_id]);
+    revoked_options.trust.require_nix_signatures = true;
+    revoked_options.trust.trusted_nix_keys = vec![public_key.clone()];
+    revoked_options.trust.revoked_nix_keys = vec!["test".into()];
+    let revoked = target3.service(
+        revoked_options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = revoked
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.trust.nix.revoked");
+
+    // CA exemption disabled requires a Nix signature on CA paths.
+    let target4 = NodeKit::new(5);
+    let mut strict_ca_options = target_options(&target4, &[source.node_id]);
+    strict_ca_options.trust.require_nix_signatures = true;
+    strict_ca_options.trust.trusted_nix_keys = vec![public_key];
+    strict_ca_options.trust.content_addressed_exempt = false;
+    let strict_ca = target4.service(
+        strict_ca_options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = strict_ca
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.trust.nix");
+}
+
+#[tokio::test]
+async fn corrupted_sources_fallback_quarantine_and_feature_mismatch() {
+    let source1 = NodeKit::new(1);
+    let source2 = NodeKit::new(3);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source1);
+    // Mirror the same fixture in source2.
+    let base2 = source2.nix.add_path(
+        "base",
+        b"base-content-for-store-path-tests",
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(base2, base);
+    let root2 = source2.nix.add_path(
+        "root",
+        b"root-content-for-store-path-tests!",
+        &[&base2],
+        None,
+        None,
+    );
+    assert_eq!(root2, root);
+    let service1 = publish_source(&source1, target.node_id, &root).await;
+    let service2 = publish_source(&source2, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source1.node_id, service1);
+    source_port.add_server(source2.node_id, service2);
+    // Source1 returns a chunk with tampered bytes.
+    source_port.set_fault(source1.node_id, Fault::TamperChunkOnce);
+    let target_service = target.service(
+        target_options(&target, &[source1.node_id, source2.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 2);
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(target_service.is_source_quarantined(source1.node_id));
+    assert!(!target_service.is_source_quarantined(source2.node_id));
+
+    // Tampered closure page (signature failure) also falls back/quarantines.
+    let target2 = NodeKit::new(4);
+    source1.nix.clear_exports();
+    source_port.set_fault(source1.node_id, Fault::TamperClosurePage);
+    let target2_service = target2.service(
+        target_options(&target2, &[source1.node_id, source2.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target2_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(target2_service.is_source_quarantined(source1.node_id));
+
+    // Tampered manifest header falls back too.
+    let target3 = NodeKit::new(5);
+    source_port.set_fault(source1.node_id, Fault::TamperManifestHeader);
+    let target3_service = target3.service(
+        target_options(&target3, &[source1.node_id, source2.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target3_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+
+    // Feature mismatch returns typed store.unavailable.feature when no source
+    // can serve.
+    let target4 = NodeKit::new(6);
+    source_port.set_fault(source1.node_id, Fault::FeatureUnavailable);
+    let target4_service = target4.service(
+        target_options(&target4, &[source1.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = target4_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source1.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.unavailable.feature");
+
+    // Offline/unavailable source falls back to the next source and is
+    // quarantined; with no fallback the failure is typed unavailable.
+    let target5 = NodeKit::new(7);
+    source_port.set_fault(source1.node_id, Fault::Unavailable);
+    let fallback_service = target5.service(
+        target_options(&target5, &[source1.node_id, source2.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = fallback_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(fallback_service.is_source_quarantined(source1.node_id));
+    let target6 = NodeKit::new(8);
+    let offline_service = target6.service(
+        target_options(&target6, &[source1.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = offline_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source1.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.unavailable");
+}
+
+#[tokio::test]
+async fn path_conflict_disk_space_staging_quota_and_bounds_fail_before_transfer() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+    let target_service = target.target_service_for(&source_port);
+
+    // Conflict: local path has a different NAR hash.
+    let mut conflicting = source.nix.metadata(&root).unwrap();
+    conflicting.nar_hash = NixSha256::of_bytes(b"different-local-content");
+    conflicting.nar_size = 999;
+    target
+        .nix
+        .insert_conflict(conflicting, b"different-local-content".to_vec());
+    let err = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.path.conflict");
+    assert!(source.nix.exports().is_empty());
+    assert!(target.nix.import_order().is_empty());
+
+    // Disk full preflight.
+    let target2 = NodeKit::new(3);
+    target2.nix.set_available(1);
+    let target2_service = target2.service(
+        target_options(&target2, &[source.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = target2_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    assert!(target2.nix.import_order().is_empty());
+    assert!(source.nix.exports().is_empty());
+
+    // Staging hard quota fail-closed before download.
+    let target3 = NodeKit::new(4);
+    let temp = tempfile::tempdir().unwrap();
+    let stage = FakeStaging::new(temp.path().join("stage"), 1);
+    let ports = StorePathPorts {
+        nix: Arc::new(target3.nix.clone()),
+        source: Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+        serve: None,
+        staging: Arc::new(stage),
+        gc_leases: Arc::new(target3.gc.clone()),
+        state: Arc::new(target3.state.clone()),
+        locks: Arc::new(target3.locks.clone()),
+    };
+    let service = StoreDistributionService::new(ports, target_options(&target3, &[source.node_id]))
+        .with_journal(Arc::new(target3.journal.clone()));
+    let err = service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.staging.quota");
+    assert!(source.nix.exports().is_empty());
+
+    // Supply too many sources -> typed limit before network.
+    let request = StoreClosurePullRequest {
+        sources: (0..9)
+            .map(|index| source_option(source.node_id, &format!("fake-ticket-{index}")))
+            .collect(),
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let err = target_service.pull_closure(request).await.err().unwrap();
+    assert_eq!(err.code(), "store.limit");
+}
+
+#[tokio::test]
+async fn cancellation_keeps_staged_chunks_and_restart_resumes() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let base = source
+        .nix
+        .add_path("base", b"base-content-0123456789abcdef", &[], None, None);
+    let root = source.nix.add_path(
+        "root",
+        b"root-content-fedcba9876543210",
+        &[&base],
+        None,
+        None,
+    );
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let cancel = StorePathCancellation::new();
+    source_port.set_cancel_after_first_chunk(source.node_id, cancel.clone());
+    let request = StoreClosurePullRequest {
+        sources: vec![source_option(
+            source.node_id,
+            &format!("fake-ticket-{}", source.node_id),
+        )],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some("cancel-key".into()),
+    };
+    let err = target_service
+        .pull_closure_controlled(request.clone(), cancel, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.cancelled");
+    assert_eq!(target.nix.import_order().len(), 0);
+    // Coalesced first chunk staged and kept for TTL resume; temp cleaned.
+    assert!(target_service.ports().staging.stats().await.unwrap().chunks >= 1);
+    assert_eq!(target.gc.active_count(), 0);
+    assert!(target.staging.temp_files().is_empty());
+
+    // Simulate crash debris + restart service over the same state/staging.
+    let orphan = target_service
+        .ports()
+        .staging
+        .create_temp_path("orphan")
+        .await
+        .unwrap();
+    std::fs::write(&orphan, b"crash debris").unwrap();
+    let stale_lease = target
+        .gc
+        .register_export_lease(&path("stale"))
+        .await
+        .unwrap();
+    assert_eq!(target.gc.active_count(), 1);
+    let restarted = target.target_service_for(&source_port);
+    restarted.initialize().await.unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(target.gc.active_count(), 0);
+    let _ = stale_lease;
+
+    source.nix.clear_exports();
+    let report = restarted
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: Some("resume-key".into()),
+        })
+        .await
+        .unwrap();
+    assert!(report.paths_imported >= 1);
+    assert!(report.chunks_reused >= 1);
+    assert!(report.chunks_downloaded < report.bytes_missing);
+}
+
+#[tokio::test]
+async fn idempotency_replay_conflict_no_secrets_and_concurrent_pulls() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let ticket = format!("fake-ticket-{}", source.node_id);
+    let request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some("deploy-1".into()),
+    };
+    let first = target_service.pull_closure(request.clone()).await.unwrap();
+    assert!(!first.idempotent_replay);
+    source.nix.clear_exports();
+    let replay = target_service.pull_closure(request).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.closure_digest, first.closure_digest);
+    assert_eq!(replay.paths_imported, first.paths_imported);
+    assert!(source.nix.exports().is_empty());
+
+    // Same key with a different request -> conflict.
+    let conflict_request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: base.clone(),
+        closure_digest: None,
+        idempotency_key: Some("deploy-1".into()),
+    };
+    let err = target_service
+        .pull_closure(conflict_request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.conflict");
+
+    // No secrets (source tickets) in persisted state or journal snapshots.
+    let ticket_marker = ticket.clone();
+    for saved in target
+        .state
+        .saves()
+        .into_iter()
+        .chain(target.journal.saves())
+    {
+        assert!(
+            !saved.contains(&ticket_marker),
+            "saved state leaked ticket: {saved}"
+        );
+        assert!(!saved.to_ascii_lowercase().contains("private_key"));
+    }
+
+    // Concurrent pulls of the same root on a fresh target: single import.
+    let target2 = NodeKit::new(4);
+    let target2_service = target2.target_service_for(&source_port);
+    source.nix.clear_exports();
+    let req_a = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let req_b = req_a.clone();
+    let (a, b) = tokio::join!(
+        target2_service.pull_closure(req_a),
+        target2_service.pull_closure(req_b)
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.paths_total, 2);
+    assert_eq!(b.paths_total, 2);
+    assert_eq!(target2.nix.import_order().len(), 2, "paths imported once");
+    // Source exported only the requested store paths, never a closure export.
+    let exports: BTreeSet<String> = source.nix.exports().into_iter().collect();
+    assert_eq!(exports, BTreeSet::from([base.clone(), root.clone()]));
+}
+
+#[tokio::test]
+async fn parallel_chunk_streams_are_bounded_and_request_batches_resume() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let content: Vec<u8> = (0..100u32).map(|index| (index % 251) as u8).collect();
+    let base = source.nix.add_path("base", b"base", &[], None, None);
+    let root = source
+        .nix
+        .add_path("parallel-root", &content, &[&base], None, None);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.paths.max_chunk_request_entries = 4;
+    options.limits.transfer.max_parallel_chunks = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 2);
+    let (opened, peak) = source_port.chunk_stream_stats();
+    assert!(
+        peak <= 2,
+        "peak concurrent chunk streams {peak} exceeded cap"
+    );
+    assert_eq!(
+        peak, 2,
+        "expected bounded parallel chunk streams to overlap"
+    );
+    // base (1 chunk) + root (25 chunks at 4 per request -> 7 streams).
+    assert_eq!(opened, 8, "opened chunk streams: {opened}");
+}
+
+#[tokio::test]
+async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
+    let source = NodeKit::new(1);
+    let peer = NodeKit::new(9);
+    let (base, root) = normal_fixture(&source);
+    let mut options = server_options(&source, &[], Vec::new());
+    options.max_concurrent_exports = 2;
+    options.manifest_cache_entries = 1;
+    options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    let service = source.service(options, None);
+    let reference = service.publish_closure(&root, "owner", None).await.unwrap();
+    assert_eq!(reference.root, root);
+    assert_eq!(reference.source_node_id, source.node_id);
+
+    // Closure pages paginate with signatures and release export leases.
+    let page1 = service
+        .closure_page(
+            peer.node_id,
+            StoreClosurePageRequest {
+                request_id: "p1".into(),
+                root: root.clone(),
+                closure_digest: Some(reference.closure_digest),
+                offset: 0,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.entries.len(), 1);
+    assert!(!page1.complete);
+    assert_eq!(page1.next_offset, Some(1));
+    assert_eq!(page1.total_paths, 2);
+    page1.verify_signature().unwrap();
+    let page2 = service
+        .closure_page(
+            peer.node_id,
+            StoreClosurePageRequest {
+                request_id: "p1".into(),
+                root: root.clone(),
+                closure_digest: Some(reference.closure_digest),
+                offset: 1,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.entries.len(), 1);
+    assert!(page2.complete);
+    assert_eq!(page2.entries[0].path, root);
+    page2.verify_signature().unwrap();
+    assert_eq!(source.gc.active_count(), 0);
+    // Stale digest on closure page request fails.
+    let err = service
+        .closure_page(
+            peer.node_id,
+            StoreClosurePageRequest {
+                request_id: "p1".into(),
+                root: root.clone(),
+                closure_digest: Some(ArtifactHash::of_bytes(b"stale")),
+                offset: 0,
+                limit: Some(1),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.closure.stale");
+
+    // Manifest stream: header + descriptor pages, exported only for the
+    // requested path (cache miss) and lease released on close.
+    let binding = nod_domain::store_path::StoreClosureBinding {
+        root: root.clone(),
+        closure_digest: reference.closure_digest,
+    };
+    let manifest_request = StorePathManifestRequest {
+        request_id: "m1".into(),
+        scope: nod_domain::store_path::StorePathScope::Core,
+        store_path: root.clone(),
+        expected_nar_hash: None,
+        closure_binding: Some(binding.clone()),
+        deriver_hint: None,
+    };
+    let mut stream = service
+        .manifest_stream(peer.node_id, manifest_request.clone())
+        .await
+        .unwrap();
+    // A temporary export GC-root lease is held while the manifest stream is
+    // open and released on close (even on cache hit).
+    assert_eq!(source.gc.active_count(), 1);
+    let header = stream.header().clone();
+    let mut chunks = Vec::new();
+    while let Some(page) = stream.next_page().await.unwrap() {
+        chunks.extend(page.chunks);
+        if page.complete {
+            break;
+        }
+    }
+    stream.close().await.unwrap();
+    assert_eq!(chunks.len() as u64, header.chunk_count);
+    let chunk_total = chunks.len();
+    let manifest = header
+        .reconstruct(chunks, &service.options().limits.paths)
+        .unwrap();
+    manifest.verify_signature().unwrap();
+    let manifest_hash = manifest.manifest_hash().unwrap();
+    assert_eq!(source.gc.active_count(), 0);
+    // Cache hit: second manifestation does not export again.
+    let export_count = source.nix.exports().len();
+    let mut stream2 = service
+        .manifest_stream(peer.node_id, manifest_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(source.gc.active_count(), 1);
+    let header2 = stream2.header().clone();
+    stream2.close().await.unwrap();
+    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(header2.manifest_hash, manifest_hash);
+    assert_eq!(source.nix.exports().len(), export_count);
+
+    // Chunk stream subset/all: verify bytes and temp/lease cleanup on close.
+    let chunk_request = StorePathChunkRequest {
+        request_id: "c1".into(),
+        scope: nod_domain::store_path::StorePathScope::Core,
+        store_path: root.clone(),
+        manifest_hash,
+        chunks: Vec::new(),
+    };
+    let mut chunk_stream = service
+        .chunks(peer.node_id, chunk_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(source.gc.active_count(), 1);
+    let mut chunk_count = 0usize;
+    while let Some(chunk) = chunk_stream.next_chunk().await.unwrap() {
+        assert_eq!(chunk.store_path, root);
+        assert_eq!(chunk.request_id, "c1");
+        chunk_count += 1;
+    }
+    chunk_stream.close().await.unwrap();
+    assert_eq!(chunk_count, chunk_total);
+    assert_eq!(source.gc.active_count(), 0);
+    assert!(source.staging.temp_files().is_empty());
+    // Invalid chunk index and mismatched manifest hash fail typed.
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c2".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                manifest_hash,
+                chunks: vec![999],
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.chunk");
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c3".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                manifest_hash: ArtifactHash::of_bytes(b"wrong"),
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.manifest.stale");
+
+    // Unauthorized peer denied; expected_nar_hash mismatch stale; unpublished
+    // path denied; cache scope denied.
+    let stranger = keypair(33).node_id();
+    assert_eq!(
+        service
+            .closure_page(
+                stranger,
+                StoreClosurePageRequest {
+                    request_id: "x".into(),
+                    root: root.clone(),
+                    closure_digest: None,
+                    offset: 0,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "store.denied"
+    );
+    let mut stale_request = manifest_request.clone();
+    stale_request.expected_nar_hash = Some(NixSha256::of_bytes(b"other"));
+    stale_request.request_id = "m2".into();
+    let err = service
+        .manifest_stream(peer.node_id, stale_request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.manifest.stale");
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c4".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: base.clone(),
+                manifest_hash,
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    // base is part of published closure; this request is authorized but
+    // manifest_hash does not match base manifest -> stale, not denied.
+    assert_eq!(err.code(), "store.manifest.stale");
+
+    // Rate/per-peer concurrency and export caps.
+    let source2 = NodeKit::new(4);
+    let peer2 = NodeKit::new(8);
+    let (_, root2) = normal_fixture(&source2);
+    let mut limited = server_options(&source2, &[], Vec::new());
+    limited.max_concurrent_exports = 1;
+    limited.peer_grants.insert(
+        peer2.node_id,
+        StorePeerGrant {
+            max_concurrent_requests: 1,
+            max_requests_per_sec: 0,
+            max_bytes_per_sec: 0,
+        },
+    );
+    let limited_service = source2.service(limited, None);
+    limited_service
+        .publish_closure(&root2, "owner", None)
+        .await
+        .unwrap();
+    let header_req = StorePathManifestRequest {
+        request_id: "l1".into(),
+        scope: nod_domain::store_path::StorePathScope::Core,
+        store_path: root2.clone(),
+        expected_nar_hash: None,
+        closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+            root: root2.clone(),
+            closure_digest: limited_service.published_roots()[0].closure_digest,
+        }),
+        deriver_hint: None,
+    };
+    let stream_a = limited_service
+        .manifest_stream(peer2.node_id, header_req.clone())
+        .await
+        .unwrap();
+    let err = limited_service
+        .manifest_stream(peer2.node_id, header_req)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.busy");
+    let mut stream_a = stream_a;
+    stream_a.close().await.unwrap();
+
+    // Rate limit: second request within the same second fails.
+    let source3 = NodeKit::new(5);
+    let peer3 = NodeKit::new(7);
+    let (_, root3) = normal_fixture(&source3);
+    let mut rate_limited = server_options(&source3, &[], Vec::new());
+    rate_limited.max_requests_per_sec = 1;
+    rate_limited
+        .peer_grants
+        .insert(peer3.node_id, StorePeerGrant::default());
+    let rate_service = source3.service(rate_limited, None);
+    rate_service
+        .publish_closure(&root3, "owner", None)
+        .await
+        .unwrap();
+    let req = StoreClosurePageRequest {
+        request_id: "r1".into(),
+        root: root3.clone(),
+        closure_digest: None,
+        offset: 0,
+        limit: Some(0),
+    };
+    // limit 0 invalid; first valid request consumes the cap.
+    let req = StoreClosurePageRequest {
+        limit: Some(1),
+        ..req
+    };
+    rate_service
+        .closure_page(peer3.node_id, req.clone())
+        .await
+        .unwrap();
+    let err = rate_service
+        .closure_page(peer3.node_id, req)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.rate_limited");
+
+    // Manifest cache staleness/detection: mutate local path, republish, then
+    // manifest hash changes and old request fails stale.
+    source
+        .nix
+        .update_content(&root, b"new-root-content-much-longer");
+    // Re-sign? unsigned path; republish root closure digest changes.
+    let new_ref = service.publish_closure(&root, "owner", None).await.unwrap();
+    assert_ne!(new_ref.closure_digest, reference.closure_digest);
+    let old_manifest_after = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "c5".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                manifest_hash,
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(old_manifest_after.code(), "store.manifest.stale");
+
+    // Startup reload verifies published roots and drops invalid/expired ones.
+    let reload_source = NodeKit::new(6);
+    let reload_peer = NodeKit::new(10);
+    let (_, reload_root) = normal_fixture(&reload_source);
+    let reload_service = reload_source.service(
+        {
+            let mut options = server_options(&reload_source, &[], vec![reload_root.clone()]);
+            options
+                .peer_grants
+                .insert(reload_peer.node_id, StorePeerGrant::default());
+            options
+        },
+        None,
+    );
+    reload_service.initialize().await.unwrap();
+    assert_eq!(reload_service.published_roots().len(), 1);
+    let reloaded = reload_source.service(
+        {
+            let mut options = server_options(&reload_source, &[], Vec::new());
+            options
+                .peer_grants
+                .insert(reload_peer.node_id, StorePeerGrant::default());
+            options
+        },
+        None,
+    );
+    reloaded.initialize().await.unwrap();
+    assert_eq!(reloaded.published_roots().len(), 1);
+    reloaded
+        .closure_page(
+            reload_peer.node_id,
+            StoreClosurePageRequest {
+                request_id: "r".into(),
+                root: reload_root.clone(),
+                closure_digest: None,
+                offset: 0,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+}

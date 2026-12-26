@@ -1,0 +1,159 @@
+{
+  "$defs": {
+    "StoreClosureEntry": {
+      "additionalProperties": false,
+      "description": "One store path entry in a closure graph.",
+      "properties": {
+        "ca": {
+          "default": null,
+          "description": "Nix CA field, when content-addressed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_addressed": {
+          "default": false,
+          "description": "Whether the path is content-addressed.",
+          "type": "boolean"
+        },
+        "deriver": {
+          "default": null,
+          "description": "Deriver store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nar_hash": {
+          "description": "SHA-256 of the raw NAR.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Raw NAR size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Full store path.",
+          "type": "string"
+        },
+        "references": {
+          "default": [],
+          "description": "Direct references of the path, sorted and unique.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sigs": {
+          "default": [],
+          "description": "Nix signatures preserved from the source store.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "nar_hash",
+        "nar_size"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One signed page of a closure graph.",
+  "properties": {
+    "closure_digest": {
+      "description": "Deterministic closure digest this page belongs to.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "complete": {
+      "description": "Whether this is the final page.",
+      "type": "boolean"
+    },
+    "entries": {
+      "description": "Sorted entries in this page (bounded page size).",
+      "items": {
+        "$ref": "#/$defs/StoreClosureEntry"
+      },
+      "type": "array"
+    },
+    "next_offset": {
+      "default": null,
+      "description": "Offset of the next page; `None` on the final page.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offset": {
+      "description": "Offset of the first entry in the complete sorted closure entry list.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "page_index": {
+      "description": "Zero-based monotonic page index.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id echoed from the page request.",
+      "type": "string"
+    },
+    "root": {
+      "description": "Root store path of the closure.",
+      "type": "string"
+    },
+    "serving_node_id": {
+      "description": "Node that signed this page.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "signature": {
+      "default": null,
+      "description": "Ed25519 signature over canonical page bytes without this field.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "total_paths": {
+      "description": "Total number of paths in the closure.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "version": {
+      "description": "Closure page format version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "request_id",
+    "root",
+    "closure_digest",
+    "page_index",
+    "offset",
+    "total_paths",
+    "entries",
+    "complete",
+    "serving_node_id"
+  ],
+  "title": "StoreClosurePage",
+  "type": "object"
+}

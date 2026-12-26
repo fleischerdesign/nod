@@ -1,0 +1,732 @@
+//! Core store-path distribution application service (`StoreDistributionService`):
+//! client-side delta closure pull and server-side core-scope serving through
+//! domain ports (zero direct transport/Nix/staging implementation).
+
+pub mod fetch_plan;
+pub mod locks;
+pub mod pull;
+pub mod serve;
+pub mod verify;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use nod_domain::artifact::ArtifactHash;
+use nod_domain::canonical::canonical_json;
+use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::ports::identity::OperationJournalPort;
+use nod_domain::ports::store_path::{StorePathPorts, StorePathServiceLimits};
+use nod_domain::store_path::manifest::validate_label;
+use nod_domain::store_path::{
+    PublishedRoot, StoreCleanupLimits, StoreClosureRef, StorePathError, StorePathManifest,
+    StorePathMetadata, StoreTrustPolicy,
+};
+use nod_domain::time::{now, to_unix_secs, Timestamp};
+
+/// Per-peer serving grant (explicit `[peers.<name>].store_serve = true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePeerGrant {
+    /// Maximum concurrent requests/streams from this peer (0/1 minimum).
+    pub max_concurrent_requests: u32,
+    /// Per-peer request rate cap (0 = unlimited).
+    pub max_requests_per_sec: u32,
+    /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
+    pub max_bytes_per_sec: u64,
+}
+
+impl Default for StorePeerGrant {
+    fn default() -> Self {
+        Self {
+            max_concurrent_requests: 8,
+            max_requests_per_sec: 0,
+            max_bytes_per_sec: 0,
+        }
+    }
+}
+
+/// Service configuration independent of `[cache]` and `[artifacts]`.
+#[derive(Debug, Clone)]
+pub struct StoreDistributionOptions {
+    /// This node's identity (serving/signing subject).
+    pub node_id: NodeId,
+    /// Optional node signing key used for served pages/manifests.
+    pub signing_key: Option<Arc<NodeKeypair>>,
+    /// Optional local Iroh endpoint ticket returned in published refs.
+    pub local_ticket: Option<String>,
+    /// Pull trust policy.
+    pub trust: StoreTrustPolicy,
+    /// Path/manifest/transfer bounds.
+    pub limits: StorePathServiceLimits,
+    /// Whether core serving is enabled on this node.
+    pub serve_enabled: bool,
+    /// Static root paths published for serving at startup.
+    pub serve_paths: Vec<String>,
+    /// Maximum concurrent NAR exports/chunk streams.
+    pub max_concurrent_exports: usize,
+    /// Global per-second request cap (0 = unlimited).
+    pub max_requests_per_sec: u32,
+    /// Global bandwidth cap in bytes/sec (0 = unlimited).
+    pub max_bandwidth_bytes_per_sec: u64,
+    /// Bounded served manifest metadata cache entries.
+    pub manifest_cache_entries: usize,
+    /// Explicit per-peer serving grants (default deny).
+    pub peer_grants: BTreeMap<NodeId, StorePeerGrant>,
+    /// Cleanup TTLs.
+    pub cleanup: StoreCleanupLimits,
+}
+
+impl StoreDistributionOptions {
+    /// Default options for a client-only node (serving disabled, pulls denied
+    /// until trust/grants are configured).
+    pub fn new(node_id: NodeId) -> Self {
+        Self {
+            node_id,
+            signing_key: None,
+            local_ticket: None,
+            trust: StoreTrustPolicy::default(),
+            limits: StorePathServiceLimits::default(),
+            serve_enabled: false,
+            serve_paths: Vec::new(),
+            max_concurrent_exports: 4,
+            max_requests_per_sec: 0,
+            max_bandwidth_bytes_per_sec: 0,
+            manifest_cache_entries: 256,
+            peer_grants: BTreeMap::new(),
+            cleanup: StoreCleanupLimits::default(),
+        }
+    }
+
+    /// Adds an explicit serving grant for `peer`.
+    pub fn with_peer_grant(mut self, peer: NodeId, grant: StorePeerGrant) -> Self {
+        self.peer_grants.insert(peer, grant);
+        self
+    }
+
+    /// Binds the node signing key.
+    pub fn with_signing_key(mut self, key: Arc<NodeKeypair>) -> Self {
+        self.node_id = key.node_id();
+        self.signing_key = Some(key);
+        self
+    }
+
+    /// Enables serving with optional static root paths.
+    pub fn with_serving(mut self, enabled: bool, serve_paths: Vec<String>) -> Self {
+        self.serve_enabled = enabled;
+        self.serve_paths = serve_paths;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct GlobalRateState {
+    second: Option<u64>,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PeerServeState {
+    active: u32,
+    rate_second: Option<u64>,
+    rate_count: u32,
+    requests_served: u64,
+    bytes_served: u64,
+    denied: u64,
+    rate_limited: u64,
+    busy: u64,
+    failures: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ManifestCache {
+    entries: BTreeMap<ArtifactHash, StorePathManifest>,
+    order: VecDeque<ArtifactHash>,
+    max_entries: usize,
+}
+
+impl ManifestCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &ArtifactHash) -> Option<StorePathManifest> {
+        let manifest = self.entries.get(key).cloned()?;
+        if let Some(position) = self.order.iter().position(|item| item == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(*key);
+        Some(manifest)
+    }
+
+    fn insert(&mut self, key: ArtifactHash, manifest: StorePathManifest) {
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.entries.insert(key, manifest);
+        while self.entries.len() > self.max_entries {
+            let Some(victim) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+    }
+
+    fn invalidate(&mut self, key: &ArtifactHash) {
+        self.entries.remove(key);
+        if let Some(position) = self.order.iter().position(|item| item == key) {
+            self.order.remove(position);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Guard enforcing per-peer/global request concurrency and rate limits; drops
+/// release the active request slot.
+pub(crate) struct ServeGuard {
+    peer: NodeId,
+    peers: Arc<StdMutex<BTreeMap<NodeId, PeerServeState>>>,
+    bandwidth_limit: u64,
+}
+
+impl std::fmt::Debug for ServeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeGuard")
+            .field("peer", &self.peer)
+            .field("bandwidth_limit", &self.bandwidth_limit)
+            .finish()
+    }
+}
+
+impl ServeGuard {
+    pub(crate) fn bandwidth_limit(&self) -> u64 {
+        self.bandwidth_limit
+    }
+
+    pub(crate) fn record_bytes(&self, bytes: u64) {
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = peers.get_mut(&self.peer) {
+            state.bytes_served = state.bytes_served.saturating_add(bytes);
+        }
+    }
+
+    pub(crate) fn record_failure(&self) {
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = peers.get_mut(&self.peer) {
+            state.failures = state.failures.saturating_add(1);
+        }
+    }
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = peers.get_mut(&self.peer) {
+            state.active = state.active.saturating_sub(1);
+        }
+    }
+}
+
+/// Core store-path distribution service.
+pub struct StoreDistributionService {
+    pub(crate) ports: StorePathPorts,
+    pub(crate) options: StoreDistributionOptions,
+    journal: Option<Arc<dyn OperationJournalPort>>,
+    journal_lock: tokio::sync::Mutex<()>,
+    pub(crate) active_ops: StdMutex<BTreeSet<String>>,
+    pub(crate) quarantine: StdMutex<BTreeMap<NodeId, (Timestamp, String)>>,
+    pub(crate) published: StdMutex<BTreeMap<String, PublishedRoot>>,
+    pub(crate) manifest_cache: StdMutex<ManifestCache>,
+    pub(crate) serve_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) peers: Arc<StdMutex<BTreeMap<NodeId, PeerServeState>>>,
+    global_rate: Arc<StdMutex<GlobalRateState>>,
+    pub(crate) request_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for StoreDistributionService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreDistributionService")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreDistributionService {
+    /// Builds the service over its ports and options.
+    pub fn new(ports: StorePathPorts, options: StoreDistributionOptions) -> Self {
+        let manifest_cache = ManifestCache::new(options.manifest_cache_entries);
+        let exports = options.max_concurrent_exports.max(1);
+        Self {
+            ports,
+            options,
+            journal: None,
+            journal_lock: tokio::sync::Mutex::new(()),
+            active_ops: StdMutex::new(BTreeSet::new()),
+            quarantine: StdMutex::new(BTreeMap::new()),
+            published: StdMutex::new(BTreeMap::new()),
+            manifest_cache: StdMutex::new(manifest_cache),
+            serve_semaphore: Arc::new(tokio::sync::Semaphore::new(exports)),
+            peers: Arc::new(StdMutex::new(BTreeMap::new())),
+            global_rate: Arc::new(StdMutex::new(GlobalRateState::default())),
+            request_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Binds a persisted operation journal for pull idempotency/resume.
+    pub fn with_journal(mut self, journal: Arc<dyn OperationJournalPort>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Binds a signing key after construction.
+    pub fn set_signing_key(&mut self, key: Arc<NodeKeypair>) {
+        self.options.node_id = key.node_id();
+        self.options.signing_key = Some(key);
+    }
+
+    /// Access the service ports (tests/diagnostics).
+    pub fn ports(&self) -> &StorePathPorts {
+        &self.ports
+    }
+
+    /// Service options.
+    pub fn options(&self) -> &StoreDistributionOptions {
+        &self.options
+    }
+
+    pub(crate) fn next_request_id(&self, prefix: &str) -> String {
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{}-{seq}", uuid::Uuid::new_v4())
+    }
+
+    pub(crate) fn signer(&self) -> Result<Arc<NodeKeypair>, StorePathError> {
+        self.options.signing_key.clone().ok_or_else(|| {
+            StorePathError::Unavailable("store serving signing key is not configured".into())
+        })
+    }
+
+    /// Startup/reload: cleans stale staging/temp/leases, reloads and verifies
+    /// published roots, and publishes configured static serve paths.
+    pub async fn initialize(&self) -> Result<(), StorePathError> {
+        self.ports.staging.cleanup_temp().await?;
+        self.ports.staging.cleanup_expired().await?;
+        self.ports.gc_leases.cleanup_stale_leases().await?;
+        let now_ts = now();
+        let loaded = self.ports.state.load_published_roots().await?;
+        let mut valid: BTreeMap<String, PublishedRoot> = BTreeMap::new();
+        for entry in loaded {
+            if entry.validate().is_err() {
+                continue;
+            }
+            if entry.is_expired(now_ts) {
+                continue;
+            }
+            match self.local_closure_summary(&entry.root).await {
+                Ok(summary)
+                    if summary.digest == entry.closure_digest
+                        && summary.path_count == entry.path_count
+                        && summary.total_nar_bytes == entry.total_nar_bytes =>
+                {
+                    valid.insert(entry.root.clone(), entry);
+                }
+                _ => {}
+            }
+        }
+        let roots: Vec<PublishedRoot> = valid.values().cloned().collect();
+        self.ports.state.save_published_roots(&roots).await?;
+        {
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *published = valid;
+        }
+        if self.options.serve_enabled {
+            let static_paths = self.options.serve_paths.clone();
+            for path in static_paths {
+                let already = self
+                    .published
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains_key(&path);
+                if !already {
+                    self.publish_closure(&path, "static", None).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a verified closure root for serving and returns its pinned
+    /// reference. `ttl_secs` `None` means no expiry.
+    pub async fn publish_closure(
+        &self,
+        root: &str,
+        owner: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<StoreClosureRef, StorePathError> {
+        nod_domain::store_path::validate_nix_store_path(root)?;
+        validate_label("published root owner", owner)?;
+        let summary = self.local_closure_summary(root).await?;
+        let entry = PublishedRoot {
+            root: root.to_string(),
+            closure_digest: summary.digest,
+            path_count: summary.path_count,
+            total_nar_bytes: summary.total_nar_bytes,
+            owner: owner.to_string(),
+            expires_at: ttl_secs.map(|secs| {
+                now() + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX))
+            }),
+        };
+        entry.validate()?;
+        self.ports.state.put_published_root(&entry).await?;
+        {
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            published.insert(root.to_string(), entry);
+        }
+        Ok(StoreClosureRef {
+            root: root.to_string(),
+            closure_digest: summary.digest,
+            source_node_id: self.options.node_id,
+            source_ticket: self.options.local_ticket.clone(),
+        })
+    }
+
+    /// Removes a published root registration (idempotent).
+    pub async fn unpublish_closure(&self, root: &str) -> Result<(), StorePathError> {
+        self.ports.state.remove_published_root(root).await?;
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(root);
+        Ok(())
+    }
+
+    /// Currently published roots snapshot.
+    pub fn published_roots(&self) -> Vec<PublishedRoot> {
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a source node is currently quarantined.
+    pub fn is_source_quarantined(&self, node: NodeId) -> bool {
+        let now_ts = now();
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        quarantine.retain(|_, (until, _)| *until > now_ts);
+        quarantine.contains_key(&node)
+    }
+
+    pub(crate) fn quarantine_source(&self, node: NodeId, error: &StorePathError) {
+        let ttl = self.options.limits.transfer.quarantine_secs;
+        if ttl == 0 {
+            return;
+        }
+        let until = now() + chrono::Duration::seconds(i64::try_from(ttl).unwrap_or(i64::MAX));
+        let reason = error.code().to_string();
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(node, (until, reason));
+    }
+
+    pub(crate) fn quarantine_snapshot(&self) -> BTreeMap<NodeId, (Timestamp, String)> {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Authorizes a peer for core store serving and enforces global/per-peer
+    /// request rate + concurrency caps.
+    pub(crate) fn authorize_peer(&self, peer: NodeId) -> Result<ServeGuard, StorePathError> {
+        if !self.options.serve_enabled {
+            self.record_denied(peer);
+            return Err(StorePathError::Denied(
+                "store serving is disabled on this node".into(),
+            ));
+        }
+        let Some(grant) = self.options.peer_grants.get(&peer).cloned() else {
+            self.record_denied(peer);
+            return Err(StorePathError::Denied(
+                "peer is not granted store_serve".into(),
+            ));
+        };
+        let now_sec = to_unix_secs(now());
+        {
+            let mut global = self
+                .global_rate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if global.second != Some(now_sec) {
+                global.second = Some(now_sec);
+                global.count = 0;
+            }
+            if self.options.max_requests_per_sec > 0
+                && global.count >= self.options.max_requests_per_sec
+            {
+                let mut peers = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let state = peers.entry(peer).or_default();
+                state.rate_limited = state.rate_limited.saturating_add(1);
+                return Err(StorePathError::RateLimited(
+                    "global store serving request rate cap reached".into(),
+                ));
+            }
+        }
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = peers.entry(peer).or_default();
+        if state.rate_second != Some(now_sec) {
+            state.rate_second = Some(now_sec);
+            state.rate_count = 0;
+        }
+        if grant.max_requests_per_sec > 0 && state.rate_count >= grant.max_requests_per_sec {
+            state.rate_limited = state.rate_limited.saturating_add(1);
+            return Err(StorePathError::RateLimited(
+                "peer store serving request rate cap reached".into(),
+            ));
+        }
+        let concurrency = grant.max_concurrent_requests.max(1);
+        if state.active >= concurrency {
+            state.busy = state.busy.saturating_add(1);
+            return Err(StorePathError::Busy(
+                "peer store serving concurrency cap reached".into(),
+            ));
+        }
+        state.active = state.active.saturating_add(1);
+        state.rate_count = state.rate_count.saturating_add(1);
+        state.requests_served = state.requests_served.saturating_add(1);
+        drop(peers);
+        {
+            let mut global = self
+                .global_rate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if global.second != Some(now_sec) {
+                global.second = Some(now_sec);
+                global.count = 0;
+            }
+            global.count = global.count.saturating_add(1);
+        }
+        let bandwidth_limit = combine_bandwidth(
+            self.options.max_bandwidth_bytes_per_sec,
+            grant.max_bytes_per_sec,
+        );
+        Ok(ServeGuard {
+            peer,
+            peers: self.peers.clone(),
+            bandwidth_limit,
+        })
+    }
+
+    fn record_denied(&self, peer: NodeId) {
+        let mut peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = peers.entry(peer).or_default();
+        state.denied = state.denied.saturating_add(1);
+    }
+
+    pub(crate) fn try_acquire_export_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, StorePathError> {
+        self.serve_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StorePathError::Busy("store export concurrency limit reached".into()))
+    }
+
+    pub(crate) async fn load_published_entry(
+        &self,
+        root: &str,
+    ) -> Result<PublishedRoot, StorePathError> {
+        let entry = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(root)
+            .cloned();
+        let Some(entry) = entry else {
+            return Err(StorePathError::Denied(
+                "requested root is not published for serving".into(),
+            ));
+        };
+        if entry.is_expired(now()) {
+            self.published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(root);
+            let _ = self.ports.state.remove_published_root(root).await;
+            return Err(StorePathError::Denied(
+                "requested root publication expired".into(),
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Local closure summary used by publication/reload verification.
+    pub(crate) async fn local_closure_summary(
+        &self,
+        root: &str,
+    ) -> Result<LocalClosureSummary, StorePathError> {
+        let lease = self.ports.gc_leases.register_export_lease(root).await?;
+        let result = self.local_closure_summary_leased(root).await;
+        let _ = self.ports.gc_leases.release_lease(&lease).await;
+        result
+    }
+
+    pub(crate) async fn local_closure_summary_leased(
+        &self,
+        root: &str,
+    ) -> Result<LocalClosureSummary, StorePathError> {
+        let limits = &self.options.limits.paths;
+        let mut stream = self.ports.nix.query_closure(root, limits).await?;
+        let mut accumulator = nod_domain::store_path::ClosureDigestAccumulator::new(root, limits)?;
+        let mut path_count = 0u64;
+        let mut total_nar_bytes = 0u64;
+        let mut root_seen = false;
+        let result: Result<(), StorePathError> = async {
+            while let Some(batch) = stream.next_batch(256).await? {
+                for entry in batch {
+                    if entry.path == root {
+                        root_seen = true;
+                    }
+                    path_count = path_count.saturating_add(1);
+                    if path_count > limits.max_closure_paths as u64 {
+                        return Err(StorePathError::Limit(format!(
+                            "closure exceeds {} paths",
+                            limits.max_closure_paths
+                        )));
+                    }
+                    total_nar_bytes =
+                        total_nar_bytes.checked_add(entry.nar_size).ok_or_else(|| {
+                            StorePathError::Limit("closure total NAR bytes overflow".into())
+                        })?;
+                    accumulator.push_entry(&entry)?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let _ = stream.close().await;
+        result?;
+        if !root_seen {
+            return Err(StorePathError::Closure(format!(
+                "root `{root}` is missing from local closure"
+            )));
+        }
+        let digest = accumulator.finish()?;
+        Ok(LocalClosureSummary {
+            digest,
+            path_count,
+            total_nar_bytes,
+        })
+    }
+}
+
+/// Summary of a local Nix closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalClosureSummary {
+    pub(crate) digest: ArtifactHash,
+    pub(crate) path_count: u64,
+    pub(crate) total_nar_bytes: u64,
+}
+
+fn combine_bandwidth(global: u64, per_peer: u64) -> u64 {
+    match (global, per_peer) {
+        (0, 0) => 0,
+        (0, value) | (value, 0) => value,
+        (left, right) => left.min(right),
+    }
+}
+
+/// Computes the bounded manifest-cache key for local path metadata.
+pub(crate) fn metadata_cache_key(
+    metadata: &StorePathMetadata,
+) -> Result<ArtifactHash, StorePathError> {
+    let bytes =
+        canonical_json(metadata).map_err(|error| StorePathError::Invalid(error.to_string()))?;
+    Ok(ArtifactHash::of_bytes(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_cache_is_bounded_and_stale_key_changes() {
+        let mut cache = ManifestCache::new(2);
+        let key1 = ArtifactHash::of_bytes(b"1");
+        let key2 = ArtifactHash::of_bytes(b"2");
+        let key3 = ArtifactHash::of_bytes(b"3");
+        let manifest = |path: &str| StorePathManifest {
+            version: 1,
+            store_path: path.into(),
+            nar_hash: nod_domain::store_path::NixSha256::of_bytes(b"nar"),
+            nar_size: 1,
+            chunking: "fastcdc-v1:64/128/512".into(),
+            chunks: vec![nod_domain::store_path::NarChunk {
+                content_hash: ArtifactHash::of_bytes(b"chunk"),
+                offset: 0,
+                raw_len: 1,
+            }],
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            sigs: Vec::new(),
+            provenance: Default::default(),
+            serving_node_id: NodeKeypair::from_secret_bytes([1; 32]).node_id(),
+            signature: None,
+            created_at: nod_domain::time::from_unix_secs(0),
+        };
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        cache.insert(key1, manifest(path));
+        cache.insert(key2, manifest(path));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key1).is_some());
+        cache.insert(key3, manifest(path));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key2).is_none());
+        cache.invalidate(&key3);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn bandwidth_combines_conservatively() {
+        assert_eq!(combine_bandwidth(0, 0), 0);
+        assert_eq!(combine_bandwidth(0, 10), 10);
+        assert_eq!(combine_bandwidth(5, 0), 5);
+        assert_eq!(combine_bandwidth(5, 10), 5);
+    }
+}

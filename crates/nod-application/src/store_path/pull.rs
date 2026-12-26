@@ -1,0 +1,1140 @@
+//! Client-side delta closure pull: signed closure page streaming/verification,
+//! local store delta planning, disk/staging preflight, per-path manifest and
+//! chunk fetch with source fallback/quarantine/resume, staging assembly,
+//! single-path Nix import with preserved metadata, final closure verification,
+//! GC-root registration, idempotency journal and reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nod_domain::artifact::ArtifactHash;
+use nod_domain::idempotency::{JournalError, JournalOutcome, JournalState, OperationJournal};
+use nod_domain::identity::NodeId;
+use nod_domain::ports::store_path::{
+    StorePathChunkStream, StorePathSourcePort, StorePathStagingPort,
+};
+use nod_domain::store_path::{
+    path_hash_key, topological_order, validate_nix_store_path, ClosurePageValidator,
+    StoreClosureBinding, StoreClosureEntry, StoreClosurePage, StoreClosurePageRequest,
+    StoreClosurePullRequest, StorePathCancellation, StorePathChunkRequest, StorePathError,
+    StorePathGcLease, StorePathLimits, StorePathManifest, StorePathManifestRequest,
+    StorePathProgress, StorePathProgressCallback, StorePathScope, StorePathSource,
+    StorePathStageLease, StorePathValidity, StorePullReport, StoreTrustPolicy,
+};
+use nod_domain::time::now;
+
+use super::fetch_plan::{
+    chunk_batches, ordered_sources, should_quarantine, staging_overhead, sum_missing_bytes,
+};
+use super::verify::{fetch_verified_manifest, validate_verified_closure, verify_local_closure};
+use super::StoreDistributionService;
+
+struct PullJournalKey {
+    operation_id: String,
+}
+
+enum PullBegin {
+    Proceed(Option<PullJournalKey>),
+    Replay(StorePullReport),
+}
+
+struct VerifiedClosure {
+    entries: Vec<StoreClosureEntry>,
+    digest: ArtifactHash,
+    source_node_id: NodeId,
+}
+
+struct PullCounters {
+    paths_total: u64,
+    paths_missing: u64,
+    paths_imported: u64,
+    paths_already_present: u64,
+    bytes_missing: u64,
+    bytes_downloaded: u64,
+    chunks_downloaded: u64,
+    chunks_reused: u64,
+    source_node_id: Option<NodeId>,
+    gc_root: Option<String>,
+    import_leases: Vec<StorePathGcLease>,
+}
+
+struct PathOutcome {
+    imported: bool,
+    already_present: bool,
+    bytes_downloaded: u64,
+    chunks_downloaded: u64,
+    chunks_reused: u64,
+    source_node_id: NodeId,
+    import_lease: Option<StorePathGcLease>,
+}
+
+fn normalize_io(error: StorePathError) -> StorePathError {
+    if let StorePathError::Io(detail) = &error {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("no space left") || lower.contains("enospc") {
+            return StorePathError::DiskSpace {
+                required: 0,
+                available: 0,
+            };
+        }
+    }
+    error
+}
+
+fn emit_progress(progress: &Option<StorePathProgressCallback>, event: StorePathProgress) {
+    if let Some(callback) = progress {
+        callback(event);
+    }
+}
+
+impl StoreDistributionService {
+    /// Pulls and verifies one pinned store closure, importing only locally
+    /// missing paths.
+    pub async fn pull_closure(
+        &self,
+        request: StoreClosurePullRequest,
+    ) -> Result<StorePullReport, StorePathError> {
+        self.pull_closure_controlled(request, StorePathCancellation::new(), None)
+            .await
+    }
+
+    /// Pulls with cooperative cancellation and progress callbacks.
+    pub async fn pull_closure_controlled(
+        &self,
+        request: StoreClosurePullRequest,
+        cancellation: StorePathCancellation,
+        progress: Option<StorePathProgressCallback>,
+    ) -> Result<StorePullReport, StorePathError> {
+        request.validate(&self.options.limits.transfer)?;
+        validate_nix_store_path(&request.root)?;
+        let normalized_sources = request.normalized_sources();
+        let digest = request.request_digest()?;
+        let journal_key = match self.begin_pull(&request, digest).await? {
+            PullBegin::Replay(report) => return Ok(report),
+            PullBegin::Proceed(key) => key,
+        };
+        let result = self
+            .pull_inner(&request, &normalized_sources, &cancellation, &progress)
+            .await;
+        self.finish_pull(&journal_key, &request, &result).await;
+        result
+    }
+
+    async fn begin_pull(
+        &self,
+        request: &StoreClosurePullRequest,
+        digest: ArtifactHash,
+    ) -> Result<PullBegin, StorePathError> {
+        let Some(key) = request.idempotency_key.as_deref() else {
+            return Ok(PullBegin::Proceed(None));
+        };
+        let Some(journal) = &self.journal else {
+            return Ok(PullBegin::Proceed(None));
+        };
+        let operation_id = format!("store_pull:{key}:{}", digest.to_hex());
+        let _guard = self.journal_lock.lock().await;
+        let mut loaded = journal.load().map_err(journal_io)?;
+        let outcome = loaded
+            .begin(&operation_id, key, None, "store.pull", now())
+            .map_err(journal_error)?;
+        match outcome {
+            JournalOutcome::Accepted(_) => {
+                journal.save(&loaded).map_err(journal_io)?;
+                self.active_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(operation_id.clone());
+                Ok(PullBegin::Proceed(Some(PullJournalKey { operation_id })))
+            }
+            JournalOutcome::InProgress(_) => {
+                if self
+                    .active_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&operation_id)
+                {
+                    return Err(StorePathError::Busy(format!(
+                        "store pull with idempotency key `{key}` is still in progress"
+                    )));
+                }
+                // Stale in-progress record after crash: resumable under the
+                // same key while staged chunks remain.
+                self.active_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(operation_id.clone());
+                Ok(PullBegin::Proceed(Some(PullJournalKey { operation_id })))
+            }
+            JournalOutcome::Duplicate(record) => match record.state {
+                JournalState::Completed => {
+                    let Some(value) = record.result else {
+                        return Err(StorePathError::Conflict(
+                            "completed idempotent pull has no recorded result".into(),
+                        ));
+                    };
+                    let mut report: StorePullReport =
+                        serde_json::from_value(value).map_err(|error| {
+                            StorePathError::Io(format!(
+                                "cannot decode recorded pull result: {error}"
+                            ))
+                        })?;
+                    report.idempotent_replay = true;
+                    Ok(PullBegin::Replay(report))
+                }
+                JournalState::Cancelled => Err(StorePathError::Cancelled),
+                JournalState::Failed => {
+                    if let Some(error) = record.error {
+                        let code = error
+                            .get("code")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("store.unavailable");
+                        let detail = error
+                            .get("detail")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("previous store pull failed");
+                        Err(StorePathError::from_code(code, detail))
+                    } else {
+                        Err(StorePathError::Conflict(format!(
+                            "store pull with idempotency key `{key}` previously failed"
+                        )))
+                    }
+                }
+                JournalState::InProgress => Err(StorePathError::Busy(format!(
+                    "store pull with idempotency key `{key}` is still in progress"
+                ))),
+            },
+        }
+    }
+
+    async fn finish_pull(
+        &self,
+        key: &Option<PullJournalKey>,
+        request: &StoreClosurePullRequest,
+        result: &Result<StorePullReport, StorePathError>,
+    ) {
+        let Some(key) = key else {
+            return;
+        };
+        self.active_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key.operation_id);
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let _guard = self.journal_lock.lock().await;
+        let Ok(mut loaded) = journal.load() else {
+            return;
+        };
+        let now_ts = now();
+        let update = match result {
+            Ok(report) => match serde_json::to_value(report) {
+                Ok(value) => loaded
+                    .complete(&key.operation_id, value, now_ts)
+                    .map(|_| ()),
+                Err(error) => Err(JournalError::InvalidInput(error.to_string())),
+            },
+            Err(StorePathError::Cancelled) => loaded
+                .cancel(
+                    &key.operation_id,
+                    serde_json::json!({
+                        "root": request.root,
+                        "code": "store.cancelled"
+                    }),
+                    now_ts,
+                )
+                .map(|_| ()),
+            Err(error) => loaded
+                .fail(
+                    &key.operation_id,
+                    serde_json::json!({
+                        "code": error.code(),
+                        "detail": error.detail()
+                    }),
+                    now_ts,
+                )
+                .map(|_| ()),
+        };
+        if update.is_ok() {
+            let _ = journal.save(&loaded);
+        }
+    }
+
+    async fn pull_inner(
+        &self,
+        request: &StoreClosurePullRequest,
+        sources: &[StorePathSource],
+        cancellation: &StorePathCancellation,
+        progress: &Option<StorePathProgressCallback>,
+    ) -> Result<StorePullReport, StorePathError> {
+        cancellation.check()?;
+        emit_progress(
+            progress,
+            StorePathProgress::new(nod_domain::store_path::StorePathPhase::Discover),
+        );
+        let root = &request.root;
+        let lock_timeout =
+            Duration::from_secs(self.options.limits.transfer.request_timeout_secs.max(1));
+        let root_lock = super::locks::lock_root(&*self.ports.locks, root, lock_timeout).await?;
+        cancellation.check()?;
+
+        // 1) Fetch and verify the signed closure graph.
+        let verified = self
+            .fetch_verified_closure(
+                root,
+                request.closure_digest,
+                sources,
+                cancellation,
+                progress,
+            )
+            .await?;
+        cancellation.check()?;
+
+        // 2) Compute the local delta in dependency order.
+        emit_progress(
+            progress,
+            StorePathProgress {
+                phase: nod_domain::store_path::StorePathPhase::Plan,
+                paths_total: verified.entries.len() as u64,
+                ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Plan)
+            },
+        );
+        let order = topological_order(&verified.entries)?;
+        let mut present_count = 0u64;
+        let mut missing: Vec<StoreClosureEntry> = Vec::new();
+        for index in order {
+            cancellation.check()?;
+            let entry = &verified.entries[index];
+            match self.ports.nix.path_validity(&entry.path, entry).await? {
+                StorePathValidity::Valid => present_count += 1,
+                StorePathValidity::Conflict => {
+                    return Err(StorePathError::PathConflict(format!(
+                        "local store path `{}` has a different NAR hash than the verified closure",
+                        entry.path
+                    )))
+                }
+                StorePathValidity::Missing | StorePathValidity::Invalid => {
+                    missing.push(entry.clone());
+                }
+            }
+        }
+        let missing_bytes = sum_missing_bytes(&missing)?;
+        let mut counters = PullCounters {
+            paths_total: verified.entries.len() as u64,
+            paths_missing: missing.len() as u64,
+            paths_imported: 0,
+            paths_already_present: present_count,
+            bytes_missing: missing_bytes,
+            bytes_downloaded: 0,
+            chunks_downloaded: 0,
+            chunks_reused: 0,
+            source_node_id: Some(verified.source_node_id),
+            gc_root: None,
+            import_leases: Vec::new(),
+        };
+        let result: Result<StorePullReport, StorePathError> = async {
+
+            // 3) Disk/staging preflight before any download.
+            if !missing.is_empty() {
+                let sizes: Vec<u64> = missing.iter().map(|entry| entry.nar_size).collect();
+                let overhead = staging_overhead(
+                    &sizes,
+                    self.options.limits.transfer.max_parallel_paths,
+                );
+                let required = missing_bytes.saturating_add(overhead);
+                let available = self.ports.nix.available_bytes().await?;
+                if available < required {
+                    return Err(StorePathError::DiskSpace { required, available });
+                }
+                let stats = self.ports.staging.stats().await?;
+                if stats.effective_max_bytes > 0 {
+                    let used = stats
+                        .used_bytes
+                        .saturating_add(stats.reserved_bytes)
+                        .saturating_add(missing_bytes);
+                    if used > stats.effective_max_bytes {
+                        return Err(StorePathError::StagingQuota(format!(
+                            "staging quota would be exceeded: used {} + reserved {} + missing {} > {}",
+                            stats.used_bytes, stats.reserved_bytes, missing_bytes, stats.effective_max_bytes
+                        )));
+                    }
+                }
+            }
+
+            // 4) Per missing path: manifest/chunks/assembly/import in dependency order.
+            let mut preferred_source = Some(verified.source_node_id);
+            for entry in &missing {
+                cancellation.check()?;
+                let outcome = self
+                    .process_missing_path(
+                        root,
+                        verified.digest,
+                        entry,
+                        sources,
+                        &mut preferred_source,
+                        cancellation,
+                        progress,
+                    )
+                    .await?;
+                counters.source_node_id = Some(outcome.source_node_id);
+                counters.bytes_downloaded = counters
+                    .bytes_downloaded
+                    .saturating_add(outcome.bytes_downloaded);
+                counters.chunks_downloaded = counters
+                    .chunks_downloaded
+                    .saturating_add(outcome.chunks_downloaded);
+                counters.chunks_reused = counters.chunks_reused.saturating_add(outcome.chunks_reused);
+                if outcome.imported {
+                    counters.paths_imported += 1;
+                }
+                if outcome.already_present {
+                    counters.paths_already_present += 1;
+                }
+                if let Some(lease) = outcome.import_lease {
+                    counters.import_leases.push(lease);
+                }
+                if cancellation.is_cancelled() {
+                    self.release_import_leases(&counters.import_leases).await;
+                    return Err(StorePathError::Cancelled);
+                }
+            }
+
+            cancellation.check()?;
+
+            // 5) Final local closure completeness + metadata verification.
+            emit_progress(progress, StorePathProgress {
+                phase: nod_domain::store_path::StorePathPhase::Verify,
+                paths_total: counters.paths_total,
+                paths_done: counters.paths_total,
+                ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Verify)
+            });
+            if let Err(error) = verify_local_closure(
+                &*self.ports.nix,
+                root,
+                &verified.entries,
+                &self.options.limits.paths,
+            )
+            .await
+            {
+                self.release_import_leases(&counters.import_leases).await;
+                return Err(error);
+            }
+
+            // 6) Register the persistent GC root, then release temporary pins.
+            let gc_root = match self.ports.gc_leases.register_persistent_root(root).await {
+                Ok(link) => link,
+                Err(error) => {
+                    self.release_import_leases(&counters.import_leases).await;
+                    return Err(error);
+                }
+            };
+            self.release_import_leases(&counters.import_leases).await;
+            counters.gc_root = Some(gc_root.clone());
+            drop(root_lock);
+
+            Ok(StorePullReport {
+                root: root.clone(),
+                closure_digest: verified.digest,
+                source_node_id: counters.source_node_id,
+                paths_total: counters.paths_total,
+                paths_missing: counters.paths_missing,
+                paths_imported: counters.paths_imported,
+                paths_already_present: counters.paths_already_present,
+                bytes_missing: counters.bytes_missing,
+                bytes_downloaded: counters.bytes_downloaded,
+                chunks_downloaded: counters.chunks_downloaded,
+                chunks_reused: counters.chunks_reused,
+                gc_root: Some(gc_root),
+                idempotent_replay: false,
+            })
+        }
+        .await;
+        if result.is_err() {
+            self.release_import_leases(&counters.import_leases).await;
+        }
+        result
+    }
+
+    async fn release_import_leases(&self, leases: &[StorePathGcLease]) {
+        for lease in leases {
+            let _ = self.ports.gc_leases.release_lease(lease).await;
+        }
+    }
+
+    async fn fetch_verified_closure(
+        &self,
+        root: &str,
+        expected_digest: Option<ArtifactHash>,
+        sources: &[StorePathSource],
+        cancellation: &StorePathCancellation,
+        progress: &Option<StorePathProgressCallback>,
+    ) -> Result<VerifiedClosure, StorePathError> {
+        let Some(source_port) = self.ports.source.clone() else {
+            return Err(StorePathError::Unavailable(
+                "no store-path source transport is configured".into(),
+            ));
+        };
+        let limits = &self.options.limits.paths;
+        let page_size = limits.max_closure_page_entries.min(u16::MAX as usize) as u16;
+        let now_ts = now();
+        let quarantine_snapshot = self.quarantine_snapshot();
+        let candidates = match ordered_sources(
+            sources,
+            &self.options.trust.trusted_nodes,
+            &quarantine_snapshot,
+            now_ts,
+            None,
+        ) {
+            Ok(candidates) => candidates,
+            Err(error) => return Err(error),
+        };
+        let mut last_error: Option<StorePathError> = None;
+        for source in candidates {
+            cancellation.check()?;
+            let request_id = self.next_request_id("closure");
+            let validator =
+                match ClosurePageValidator::new(&request_id, root, expected_digest, limits) {
+                    Ok(validator) => validator,
+                    Err(error) => return Err(error),
+                };
+            let spool_path = match self.ports.staging.create_temp_path("closure-spool").await {
+                Ok(path) => path,
+                Err(error) => return Err(normalize_io(error)),
+            };
+            let spool_result: Result<VerifiedClosure, StorePathError> = async {
+                let mut file = std::fs::File::create(&spool_path).map_err(|error| {
+                    StorePathError::Io(format!("cannot create closure spool: {error}"))
+                })?;
+                let mut entries: Vec<StoreClosureEntry> = Vec::new();
+                let mut offset = 0u64;
+                let mut pages = 0u64;
+                let mut validator = validator;
+                loop {
+                    cancellation.check()?;
+                    let request = StoreClosurePageRequest {
+                        request_id: request_id.clone(),
+                        root: root.to_string(),
+                        closure_digest: expected_digest,
+                        offset,
+                        limit: Some(page_size),
+                    };
+                    let page: StoreClosurePage =
+                        source_port.fetch_closure_page(&source, &request).await?;
+                    self.options.trust.verify_page(source.node_id, &page)?;
+                    let accepted = validator.accept_page(&page)?;
+                    pages += 1;
+                    if pages > limits.max_closure_paths as u64 {
+                        return Err(StorePathError::Limit(
+                            "closure page count exceeds max_closure_paths".into(),
+                        ));
+                    }
+                    for entry in accepted {
+                        let line = serde_json::to_vec(entry)
+                            .map_err(|error| StorePathError::Invalid(error.to_string()))?;
+                        file.write_all(&line)
+                            .and_then(|_| file.write_all(b"\n"))
+                            .map_err(|error| {
+                                StorePathError::Io(format!("cannot write closure spool: {error}"))
+                            })?;
+                        entries.push(entry.clone());
+                    }
+                    emit_progress(
+                        progress,
+                        StorePathProgress {
+                            phase: nod_domain::store_path::StorePathPhase::Closure,
+                            paths_total: page.total_paths,
+                            paths_done: offset + page.entries.len() as u64,
+                            ..StorePathProgress::new(
+                                nod_domain::store_path::StorePathPhase::Closure,
+                            )
+                        },
+                    );
+                    if page.complete {
+                        break;
+                    }
+                    offset = page.next_offset.ok_or_else(|| {
+                        StorePathError::Protocol(
+                            "non-final closure page missing next_offset".into(),
+                        )
+                    })?;
+                }
+                file.flush().map_err(|error| {
+                    StorePathError::Io(format!("cannot flush closure spool: {error}"))
+                })?;
+                let page_digest = validator.finish()?;
+                let digest = validate_verified_closure(
+                    root,
+                    &entries,
+                    limits,
+                    expected_digest,
+                    page_digest,
+                )?;
+                Ok(VerifiedClosure {
+                    entries,
+                    digest,
+                    source_node_id: source.node_id,
+                })
+            }
+            .await;
+            let _ = self.ports.staging.remove_temp_path(&spool_path).await;
+            match spool_result {
+                Ok(verified) => return Ok(verified),
+                Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
+                Err(error) => {
+                    if should_quarantine(&error) {
+                        self.quarantine_source(source.node_id, &error);
+                    }
+                    if matches!(
+                        error,
+                        StorePathError::TrustNode(_) | StorePathError::TrustSignature(_)
+                    ) {
+                        // try next trusted source
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            StorePathError::Unavailable("no usable store source delivered the closure".into())
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_manifest_with_fallback(
+        &self,
+        root: &str,
+        closure_digest: ArtifactHash,
+        entry: &StoreClosureEntry,
+        sources: &[StorePathSource],
+        preferred_source: &mut Option<NodeId>,
+        cancellation: &StorePathCancellation,
+    ) -> Result<(StorePathManifest, NodeId), StorePathError> {
+        let Some(source_port) = self.ports.source.clone() else {
+            return Err(StorePathError::Unavailable(
+                "no store-path source transport is configured".into(),
+            ));
+        };
+        let mut last_error: Option<StorePathError> = None;
+        let now_ts = now();
+        let mut preferred = *preferred_source;
+        let mut failed_sources: BTreeSet<NodeId> = BTreeSet::new();
+        loop {
+            cancellation.check()?;
+            let quarantine_snapshot = self.quarantine_snapshot();
+            let ordered = match ordered_sources(
+                sources,
+                &self.options.trust.trusted_nodes,
+                &quarantine_snapshot,
+                now_ts,
+                preferred,
+            ) {
+                Ok(ordered) => ordered,
+                Err(error) => {
+                    if let Some(last) = last_error {
+                        return Err(last);
+                    }
+                    return Err(error);
+                }
+            };
+            let candidates: Vec<StorePathSource> = ordered
+                .into_iter()
+                .filter(|source| !failed_sources.contains(&source.node_id))
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let mut made_attempt = false;
+            for source in candidates {
+                cancellation.check()?;
+                made_attempt = true;
+                let request = StorePathManifestRequest {
+                    request_id: self.next_request_id("manifest"),
+                    scope: StorePathScope::Core,
+                    store_path: entry.path.clone(),
+                    expected_nar_hash: Some(entry.nar_hash),
+                    closure_binding: Some(StoreClosureBinding {
+                        root: root.to_string(),
+                        closure_digest,
+                    }),
+                    deriver_hint: None,
+                };
+                match fetch_verified_manifest(
+                    &*source_port,
+                    &source,
+                    &request,
+                    entry,
+                    &self.options.limits.paths,
+                    &self.options.trust,
+                    cancellation,
+                )
+                .await
+                {
+                    Ok((manifest, _header)) => {
+                        *preferred_source = Some(source.node_id);
+                        return Ok((manifest, source.node_id));
+                    }
+                    Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
+                    Err(error) => {
+                        failed_sources.insert(source.node_id);
+                        if should_quarantine(&error) {
+                            self.quarantine_source(source.node_id, &error);
+                        }
+                        last_error = Some(error);
+                    }
+                }
+            }
+            if !made_attempt {
+                break;
+            }
+            preferred = None;
+        }
+        Err(last_error.unwrap_or_else(|| {
+            StorePathError::Unavailable(format!(
+                "no store source delivered a manifest for {}",
+                entry.path
+            ))
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_missing_path(
+        &self,
+        root: &str,
+        closure_digest: ArtifactHash,
+        entry: &StoreClosureEntry,
+        sources: &[StorePathSource],
+        preferred_source: &mut Option<NodeId>,
+        cancellation: &StorePathCancellation,
+        progress: &Option<StorePathProgressCallback>,
+    ) -> Result<PathOutcome, StorePathError> {
+        let lock_timeout =
+            Duration::from_secs(self.options.limits.transfer.request_timeout_secs.max(1));
+        let path_lock =
+            super::locks::lock_path(&*self.ports.locks, &entry.path, lock_timeout).await?;
+        cancellation.check()?;
+        match self.ports.nix.path_validity(&entry.path, entry).await? {
+            StorePathValidity::Valid => {
+                return Ok(PathOutcome {
+                    imported: false,
+                    already_present: true,
+                    bytes_downloaded: 0,
+                    chunks_downloaded: 0,
+                    chunks_reused: 0,
+                    source_node_id: preferred_source.unwrap_or(self.options.node_id),
+                    import_lease: None,
+                })
+            }
+            StorePathValidity::Conflict => {
+                return Err(StorePathError::PathConflict(format!(
+                    "local store path `{}` changed to a different NAR hash",
+                    entry.path
+                )))
+            }
+            StorePathValidity::Missing | StorePathValidity::Invalid => {}
+        }
+        let path_hash = path_hash_key(&entry.path)?;
+        emit_progress(
+            progress,
+            StorePathProgress {
+                phase: nod_domain::store_path::StorePathPhase::Manifest,
+                store_path_hash: Some(path_hash.clone()),
+                ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Manifest)
+            },
+        );
+        let (mut manifest, source_node) = self
+            .fetch_manifest_with_fallback(
+                root,
+                closure_digest,
+                entry,
+                sources,
+                preferred_source,
+                cancellation,
+            )
+            .await?;
+        let mut manifest_hash = manifest.manifest_hash()?;
+        let mut manifest_source = source_node;
+        let needs = super::fetch_plan::staged_chunk_needs(&manifest.chunks);
+        let lease = self
+            .ports
+            .staging
+            .acquire_operation("core", &format!("pull-{}", &path_hash[..16]), &needs)
+            .await
+            .map_err(normalize_io)?;
+        let mut temp_path: Option<PathBuf> = None;
+        let result: Result<PathOutcome, StorePathError> = async {
+            let mut staged_hashes: BTreeSet<ArtifactHash> =
+                lease.available_chunks.iter().copied().collect();
+            let mut chunks_reused = 0u64;
+            for chunk in &manifest.chunks {
+                if staged_hashes.contains(&chunk.content_hash) {
+                    // Count reused descriptors only when the hash was already
+                    // staged before this path started downloading.
+                    if lease.available_chunks.contains(&chunk.content_hash) {
+                        chunks_reused = chunks_reused.saturating_add(1);
+                    }
+                }
+            }
+            let mut remaining: BTreeMap<u32, ArtifactHash> = BTreeMap::new();
+            let mut seen_missing = BTreeSet::new();
+            for (index, chunk) in manifest.chunks.iter().enumerate() {
+                if !staged_hashes.contains(&chunk.content_hash)
+                    && seen_missing.insert(chunk.content_hash)
+                {
+                    remaining.insert(index as u32, chunk.content_hash);
+                }
+            }
+            let mut chunks_downloaded = 0u64;
+            let mut bytes_downloaded = 0u64;
+            let mut last_chunk_error: Option<StorePathError> = None;
+            let mut preferred = Some(source_node);
+            while !remaining.is_empty() {
+                cancellation.check()?;
+                let quarantine_snapshot = self.quarantine_snapshot();
+                let candidates = match ordered_sources(
+                    sources,
+                    &self.options.trust.trusted_nodes,
+                    &quarantine_snapshot,
+                    now(),
+                    preferred,
+                ) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        return Err(last_chunk_error.unwrap_or(error))
+                    }
+                };
+                let mut made_progress = false;
+                for source in candidates {
+                    if source.node_id != manifest_source {
+                        // Manifest signatures bind the serving node, so a
+                        // fallback source needs its own signed manifest; the
+                        // deterministic chunk map must remain identical.
+                        let request = StorePathManifestRequest {
+                            request_id: self.next_request_id("manifest"),
+                            scope: StorePathScope::Core,
+                            store_path: entry.path.clone(),
+                            expected_nar_hash: Some(entry.nar_hash),
+                            closure_binding: Some(StoreClosureBinding {
+                                root: root.to_string(),
+                                closure_digest,
+                            }),
+                            deriver_hint: None,
+                        };
+                        let Some(source_port) = self.ports.source.clone() else {
+                            return Err(StorePathError::Unavailable(
+                                "no store-path source transport is configured".into(),
+                            ));
+                        };
+                        match super::verify::fetch_verified_manifest(
+                            &*source_port,
+                            &source,
+                            &request,
+                            entry,
+                            &self.options.limits.paths,
+                            &self.options.trust,
+                            cancellation,
+                        )
+                        .await
+                        {
+                            Ok((new_manifest, _)) => {
+                                if new_manifest.chunks != manifest.chunks
+                                    || new_manifest.nar_hash != manifest.nar_hash
+                                    || new_manifest.nar_size != manifest.nar_size
+                                {
+                                    return Err(StorePathError::ManifestMismatch(
+                                        "fallback source manifest content differs from verified manifest".into(),
+                                    ));
+                                }
+                                manifest_hash = new_manifest.manifest_hash()?;
+                                manifest = new_manifest;
+                                manifest_source = source.node_id;
+                                preferred = Some(source.node_id);
+                            }
+                            Err(StorePathError::Cancelled) => {
+                                return Err(StorePathError::Cancelled)
+                            }
+                            Err(error) => {
+                                if should_quarantine(&error) {
+                                    self.quarantine_source(source.node_id, &error);
+                                }
+                                last_chunk_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    while !remaining.is_empty() {
+                        cancellation.check()?;
+                        let waves = chunk_batches(
+                            &remaining,
+                            self.options.limits.paths.max_chunk_request_entries,
+                        );
+                        let max_parallel = self
+                            .options
+                            .limits
+                            .transfer
+                            .max_parallel_chunks
+                            .max(1);
+                        let wave: Vec<Vec<(u32, ArtifactHash)>> =
+                            waves.into_iter().take(max_parallel).collect();
+                        if wave.is_empty() {
+                            break;
+                        }
+                        let Some(source_port) = self.ports.source.clone() else {
+                            return Err(StorePathError::Unavailable(
+                                "no store-path source transport is configured".into(),
+                            ));
+                        };
+                        let staging = self.ports.staging.clone();
+                        let manifest_arc = std::sync::Arc::new(manifest.clone());
+                        let batch_progress: std::sync::Arc<
+                            std::sync::Mutex<Vec<(u32, ArtifactHash, u64)>>,
+                        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for batch in wave {
+                            let request = StorePathChunkRequest {
+                                request_id: self.next_request_id("chunks"),
+                                scope: StorePathScope::Core,
+                                store_path: entry.path.clone(),
+                                manifest_hash,
+                                chunks: batch.iter().map(|(index, _)| *index).collect(),
+                            };
+                            join_set.spawn(fetch_chunk_batch_task(
+                                source_port.clone(),
+                                source.clone(),
+                                request,
+                                manifest_arc.clone(),
+                                batch,
+                                lease.clone(),
+                                staging.clone(),
+                                self.options.limits.paths.clone(),
+                                cancellation.clone(),
+                                batch_progress.clone(),
+                            ));
+                        }
+                        let mut failures: Vec<StorePathError> = Vec::new();
+                        let mut cancelled = false;
+                        while let Some(joined) = join_set.join_next().await {
+                            match joined {
+                                Ok(Ok(())) => {}
+                                Ok(Err(StorePathError::Cancelled)) => {
+                                    cancelled = true;
+                                }
+                                Ok(Err(error)) => failures.push(error),
+                                Err(error) => {
+                                    failures.push(StorePathError::Io(format!(
+                                        "chunk fetch task failed: {error}"
+                                    )));
+                                }
+                            }
+                        }
+                        let downloaded = batch_progress
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        for (index, hash, raw_len) in downloaded {
+                            if remaining.remove(&index).is_some() {
+                                staged_hashes.insert(hash);
+                                chunks_downloaded += 1;
+                                bytes_downloaded = bytes_downloaded.saturating_add(raw_len);
+                            }
+                        }
+                        if cancelled {
+                            return Err(StorePathError::Cancelled);
+                        }
+                        if let Some(error) = failures.into_iter().next() {
+                            if should_quarantine(&error) {
+                                self.quarantine_source(source.node_id, &error);
+                            }
+                            last_chunk_error = Some(error);
+                            break;
+                        }
+                        made_progress = true;
+                        preferred = Some(source.node_id);
+                        emit_progress(progress, StorePathProgress {
+                            phase: nod_domain::store_path::StorePathPhase::Chunk,
+                            store_path_hash: Some(path_hash.clone()),
+                            bytes_done: bytes_downloaded,
+                            bytes_total: manifest.nar_size,
+                            ..StorePathProgress::new(
+                                nod_domain::store_path::StorePathPhase::Chunk,
+                            )
+                        });
+                    }
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+                if !remaining.is_empty() && !made_progress {
+                    return Err(last_chunk_error.unwrap_or_else(|| {
+                        StorePathError::Unavailable(
+                            "all store sources failed while fetching chunks".into(),
+                        )
+                    }));
+                }
+            }
+
+            cancellation.check()?;
+            let temp = self
+                .ports
+                .staging
+                .create_temp_path("import")
+                .await
+                .map_err(normalize_io)?;
+            temp_path = Some(temp.clone());
+            self.ports
+                .staging
+                .assemble_chunks(
+                    "core",
+                    &manifest,
+                    &temp,
+                    &self.options.limits.paths,
+                )
+                .await
+                .map_err(normalize_io)?;
+            cancellation.check()?;
+            emit_progress(progress, StorePathProgress {
+                phase: nod_domain::store_path::StorePathPhase::Import,
+                store_path_hash: Some(path_hash.clone()),
+                ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Import)
+            });
+            let imported = self
+                .ports
+                .nix
+                .import_nar(&temp, &manifest, &self.options.limits.paths)
+                .await?;
+            if let Err(error) = self.ports.staging.remove_temp_path(&temp).await {
+                return Err(normalize_io(error));
+            }
+            temp_path = None;
+            let all_hashes: Vec<ArtifactHash> =
+                manifest.chunks.iter().map(|chunk| chunk.content_hash).collect();
+            self.ports
+                .staging
+                .finish_success(&lease, &all_hashes)
+                .await
+                .map_err(normalize_io)?;
+            let import_lease = self
+                .ports
+                .gc_leases
+                .register_import_lease(
+                    std::slice::from_ref(&entry.path),
+                    &format!("pull-{}", &path_hash[..16]),
+                )
+                .await?;
+            Ok(PathOutcome {
+                imported: !imported.already_present,
+                already_present: imported.already_present,
+                bytes_downloaded,
+                chunks_downloaded,
+                chunks_reused,
+                source_node_id: source_node,
+                import_lease: Some(import_lease),
+            })
+        }
+        .await;
+        if result.is_err() {
+            if let Some(path) = temp_path.take() {
+                let _ = self.ports.staging.remove_temp_path(&path).await;
+            }
+            let _ = self.ports.staging.finish_failure(&lease).await;
+        }
+        drop(path_lock);
+        result
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_chunk_batch_task(
+    source_port: std::sync::Arc<dyn StorePathSourcePort>,
+    source: StorePathSource,
+    request: StorePathChunkRequest,
+    manifest: std::sync::Arc<StorePathManifest>,
+    batch: Vec<(u32, ArtifactHash)>,
+    lease: StorePathStageLease,
+    staging: std::sync::Arc<dyn StorePathStagingPort>,
+    limits: StorePathLimits,
+    cancellation: StorePathCancellation,
+    progress: std::sync::Arc<std::sync::Mutex<Vec<(u32, ArtifactHash, u64)>>>,
+) -> Result<(), StorePathError> {
+    let mut stream: Box<dyn StorePathChunkStream> =
+        source_port.open_chunk_stream(&source, &request).await?;
+    let result: Result<(), StorePathError> = async {
+        let manifest_hash = manifest.manifest_hash()?;
+        let expected_indices: BTreeSet<u32> = batch.iter().map(|(index, _)| *index).collect();
+        let mut received: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            cancellation.check()?;
+            let Some(chunk) = stream.next_chunk().await? else {
+                break;
+            };
+            if chunk.request_id != request.request_id
+                || chunk.scope != request.scope
+                || chunk.store_path != request.store_path
+                || chunk.manifest_hash != manifest_hash
+            {
+                return Err(StorePathError::Chunk(
+                    "chunk stream response binding mismatch".into(),
+                ));
+            }
+            if !expected_indices.contains(&chunk.chunk_index) || !received.insert(chunk.chunk_index)
+            {
+                return Err(StorePathError::Chunk(format!(
+                    "unexpected or duplicate chunk index {} in stream",
+                    chunk.chunk_index
+                )));
+            }
+            let descriptor = manifest
+                .chunks
+                .get(chunk.chunk_index as usize)
+                .ok_or_else(|| {
+                    StorePathError::Chunk("chunk index out of manifest bounds".into())
+                })?;
+            chunk.validate_descriptor(descriptor, chunk.chunk_index, &limits)?;
+            staging
+                .put_chunk(
+                    &lease,
+                    &descriptor.content_hash,
+                    &chunk.data,
+                    limits.normalized_chunk_bytes(),
+                )
+                .await
+                .map_err(normalize_io)?;
+            progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((chunk.chunk_index, descriptor.content_hash, chunk.raw_len));
+            if received.len() == expected_indices.len() {
+                break;
+            }
+        }
+        if received.len() != expected_indices.len() {
+            return Err(StorePathError::Unavailable(
+                "chunk stream ended before all requested chunks were received".into(),
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    let _ = stream.close().await;
+    result
+}
+
+fn journal_error(error: JournalError) -> StorePathError {
+    match error {
+        JournalError::IdempotencyConflict(key) => StorePathError::Conflict(format!(
+            "idempotency key `{key}` was already used for a different store pull"
+        )),
+        JournalError::CapacityExceeded => {
+            StorePathError::Busy("operation journal capacity exceeded".into())
+        }
+        other => StorePathError::Io(other.to_string()),
+    }
+}
+
+fn journal_io(error: nod_domain::errors::NodError) -> StorePathError {
+    StorePathError::Io(error.to_string())
+}
+
+#[allow(dead_code)]
+fn _journal_state_marker(_: &OperationJournal, _: JournalState, _: &StoreTrustPolicy) {}

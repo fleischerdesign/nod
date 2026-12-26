@@ -27,6 +27,11 @@ use nod_domain::identity::{
     RotationStatement, Signature,
 };
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
+use nod_domain::store_path::{ChunkingSpec, StorePathLimits};
+pub use nod_domain::store_path::{
+    StoreClosurePage, StoreClosurePageRequest, StorePathChunkRequest, StorePathManifestChunkPage,
+    StorePathManifestHeader, StorePathManifestRequest, StorePathScope,
+};
 use nod_domain::time::Timestamp;
 use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal, SignedRequest};
 
@@ -40,6 +45,7 @@ const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_CHUNK_WIRE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_CHUNK_QUERY_ENTRIES: usize = 100_000;
+const MAX_STORE_PATH_CHUNK_WIRE_BYTES: usize = 1024 * 1024;
 
 /// Transport envelope carrying correlation metadata and one protocol message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -152,6 +158,22 @@ pub enum Message {
     CacheChunkData(CacheChunkData),
     /// Terminal marker for a cache peer chunk stream.
     CacheChunkEnd(CacheChunkEnd),
+    /// Core/cache store-path closure page request (`store-path-v1`).
+    StoreClosurePageRequest(StoreClosurePageRequest),
+    /// Signed store-path closure page response.
+    StoreClosurePage(StoreClosurePage),
+    /// Store-path manifest stream request (`store-path-v1`).
+    StorePathManifestRequest(StorePathManifestRequest),
+    /// Store-path manifest header response.
+    StorePathManifestHeader(StorePathManifestHeader),
+    /// Store-path manifest chunk descriptor page.
+    StorePathManifestChunkPage(StorePathManifestChunkPage),
+    /// Store-path chunk stream request.
+    StorePathChunkRequest(StorePathChunkRequest),
+    /// One verified raw store-path chunk.
+    StorePathChunkData(StorePathChunkData),
+    /// Terminal marker for a store-path chunk stream.
+    StorePathChunkEnd(StorePathChunkEnd),
     /// Build request.
     BuildRequest(BuildRequest),
     /// Build result.
@@ -251,6 +273,24 @@ impl Message {
             Message::CacheChunkRequest(value) => value.validate(),
             Message::CacheChunkData(value) => value.validate(),
             Message::CacheChunkEnd(value) => value.validate(),
+            Message::StoreClosurePageRequest(value) => value
+                .validate(&StorePathLimits::default())
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::StoreClosurePage(value) => value
+                .validate_structure(&StorePathLimits::default())
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::StorePathManifestRequest(value) => value
+                .validate()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::StorePathManifestHeader(value) => value
+                .validate(&StorePathLimits::default())
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::StorePathManifestChunkPage(value) => validate_store_path_chunk_page(value),
+            Message::StorePathChunkRequest(value) => value
+                .validate(&StorePathLimits::default())
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
+            Message::StorePathChunkData(value) => value.validate(),
+            Message::StorePathChunkEnd(value) => value.validate(),
             Message::BuildRequest(value) => value.validate(),
             Message::BuildResult(value) => value.validate(),
             Message::BuildLease(value) => value
@@ -1484,6 +1524,117 @@ impl CacheChunkEnd {
     pub fn validate(&self) -> Result<(), ProtocolFailure> {
         validate_text("request_id", &self.request_id, MAX_ID_LEN, false)
     }
+}
+
+/// One verified raw chunk in a store-path chunk stream (wire base64 form).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorePathChunkData {
+    /// Request id.
+    pub request_id: String,
+    /// Authorization scope of the authorized manifest.
+    pub scope: StorePathScope,
+    /// Store path of the authorized manifest.
+    pub store_path: String,
+    /// Authorized manifest hash.
+    pub manifest_hash: ArtifactHash,
+    /// Chunk index in the manifest.
+    pub chunk_index: u32,
+    /// Raw BLAKE3 chunk content hash.
+    pub content_hash: ArtifactHash,
+    /// Raw chunk length in bytes.
+    pub raw_len: u64,
+    /// Base64-encoded raw chunk bytes.
+    pub data_base64: String,
+}
+
+impl StorePathChunkData {
+    /// Validates fields and bounded chunk payload.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
+        self.scope
+            .validate()
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        validate_nix_store_path(&self.store_path)
+            .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+        if self.raw_len == 0 || self.raw_len > MAX_STORE_PATH_CHUNK_WIRE_BYTES as u64 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "store-path chunk raw_len is outside the wire bound".into(),
+            ));
+        }
+        if self.data_base64.len() > MAX_STORE_PATH_CHUNK_WIRE_BYTES * 2 {
+            return Err(ProtocolFailure::InvalidMessage(
+                "store-path chunk base64 payload exceeds bound".into(),
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| {
+                ProtocolFailure::InvalidMessage("store-path chunk is not valid base64".into())
+            })?;
+        if decoded.len() > MAX_STORE_PATH_CHUNK_WIRE_BYTES {
+            return Err(ProtocolFailure::InvalidMessage(format!(
+                "store-path chunk exceeds {MAX_STORE_PATH_CHUNK_WIRE_BYTES} bytes"
+            )));
+        }
+        if decoded.len() as u64 != self.raw_len {
+            return Err(ProtocolFailure::InvalidMessage(
+                "store-path chunk raw_len does not match decoded length".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Terminal marker for a store-path chunk stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorePathChunkEnd {
+    /// Request id.
+    pub request_id: String,
+    /// Chunks sent in the stream.
+    pub chunks_sent: u32,
+    /// Raw bytes sent in the stream.
+    pub bytes_sent: u64,
+}
+
+impl StorePathChunkEnd {
+    /// Validates fields.
+    pub fn validate(&self) -> Result<(), ProtocolFailure> {
+        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)
+    }
+}
+
+fn validate_store_path_chunk_page(
+    page: &StorePathManifestChunkPage,
+) -> Result<(), ProtocolFailure> {
+    validate_text("request_id", &page.request_id, MAX_ID_LEN, false)?;
+    page.scope
+        .validate()
+        .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+    validate_nix_store_path(&page.store_path)
+        .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string()))?;
+    let limits = StorePathLimits::default();
+    if page.chunks.len() > limits.max_closure_page_entries {
+        return Err(ProtocolFailure::InvalidMessage(format!(
+            "store-path manifest chunk page exceeds {} chunks",
+            limits.max_closure_page_entries
+        )));
+    }
+    if page.chunks.is_empty() && !page.complete {
+        return Err(ProtocolFailure::InvalidMessage(
+            "non-final store-path manifest chunk page must not be empty".into(),
+        ));
+    }
+    let spec = ChunkingSpec::default();
+    for chunk in &page.chunks {
+        if chunk.raw_len == 0 || chunk.raw_len > u64::from(spec.max) {
+            return Err(ProtocolFailure::InvalidMessage(
+                "store-path manifest chunk length is outside defaults".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Build request.

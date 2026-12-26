@@ -4,10 +4,15 @@
 
 pub mod chunking;
 pub mod gc_roots;
+pub mod iroh_client;
+pub mod locks;
 pub mod nar;
 pub mod nix;
+pub mod runtime;
+pub mod server;
 pub mod spool;
 pub mod staging;
+pub mod state;
 
 pub use chunking::{chunk_slice, ChunkingParams, FastCdcReader};
 pub use gc_roots::LocalStorePathGcRoots;

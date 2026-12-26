@@ -27,9 +27,9 @@ use nod_domain::ports::store_path::{
 };
 use nod_domain::store_path::path::NixSha256;
 use nod_domain::store_path::{
-    validate_ca_field, validate_nix_store_path, ExportedNar, StoreClosureEntry, StorePathError,
-    StorePathGcLease, StorePathImportOutcome, StorePathLimits, StorePathManifest,
-    StorePathMetadata, StorePathValidity,
+    validate_ca_field, validate_nix_store_path, ChunkingSpec, ExportedNar, NarChunk,
+    StoreClosureEntry, StorePathError, StorePathGcLease, StorePathImportOutcome, StorePathLimits,
+    StorePathManifest, StorePathMetadata, StorePathValidity,
 };
 use nod_domain::time::to_unix_secs;
 
@@ -456,7 +456,7 @@ impl LocalStorePathNix {
             });
         }
         let nar_limits = NarValidationLimits {
-            max_nar_bytes: max_nar_bytes,
+            max_nar_bytes,
             ..Default::default()
         };
         if let Err(error) = validate_nar_file_with_limits(destination, &nar_limits) {
@@ -1265,6 +1265,60 @@ impl StorePathNixPort for LocalStorePathNix {
         };
         metadata.validate_with_limits(limits)?;
         self.import_nar_metadata(nar_path, &metadata, limits).await
+    }
+
+    async fn chunk_nar_file(
+        &self,
+        nar_path: &Path,
+        chunking: &ChunkingSpec,
+        limits: &StorePathLimits,
+    ) -> Result<Vec<NarChunk>, StorePathError> {
+        chunking.validate()?;
+        limits.validate()?;
+        let nar_path = nar_path.to_path_buf();
+        let spec = *chunking;
+        let limits = limits.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<NarChunk>, StorePathError> {
+            let file = File::open(&nar_path).map_err(|error| {
+                StorePathError::Io(format!(
+                    "cannot open NAR {} for chunking: {error}",
+                    nar_path.display()
+                ))
+            })?;
+            let mut reader =
+                crate::store_path::chunking::FastCdcReader::new(BufReader::new(file), spec);
+            let mut chunks = Vec::new();
+            let mut offset = 0u64;
+            while let Some(data) = reader
+                .next_chunk()
+                .map_err(|error| StorePathError::Io(format!("cannot chunk NAR: {error}")))?
+            {
+                if chunks.len() >= limits.max_chunks {
+                    return Err(StorePathError::Limit(format!(
+                        "chunk count exceeds max_chunks {}",
+                        limits.max_chunks
+                    )));
+                }
+                let raw_len = data.len() as u64;
+                if raw_len == 0 || raw_len > limits.normalized_chunk_bytes() {
+                    return Err(StorePathError::Limit(format!(
+                        "chunk length {raw_len} exceeds max_chunk_bytes {}",
+                        limits.normalized_chunk_bytes()
+                    )));
+                }
+                chunks.push(NarChunk {
+                    content_hash: nod_domain::artifact::ArtifactHash::of_bytes(&data),
+                    offset,
+                    raw_len,
+                });
+                offset = offset
+                    .checked_add(raw_len)
+                    .ok_or_else(|| StorePathError::Limit("NAR chunk offset overflow".into()))?;
+            }
+            Ok(chunks)
+        })
+        .await
+        .map_err(|error| StorePathError::Io(format!("chunking task failed: {error}")))?
     }
 
     async fn path_validity(

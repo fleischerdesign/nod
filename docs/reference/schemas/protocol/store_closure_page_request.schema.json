@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Request to fetch one closure page.",
+  "properties": {
+    "closure_digest": {
+      "default": null,
+      "description": "Optional expected closure digest to detect stale source closures.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "default": null,
+      "description": "Optional requested page size; server caps by limits.",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offset": {
+      "description": "Offset of the first entry to return.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "request_id": {
+      "description": "Request id echoed in the response page/error.",
+      "type": "string"
+    },
+    "root": {
+      "description": "Root store path of the closure.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "root",
+    "offset"
+  ],
+  "title": "StoreClosurePageRequest",
+  "type": "object"
+}

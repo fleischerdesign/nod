@@ -3968,6 +3968,35 @@
       ],
       "type": "object"
     },
+    "NarChunk2": {
+      "additionalProperties": false,
+      "description": "One contiguous raw NAR chunk descriptor in a manifest.",
+      "properties": {
+        "content_hash": {
+          "description": "BLAKE3-256 hash of the raw chunk bytes.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Byte offset in the uncompressed NAR.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw_len": {
+          "description": "Raw chunk length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_hash",
+        "offset",
+        "raw_len"
+      ],
+      "type": "object"
+    },
     "NetworkPolicy": {
       "description": "Semantic step network requirement/policy.",
       "oneOf": [
@@ -5303,6 +5332,676 @@
       "description": "Open validated step id identifier.",
       "type": "string"
     },
+    "StoreClosureBinding": {
+      "additionalProperties": false,
+      "description": "Published root/closure binding carried by manifest requests.",
+      "properties": {
+        "closure_digest": {
+          "description": "Published deterministic closure digest.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "root": {
+          "description": "Published root store path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "closure_digest"
+      ],
+      "type": "object"
+    },
+    "StoreClosureEntry": {
+      "additionalProperties": false,
+      "description": "One store path entry in a closure graph.",
+      "properties": {
+        "ca": {
+          "default": null,
+          "description": "Nix CA field, when content-addressed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_addressed": {
+          "default": false,
+          "description": "Whether the path is content-addressed.",
+          "type": "boolean"
+        },
+        "deriver": {
+          "default": null,
+          "description": "Deriver store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nar_hash": {
+          "description": "SHA-256 of the raw NAR.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Raw NAR size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Full store path.",
+          "type": "string"
+        },
+        "references": {
+          "default": [],
+          "description": "Direct references of the path, sorted and unique.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sigs": {
+          "default": [],
+          "description": "Nix signatures preserved from the source store.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "nar_hash",
+        "nar_size"
+      ],
+      "type": "object"
+    },
+    "StoreClosurePage": {
+      "additionalProperties": false,
+      "description": "One signed page of a closure graph.",
+      "properties": {
+        "closure_digest": {
+          "description": "Deterministic closure digest this page belongs to.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "complete": {
+          "description": "Whether this is the final page.",
+          "type": "boolean"
+        },
+        "entries": {
+          "description": "Sorted entries in this page (bounded page size).",
+          "items": {
+            "$ref": "#/$defs/StoreClosureEntry"
+          },
+          "type": "array"
+        },
+        "next_offset": {
+          "default": null,
+          "description": "Offset of the next page; `None` on the final page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Offset of the first entry in the complete sorted closure entry list.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_index": {
+          "description": "Zero-based monotonic page index.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id echoed from the page request.",
+          "type": "string"
+        },
+        "root": {
+          "description": "Root store path of the closure.",
+          "type": "string"
+        },
+        "serving_node_id": {
+          "description": "Node that signed this page.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "default": null,
+          "description": "Ed25519 signature over canonical page bytes without this field.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_paths": {
+          "description": "Total number of paths in the closure.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Closure page format version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "request_id",
+        "root",
+        "closure_digest",
+        "page_index",
+        "offset",
+        "total_paths",
+        "entries",
+        "complete",
+        "serving_node_id"
+      ],
+      "type": "object"
+    },
+    "StoreClosurePageRequest": {
+      "additionalProperties": false,
+      "description": "Request to fetch one closure page.",
+      "properties": {
+        "closure_digest": {
+          "default": null,
+          "description": "Optional expected closure digest to detect stale source closures.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "Optional requested page size; server caps by limits.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Offset of the first entry to return.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id echoed in the response page/error.",
+          "type": "string"
+        },
+        "root": {
+          "description": "Root store path of the closure.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "root",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "StorePathChunkData": {
+      "additionalProperties": false,
+      "description": "One verified raw chunk in a store-path chunk stream (wire base64 form).",
+      "properties": {
+        "chunk_index": {
+          "description": "Chunk index in the manifest.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "content_hash": {
+          "description": "Raw BLAKE3 chunk content hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "data_base64": {
+          "description": "Base64-encoded raw chunk bytes.",
+          "type": "string"
+        },
+        "manifest_hash": {
+          "description": "Authorized manifest hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "raw_len": {
+          "description": "Raw chunk length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/StorePathScope",
+          "description": "Authorization scope of the authorized manifest."
+        },
+        "store_path": {
+          "description": "Store path of the authorized manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope",
+        "store_path",
+        "manifest_hash",
+        "chunk_index",
+        "content_hash",
+        "raw_len",
+        "data_base64"
+      ],
+      "type": "object"
+    },
+    "StorePathChunkEnd": {
+      "additionalProperties": false,
+      "description": "Terminal marker for a store-path chunk stream.",
+      "properties": {
+        "bytes_sent": {
+          "description": "Raw bytes sent in the stream.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks_sent": {
+          "description": "Chunks sent in the stream.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "chunks_sent",
+        "bytes_sent"
+      ],
+      "type": "object"
+    },
+    "StorePathChunkRequest": {
+      "description": "Client chunk stream request for an authorized manifest.",
+      "properties": {
+        "chunks": {
+          "default": [],
+          "description": "Requested chunk indices; empty requests all chunks.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "manifest_hash": {
+          "description": "Authorized canonical manifest hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "request_id": {
+          "description": "Request id echoed in chunk data/error messages.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/StorePathScope",
+          "description": "Authorization scope."
+        },
+        "store_path": {
+          "description": "Store path of the authorized manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope",
+        "store_path",
+        "manifest_hash"
+      ],
+      "type": "object"
+    },
+    "StorePathManifestChunkPage": {
+      "additionalProperties": false,
+      "description": "One page of streamed manifest chunk descriptors.",
+      "properties": {
+        "chunks": {
+          "description": "Chunk descriptors in this page (contiguous, ordered).",
+          "items": {
+            "$ref": "#/$defs/NarChunk2"
+          },
+          "type": "array"
+        },
+        "complete": {
+          "description": "Whether this is the final descriptor page.",
+          "type": "boolean"
+        },
+        "manifest_hash": {
+          "description": "Canonical manifest hash from the header.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "page_index": {
+          "description": "Monotonic zero-based page index.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "description": "Request id echoed from the header.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/StorePathScope",
+          "description": "Authorization scope echoed from the header."
+        },
+        "store_path": {
+          "description": "Store path of the streamed manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope",
+        "store_path",
+        "manifest_hash",
+        "page_index",
+        "chunks",
+        "complete"
+      ],
+      "type": "object"
+    },
+    "StorePathManifestHeader": {
+      "additionalProperties": false,
+      "description": "Header of a streamed manifest (all fields except chunks and signature).",
+      "properties": {
+        "ca": {
+          "default": null,
+          "description": "Optional CA field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chunk_count": {
+          "description": "Total number of chunk descriptors.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunking": {
+          "description": "Versioned chunking identifier.",
+          "type": "string"
+        },
+        "created_at": {
+          "description": "Manifest creation time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "deriver": {
+          "default": null,
+          "description": "Deriver store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest_hash": {
+          "description": "Canonical manifest hash.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "nar_hash": {
+          "description": "SHA-256 of the raw uncompressed NAR.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": "string"
+        },
+        "nar_size": {
+          "description": "Size of the raw uncompressed NAR.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provenance": {
+          "$ref": "#/$defs/StorePathProvenance",
+          "default": {
+            "builder": null,
+            "builder_node_id": null,
+            "built_at": null,
+            "derivation": null,
+            "inputs_hash": null,
+            "metadata": {},
+            "source": null
+          },
+          "description": "Provenance metadata."
+        },
+        "references": {
+          "default": [],
+          "description": "Sorted unique references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "description": "Request id echoed in response.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/StorePathScope",
+          "description": "Authorization scope (core or cache namespace)."
+        },
+        "serving_node_id": {
+          "description": "Serving node identity.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Ed25519 signature over canonical manifest bytes without signature.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sigs": {
+          "default": [],
+          "description": "Nix signatures.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "store_path": {
+          "description": "Full store path this NAR belongs to.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Manifest format version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope",
+        "version",
+        "store_path",
+        "nar_hash",
+        "nar_size",
+        "chunking",
+        "serving_node_id",
+        "created_at",
+        "manifest_hash",
+        "chunk_count"
+      ],
+      "type": "object"
+    },
+    "StorePathManifestRequest": {
+      "description": "Closure binding inside a core-scope manifest request.",
+      "properties": {
+        "closure_binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreClosureBinding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Published root/closure binding (required for core scope)."
+        },
+        "deriver_hint": {
+          "default": null,
+          "description": "Optional derivation store path hint (used by cache build-through\npolicy; ignored for core without authorization).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_nar_hash": {
+          "default": null,
+          "description": "Optional expected NAR hash to detect stale source metadata.",
+          "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "Request id echoed in response messages.",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/StorePathScope",
+          "description": "Authorization scope (core requires closure binding)."
+        },
+        "store_path": {
+          "description": "Requested store path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope",
+        "store_path"
+      ],
+      "type": "object"
+    },
+    "StorePathProvenance": {
+      "additionalProperties": false,
+      "description": "Non-secret provenance attached to a store-path manifest.",
+      "properties": {
+        "builder": {
+          "default": null,
+          "description": "Builder label or agent name, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Building node identity, when known (evidence only; never grants trust).",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "built_at": {
+          "default": null,
+          "description": "Build/publication timestamp, when known.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "derivation": {
+          "default": null,
+          "description": "Derivation store path, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs_hash": {
+          "default": null,
+          "description": "Hash of build inputs, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Additional small, non-secret metadata.",
+          "type": "object"
+        },
+        "source": {
+          "default": null,
+          "description": "Source label (`local`, `http`, `cli`, ...).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SubscriptionAccepted": {
       "additionalProperties": false,
       "description": "Subscription accepted.",
@@ -6164,6 +6863,142 @@
         },
         "type": {
           "const": "cache_chunk_end",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Core/cache store-path closure page request (`store-path-v1`).",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StoreClosurePageRequest"
+        },
+        "type": {
+          "const": "store_closure_page_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Signed store-path closure page response.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StoreClosurePage"
+        },
+        "type": {
+          "const": "store_closure_page",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Store-path manifest stream request (`store-path-v1`).",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathManifestRequest"
+        },
+        "type": {
+          "const": "store_path_manifest_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Store-path manifest header response.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathManifestHeader"
+        },
+        "type": {
+          "const": "store_path_manifest_header",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Store-path manifest chunk descriptor page.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathManifestChunkPage"
+        },
+        "type": {
+          "const": "store_path_manifest_chunk_page",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Store-path chunk stream request.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathChunkRequest"
+        },
+        "type": {
+          "const": "store_path_chunk_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "One verified raw store-path chunk.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathChunkData"
+        },
+        "type": {
+          "const": "store_path_chunk_data",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Terminal marker for a store-path chunk stream.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/StorePathChunkEnd"
+        },
+        "type": {
+          "const": "store_path_chunk_end",
           "type": "string"
         }
       },

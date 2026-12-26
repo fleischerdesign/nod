@@ -32,4 +32,5 @@ pub mod pull;
 pub mod remote_security;
 pub mod rollout;
 pub mod selection;
+pub mod store_path;
 pub mod use_cases;

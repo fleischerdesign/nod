@@ -439,8 +439,10 @@ mod tests {
 
     #[test]
     fn bounds_reject_deep_and_oversized_nars() {
-        let mut limits = NarValidationLimits::default();
-        limits.max_entries = 0;
+        let limits = NarValidationLimits {
+            max_entries: 0,
+            ..Default::default()
+        };
         assert!(matches!(
             validate_nar_reader_with_limits(empty_dir_nar().as_slice(), &limits),
             Err(StorePathError::Limit(_))

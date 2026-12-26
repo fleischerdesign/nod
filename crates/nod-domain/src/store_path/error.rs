@@ -161,6 +161,54 @@ impl StorePathError {
         }
     }
 
+    /// Reconstructs a typed error from its stable `store.*` code (protocol
+    /// error envelopes) and bounded detail text.
+    pub fn from_code(code: &str, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        match code {
+            "store.invalid" => StorePathError::Invalid(detail),
+            "store.path" => StorePathError::Path(detail),
+            "store.limit" => StorePathError::Limit(detail),
+            "store.trust.node" => StorePathError::TrustNode(detail),
+            "store.trust.signature" => StorePathError::TrustSignature(detail),
+            "store.trust.nix" => StorePathError::TrustNix(detail),
+            "store.trust.nix.revoked" => StorePathError::TrustNixRevoked(detail),
+            "store.denied" => StorePathError::Denied(detail),
+            "store.not_found" => StorePathError::NotFound(detail),
+            "store.closure" => StorePathError::Closure(detail),
+            "store.closure.mismatch" => StorePathError::ClosureMismatch(detail),
+            "store.closure.stale" => StorePathError::ClosureStale(detail),
+            "store.manifest.stale" => StorePathError::ManifestStale(detail),
+            "store.manifest.mismatch" => StorePathError::ManifestMismatch(detail),
+            "store.hash_mismatch" => StorePathError::HashMismatch {
+                expected: detail,
+                actual: String::new(),
+            },
+            "store.chunk" => StorePathError::Chunk(detail),
+            "store.path.conflict" => StorePathError::PathConflict(detail),
+            "store.disk_space" => StorePathError::DiskSpace {
+                required: 0,
+                available: 0,
+            },
+            "store.staging.quota" => StorePathError::StagingQuota(detail),
+            "store.cancelled" => StorePathError::Cancelled,
+            "store.timeout" => StorePathError::Timeout(detail),
+            "store.busy" => StorePathError::Busy(detail),
+            "store.unavailable" => StorePathError::Unavailable(detail),
+            "store.unavailable.feature" => StorePathError::UnavailableFeature(detail),
+            "store.protocol" => StorePathError::Protocol(detail),
+            "store.rate_limited" => StorePathError::RateLimited(detail),
+            "store.conflict" => StorePathError::Conflict(detail),
+            "store.nix" => StorePathError::Nix(detail),
+            "store.import" => StorePathError::Import(detail),
+            "store.store_db" => StorePathError::StoreDb(detail),
+            "store.store_permissions" => StorePathError::StorePermissions(detail),
+            "store.gc_root" => StorePathError::GcRoot(detail),
+            "store.io" => StorePathError::Io(detail),
+            _ => StorePathError::Protocol(format!("unexpected error code `{code}`: {detail}")),
+        }
+    }
+
     /// Safe, bounded detail text (never includes credentials or tickets).
     pub fn detail(&self) -> String {
         match self {

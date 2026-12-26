@@ -1,0 +1,79 @@
+{
+  "$defs": {
+    "CacheNamespace": {
+      "description": "Validated cache namespace identifier.",
+      "type": "string"
+    },
+    "StorePathScope": {
+      "description": "Authorization scope distinguishing core and cache store-path serving.\n\nSerialized shape matches the wire protocol: `\"core\"` or\n`{\"cache\":{\"namespace\":\"<name>\"}}`.",
+      "oneOf": [
+        {
+          "const": "core",
+          "description": "Core deployment/distribution scope.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Optional cache namespace scope.",
+          "properties": {
+            "cache": {
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/CacheNamespace",
+                  "description": "Cache namespace grant/policy scope."
+                }
+              },
+              "required": [
+                "namespace"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cache"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Client chunk stream request for an authorized manifest.",
+  "properties": {
+    "chunks": {
+      "default": [],
+      "description": "Requested chunk indices; empty requests all chunks.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "manifest_hash": {
+      "description": "Authorized canonical manifest hash.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "request_id": {
+      "description": "Request id echoed in chunk data/error messages.",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/StorePathScope",
+      "description": "Authorization scope."
+    },
+    "store_path": {
+      "description": "Store path of the authorized manifest.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "store_path",
+    "manifest_hash"
+  ],
+  "title": "StorePathChunkRequest",
+  "type": "object"
+}

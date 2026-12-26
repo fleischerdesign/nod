@@ -117,6 +117,15 @@ pub trait StorePathNixPort: Send + Sync {
         limits: &StorePathLimits,
     ) -> Result<StorePathImportOutcome, StorePathError>;
 
+    /// Chunks a raw NAR file deterministically with the shared FastCDC v1
+    /// chunker (`fastcdc-v1` spec), returning contiguous descriptors.
+    async fn chunk_nar_file(
+        &self,
+        nar_path: &Path,
+        chunking: &crate::store_path::ChunkingSpec,
+        limits: &StorePathLimits,
+    ) -> Result<Vec<crate::store_path::NarChunk>, StorePathError>;
+
     /// Classifies a local path against expected closure entry metadata
     /// using store DB validity/metadata only (never re-hashes NARs).
     async fn path_validity(
@@ -340,19 +349,10 @@ pub struct StorePathPorts {
 }
 
 /// Default transfer/limits helper used by service configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StorePathServiceLimits {
     /// Path/manifest/protocol bounds.
     pub paths: StorePathLimits,
     /// Transfer concurrency/timeouts/quarantine.
     pub transfer: StoreTransferLimits,
-}
-
-impl Default for StorePathServiceLimits {
-    fn default() -> Self {
-        Self {
-            paths: StorePathLimits::default(),
-            transfer: StoreTransferLimits::default(),
-        }
-    }
 }

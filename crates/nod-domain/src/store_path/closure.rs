@@ -597,8 +597,8 @@ pub fn topological_order(entries: &[StoreClosureEntry]) -> Result<Vec<usize>, St
         }
     }
     // Cycle fallback: deterministic path order for all remaining entries.
-    for index in 0..entries.len() {
-        if !placed[index] {
+    for (index, already_placed) in placed.iter().enumerate() {
+        if !already_placed {
             ordered.push(index);
         }
     }

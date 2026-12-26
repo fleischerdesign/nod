@@ -21,8 +21,10 @@ use crate::messages::{
     DesiredStateAck, DesiredStateUpdate, Envelope, EventMessage, EventSubscribe, EventUnsubscribe,
     HealthProbe, HealthResult, Heartbeat, LeaseAck, LeaseRenew, LeaseRevoke, Message,
     OperationAccepted, OperationCancel, OperationCancelled, OperationError, OperationProgress,
-    OperationRequest, OperationResult, PolicyUpdate, Presence, SubscriptionAccepted,
-    SubscriptionClosed, TrustUpdate,
+    OperationRequest, OperationResult, PolicyUpdate, Presence, StoreClosurePage,
+    StoreClosurePageRequest, StorePathChunkData, StorePathChunkEnd, StorePathChunkRequest,
+    StorePathManifestChunkPage, StorePathManifestHeader, StorePathManifestRequest,
+    SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -77,6 +79,29 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("cache_chunk_request", schema::<CacheChunkRequest>()),
         ("cache_chunk_data", schema::<CacheChunkData>()),
         ("cache_chunk_end", schema::<CacheChunkEnd>()),
+        (
+            "store_closure_page_request",
+            schema::<StoreClosurePageRequest>(),
+        ),
+        ("store_closure_page", schema::<StoreClosurePage>()),
+        (
+            "store_path_manifest_request",
+            schema::<StorePathManifestRequest>(),
+        ),
+        (
+            "store_path_manifest_header",
+            schema::<StorePathManifestHeader>(),
+        ),
+        (
+            "store_path_manifest_chunk_page",
+            schema::<StorePathManifestChunkPage>(),
+        ),
+        (
+            "store_path_chunk_request",
+            schema::<StorePathChunkRequest>(),
+        ),
+        ("store_path_chunk_data", schema::<StorePathChunkData>()),
+        ("store_path_chunk_end", schema::<StorePathChunkEnd>()),
         ("build_request", schema::<BuildRequest>()),
         ("build_result", schema::<BuildResult>()),
         ("build_lease", schema::<BuildLease>()),

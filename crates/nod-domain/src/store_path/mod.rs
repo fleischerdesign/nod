@@ -38,11 +38,12 @@ pub use progress::{
     StorePathCancellation, StorePathPhase, StorePathProgress, StorePathProgressCallback,
 };
 pub use request::{
-    ExportedNar, PublishedRoot, ServedStoreClosure, StoreClosurePullRequest, StorePathChunkData,
-    StorePathChunkRequest, StorePathGcLease, StorePathGcLeaseEntry, StorePathImportOutcome,
-    StorePathLeaseKind, StorePathLockKind, StorePathManifestRequest, StorePathSource,
-    StorePathStageChunkNeed, StorePathStageLease, StorePathStageRelease, StorePathStageStats,
-    StorePathValidity, StorePullReport, StoreServeOutput,
+    manifest_metadata_matches, ExportedNar, PublishedRoot, ServedStoreClosure,
+    StoreClosurePullRequest, StorePathChunkData, StorePathChunkRequest, StorePathGcLease,
+    StorePathGcLeaseEntry, StorePathImportOutcome, StorePathLeaseKind, StorePathLockKind,
+    StorePathManifestRequest, StorePathSource, StorePathStageChunkNeed, StorePathStageLease,
+    StorePathStageRelease, StorePathStageStats, StorePathValidity, StorePullReport,
+    StoreServeOutput,
 };
 pub use scope::StorePathScope;
 pub use trust::{

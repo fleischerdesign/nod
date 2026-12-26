@@ -32,6 +32,7 @@ use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     RemoteNodePort,
 };
+use nod_domain::ports::store_path::StorePathServePort;
 use nod_domain::ports::transport::{StreamPort, TransportEndpoint, TransportPort};
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
@@ -47,8 +48,10 @@ use nod_protocol::messages::{
     CacheChunkEnd as ProtocolCacheChunkEnd, CacheManifestResponse, DesiredStateAck,
     DesiredStateUpdate, Envelope, LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted,
     OperationError, OperationProgress, OperationRequest, OperationResult,
+    StorePathChunkData as ProtocolStorePathChunkData,
+    StorePathChunkEnd as ProtocolStorePathChunkEnd,
 };
-use nod_protocol::{BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE};
+use nod_protocol::{BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, STORE_PATH_FEATURE};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -65,6 +68,7 @@ const NODE_OPTIONAL_FEATURES: &[&str] = &[
     CACHE_PEER_FEATURE,
     GIT_OPS_PERMIT_FEATURE,
     BUILD_GRAPH_FEATURE,
+    STORE_PATH_FEATURE,
 ];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
 const OPERATION_DEADLINE_SECS: u64 = 300;
@@ -263,10 +267,29 @@ impl NodeProtocolServer {
         transport: Arc<dyn TransportPort>,
         config: NodeConfig,
         keypair: Arc<NodeKeypair>,
+        descriptor: NodeDescriptor,
+        executor: Arc<dyn CapabilityExecutorPort>,
+        security: Arc<NodeProtocolSecurity>,
+        peer_cache: Option<Arc<dyn CachePeerServePort>>,
+    ) -> Result<Self, NodError> {
+        Self::start_with_store_path(
+            transport, config, keypair, descriptor, executor, security, peer_cache, None,
+        )
+        .await
+    }
+
+    /// Starts accepting node protocol connections with an optional store-path
+    /// serving handler (`store-path-v1` core/cache scope routing).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_store_path(
+        transport: Arc<dyn TransportPort>,
+        config: NodeConfig,
+        keypair: Arc<NodeKeypair>,
         mut descriptor: NodeDescriptor,
         executor: Arc<dyn CapabilityExecutorPort>,
         security: Arc<NodeProtocolSecurity>,
         peer_cache: Option<Arc<dyn CachePeerServePort>>,
+        store_path: Option<Arc<dyn StorePathServePort>>,
     ) -> Result<Self, NodError> {
         if descriptor.node_id.is_empty() {
             descriptor.node_id = keypair.node_id().to_hex();
@@ -302,6 +325,7 @@ impl NodeProtocolServer {
                             let executor = executor.clone();
                             let security = security.clone();
                             let peer_cache = peer_cache.clone();
+                            let store_path = store_path.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             connections.spawn(async move {
                                 let mut streams = JoinSet::new();
@@ -323,6 +347,7 @@ impl NodeProtocolServer {
                                                 let executor = executor.clone();
                                                 let security = security.clone();
                                                 let peer_cache = peer_cache.clone();
+                                                let store_path = store_path.clone();
                                                 streams.spawn(async move {
                                                     if let Err(error) = handle_server_stream(
                                                         stream,
@@ -334,6 +359,7 @@ impl NodeProtocolServer {
                                                         executor,
                                                         security,
                                                         peer_cache,
+                                                        store_path,
                                                     )
                                                     .await
                                                     {
@@ -382,6 +408,7 @@ async fn handle_server_stream(
     executor: Arc<dyn CapabilityExecutorPort>,
     security: Arc<NodeProtocolSecurity>,
     peer_cache: Option<Arc<dyn CachePeerServePort>>,
+    store_path: Option<Arc<dyn StorePathServePort>>,
 ) -> Result<(), NodError> {
     let hello = match recv_message(&mut stream).await? {
         Some(Message::Hello(hello)) => hello,
@@ -1262,6 +1289,186 @@ async fn handle_server_stream(
                     }
                 }
             }
+            Message::StoreClosurePageRequest(request) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == STORE_PATH_FEATURE)
+                {
+                    send_store_feature_error(&mut stream, &request.request_id).await;
+                    continue;
+                }
+                let Some(handler) = &store_path else {
+                    send_store_capability_unavailable(&mut stream, &request.request_id).await;
+                    continue;
+                };
+                let request_id = request.request_id.clone();
+                match handler.closure_page(session.peer_node_id, request).await {
+                    Ok(page) => {
+                        if send_message(
+                            &mut stream,
+                            Message::StoreClosurePage(page),
+                            Some(request_id),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                    }
+                }
+            }
+            Message::StorePathManifestRequest(request) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == STORE_PATH_FEATURE)
+                {
+                    send_store_feature_error(&mut stream, &request.request_id).await;
+                    continue;
+                }
+                let Some(handler) = &store_path else {
+                    send_store_capability_unavailable(&mut stream, &request.request_id).await;
+                    continue;
+                };
+                let request_id = request.request_id.clone();
+                match handler.manifest_stream(session.peer_node_id, request).await {
+                    Ok(mut manifest) => {
+                        let header = manifest.header().clone();
+                        if send_message(
+                            &mut stream,
+                            Message::StorePathManifestHeader(header),
+                            Some(request_id.clone()),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let _ = manifest.close().await;
+                            break;
+                        }
+                        let mut failure: Option<NodError> = None;
+                        loop {
+                            match manifest.next_page().await {
+                                Ok(Some(page)) => {
+                                    if send_message(
+                                        &mut stream,
+                                        Message::StorePathManifestChunkPage(page),
+                                        Some(request_id.clone()),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        let _ = manifest.close().await;
+                                        return Ok(());
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    failure = Some(error.into());
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = manifest.close().await;
+                        if let Some(error) = failure {
+                            send_operation_error(&mut stream, &request_id, error).await;
+                        }
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                    }
+                }
+            }
+            Message::StorePathChunkRequest(request) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == STORE_PATH_FEATURE)
+                {
+                    send_store_feature_error(&mut stream, &request.request_id).await;
+                    continue;
+                }
+                let Some(handler) = &store_path else {
+                    send_store_capability_unavailable(&mut stream, &request.request_id).await;
+                    continue;
+                };
+                let request_id = request.request_id.clone();
+                match handler.chunks(session.peer_node_id, request).await {
+                    Ok(mut chunks) => {
+                        let bandwidth = chunks.bandwidth_limit_bytes_per_sec();
+                        let mut chunks_sent = 0u32;
+                        let mut bytes_sent = 0u64;
+                        let mut failure: Option<NodError> = None;
+                        loop {
+                            match chunks.next_chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let encoded = base64::engine::general_purpose::STANDARD
+                                        .encode(&chunk.data);
+                                    let message = ProtocolStorePathChunkData {
+                                        request_id: chunk.request_id,
+                                        scope: chunk.scope,
+                                        store_path: chunk.store_path,
+                                        manifest_hash: chunk.manifest_hash,
+                                        chunk_index: chunk.chunk_index,
+                                        content_hash: chunk.content_hash,
+                                        raw_len: chunk.raw_len,
+                                        data_base64: encoded,
+                                    };
+                                    if let Err(error) = send_message(
+                                        &mut stream,
+                                        Message::StorePathChunkData(message),
+                                        Some(request_id.clone()),
+                                    )
+                                    .await
+                                    {
+                                        let _ = chunks.close().await;
+                                        return Err(error);
+                                    }
+                                    chunks_sent = chunks_sent.saturating_add(1);
+                                    bytes_sent = bytes_sent.saturating_add(chunk.raw_len);
+                                    if bandwidth > 0 && chunk.raw_len > 0 {
+                                        let nanos = ((u128::from(chunk.raw_len) * 1_000_000_000)
+                                            / u128::from(bandwidth))
+                                        .min(u128::from(u64::MAX))
+                                            as u64;
+                                        if nanos > 0 {
+                                            tokio::time::sleep(Duration::from_nanos(nanos)).await;
+                                        }
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    failure = Some(error.into());
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = chunks.close().await;
+                        if let Some(error) = failure {
+                            send_operation_error(&mut stream, &request_id, error).await;
+                        } else if send_message(
+                            &mut stream,
+                            Message::StorePathChunkEnd(ProtocolStorePathChunkEnd {
+                                request_id: request_id.clone(),
+                                chunks_sent,
+                                bytes_sent,
+                            }),
+                            Some(request_id),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                    }
+                }
+            }
             _ => {
                 let body = ProtocolErrorBody::new(
                     ProtocolErrorKind::Transport,
@@ -1284,6 +1491,40 @@ async fn handle_server_stream(
         }
     }
     Ok(())
+}
+
+async fn send_store_feature_error(stream: &mut Box<dyn StreamPort>, request_id: &str) {
+    let _ = send_message(
+        stream,
+        Message::OperationError(OperationError {
+            operation_id: request_id.to_string(),
+            error: ProtocolErrorBody::new(
+                ProtocolErrorKind::Unavailable,
+                "store.unavailable.feature",
+                format!("protocol feature `{STORE_PATH_FEATURE}` was not negotiated"),
+                false,
+            ),
+        }),
+        Some(request_id.to_string()),
+    )
+    .await;
+}
+
+async fn send_store_capability_unavailable(stream: &mut Box<dyn StreamPort>, request_id: &str) {
+    let _ = send_message(
+        stream,
+        Message::OperationError(OperationError {
+            operation_id: request_id.to_string(),
+            error: ProtocolErrorBody::new(
+                ProtocolErrorKind::Capability,
+                "capability.unavailable",
+                "store-path serving is not enabled on this node",
+                false,
+            ),
+        }),
+        Some(request_id.to_string()),
+    )
+    .await;
 }
 
 async fn send_cache_capability_error(stream: &mut Box<dyn StreamPort>, request_id: &str) {
