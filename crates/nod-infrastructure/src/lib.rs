@@ -25,6 +25,7 @@ pub mod source;
 pub mod spawn;
 pub mod state;
 pub mod storage;
+pub mod store_path;
 pub mod system;
 pub mod topology_render;
 pub mod transport;

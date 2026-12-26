@@ -1,0 +1,333 @@
+//! Real-Nix integration tests for shared store-path infrastructure primitives.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use nod_domain::ports::store_path::{StorePathGcLeasePort, StorePathNixPort};
+use nod_domain::store_path::{
+    path_hash_key, StoreClosureEntry, StorePathLimits, StorePathValidity,
+};
+use nod_infrastructure::store_path::nix::LocalStorePathNix;
+
+fn nix_available() -> bool {
+    Command::new("nix")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn run(command: &mut Command) -> String {
+    let output = command.output().expect("nix command launches");
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    source_store: PathBuf,
+    target_store: PathBuf,
+    base: String,
+    root: String,
+}
+
+fn create_fixture() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let source_store = temp.path().join("source-store");
+    let target_store = temp.path().join("target-store");
+    fs::create_dir_all(&source_store).unwrap();
+    fs::create_dir_all(&target_store).unwrap();
+    let base_file = temp.path().join("base.txt");
+    fs::write(&base_file, b"shared store-path base content\n").unwrap();
+    let base = run(Command::new("nix-store")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--add")
+        .arg(&base_file));
+    let refs_file = temp.path().join("refs.json");
+    fs::write(&refs_file, serde_json::to_vec(&vec![base.clone()]).unwrap()).unwrap();
+    let root_file = temp.path().join("root.txt");
+    fs::write(&root_file, b"shared store-path root content\n").unwrap();
+    let root = run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--references-list-json")
+        .arg(&refs_file)
+        .arg("--name")
+        .arg("nod-store-path-root")
+        .arg(&root_file));
+    // Sign the root path with a real Nix key so signature preservation is
+    // exercised end-to-end.
+    let key_file = temp.path().join("nix-key");
+    fs::write(
+        &key_file,
+        "test:+YOTfxfdqw/KxsZq47J7qwuJ+KPS9x+CcNQL7k+x478SF4jEcAtVQFOQh6LcmpsZqrSRbOlPuDl2a/suzbRkiQ==\n",
+    )
+    .unwrap();
+    let status = Command::new("nix")
+        .arg("store")
+        .arg("sign")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--key-file")
+        .arg(&key_file)
+        .arg(&root)
+        .output()
+        .expect("nix store sign launches");
+    assert!(
+        status.status.success(),
+        "nix store sign failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    Fixture {
+        _temp: temp,
+        source_store,
+        target_store,
+        base,
+        root,
+    }
+}
+
+fn adapter(store: &Path, temp: &Path, name: &str) -> LocalStorePathNix {
+    let base = temp.join(name);
+    LocalStorePathNix::new(
+        Some(store.to_path_buf()),
+        base.join("leases"),
+        base.join("roots"),
+        base.join("tmp"),
+    )
+}
+
+fn entry(path: &str) -> StoreClosureEntry {
+    StoreClosureEntry {
+        path: path.to_string(),
+        references: Vec::new(),
+        deriver: None,
+        nar_hash: nod_domain::store_path::NixSha256::of_bytes(b"x"),
+        nar_size: 1,
+        sigs: Vec::new(),
+        ca: None,
+        content_addressed: false,
+    }
+}
+
+#[tokio::test]
+async fn metadata_export_import_preserve_nix_signatures_and_ca() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source = adapter(&fixture.source_store, temp.path(), "source");
+    let target = adapter(&fixture.target_store, temp.path(), "target");
+    let limits = StorePathLimits::default();
+
+    let source_root = source.query_path_metadata(&fixture.root).await.unwrap();
+    assert!(
+        source_root.ca.is_some(),
+        "fixture root should be content-addressed: {source_root:?}"
+    );
+    assert!(
+        !source_root.signatures.is_empty(),
+        "fixture root should carry a Nix signature"
+    );
+    assert_eq!(source_root.references, vec![fixture.base.clone()]);
+
+    // Closure streaming returns sorted entries including both paths.
+    let mut stream = source.query_closure(&fixture.root, &limits).await.unwrap();
+    let mut entries = Vec::new();
+    while let Some(batch) = stream.next_batch(1).await.unwrap() {
+        entries.extend(batch);
+    }
+    stream.close().await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.windows(2).all(|pair| pair[0].path < pair[1].path));
+    assert!(entries.iter().any(|item| item.path == fixture.root));
+    assert!(entries.iter().any(|item| item.path == fixture.base));
+
+    // Presence checks use store DB metadata, not NAR recomputation.
+    let root_entry = entries
+        .iter()
+        .find(|item| item.path == fixture.root)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        source
+            .path_validity(&fixture.root, &root_entry)
+            .await
+            .unwrap(),
+        StorePathValidity::Valid
+    );
+    let mut conflicting = root_entry.clone();
+    conflicting.nar_hash = nod_domain::store_path::NixSha256::of_bytes(b"different");
+    assert_eq!(
+        source
+            .path_validity(&fixture.root, &conflicting)
+            .await
+            .unwrap(),
+        StorePathValidity::Conflict
+    );
+    let missing = entry("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-missing");
+    assert_eq!(
+        source.path_validity(&missing.path, &missing).await.unwrap(),
+        StorePathValidity::Missing
+    );
+
+    // Export raw NARs and import into a clean target store in dependency order.
+    let base_meta = source.query_path_metadata(&fixture.base).await.unwrap();
+    let root_meta = source.query_path_metadata(&fixture.root).await.unwrap();
+    let base_nar = temp.path().join("base.nar");
+    let root_nar = temp.path().join("root.nar");
+    let exported_base = source
+        .export_nar(&fixture.base, &base_nar, &limits)
+        .await
+        .unwrap();
+    assert_eq!(exported_base.nar_hash, base_meta.nar_hash);
+    assert_eq!(exported_base.nar_size, base_meta.nar_size);
+    let exported_root = source
+        .export_nar(&fixture.root, &root_nar, &limits)
+        .await
+        .unwrap();
+    assert_eq!(exported_root.nar_hash, root_meta.nar_hash);
+
+    let imported_base = target
+        .import_nar_metadata(&base_nar, &base_meta, &limits)
+        .await
+        .unwrap();
+    assert!(!imported_base.already_present);
+    let imported_root = target
+        .import_nar_metadata(&root_nar, &root_meta, &limits)
+        .await
+        .unwrap();
+    assert!(!imported_root.already_present);
+
+    // Re-import is idempotent when local metadata matches.
+    let reimport = target
+        .import_nar_metadata(&root_nar, &root_meta, &limits)
+        .await
+        .unwrap();
+    assert!(reimport.already_present);
+
+    // Downstream trust/serving sees preserved Nix signatures and CA metadata.
+    let local_root = target.query_path_metadata(&fixture.root).await.unwrap();
+    assert_eq!(local_root.ca, root_meta.ca);
+    assert_eq!(local_root.references, root_meta.references);
+    assert_eq!(local_root.nar_hash, root_meta.nar_hash);
+    assert_eq!(local_root.nar_size, root_meta.nar_size);
+    for signature in &root_meta.signatures {
+        assert!(local_root.signatures.contains(signature));
+    }
+    let local_base = target.query_path_metadata(&fixture.base).await.unwrap();
+    assert_eq!(local_base.ca, base_meta.ca);
+
+    target
+        .verify_closure_complete(&fixture.root, &[fixture.base.clone(), fixture.root.clone()])
+        .await
+        .unwrap();
+    assert!(target
+        .verify_closure_complete(&fixture.root, std::slice::from_ref(&fixture.root))
+        .await
+        .is_err());
+
+    // Importing a NAR whose bytes differ from metadata is rejected before
+    // touching a clean target store.
+    let clean_store = temp.path().join("clean-store");
+    fs::create_dir_all(&clean_store).unwrap();
+    let clean_target = adapter(&clean_store, temp.path(), "clean-target");
+    let mut tampered = root_meta.clone();
+    tampered.nar_hash = nod_domain::store_path::NixSha256::of_bytes(b"other");
+    let err = clean_target
+        .import_nar_metadata(&root_nar, &tampered, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.hash_mismatch");
+    let mut wrong_size = root_meta.clone();
+    wrong_size.nar_size += 1;
+    let err = clean_target
+        .import_nar_metadata(&root_nar, &wrong_size, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.hash_mismatch");
+    // A conflicting local path is never overwritten.
+    let err = target
+        .import_nar_metadata(&root_nar, &tampered, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+}
+
+#[tokio::test]
+async fn gc_root_leases_and_persistent_roots_are_cleaned_and_scoped() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source = adapter(&fixture.source_store, temp.path(), "source");
+    let gc = source.gc_roots();
+
+    let lease = gc.register_export_lease(&fixture.root).await.unwrap();
+    assert_eq!(lease.entries.len(), 1);
+    let link = PathBuf::from(&lease.entries[0].root_link);
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(&fixture.root));
+    gc.release_lease(&lease).await.unwrap();
+    assert!(!link.exists());
+
+    let import_lease = gc
+        .register_import_lease(
+            &[fixture.base.clone(), fixture.root.clone()],
+            "campaign:step",
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_lease.entries.len(), 2);
+    for entry in &import_lease.entries {
+        assert!(Path::new(&entry.root_link).is_symlink());
+    }
+    // Releasing with an escaping link path fails closed.
+    let mut bad = import_lease.clone();
+    bad.entries[0].root_link = "/tmp/escape.root".into();
+    assert!(gc.release_lease(&bad).await.is_err());
+    gc.release_lease(&import_lease).await.unwrap();
+
+    let persistent = gc.register_persistent_root(&fixture.root).await.unwrap();
+    assert!(fs::symlink_metadata(&persistent).is_ok());
+    let expected_name = format!("{}.root", path_hash_key(&fixture.root).unwrap());
+    assert!(persistent.ends_with(&expected_name));
+
+    // Stale export lease cleanup removes temporary links but keeps roots.
+    let stale = gc.register_export_lease(&fixture.root).await.unwrap();
+    let removed = gc.cleanup_stale_leases().await.unwrap();
+    assert!(removed >= 1);
+    assert!(fs::symlink_metadata(&stale.entries[0].root_link).is_err());
+    assert!(fs::symlink_metadata(&persistent).is_ok());
+}
+
+#[tokio::test]
+async fn shared_nix_adapter_rejects_unknown_path_without_recomputing_hashes() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let source = adapter(&fixture.source_store, temp.path(), "source");
+    let missing = source
+        .query_path_metadata("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-missing")
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), "store.not_found");
+}

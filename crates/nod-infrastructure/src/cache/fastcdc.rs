@@ -1,121 +1,12 @@
-//! Deterministic FastCDC v1 chunker (`fastcdc-v1:<min>/<avg>/<max>`).
-//!
-//! Boundaries are defined by a fixed gear table generated from a fixed seed
-//! and a gear rolling hash with min/avg/max cut points. The algorithm is
-//! versioned by the chunking identifier stored in manifests; changing the
-//! parameters produces a new identifier without invalidating old manifests.
+//! Deterministic FastCDC v1 chunker (delegates to the shared store-path
+//! implementation so core distribution and cache produce identical chunks).
 
-use std::io::{self, Read};
-use std::sync::OnceLock;
-
-use nod_domain::cache::model::ChunkingSpec;
-
-const READ_BLOCK: usize = 64 * 1024;
-
-fn gear_table() -> &'static [u64; 256] {
-    static TABLE: OnceLock<[u64; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut table = [0u64; 256];
-        for slot in &mut table {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            *slot = z ^ (z >> 31);
-        }
-        table
-    })
-}
-
-fn cut_point(buffer: &[u8], spec: &ChunkingSpec) -> usize {
-    if buffer.is_empty() {
-        return 0;
-    }
-    let max = (spec.max as usize).min(buffer.len());
-    if max <= spec.min as usize {
-        return max;
-    }
-    let table = gear_table();
-    let mask = u64::from(spec.avg) - 1;
-    let min = spec.min as usize;
-    let mut hash = 0u64;
-    for byte in &buffer[..min] {
-        hash = hash.rotate_left(1).wrapping_add(table[*byte as usize]);
-    }
-    for (index, byte) in buffer[min..max].iter().enumerate() {
-        hash = hash.rotate_left(1).wrapping_add(table[*byte as usize]);
-        if hash & mask == 0 {
-            return min + index + 1;
-        }
-    }
-    max
-}
-
-/// Streaming deterministic chunk reader.
-pub struct FastCdcReader<R: Read> {
-    reader: R,
-    spec: ChunkingSpec,
-    buffer: Vec<u8>,
-    eof: bool,
-}
-
-impl<R: Read> FastCdcReader<R> {
-    /// Creates a streaming chunker over `reader`.
-    pub fn new(reader: R, spec: ChunkingSpec) -> Self {
-        Self {
-            reader,
-            spec,
-            buffer: Vec::with_capacity(spec.max as usize + READ_BLOCK),
-            eof: false,
-        }
-    }
-
-    fn fill(&mut self) -> io::Result<()> {
-        if self.eof {
-            return Ok(());
-        }
-        let mut block = [0u8; READ_BLOCK];
-        while self.buffer.len() < self.spec.max as usize {
-            let read = self.reader.read(&mut block)?;
-            if read == 0 {
-                self.eof = true;
-                break;
-            }
-            self.buffer.extend_from_slice(&block[..read]);
-        }
-        Ok(())
-    }
-
-    /// Reads the next chunk, returning `None` at EOF.
-    pub fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if self.buffer.is_empty() {
-            self.fill()?;
-        }
-        if self.buffer.is_empty() {
-            return Ok(None);
-        }
-        let cut = cut_point(&self.buffer, &self.spec);
-        let chunk = self.buffer[..cut].to_vec();
-        self.buffer.copy_within(cut.., 0);
-        self.buffer.truncate(self.buffer.len() - cut);
-        Ok(Some(chunk))
-    }
-}
-
-/// Chunks an in-memory slice with the same boundaries as [`FastCdcReader`].
-pub fn chunk_slice(data: &[u8], spec: ChunkingSpec) -> Vec<Vec<u8>> {
-    let mut reader = FastCdcReader::new(io::Cursor::new(data), spec);
-    let mut out = Vec::new();
-    while let Some(chunk) = reader.next_chunk().expect("in-memory chunking") {
-        out.push(chunk);
-    }
-    out
-}
+pub use crate::store_path::chunking::{chunk_slice, FastCdcReader};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nod_domain::cache::model::ChunkingSpec;
 
     fn spec() -> ChunkingSpec {
         ChunkingSpec {
