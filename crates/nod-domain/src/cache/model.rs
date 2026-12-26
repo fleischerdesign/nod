@@ -20,8 +20,7 @@ use crate::artifact::{
 };
 use crate::cache::build_through::{CacheBuildThroughMetrics, CacheBuildThroughStatus};
 use crate::cache::nix::{
-    store_path_fingerprint, validate_ca_field, validate_reference_basename, verify_nix_fingerprint,
-    NarInfo, NixSha256,
+    store_path_fingerprint, validate_ca_field, validate_reference_basename, NarInfo, NixSha256,
 };
 use crate::cache::peer::{
     CachePeerCacheStats, CachePeerMetrics, CacheSeedingStatus, CacheStageStats, CacheTier0Status,
@@ -1148,32 +1147,28 @@ impl CacheTrustPolicy {
             return Ok(());
         }
         let fingerprint = manifest.fingerprint()?;
-        let trusted: Vec<String> = self
-            .trusted_nix_keys
-            .iter()
-            .filter(|key| {
-                parse_nix_public_key(key)
-                    .map(|(name, _)| !revoked_key_names.contains(&name))
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if verify_nix_fingerprint(&fingerprint, &manifest.sigs, &trusted)? {
-            Ok(())
-        } else if manifest.sigs.iter().any(|sig| {
-            crate::artifact::parse_nix_signature(sig)
-                .map(|(name, _)| revoked_key_names.contains(&name))
-                .unwrap_or(false)
-        }) {
-            Err(ArtifactError::UntrustedNixSignature(format!(
-                "signature for {} is revoked",
-                manifest.store_path
-            )))
-        } else {
-            Err(ArtifactError::UntrustedNixSignature(format!(
-                "no trusted Nix signature for {}",
-                manifest.store_path
-            )))
+        let revoked: Vec<String> = revoked_key_names.iter().cloned().collect();
+        match crate::store_path::trust::verify_nix_signatures_with_revocation(
+            &fingerprint,
+            &manifest.sigs,
+            &self.trusted_nix_keys,
+            &revoked,
+        )
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))?
+        {
+            crate::store_path::trust::NixSignatureVerification::Trusted => Ok(()),
+            crate::store_path::trust::NixSignatureVerification::Revoked => {
+                Err(ArtifactError::UntrustedNixSignature(format!(
+                    "signature for {} is revoked",
+                    manifest.store_path
+                )))
+            }
+            crate::store_path::trust::NixSignatureVerification::MissingOrUntrusted => {
+                Err(ArtifactError::UntrustedNixSignature(format!(
+                    "no trusted Nix signature for {}",
+                    manifest.store_path
+                )))
+            }
         }
     }
 }

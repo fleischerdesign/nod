@@ -7,18 +7,13 @@
 //! or `JsonSchema`.
 
 use std::fmt;
-use std::str::FromStr;
 
 use base64::Engine as _;
-use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, Verifier, VerifyingKey};
-use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::artifact::{
-    decode_nix_sha256, nix_base32_encode, parse_nix_signature, validate_nix_store_path,
-    ArtifactError, ArtifactHash,
-};
+use crate::artifact::{parse_nix_signature, validate_nix_store_path, ArtifactError, ArtifactHash};
 use crate::cache::model::{CacheCompression, CacheLimits};
 use crate::time::{now, Timestamp};
 
@@ -29,153 +24,12 @@ pub const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 /// Default `Priority` emitted by `nix-cache-info`.
 pub const DEFAULT_CACHE_PRIORITY: i32 = 30;
 
-const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-/// Nix sha256 hash with canonical `sha256:<nix-base32>` text form (the form
-/// used by narinfo and signatures). SRI `sha256-<base64>` conversion helpers
-/// are provided for bridging `nix path-info` metadata.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NixSha256([u8; 32]);
-
-impl NixSha256 {
-    /// Wraps raw digest bytes.
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Hashes data with SHA-256.
-    pub fn of_bytes(data: &[u8]) -> Self {
-        let digest = Sha256::digest(data);
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&digest);
-        Self(bytes)
-    }
-
-    /// Raw digest bytes.
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    /// Parses canonical narinfo form `sha256:<52-char nix-base32>`.
-    pub fn parse_narinfo(value: &str) -> Result<Self, ArtifactError> {
-        let encoded = value.strip_prefix("sha256:").ok_or_else(|| {
-            ArtifactError::InvalidInput(format!("`{value}` must start with `sha256:`"))
-        })?;
-        Ok(Self(nix_base32_decode(encoded)?))
-    }
-
-    /// Parses SRI/`nix path-info` form `sha256-<base64>`.
-    pub fn parse_sri(value: &str) -> Result<Self, ArtifactError> {
-        decode_nix_sha256(value).map(Self)
-    }
-
-    /// Canonical narinfo form `sha256:<nix-base32>`.
-    pub fn to_narinfo(&self) -> String {
-        format!("sha256:{}", nix_base32_encode(&self.0))
-    }
-
-    /// SRI/`nix path-info` form `sha256-<base64>`.
-    pub fn to_sri(&self) -> String {
-        format!(
-            "sha256-{}",
-            base64::engine::general_purpose::STANDARD.encode(self.0)
-        )
-    }
-}
-
-impl fmt::Debug for NixSha256 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("NixSha256")
-            .field(&self.to_narinfo())
-            .finish()
-    }
-}
-
-impl fmt::Display for NixSha256 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_narinfo())
-    }
-}
-
-impl Serialize for NixSha256 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_narinfo())
-    }
-}
-
-impl<'de> Deserialize<'de> for NixSha256 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        NixSha256::parse_narinfo(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl JsonSchema for NixSha256 {
-    fn inline_schema() -> bool {
-        true
-    }
-
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "NixSha256".into()
-    }
-
-    fn schema_id() -> std::borrow::Cow<'static, str> {
-        concat!(module_path!(), "::NixSha256").into()
-    }
-
-    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "type": "string",
-            "pattern": "^sha256:[0-9abcdfghijklmnpqrsvwxyz]{52}$",
-            "description": "Nix SHA-256 hash in narinfo form `sha256:<nix-base32>`."
-        })
-    }
-}
+pub use crate::store_path::path::NixSha256;
 
 /// Decodes Nix base32 (reverse-digit order, alphabet `0123456789abcdfghijklmnpqrsvwxyz`).
 pub fn nix_base32_decode(encoded: &str) -> Result<[u8; 32], ArtifactError> {
-    if encoded.len() != 52 {
-        return Err(ArtifactError::InvalidInput(format!(
-            "Nix base32 sha256 hash must be 52 characters, got {}",
-            encoded.len()
-        )));
-    }
-    let bytes = encoded.as_bytes();
-    let mut out = [0u8; 32];
-    for (char_index, byte) in bytes.iter().enumerate() {
-        let value = NIX_BASE32_ALPHABET
-            .iter()
-            .position(|candidate| candidate == byte)
-            .ok_or_else(|| {
-                ArtifactError::InvalidInput(format!(
-                    "invalid Nix base32 character `{}`",
-                    *byte as char
-                ))
-            })? as u16;
-        // Encoder emits digits reversed: encoded[51 - n] is digit n.
-        let n = bytes.len() - 1 - char_index;
-        if n == 51 && (value & !1) != 0 {
-            return Err(ArtifactError::InvalidInput(
-                "non-zero unused bits in Nix base32 hash".into(),
-            ));
-        }
-        let bit = n * 5;
-        let index = bit / 8;
-        let shift = bit % 8;
-        if index < out.len() {
-            out[index] |= ((value << shift) & 0xff) as u8;
-        }
-        if shift > 3 && index + 1 < out.len() {
-            out[index + 1] |= (value >> (8 - shift)) as u8;
-        }
-    }
-    Ok(out)
+    crate::store_path::path::nix_base32_decode(encoded)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// One Nix binary cache signing key (secret key, 0600 file).
@@ -327,29 +181,12 @@ pub fn verify_nix_fingerprint(
     signatures: &[String],
     trusted_public_keys: &[String],
 ) -> Result<bool, ArtifactError> {
-    if trusted_public_keys.is_empty() {
-        return Ok(false);
-    }
-    let parsed_keys = trusted_public_keys
-        .iter()
-        .map(|key| NixSigningKey::parse_public_key(key))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut parsed_signatures = Vec::with_capacity(signatures.len());
-    for signature in signatures {
-        parsed_signatures.push(parse_nix_signature(signature)?);
-    }
-    for (sig_name, sig_bytes) in &parsed_signatures {
-        let signature = DalekSignature::from_bytes(sig_bytes);
-        for (key_name, key) in &parsed_keys {
-            if key_name != sig_name {
-                continue;
-            }
-            if key.verify(fingerprint.as_bytes(), &signature).is_ok() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    crate::store_path::trust::verify_nix_path_fingerprint(
+        fingerprint,
+        signatures,
+        trusted_public_keys,
+    )
+    .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// Builds the Nix store-path fingerprint signed by cache keys.
@@ -359,20 +196,8 @@ pub fn store_path_fingerprint(
     nar_size: u64,
     references: &[String],
 ) -> Result<String, ArtifactError> {
-    validate_nix_store_path(store_path)?;
-    let mut refs: Vec<&str> = references.iter().map(String::as_str).collect();
-    refs.sort_unstable();
-    refs.dedup();
-    for reference in &refs {
-        validate_nix_store_path(reference)?;
-    }
-    Ok(format!(
-        "1;{};{};{};{}",
-        store_path,
-        nar_hash.to_narinfo(),
-        nar_size,
-        refs.join(",")
-    ))
+    crate::store_path::path::store_path_fingerprint(store_path, nar_hash, nar_size, references)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// `nix-cache-info` document served at `/nix-cache-info`.
@@ -668,9 +493,11 @@ impl NarInfo {
                 ))
             }
         };
-        let file_hash = NixSha256::parse_narinfo(&required("FileHash")?)?;
+        let file_hash = NixSha256::parse_narinfo(&required("FileHash")?)
+            .map_err(|error| ArtifactError::InvalidInput(error.to_string()))?;
         let file_size = parse_u64_field("FileSize", &required("FileSize")?)?;
-        let nar_hash = NixSha256::parse_narinfo(&required("NarHash")?)?;
+        let nar_hash = NixSha256::parse_narinfo(&required("NarHash")?)
+            .map_err(|error| ArtifactError::InvalidInput(error.to_string()))?;
         let nar_size = parse_u64_field("NarSize", &required("NarSize")?)?;
         let references_raw = fields.get("References").cloned().unwrap_or_default();
         let mut references: Vec<String> = references_raw
@@ -756,20 +583,8 @@ pub fn validate_relative_nar_url(url: &str) -> Result<String, ArtifactError> {
 
 /// Validates a CA field value.
 pub fn validate_ca_field(value: &str) -> Result<(), ArtifactError> {
-    if value.is_empty()
-        || value.len() > 256
-        || value.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(ArtifactError::InvalidInput(
-            "CA field must be a bounded token without whitespace".into(),
-        ));
-    }
-    if !(value.starts_with("text:") || value.starts_with("fixed:")) {
-        return Err(ArtifactError::InvalidInput(format!(
-            "CA field `{value}` must start with `text:` or `fixed:`"
-        )));
-    }
-    Ok(())
+    crate::store_path::path::validate_ca_field(value)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// Converts a full store path reference into its base name.
@@ -795,17 +610,10 @@ pub fn current_timestamp() -> Timestamp {
     now()
 }
 
-impl FromStr for NixSha256 {
-    type Err = ArtifactError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse_narinfo(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store_path::path::nix_base32_encode;
 
     #[test]
     fn nix_base32_roundtrips_and_matches_known_vector() {

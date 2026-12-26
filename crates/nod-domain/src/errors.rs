@@ -99,6 +99,14 @@ pub enum NodError {
         /// Human-readable detail.
         detail: String,
     },
+    /// Core store-path distribution/verification failure.
+    #[error("store path error: {detail}")]
+    StorePath {
+        /// Stable machine code (`store.*`).
+        code: String,
+        /// Human-readable detail.
+        detail: String,
+    },
     /// Capability unavailable, version mismatch or precondition failure.
     #[error("capability error: {detail}")]
     Capability {
@@ -179,6 +187,14 @@ impl NodError {
     /// Raises an artifact/store error with a stable machine code.
     pub fn artifact(code: impl Into<String>, detail: impl Into<String>) -> Self {
         NodError::Artifact {
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises a core store-path error with a stable `store.*` machine code.
+    pub fn store_path(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::StorePath {
             code: code.into(),
             detail: detail.into(),
         }

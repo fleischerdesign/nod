@@ -44,6 +44,7 @@ pub mod provision;
 pub mod rollout;
 pub mod runtime_config;
 pub mod secret;
+pub mod store_path;
 pub mod sync;
 pub mod time;
 pub mod topology;

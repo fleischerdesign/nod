@@ -32,6 +32,7 @@ pub mod provider_runtime;
 pub mod pull_permit;
 pub mod secret;
 pub mod store;
+pub mod store_path;
 pub mod sync_lock;
 pub mod sync_state;
 pub mod system;

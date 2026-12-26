@@ -614,6 +614,26 @@ impl From<NodError> for ApiError {
                 };
                 Self::new(kind, code, detail, retryable)
             }
+            NodError::StorePath { code, detail } => {
+                let (kind, retryable) = match code.as_str() {
+                    "store.invalid" | "store.path" => (ErrorKind::InvalidInput, false),
+                    "store.trust.node"
+                    | "store.trust.signature"
+                    | "store.trust.nix"
+                    | "store.trust.nix.revoked"
+                    | "store.denied" => (ErrorKind::Auth, false),
+                    "store.unavailable.feature" => (ErrorKind::Unavailable, false),
+                    "store.unavailable" => (ErrorKind::Unavailable, true),
+                    "store.timeout" => (ErrorKind::Timeout, true),
+                    "store.busy" => (ErrorKind::Busy, true),
+                    "store.rate_limited" => (ErrorKind::RateLimited, true),
+                    "store.conflict" => (ErrorKind::Conflict, false),
+                    "store.staging.quota" => (ErrorKind::Unavailable, false),
+                    "store.cancelled" => (ErrorKind::Deployment, false),
+                    _ => (ErrorKind::Deployment, false),
+                };
+                Self::new(kind, code, detail, retryable)
+            }
             NodError::Capability { code, detail } => {
                 let retryable =
                     code != "capability.unavailable" && code != "capability.version_mismatch";
@@ -692,6 +712,12 @@ impl From<NodError> for ApiError {
 
 impl From<nod_domain::artifact::ArtifactError> for ApiError {
     fn from(error: nod_domain::artifact::ArtifactError) -> Self {
+        Self::from(NodError::from(error))
+    }
+}
+
+impl From<nod_domain::store_path::StorePathError> for ApiError {
+    fn from(error: nod_domain::store_path::StorePathError) -> Self {
         Self::from(NodError::from(error))
     }
 }

@@ -12,7 +12,6 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use base64::Engine as _;
 use ed25519_dalek::{Signature as DalekSignature, Verifier, VerifyingKey};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
@@ -38,7 +37,6 @@ pub const DEFAULT_MAX_CLOSURE_PATHS: usize = 100_000;
 /// Default maximum canonical manifest size (64 MiB).
 pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
-const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const MAX_METADATA_ENTRIES: usize = 64;
 const MAX_METADATA_KEY_BYTES: usize = 128;
 const MAX_METADATA_VALUE_BYTES: usize = 1024;
@@ -970,56 +968,19 @@ pub fn validate_artifact_id(value: &str) -> Result<(), ArtifactError> {
 }
 
 /// Validates a Nix store path (`/nix/store/<32 nix-base32>-<name>`).
+///
+/// Delegates to the shared strict store-path helper; traversal-shaped paths
+/// remain classified as [`ArtifactError::PathTraversal`] for legacy callers.
 pub fn validate_nix_store_path(value: &str) -> Result<(), ArtifactError> {
-    if value.contains('\0') || value.chars().any(char::is_control) {
-        return Err(ArtifactError::InvalidStorePath(
-            "store path contains control characters".into(),
-        ));
-    }
     if value.contains("..") || value.contains('\\') {
         return Err(ArtifactError::PathTraversal(value.to_string()));
     }
-    let Some(rest) = value.strip_prefix("/nix/store/") else {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` is not under /nix/store"
-        )));
-    };
-    if rest.contains('/') {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` must name a single store path"
-        )));
-    }
-    let Some((hash_part, name)) = rest.split_once('-') else {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` is missing the name separator"
-        )));
-    };
-    if hash_part.len() != 32 {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` has an invalid hash part length"
-        )));
-    }
-    if !hash_part
-        .bytes()
-        .all(|byte| NIX_BASE32_ALPHABET.contains(&byte))
-    {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` has an invalid hash part"
-        )));
-    }
-    if name.is_empty() || name.len() > 211 || name == "." || name == ".." {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` has an invalid name"
-        )));
-    }
-    if !name.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-    }) {
-        return Err(ArtifactError::InvalidStorePath(format!(
-            "`{value}` has an invalid name character"
-        )));
-    }
-    Ok(())
+    crate::store_path::path::validate_nix_store_path(value).map_err(|error| match error {
+        crate::store_path::StorePathError::Path(message) => {
+            ArtifactError::InvalidStorePath(message)
+        }
+        other => ArtifactError::InvalidInput(other.to_string()),
+    })
 }
 
 /// Validates Nix closure metadata and closure completeness.
@@ -1149,65 +1110,25 @@ fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), Artifact
 
 /// Decodes a Nix `sha256-<base64>` hash into raw bytes.
 pub fn decode_nix_sha256(value: &str) -> Result<[u8; 32], ArtifactError> {
-    let encoded = value.strip_prefix("sha256-").ok_or_else(|| {
-        ArtifactError::InvalidInput(format!("`{value}` is not a sha256 NAR hash"))
-    })?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| ArtifactError::InvalidInput(format!("`{value}` is not valid base64")))?;
-    bytes
-        .try_into()
-        .map_err(|_| ArtifactError::InvalidInput(format!("`{value}` is not a 32-byte sha256 hash")))
+    crate::store_path::path::decode_nix_sha256(value)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// Encodes bytes using Nix's base32 alphabet and ordering.
 pub fn nix_base32_encode(bytes: &[u8]) -> String {
-    let len = (bytes.len() * 8).div_ceil(5);
-    let mut out = vec![b'0'; len];
-    for (n, slot) in out.iter_mut().enumerate() {
-        let bit = n * 5;
-        let index = bit / 8;
-        let shift = bit % 8;
-        let low = u16::from(bytes[index]) >> shift;
-        let high = if shift > 0 && index + 1 < bytes.len() {
-            u16::from(bytes[index + 1]) << (8 - shift)
-        } else {
-            0
-        };
-        *slot = NIX_BASE32_ALPHABET[((low | high) & 0x1f) as usize];
-    }
-    out.reverse();
-    String::from_utf8(out).expect("Nix base32 alphabet is ASCII")
+    crate::store_path::path::nix_base32_encode(bytes)
 }
 
 /// Parses a Nix signature `<key-name>:<base64>` into its parts.
 pub fn parse_nix_signature(value: &str) -> Result<(String, [u8; 64]), ArtifactError> {
-    let (name, encoded) = value.split_once(':').ok_or_else(|| {
-        ArtifactError::InvalidInput("Nix signature must be `<name>:<base64>`".into())
-    })?;
-    validate_nix_key_name(name)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| ArtifactError::InvalidInput("Nix signature is not valid base64".into()))?;
-    let bytes: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| ArtifactError::InvalidInput("Nix signature must contain 64 bytes".into()))?;
-    Ok((name.to_string(), bytes))
+    crate::store_path::path::parse_nix_signature(value)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// Parses a Nix public key `<key-name>:<base64>` into its parts.
 pub fn parse_nix_public_key(value: &str) -> Result<(String, [u8; 32]), ArtifactError> {
-    let (name, encoded) = value.split_once(':').ok_or_else(|| {
-        ArtifactError::InvalidInput("Nix public key must be `<name>:<base64>`".into())
-    })?;
-    validate_nix_key_name(name)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| ArtifactError::InvalidInput("Nix public key is not valid base64".into()))?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| ArtifactError::InvalidInput("Nix public key must contain 32 bytes".into()))?;
-    Ok((name.to_string(), bytes))
+    crate::store_path::path::parse_nix_public_key(value)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 fn parse_trusted_nix_keys(values: &[String]) -> Result<Vec<(String, [u8; 32])>, ArtifactError> {
@@ -1225,23 +1146,6 @@ fn parse_trusted_nix_keys(values: &[String]) -> Result<Vec<(String, [u8; 32])>, 
     Ok(out)
 }
 
-fn validate_nix_key_name(name: &str) -> Result<(), ArtifactError> {
-    if name.is_empty() || name.len() > 128 {
-        return Err(ArtifactError::InvalidInput(
-            "Nix key name must be 1..=128 characters".into(),
-        ));
-    }
-    if !name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return Err(ArtifactError::InvalidInput(
-            "Nix key name contains invalid characters".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Computes the Nix path fingerprint used for signature verification.
 pub fn nix_path_fingerprint(entry: &ArtifactNixPath) -> Result<String, ArtifactError> {
     validate_nix_store_path(&entry.path)?;
@@ -1249,18 +1153,18 @@ pub fn nix_path_fingerprint(entry: &ArtifactNixPath) -> Result<String, ArtifactE
         .nar_hash
         .as_deref()
         .ok_or_else(|| ArtifactError::InvalidInput("Nix path is missing nar_hash".into()))?;
-    let digest = decode_nix_sha256(nar_hash)?;
+    let digest = crate::store_path::path::NixSha256::parse_sri(nar_hash)
+        .map_err(|error| ArtifactError::InvalidInput(error.to_string()))?;
     let nar_size = entry
         .nar_size
         .ok_or_else(|| ArtifactError::InvalidInput("Nix path is missing nar_size".into()))?;
-    let references = entry.references.join(",");
-    Ok(format!(
-        "1;{};sha256:{};{};{}",
-        entry.path,
-        nix_base32_encode(&digest),
+    crate::store_path::path::store_path_fingerprint(
+        &entry.path,
+        digest,
         nar_size,
-        references
-    ))
+        &entry.references,
+    )
+    .map_err(|error| ArtifactError::InvalidInput(error.to_string()))
 }
 
 /// Computes a deterministic artifact id from a store path.
