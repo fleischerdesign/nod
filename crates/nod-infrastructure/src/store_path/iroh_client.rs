@@ -360,6 +360,8 @@ impl StorePathSourcePort for StorePathIrohClient {
                 timeout: self.timeout,
                 done: false,
                 closed: false,
+                chunks_received: 0,
+                bytes_received: 0,
             }) as Box<dyn StorePathChunkStream>)
         })
         .await
@@ -443,6 +445,8 @@ struct IrohStorePathChunkStream {
     timeout: Duration,
     done: bool,
     closed: bool,
+    chunks_received: u32,
+    bytes_received: u64,
 }
 
 #[async_trait]
@@ -493,6 +497,8 @@ impl StorePathChunkStream for IrohStorePathChunkStream {
                         actual: format!("{} bytes", bytes.len()),
                     });
                 }
+                self.chunks_received = self.chunks_received.saturating_add(1);
+                self.bytes_received = self.bytes_received.saturating_add(raw_len);
                 Ok(Some(StorePathChunkData {
                     request_id,
                     scope,
@@ -509,6 +515,13 @@ impl StorePathChunkStream for IrohStorePathChunkStream {
                     self.done = true;
                     return Err(StorePathError::Protocol(
                         "store-path chunk end request id mismatch".into(),
+                    ));
+                }
+                if end.chunks_sent != self.chunks_received || end.bytes_sent != self.bytes_received
+                {
+                    self.done = true;
+                    return Err(StorePathError::Protocol(
+                        "store-path chunk end counts do not match received stream".into(),
                     ));
                 }
                 self.done = true;

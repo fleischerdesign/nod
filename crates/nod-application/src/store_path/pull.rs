@@ -757,6 +757,7 @@ impl StoreDistributionService {
             .await
             .map_err(normalize_io)?;
         let mut temp_path: Option<PathBuf> = None;
+        let mut registered_import_lease: Option<StorePathGcLease> = None;
         let result: Result<PathOutcome, StorePathError> = async {
             let mut staged_hashes: BTreeSet<ArtifactHash> =
                 lease.available_chunks.iter().copied().collect();
@@ -993,6 +994,17 @@ impl StoreDistributionService {
                 .nix
                 .import_nar(&temp, &manifest, &self.options.limits.paths)
                 .await?;
+            // Pin the imported path immediately after the store import so a
+            // concurrent GC cannot collect it while staging/temp cleanup runs.
+            let import_lease = self
+                .ports
+                .gc_leases
+                .register_import_lease(
+                    std::slice::from_ref(&entry.path),
+                    &format!("pull-{}", &path_hash[..16]),
+                )
+                .await?;
+            registered_import_lease = Some(import_lease.clone());
             if let Err(error) = self.ports.staging.remove_temp_path(&temp).await {
                 return Err(normalize_io(error));
             }
@@ -1004,21 +1016,13 @@ impl StoreDistributionService {
                 .finish_success(&lease, &all_hashes)
                 .await
                 .map_err(normalize_io)?;
-            let import_lease = self
-                .ports
-                .gc_leases
-                .register_import_lease(
-                    std::slice::from_ref(&entry.path),
-                    &format!("pull-{}", &path_hash[..16]),
-                )
-                .await?;
             Ok(PathOutcome {
                 imported: !imported.already_present,
                 already_present: imported.already_present,
                 bytes_downloaded,
                 chunks_downloaded,
                 chunks_reused,
-                source_node_id: source_node,
+                source_node_id: manifest_source,
                 import_lease: Some(import_lease),
             })
         }
@@ -1028,6 +1032,9 @@ impl StoreDistributionService {
                 let _ = self.ports.staging.remove_temp_path(&path).await;
             }
             let _ = self.ports.staging.finish_failure(&lease).await;
+            if let Some(lease) = registered_import_lease.take() {
+                let _ = self.ports.gc_leases.release_lease(&lease).await;
+            }
         }
         drop(path_lock);
         result

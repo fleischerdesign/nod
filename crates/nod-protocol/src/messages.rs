@@ -1157,6 +1157,11 @@ impl StorePathChunkData {
                 "store-path chunk raw_len does not match decoded length".into(),
             ));
         }
+        if ArtifactHash::of_bytes(&decoded) != self.content_hash {
+            return Err(ProtocolFailure::InvalidMessage(
+                "store-path chunk content hash does not match decoded bytes".into(),
+            ));
+        }
         Ok(())
     }
 }

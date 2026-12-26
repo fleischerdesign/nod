@@ -331,3 +331,127 @@ async fn shared_nix_adapter_rejects_unknown_path_without_recomputing_hashes() {
         .unwrap_err();
     assert_eq!(missing.code(), "store.not_found");
 }
+
+#[tokio::test]
+async fn metadata_export_import_preserve_symlinks_executables_and_multi_references() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source_store = temp.path().join("source-store");
+    let target_store = temp.path().join("target-store");
+    fs::create_dir_all(&source_store).unwrap();
+    fs::create_dir_all(&target_store).unwrap();
+
+    // Directory fixture with executable mode and a symlink inside the NAR.
+    let tree = temp.path().join("tree");
+    fs::create_dir_all(tree.join("bin")).unwrap();
+    fs::write(tree.join("data.txt"), b"fixture data\n").unwrap();
+    fs::write(tree.join("bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(tree.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("../data.txt", tree.join("bin/link")).unwrap();
+    let tree_path = run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--name")
+        .arg("nod-symlink-exec-tree")
+        .arg(&tree));
+    assert!(tree_path.starts_with("/nix/store/"));
+
+    let extra_file = temp.path().join("extra.txt");
+    fs::write(&extra_file, b"extra reference fixture\n").unwrap();
+    let extra = run(Command::new("nix-store")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--add")
+        .arg(&extra_file));
+
+    let refs_file = temp.path().join("refs.json");
+    fs::write(
+        &refs_file,
+        serde_json::to_vec(&vec![tree_path.clone(), extra.clone()]).unwrap(),
+    )
+    .unwrap();
+    let root_file = temp.path().join("multi-root.txt");
+    fs::write(&root_file, b"multi reference root\n").unwrap();
+    let root = run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(&source_store)
+        .arg("--references-list-json")
+        .arg(&refs_file)
+        .arg("--name")
+        .arg("nod-multi-ref-root")
+        .arg(&root_file));
+
+    let source = adapter(&source_store, temp.path(), "source");
+    let target = adapter(&target_store, temp.path(), "target");
+    let limits = StorePathLimits::default();
+    let mut stream = source.query_closure(&root, &limits).await.unwrap();
+    let mut entries = Vec::new();
+    while let Some(batch) = stream.next_batch(2).await.unwrap() {
+        entries.extend(batch);
+    }
+    stream.close().await.unwrap();
+    assert_eq!(
+        entries.len(),
+        3,
+        "multi-reference closure includes all paths"
+    );
+    let root_entry = entries
+        .iter()
+        .find(|item| item.path == root)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        root_entry.references,
+        vec![extra.clone(), tree_path.clone()]
+    );
+    let tree_entry = entries
+        .iter()
+        .find(|item| item.path == tree_path)
+        .unwrap()
+        .clone();
+
+    // Export/import every path in dependency order and verify NAR metadata.
+    for entry in [extra.clone(), tree_path.clone(), root.clone()] {
+        let metadata = source.query_path_metadata(&entry).await.unwrap();
+        let nar = temp
+            .path()
+            .join(format!("{}.nar", path_hash_key(&entry).unwrap()));
+        let exported = source.export_nar(&entry, &nar, &limits).await.unwrap();
+        assert_eq!(exported.nar_hash, metadata.nar_hash);
+        let outcome = target
+            .import_nar_metadata(&nar, &metadata, &limits)
+            .await
+            .unwrap();
+        assert!(!outcome.already_present);
+    }
+    target
+        .verify_closure_complete(&root, &[extra, tree_path.clone(), root.clone()])
+        .await
+        .unwrap();
+    let imported_tree = target.query_path_metadata(&tree_path).await.unwrap();
+    assert_eq!(imported_tree.nar_hash, tree_entry.nar_hash);
+    assert_eq!(imported_tree.nar_size, tree_entry.nar_size);
+    // Imported store path preserves executable mode and symlink structure.
+    // Custom `--store <root>` stores materialize paths under `<root>/nix/store`.
+    let target_tree = target_store.join(tree_path.trim_start_matches('/'));
+    let bin_tool = target_tree.join("bin/tool");
+    let bin_link = target_tree.join("bin/link");
+    let mode = fs::metadata(&bin_tool).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode & 0o111, 0o111, "executable bits preserved: {mode:o}");
+    assert!(fs::symlink_metadata(&bin_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&bin_link).unwrap(),
+        PathBuf::from("../data.txt")
+    );
+}

@@ -1584,4 +1584,57 @@ mod tests {
         assert_eq!(after.executed_count, 1);
         assert_eq!(after.latest_result.as_ref().unwrap().permit_id, "p-status");
     }
+    #[tokio::test]
+    async fn worker_rejects_mismatched_closure_digest_and_records_failure_events_audit() {
+        let authority = NodeKeypair::from_secret_bytes([94; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([95; 32]);
+        let expected = format!("/nix/store/{}", "0".repeat(32) + "-digest");
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Ok(json!({
+            "root": expected,
+            "closure_digest": "b".repeat(64),
+        })));
+        let permit = permit_by(
+            &authority,
+            "p-digest-mismatch",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let (worker, store, events, audit) = queued_worker(
+            target_config(&[publisher.node_id()]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert!(!executor
+            .capabilities()
+            .iter()
+            .any(|cap| cap == builtin::EXEC_ACTIVATE));
+        let state = store.load().await.unwrap().unwrap();
+        assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+        assert_eq!(state.results[0].stage, "pull");
+        assert!(state.results[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("closure digest"));
+        assert!(events.events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            Event::GitOpsPermitExecuted {
+                permit_id,
+                ok: false,
+                ..
+            } if permit_id == "p-digest-mismatch"
+        )));
+        let entries = audit.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].operation, AuditOperation::deploy());
+        assert_eq!(entries[0].outcome, "failed");
+    }
 }

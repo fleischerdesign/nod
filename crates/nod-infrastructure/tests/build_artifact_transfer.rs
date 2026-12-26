@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nod_application::artifacts::ArtifactService;
-use nod_domain::artifact::ArtifactTrustPolicy;
+use nod_domain::artifact::{ArtifactLimits, ArtifactTrustPolicy};
 use nod_domain::build::descriptor::{
     ActionKind, BuildRequirements, BuildSystemId, OutputName, PlatformLabel,
 };
@@ -110,11 +110,19 @@ async fn graph_document_transfers_between_nodes_over_iroh_artifact_plane() {
     );
     target_plane.attach(&target_transport).unwrap();
 
+    // Graph documents remain small generic artifacts; closures are never
+    // artifact blobs. A tiny artifact blob limit proves graph transfer stays
+    // within the generic artifact plane.
+    let artifact_limits = ArtifactLimits {
+        max_blob_bytes: 4096,
+        ..ArtifactLimits::default()
+    };
     let source_service = Arc::new(
         ArtifactService::new(source_cache.clone(), source_cache.clone())
             .with_signer(Arc::new(source_key.clone()))
             .with_source(source_plane.clone())
             .with_local_ticket(source_transport.ticket().unwrap().encode().unwrap())
+            .with_limits(artifact_limits.clone())
             .with_trust(ArtifactTrustPolicy {
                 trusted_nodes: vec![target_key.node_id()],
                 require_manifest_signature: true,
@@ -124,6 +132,7 @@ async fn graph_document_transfers_between_nodes_over_iroh_artifact_plane() {
         ArtifactService::new(target_cache.clone(), target_cache.clone())
             .with_signer(Arc::new(target_key.clone()))
             .with_source(target_plane.clone())
+            .with_limits(artifact_limits)
             .with_trust(ArtifactTrustPolicy {
                 trusted_nodes: vec![source_key.node_id()],
                 require_manifest_signature: true,

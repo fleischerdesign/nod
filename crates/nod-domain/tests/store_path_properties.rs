@@ -240,3 +240,87 @@ fn malformed_inputs_and_bounds_fail_deterministically() {
     page.version = 2;
     assert!(page.validate_structure(&limits).is_err());
 }
+
+#[test]
+fn many_refs_cycles_dependency_order_and_metadata_invariance() {
+    use nod_domain::store_path::topological_order;
+
+    let limits = StorePathLimits::default();
+    let mut entries = Vec::new();
+    for index in 0..64u32 {
+        let name = format!("node-{index:03}");
+        let mut refs: Vec<String> = Vec::new();
+        if index > 0 {
+            refs.push(path(&format!("node-{:03}", index - 1)));
+        }
+        if index >= 3 && index % 7 == 0 {
+            refs.push(path(&format!("node-{:03}", index - 3)));
+        }
+        let mut item = entry(&name, &[], format!("payload-{index}").as_bytes());
+        item.references = refs;
+        item.references.sort();
+        item.references.dedup();
+        entries.push(item);
+    }
+    // Add a deterministic cycle component and a root referencing it.
+    let mut cyc_a = entry("cyc-a", &[], b"cycle-a");
+    cyc_a.references = vec![path("cyc-b")];
+    let mut cyc_b = entry("cyc-b", &[], b"cycle-b");
+    cyc_b.references = vec![path("cyc-a")];
+    let mut root = entry("root", &[], b"root");
+    root.references = vec![path("cyc-a"), path("node-063")];
+    root.references.sort();
+    entries.extend([cyc_a, cyc_b, root]);
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let root_path = path("root");
+    let digest = validate_closure(&root_path, &entries, &limits).unwrap();
+    let order = topological_order(&entries).unwrap();
+    assert_eq!(order.len(), entries.len());
+    let position = |name: &str| {
+        let target = path(name);
+        order
+            .iter()
+            .position(|index| entries[*index].path == target)
+            .unwrap()
+    };
+    // Every acyclic reference is imported before its referrer.
+    for entry in &entries {
+        if entry.path.contains("cyc-") {
+            continue;
+        }
+        for reference in &entry.references {
+            if reference.contains("cyc-") {
+                continue;
+            }
+            let referrer_index = entries.iter().position(|e| e.path == entry.path).unwrap();
+            let reference_index = entries.iter().position(|e| &e.path == reference).unwrap();
+            let referrer_pos = order.iter().position(|i| *i == referrer_index).unwrap();
+            let reference_pos = order.iter().position(|i| *i == reference_index).unwrap();
+            assert!(
+                reference_pos < referrer_pos,
+                "reference {reference} must precede {}",
+                entry.path
+            );
+        }
+    }
+    assert!(position("node-063") < position("root"));
+    // Deterministic across repeated calls and independent of entry input order.
+    for seed in 0..16u64 {
+        let mut shuffled = entries.clone();
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for index in (1..shuffled.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            shuffled.swap(index, (state as usize) % (index + 1));
+        }
+        assert_eq!(
+            closure_digest(&root_path, &shuffled, &limits).unwrap(),
+            digest
+        );
+        let mut sorted = shuffled;
+        sorted.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(topological_order(&sorted).unwrap(), order);
+    }
+}

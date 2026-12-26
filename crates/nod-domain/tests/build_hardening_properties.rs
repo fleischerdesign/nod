@@ -18,10 +18,10 @@ use nod_domain::build::descriptor::{
 use nod_domain::build::error::{BuildError, BuildFailure};
 use nod_domain::build::lease::{BuildLease, BuildLeaseStep, BUILD_LEASE_SCHEMA_VERSION};
 use nod_domain::build::model::{
-    ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef, BuildFallback, BuildGraph,
-    BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildPlanHash, BuildProvenance, BuildStep,
-    BuildStepResult, BuildUsage, CanonicalDigest, GraphDigest, OutputRef, SourcePin,
-    VerificationRecord,
+    canonical_build_json, ActionEnvelope, ArtifactRef, BuildAuthorityPolicy, BuildContentRef,
+    BuildFallback, BuildGraph, BuildInput, BuildOutputEvidence, BuildOutputSpec, BuildPlanHash,
+    BuildProvenance, BuildStep, BuildStepResult, BuildUsage, CanonicalDigest, GraphDigest,
+    OutputRef, SourcePin, VerificationRecord,
 };
 use nod_domain::build::plan::{
     BuildBatchingPolicy, BuildCandidate, BuildPlan, BuildPlanLimits, BuildTrustPolicy,
@@ -41,6 +41,7 @@ use nod_domain::build::verify::{
     compare_rebuild_digests, digests_from_evidence, normalize_output_digests, CanonicalOutputDigest,
 };
 use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
+use nod_domain::store_path::StoreClosureRef;
 use nod_domain::time::from_unix_secs;
 
 type PlanMutation<'a> = (&'a str, Box<dyn Fn(&mut BuildPlan)>);
@@ -1907,6 +1908,118 @@ fn rebuild_verify_comparison_and_quarantine_never_activate_on_mismatch() {
     untrusted[0].trusted = false;
     assert!(matches!(
         evaluate_cached_outputs(&step, &untrusted, VerificationMode::RebuildVerify),
+        Ok(CacheDecision::Rebuild(_))
+    ));
+}
+
+#[test]
+fn build_content_ref_store_closure_encoding_and_cached_outputs_are_distinct() {
+    let builder = node(7);
+    let closure = StoreClosureRef {
+        root: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+        closure_digest: ArtifactHash::of_bytes(b"closure-digest"),
+        source_node_id: builder,
+        source_ticket: Some("nod-iroh:v1:source".into()),
+    };
+    let artifact = ArtifactRef {
+        content_hash: ArtifactHash::of_bytes(b"artifact"),
+        size_bytes: 8,
+        artifact_id: Some("artifact-1".into()),
+        native_locator: None,
+        manifest_hash: None,
+        source_ticket: Some("nod-iroh:v1:source".into()),
+        signatures: Vec::new(),
+    };
+    let store_ref = BuildContentRef::StoreClosure(closure.clone());
+    let artifact_ref = BuildContentRef::Artifact(artifact.clone());
+    store_ref.validate().unwrap();
+    artifact_ref.validate().unwrap();
+    assert!(store_ref.as_store_closure().is_some());
+    assert!(store_ref.as_artifact().is_none());
+    assert_eq!(store_ref.native_locator(), Some(closure.root.as_str()));
+    assert_eq!(artifact_ref.native_locator(), None);
+    assert_eq!(
+        store_ref.input_digest(),
+        CanonicalDigest::blake3_content(&closure.closure_digest)
+    );
+    assert_eq!(
+        artifact_ref.input_digest(),
+        CanonicalDigest::blake3_content(&artifact.content_hash)
+    );
+    let store_json = canonical_build_json(&store_ref).unwrap();
+    let artifact_json = canonical_build_json(&artifact_ref).unwrap();
+    assert!(String::from_utf8_lossy(&store_json).contains("\"kind\":\"store_closure\""));
+    assert!(String::from_utf8_lossy(&artifact_json).contains("\"kind\":\"artifact\""));
+    assert_ne!(store_json, artifact_json);
+    // Round-trip through strict JSON preserves variant and fields.
+    let decoded: BuildContentRef = serde_json::from_slice(&store_json).unwrap();
+    assert_eq!(decoded, store_ref);
+    // Invalid closure references fail validation fail-closed.
+    let mut bad = closure.clone();
+    bad.root = "/etc/passwd".into();
+    assert!(BuildContentRef::StoreClosure(bad).validate().is_err());
+
+    // Evidence signing binds the exact StoreClosure reference.
+    let graph = make_graph(vec![base_step("leaf")]);
+    let step = graph.steps[0].clone();
+    let mut evidence = BuildOutputEvidence {
+        output: step.outputs[0].name.clone(),
+        reference: store_ref.clone(),
+        canonical_digest: CanonicalDigest::sha256_hex(&"a".repeat(64)).unwrap(),
+        provenance: BuildProvenance {
+            step_id: step.id.clone(),
+            graph_digest: graph.digest.clone(),
+            builder_node_id: builder,
+            adapter_id: adapter(),
+            action_digest: step.action.action_digest().unwrap(),
+            input_digests: vec![store_ref.input_digest()],
+            lease_id: None,
+            fencing_token: None,
+        },
+        verification: VerificationRecord::verified(VerificationMode::TrustedBuilder),
+        builder_signature: None,
+    };
+    evidence.sign(&key(7)).unwrap();
+    evidence.verify_signature().unwrap();
+    let mut tampered = evidence.clone();
+    if let BuildContentRef::StoreClosure(reference) = &mut tampered.reference {
+        reference.closure_digest = ArtifactHash::of_bytes(b"tampered");
+    }
+    assert!(tampered.verify_signature().is_err());
+
+    // Cached-output decisions accept trusted StoreClosure presence with
+    // verified provenance and require rebuild when trust/verification is
+    // absent.
+    let mut cached_step = step;
+    cached_step.requirements.rebuild_verifiability = RebuildVerifiability::Comparable;
+    let presence = vec![CachedOutputPresence {
+        output: cached_step.outputs[0].name.clone(),
+        present: true,
+        canonical_digest: Some(evidence.canonical_digest.clone()),
+        reference: Some(store_ref),
+        trusted: true,
+        verification: Some(VerificationRecord::verified(
+            VerificationMode::RebuildVerify,
+        )),
+    }];
+    assert!(matches!(
+        evaluate_cached_outputs(&cached_step, &presence, VerificationMode::RebuildVerify),
+        Ok(CacheDecision::UseCached(_))
+    ));
+    assert!(matches!(
+        evaluate_cached_outputs(&cached_step, &presence, VerificationMode::ContentAddressed),
+        Err(BuildError::VerificationUnsupported(_))
+    ));
+    let mut untrusted = presence.clone();
+    untrusted[0].trusted = false;
+    assert!(matches!(
+        evaluate_cached_outputs(&cached_step, &untrusted, VerificationMode::TrustedBuilder),
+        Ok(CacheDecision::Rebuild(_))
+    ));
+    let mut missing_ref = presence;
+    missing_ref[0].reference = None;
+    assert!(matches!(
+        evaluate_cached_outputs(&cached_step, &missing_ref, VerificationMode::TrustedBuilder),
         Ok(CacheDecision::Rebuild(_))
     ));
 }

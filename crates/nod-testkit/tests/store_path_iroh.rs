@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -22,11 +23,14 @@ use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
 };
 use nod_domain::ports::identity::IdentityStateStorePort;
-use nod_domain::ports::store_path::StorePathNixPort;
-use nod_domain::ports::store_path::StorePathSourcePort;
+use nod_domain::ports::store_path::{
+    StorePathChunkStream, StorePathManifestStream, StorePathNixPort, StorePathSourcePort,
+};
 use nod_domain::ports::transport::{StreamPort, TransportPort};
 use nod_domain::store_path::{
-    StoreClosurePullRequest, StorePathSource, StorePathValidity, StoreStagingLimits,
+    StoreClosurePage, StoreClosurePageRequest, StoreClosurePullRequest, StorePathChunkData,
+    StorePathChunkRequest, StorePathManifestRequest, StorePathSource, StorePathValidity,
+    StoreStagingLimits,
 };
 use nod_domain::time::now;
 use nod_infrastructure::crypto::random_nonce;
@@ -74,6 +78,10 @@ struct NixFixture {
 }
 
 fn create_fixture() -> NixFixture {
+    create_fixture_with_root_content(b"root content for iroh store-path fixture with more bytes\n")
+}
+
+fn create_fixture_with_root_content(root_content: &[u8]) -> NixFixture {
     let temp = tempfile::tempdir().unwrap();
     let source_store = temp.path().join("source-store");
     let target_store = temp.path().join("target-store");
@@ -91,11 +99,7 @@ fn create_fixture() -> NixFixture {
     let refs_file = temp.path().join("refs.json");
     std::fs::write(&refs_file, serde_json::to_vec(&vec![base.clone()]).unwrap()).unwrap();
     let root_file = temp.path().join("root.txt");
-    std::fs::write(
-        &root_file,
-        b"root content for iroh store-path fixture with more bytes\n",
-    )
-    .unwrap();
+    std::fs::write(&root_file, root_content).unwrap();
     let root = run(Command::new("nix")
         .arg("store")
         .arg("add-path")
@@ -589,4 +593,683 @@ async fn cold_and_delta_pull_over_real_iroh_restart_and_feature_negotiation() {
     let _ = target_transport.close().await;
     source_server2.server.shutdown().await;
     let _ = source_server2.transport.close().await;
+}
+
+async fn start_store_source(
+    store_root: &Path,
+    source_key: Arc<NodeKeypair>,
+    state_root: &Path,
+    peer_ids: &[NodeId],
+    granted_ids: &[NodeId],
+    root: &str,
+) -> (RunningServer, Arc<StoreDistributionService>) {
+    let source_id = source_key.node_id();
+    let mut peers = BTreeMap::new();
+    for (index, peer_id) in peer_ids.iter().enumerate() {
+        peers.insert(format!("peer-{index}"), peer(*peer_id));
+    }
+    let config = node_config(source_id, peers);
+    let infra = open_infra(store_root.to_path_buf(), state_root).await;
+    let mut options = StoreDistributionOptions::new(source_id)
+        .with_signing_key(source_key.clone())
+        .with_serving(true, Vec::new());
+    for peer_id in granted_ids {
+        options = options.with_peer_grant(*peer_id, StorePeerGrant::default());
+    }
+    options.trust.require_nix_signatures = false;
+    let service = Arc::new(StoreDistributionService::new(infra.ports(), options));
+    service.initialize().await.unwrap();
+    service
+        .publish_closure(root, "iroh-test", None)
+        .await
+        .unwrap();
+    let server = start_server(&config, source_key, service.clone()).await;
+    (server, service)
+}
+
+async fn make_target_client(
+    target_key: Arc<NodeKeypair>,
+    peer_ids: &[NodeId],
+    trusted: Vec<NodeId>,
+    store_root: PathBuf,
+    state_root: &Path,
+    source_port: Option<Arc<dyn StorePathSourcePort>>,
+) -> (
+    Arc<IrohTransport>,
+    Arc<StoreDistributionService>,
+    Arc<StorePathIrohClient>,
+) {
+    let target_id = target_key.node_id();
+    let mut peers = BTreeMap::new();
+    for (index, peer_id) in peer_ids.iter().enumerate() {
+        peers.insert(format!("source-{index}"), peer(*peer_id));
+    }
+    let config = node_config(target_id, peers);
+    let transport = IrohTransport::bind_with_options(
+        &config.transport.iroh,
+        &target_key,
+        IrohBindOptions {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = Arc::new(StorePathIrohClient::new(
+        config.clone(),
+        target_key.clone(),
+        transport.clone(),
+        Duration::from_secs(20),
+    ));
+    let infra = open_infra(store_root, state_root).await;
+    let mut options = StoreDistributionOptions::new(target_id)
+        .with_signing_key(target_key.clone())
+        .with_serving(false, Vec::new());
+    options.trust.trusted_nodes = trusted;
+    options.trust.require_nix_signatures = false;
+    let mut ports = infra.ports();
+    ports.source =
+        Some(source_port.unwrap_or_else(|| client.clone() as Arc<dyn StorePathSourcePort>));
+    let service = Arc::new(StoreDistributionService::new(ports, options));
+    service.initialize().await.unwrap();
+    (transport, service, client)
+}
+
+struct FaultySourcePort {
+    inner: Arc<dyn StorePathSourcePort>,
+    drop_once: Option<NodeId>,
+    corrupt_once: Option<NodeId>,
+    drop_armed: Arc<AtomicBool>,
+    corrupted: AtomicBool,
+}
+
+impl FaultySourcePort {
+    fn dropping(inner: Arc<dyn StorePathSourcePort>, node: NodeId) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            drop_once: Some(node),
+            corrupt_once: None,
+            drop_armed: Arc::new(AtomicBool::new(true)),
+            corrupted: AtomicBool::new(false),
+        })
+    }
+
+    fn corrupting(inner: Arc<dyn StorePathSourcePort>, node: NodeId) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            drop_once: None,
+            corrupt_once: Some(node),
+            drop_armed: Arc::new(AtomicBool::new(false)),
+            corrupted: AtomicBool::new(false),
+        })
+    }
+}
+
+struct DroppingChunkStream {
+    inner: Box<dyn StorePathChunkStream>,
+    yielded: bool,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl StorePathChunkStream for DroppingChunkStream {
+    async fn next_chunk(
+        &mut self,
+    ) -> Result<Option<StorePathChunkData>, nod_domain::store_path::StorePathError> {
+        if self.yielded {
+            self.armed.store(false, Ordering::SeqCst);
+            return Err(nod_domain::store_path::StorePathError::Unavailable(
+                "simulated mid-chunk stream drop".into(),
+            ));
+        }
+        self.yielded = true;
+        self.inner.next_chunk().await
+    }
+
+    async fn close(&mut self) -> Result<(), nod_domain::store_path::StorePathError> {
+        self.inner.close().await
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
+    }
+}
+
+struct CorruptingChunkStream {
+    inner: Box<dyn StorePathChunkStream>,
+    corrupted: bool,
+}
+
+#[async_trait]
+impl StorePathChunkStream for CorruptingChunkStream {
+    async fn next_chunk(
+        &mut self,
+    ) -> Result<Option<StorePathChunkData>, nod_domain::store_path::StorePathError> {
+        let mut chunk = self.inner.next_chunk().await?;
+        if !self.corrupted {
+            if let Some(chunk) = chunk.as_mut() {
+                if !chunk.data.is_empty() {
+                    chunk.data[0] ^= 0xff;
+                }
+                self.corrupted = true;
+            }
+        }
+        Ok(chunk)
+    }
+
+    async fn close(&mut self) -> Result<(), nod_domain::store_path::StorePathError> {
+        self.inner.close().await
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
+    }
+}
+
+#[async_trait]
+impl StorePathSourcePort for FaultySourcePort {
+    async fn fetch_closure_page(
+        &self,
+        source: &StorePathSource,
+        request: &StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, nod_domain::store_path::StorePathError> {
+        self.inner.fetch_closure_page(source, request).await
+    }
+
+    async fn open_manifest_stream(
+        &self,
+        source: &StorePathSource,
+        request: &StorePathManifestRequest,
+        limits: &nod_domain::store_path::StorePathLimits,
+    ) -> Result<Box<dyn StorePathManifestStream>, nod_domain::store_path::StorePathError> {
+        self.inner
+            .open_manifest_stream(source, request, limits)
+            .await
+    }
+
+    async fn open_chunk_stream(
+        &self,
+        source: &StorePathSource,
+        request: &StorePathChunkRequest,
+    ) -> Result<Box<dyn StorePathChunkStream>, nod_domain::store_path::StorePathError> {
+        let stream = self.inner.open_chunk_stream(source, request).await?;
+        if self.drop_once == Some(source.node_id) && self.drop_armed.load(Ordering::SeqCst) {
+            return Ok(Box::new(DroppingChunkStream {
+                inner: stream,
+                yielded: false,
+                armed: self.drop_armed.clone(),
+            }));
+        }
+        if self.corrupt_once == Some(source.node_id) && !self.corrupted.swap(true, Ordering::SeqCst)
+        {
+            return Ok(Box::new(CorruptingChunkStream {
+                inner: stream,
+                corrupted: false,
+            }));
+        }
+        Ok(stream)
+    }
+}
+
+#[tokio::test]
+async fn real_iroh_peer_grants_trust_denial_wrong_ticket_and_offline_fallback() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let source_key = Arc::new(NodeKeypair::from_secret_bytes([21; 32]));
+    let source2_key = Arc::new(NodeKeypair::from_secret_bytes([22; 32]));
+    let target_key = Arc::new(NodeKeypair::from_secret_bytes([23; 32]));
+    let denied_key = Arc::new(NodeKeypair::from_secret_bytes([24; 32]));
+    let untrusted_key = Arc::new(NodeKeypair::from_secret_bytes([25; 32]));
+    let source_id = source_key.node_id();
+    let source2_id = source2_key.node_id();
+    let target_id = target_key.node_id();
+    let denied_id = denied_key.node_id();
+    let untrusted_id = untrusted_key.node_id();
+    let fallback_key = Arc::new(NodeKeypair::from_secret_bytes([26; 32]));
+    let fallback_id = fallback_key.node_id();
+
+    // Direct-only transport: no public relay and no new TCP listener.
+    let direct = direct_transport();
+    assert_eq!(direct.relay_mode, IrohRelayMode::DirectOnly);
+    let defaults = NodeConfig::default();
+    assert!(!defaults.cache.enabled);
+    assert!(!defaults.artifacts.enabled);
+
+    let state_root = tempfile::tempdir().unwrap();
+    let (source_server, _source_service) = start_store_source(
+        &fixture.source_store,
+        source_key.clone(),
+        &state_root.path().join("source-state"),
+        &[target_id, denied_id, untrusted_id, fallback_id],
+        &[target_id],
+        &fixture.root,
+    )
+    .await;
+    let ticket = source_server.ticket.clone();
+
+    // Server grant denial: client is trusted locally but has no store_serve
+    // grant on the source.
+    let denied_state = tempfile::tempdir().unwrap();
+    let denied_store = fixture.target_store.clone();
+    let (denied_transport, denied_service, _) = make_target_client(
+        denied_key.clone(),
+        &[source_id],
+        vec![source_id],
+        denied_store,
+        &denied_state.path().join("denied-state"),
+        None,
+    )
+    .await;
+    let denied_error = denied_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![StorePathSource {
+                node_id: source_id,
+                ticket: ticket.clone(),
+            }],
+            root: fixture.root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            denied_error.code(),
+            "store.denied" | "store.trust.signature"
+        ),
+        "unexpected grant-denied code: {} ({denied_error})",
+        denied_error.code()
+    );
+    let _ = denied_transport.close().await;
+
+    // Client trust denial happens before network fetch.
+    let untrusted_state = tempfile::tempdir().unwrap();
+    let (untrusted_transport, untrusted_service, _) = make_target_client(
+        untrusted_key.clone(),
+        &[source_id],
+        Vec::new(),
+        fixture.target_delta_store.clone(),
+        &untrusted_state.path().join("untrusted-state"),
+        None,
+    )
+    .await;
+    let trust_error = untrusted_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![StorePathSource {
+                node_id: source_id,
+                ticket: ticket.clone(),
+            }],
+            root: fixture.root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(trust_error.code(), "store.trust.node");
+    let _ = untrusted_transport.close().await;
+
+    // Wrong ticket node id (source2 ticket used with source1 node id) fails
+    // closed at the pinned handshake, never succeeds against the wrong node.
+    let state2_root = tempfile::tempdir().unwrap();
+    let (source2_server, _source2_service) = start_store_source(
+        &fixture.source_store,
+        source2_key.clone(),
+        &state2_root.path().join("source2-state"),
+        &[target_id, untrusted_id, fallback_id],
+        &[target_id, untrusted_id, fallback_id],
+        &fixture.root,
+    )
+    .await;
+    let target_state = tempfile::tempdir().unwrap();
+    let (target_transport, target_service, _) = make_target_client(
+        target_key.clone(),
+        &[source_id, source2_id],
+        vec![source_id, source2_id],
+        fixture.target_store.clone(),
+        &target_state.path().join("target-state"),
+        None,
+    )
+    .await;
+    let wrong_ticket_error = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![StorePathSource {
+                node_id: source_id,
+                ticket: source2_server.ticket.clone(),
+            }],
+            root: fixture.root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        wrong_ticket_error.code().starts_with("store.trust")
+            || wrong_ticket_error.code() == "store.unavailable",
+        "unexpected wrong-ticket error: {} ({wrong_ticket_error})",
+        wrong_ticket_error.code()
+    );
+
+    // Offline first source: stop source1, then fall back to source2 using its
+    // real Iroh endpoint; the dead source is quarantined.
+    source_server.server.shutdown().await;
+    let _ = source_server.transport.close().await;
+    let fallback_state = tempfile::tempdir().unwrap();
+    let fallback_store = tempfile::tempdir().unwrap();
+    let fallback_store_path = fallback_store.path().join("store");
+    let (fallback_transport, fallback_service, _) = make_target_client(
+        fallback_key,
+        &[source_id, source2_id],
+        vec![source_id, source2_id],
+        fallback_store_path,
+        &fallback_state.path().join("fallback-state"),
+        None,
+    )
+    .await;
+    let report = fallback_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                StorePathSource {
+                    node_id: source_id,
+                    ticket: ticket.clone(),
+                },
+                StorePathSource {
+                    node_id: source2_id,
+                    ticket: source2_server.ticket.clone(),
+                },
+            ],
+            root: fixture.root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2_id));
+    assert!(fallback_service.is_source_quarantined(source_id));
+    assert!(!fallback_service.is_source_quarantined(source2_id));
+    assert_eq!(report.paths_imported, 2);
+
+    let _ = target_transport.close().await;
+    let _ = fallback_transport.close().await;
+    source2_server.server.shutdown().await;
+    let _ = source2_server.transport.close().await;
+}
+
+#[tokio::test]
+async fn real_iroh_drop_mid_chunk_resume_and_concurrent_pulls() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    // Larger than the 1 MiB maximum chunk so the NAR is always multi-chunk.
+    let mut content = Vec::with_capacity(1_200_000);
+    let mut state = 0x9e3779b97f4a7c15u64;
+    for _ in 0..1_200_000 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        content.push((state >> 33) as u8);
+    }
+    let fixture = create_fixture_with_root_content(&content);
+    let source_key = Arc::new(NodeKeypair::from_secret_bytes([31; 32]));
+    let source_id = source_key.node_id();
+    let target_key = Arc::new(NodeKeypair::from_secret_bytes([32; 32]));
+    let target_id = target_key.node_id();
+    let concurrent_key = Arc::new(NodeKeypair::from_secret_bytes([33; 32]));
+    let concurrent_id = concurrent_key.node_id();
+    let source_state = tempfile::tempdir().unwrap();
+    let (source_server, _service) = start_store_source(
+        &fixture.source_store,
+        source_key.clone(),
+        &source_state.path().join("source-state"),
+        &[target_id, concurrent_id],
+        &[target_id, concurrent_id],
+        &fixture.root,
+    )
+    .await;
+
+    // First attempt drops the chunk stream after one chunk; verified staged
+    // chunks persist and the retry resumes without refetching them.
+    let target_state = tempfile::tempdir().unwrap();
+    let (target_transport, target_service, client) = make_target_client(
+        target_key.clone(),
+        &[source_id],
+        vec![source_id],
+        fixture.target_store.clone(),
+        &target_state.path().join("target-state"),
+        None,
+    )
+    .await;
+    let faulty: Arc<dyn StorePathSourcePort> =
+        FaultySourcePort::dropping(client as Arc<dyn StorePathSourcePort>, source_id);
+    let mut ports = target_service.ports().clone();
+    ports.source = Some(faulty);
+    let faulty_service = Arc::new(StoreDistributionService::new(ports, {
+        let mut options = StoreDistributionOptions::new(target_id)
+            .with_signing_key(target_key.clone())
+            .with_serving(false, Vec::new());
+        options.trust.trusted_nodes = vec![source_id];
+        options.trust.require_nix_signatures = false;
+        options.limits.transfer.quarantine_secs = 0;
+        options
+    }));
+    faulty_service.initialize().await.unwrap();
+    let request = StoreClosurePullRequest {
+        sources: vec![StorePathSource {
+            node_id: source_id,
+            ticket: source_server.ticket.clone(),
+        }],
+        root: fixture.root.clone(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let error = faulty_service
+        .pull_closure(request.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.code().starts_with("store."),
+        "typed mid-chunk drop error: {} ({error})",
+        error.code()
+    );
+    assert!(faulty_service.ports().staging.stats().await.unwrap().chunks >= 1);
+    let resumed = faulty_service.pull_closure(request).await.unwrap();
+    assert_eq!(resumed.paths_total, 2);
+    assert_eq!(resumed.paths_imported, 1);
+    assert_eq!(resumed.paths_already_present, 1);
+    assert!(
+        resumed.chunks_reused >= 1,
+        "resume reused staged chunks: {resumed:?}"
+    );
+
+    // Concurrent pulls of the same closure against a fresh target store:
+    // path/root locks serialize and both calls complete successfully.
+    let concurrent_state = tempfile::tempdir().unwrap();
+    let concurrent_store = tempfile::tempdir().unwrap();
+    let (concurrent_transport, concurrent_service, _) = make_target_client(
+        concurrent_key.clone(),
+        &[source_id],
+        vec![source_id],
+        concurrent_store.path().join("store"),
+        &concurrent_state.path().join("state"),
+        None,
+    )
+    .await;
+    let request = StoreClosurePullRequest {
+        sources: vec![StorePathSource {
+            node_id: source_id,
+            ticket: source_server.ticket.clone(),
+        }],
+        root: fixture.root.clone(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let (left, right) = tokio::join!(
+        concurrent_service.pull_closure(request.clone()),
+        concurrent_service.pull_closure(request)
+    );
+    let left = left.unwrap();
+    let right = right.unwrap();
+    assert_eq!(left.paths_total, 2);
+    assert_eq!(right.paths_total, 2);
+    assert_eq!(
+        left.paths_imported + right.paths_imported,
+        2,
+        "each missing path imported once across concurrent pulls"
+    );
+    let _ = target_transport.close().await;
+    let _ = concurrent_transport.close().await;
+    source_server.server.shutdown().await;
+    let _ = source_server.transport.close().await;
+}
+
+#[tokio::test]
+async fn real_iroh_corrupt_source_falls_back_and_reports_last_serving_source() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let source1_key = Arc::new(NodeKeypair::from_secret_bytes([41; 32]));
+    let source2_key = Arc::new(NodeKeypair::from_secret_bytes([42; 32]));
+    let target_key = Arc::new(NodeKeypair::from_secret_bytes([43; 32]));
+    let source1_id = source1_key.node_id();
+    let source2_id = source2_key.node_id();
+    let target_id = target_key.node_id();
+
+    let state1 = tempfile::tempdir().unwrap();
+    let state2 = tempfile::tempdir().unwrap();
+    let (server1, _service1) = start_store_source(
+        &fixture.source_store,
+        source1_key,
+        &state1.path().join("state"),
+        &[target_id],
+        &[target_id],
+        &fixture.root,
+    )
+    .await;
+    let (server2, _service2) = start_store_source(
+        &fixture.source_store,
+        source2_key,
+        &state2.path().join("state"),
+        &[target_id],
+        &[target_id],
+        &fixture.root,
+    )
+    .await;
+
+    let target_state = tempfile::tempdir().unwrap();
+    let (target_transport, target_service, client) = make_target_client(
+        target_key.clone(),
+        &[source1_id, source2_id],
+        vec![source1_id, source2_id],
+        fixture.target_store.clone(),
+        &target_state.path().join("target-state"),
+        None,
+    )
+    .await;
+    // Multiplex real Iroh clients per source node id; corrupt source1 chunks
+    // once so the service must quarantine it and fall back to source2.
+    struct Multiplex {
+        clients: BTreeMap<NodeId, Arc<dyn StorePathSourcePort>>,
+        faulty: Arc<FaultySourcePort>,
+    }
+    #[async_trait]
+    impl StorePathSourcePort for Multiplex {
+        async fn fetch_closure_page(
+            &self,
+            source: &StorePathSource,
+            request: &StoreClosurePageRequest,
+        ) -> Result<StoreClosurePage, nod_domain::store_path::StorePathError> {
+            let client = self.clients.get(&source.node_id).ok_or_else(|| {
+                nod_domain::store_path::StorePathError::Unavailable("unknown source".into())
+            })?;
+            if source.node_id == self.faulty.corrupt_once.unwrap_or(source.node_id) {
+                return self.faulty.fetch_closure_page(source, request).await;
+            }
+            client.fetch_closure_page(source, request).await
+        }
+        async fn open_manifest_stream(
+            &self,
+            source: &StorePathSource,
+            request: &StorePathManifestRequest,
+            limits: &nod_domain::store_path::StorePathLimits,
+        ) -> Result<Box<dyn StorePathManifestStream>, nod_domain::store_path::StorePathError>
+        {
+            let client = self.clients.get(&source.node_id).ok_or_else(|| {
+                nod_domain::store_path::StorePathError::Unavailable("unknown source".into())
+            })?;
+            if source.node_id == self.faulty.corrupt_once.unwrap_or(source.node_id) {
+                return self
+                    .faulty
+                    .open_manifest_stream(source, request, limits)
+                    .await;
+            }
+            client.open_manifest_stream(source, request, limits).await
+        }
+        async fn open_chunk_stream(
+            &self,
+            source: &StorePathSource,
+            request: &StorePathChunkRequest,
+        ) -> Result<Box<dyn StorePathChunkStream>, nod_domain::store_path::StorePathError> {
+            let client = self.clients.get(&source.node_id).ok_or_else(|| {
+                nod_domain::store_path::StorePathError::Unavailable("unknown source".into())
+            })?;
+            if source.node_id == self.faulty.corrupt_once.unwrap_or(source.node_id) {
+                return self.faulty.open_chunk_stream(source, request).await;
+            }
+            client.open_chunk_stream(source, request).await
+        }
+    }
+    let faulty =
+        FaultySourcePort::corrupting(client.clone() as Arc<dyn StorePathSourcePort>, source1_id);
+    let multiplex = Arc::new(Multiplex {
+        clients: BTreeMap::from([
+            (source1_id, client.clone() as Arc<dyn StorePathSourcePort>),
+            (source2_id, client.clone() as Arc<dyn StorePathSourcePort>),
+        ]),
+        faulty: faulty.clone(),
+    });
+    let mut ports = target_service.ports().clone();
+    ports.source = Some(multiplex);
+    let mut options = StoreDistributionOptions::new(target_id)
+        .with_signing_key(target_key.clone())
+        .with_serving(false, Vec::new());
+    options.trust.trusted_nodes = vec![source1_id, source2_id];
+    options.trust.require_nix_signatures = false;
+    let service = Arc::new(StoreDistributionService::new(ports, options));
+    service.initialize().await.unwrap();
+    let report = service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                StorePathSource {
+                    node_id: source1_id,
+                    ticket: server1.ticket.clone(),
+                },
+                StorePathSource {
+                    node_id: source2_id,
+                    ticket: server2.ticket.clone(),
+                },
+            ],
+            root: fixture.root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2_id));
+    assert_eq!(report.paths_imported, 2);
+    assert!(service.is_source_quarantined(source1_id));
+    assert!(!service.is_source_quarantined(source2_id));
+    let _ = target_transport.close().await;
+    server1.server.shutdown().await;
+    let _ = server1.transport.close().await;
+    server2.server.shutdown().await;
+    let _ = server2.transport.close().await;
 }

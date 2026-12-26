@@ -105,6 +105,8 @@ struct FakeNixInner {
     closure_queries: usize,
     import_order: Vec<String>,
     import_hook: Option<ImportHook>,
+    export_hook: Option<ImportHook>,
+    fail_import_path: Option<String>,
 }
 
 impl FakeNix {
@@ -118,6 +120,8 @@ impl FakeNix {
                 closure_queries: 0,
                 import_order: Vec::new(),
                 import_hook: None,
+                export_hook: None,
+                fail_import_path: None,
             })),
             available: Arc::new(AtomicU64::new(available)),
         }
@@ -208,6 +212,14 @@ impl FakeNix {
 
     fn set_import_hook(&self, hook: ImportHook) {
         self.inner.lock().unwrap().import_hook = Some(hook);
+    }
+
+    fn set_export_hook(&self, hook: ImportHook) {
+        self.inner.lock().unwrap().export_hook = Some(hook);
+    }
+
+    fn fail_import_for(&self, store_path: &str) {
+        self.inner.lock().unwrap().fail_import_path = Some(store_path.to_string());
     }
 
     fn closure_paths_locked(
@@ -362,9 +374,14 @@ impl StorePathNixPort for FakeNix {
             .get(path)
             .cloned()
             .ok_or_else(|| StorePathError::NotFound(path.to_string()))?;
+        let hook = inner.export_hook.clone();
         std::fs::write(destination, &bytes)
             .map_err(|error| StorePathError::Io(format!("cannot write NAR: {error}")))?;
         inner.exports.push(path.to_string());
+        drop(inner);
+        if let Some(hook) = hook {
+            hook(path);
+        }
         Ok(ExportedNar {
             nar_hash: metadata.nar_hash,
             nar_size: metadata.nar_size,
@@ -398,6 +415,16 @@ impl StorePathNixPort for FakeNix {
             }
             return Err(StorePathError::PathConflict(format!(
                 "conflicting local path {}",
+                manifest.store_path
+            )));
+        }
+        if inner
+            .fail_import_path
+            .as_deref()
+            .is_some_and(|failed| failed == manifest.store_path)
+        {
+            return Err(StorePathError::Import(format!(
+                "simulated import failure for {}",
                 manifest.store_path
             )));
         }
@@ -3336,4 +3363,309 @@ async fn distribution_port_remote_verify_does_not_import_and_materialize_is_delt
         .await
         .unwrap();
     assert_eq!(local_canonical, canonical);
+}
+
+#[tokio::test]
+async fn gc_leases_guard_export_import_windows_and_failures_clean_up() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+    let exported_without_lease = Arc::new(Mutex::new(Vec::new()));
+    let exported_without_lease_hook = exported_without_lease.clone();
+    let source_gc = source.gc.clone();
+    source.nix.set_export_hook(Arc::new(move |exported_path| {
+        if !source_gc
+            .active_paths()
+            .iter()
+            .any(|path| path == exported_path)
+        {
+            exported_without_lease_hook
+                .lock()
+                .unwrap()
+                .push(exported_path.to_string());
+        }
+    }));
+    let imported_without_lease = Arc::new(Mutex::new(Vec::new()));
+    let imported_without_lease_hook = imported_without_lease.clone();
+    let target_gc = target.gc.clone();
+    target.nix.set_import_hook(Arc::new(move |_imported_path| {
+        // Hook runs before metadata becomes visible; any path already imported
+        // must already have an active temporary import pin.
+        let nix_imports = target_gc.active_paths();
+        if nix_imports.is_empty() {
+            // The first import legitimately has no previous pins; this hook
+            // records the state for later assertions instead of failing.
+        }
+        imported_without_lease_hook
+            .lock()
+            .unwrap()
+            .push(nix_imports.len());
+    }));
+    let target_service = target.target_service_for(&source_port);
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 2);
+    assert!(
+        exported_without_lease.lock().unwrap().is_empty(),
+        "source exported NARs without active GC-root lease: {:?}",
+        exported_without_lease.lock().unwrap()
+    );
+    let hook_counts = imported_without_lease.lock().unwrap().clone();
+    assert_eq!(hook_counts.len(), 2);
+    assert_eq!(hook_counts[0], 0, "first import has no prior import pins");
+    assert!(hook_counts[1] >= 1, "second import sees first path pinned");
+    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(target.gc.active_count(), 0);
+    assert_eq!(target.gc.persistent_roots().len(), 1);
+
+    // Import failure after the first path must release its temporary pin and
+    // clean staging/temp state.
+    let target2 = NodeKit::new(3);
+    let target2_service = target2.target_service_for(&source_port);
+    target2.nix.fail_import_for(&root);
+    let error = target2_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "store.import");
+    assert_eq!(target2.nix.import_order(), vec![base.clone()]);
+    assert_eq!(target2.gc.active_count(), 0);
+    assert!(target2.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_and_failed_pull_replay_journal_outcome_without_refetch() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let ticket = format!("fake-ticket-{}", source.node_id);
+
+    // Cancel with an idempotency key: recorded cancelled outcome replays
+    // without any network request.
+    let cancel = StorePathCancellation::new();
+    source_port.set_cancel_after_first_chunk(source.node_id, cancel.clone());
+    let request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some("cancel-replay".into()),
+    };
+    let err = target_service
+        .pull_closure_controlled(request.clone(), cancel, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.cancelled");
+    let calls_after_cancel = source_port.calls().len();
+    let replay = target_service
+        .pull_closure_controlled(request, StorePathCancellation::new(), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(replay.code(), "store.cancelled");
+    assert_eq!(source_port.calls().len(), calls_after_cancel);
+
+    // Failed pull (disk preflight) records the failure; replaying the same key
+    // returns the recorded typed failure without fetching.
+    let target2 = NodeKit::new(3);
+    let target2_service = target2.target_service_for(&source_port);
+    target2.nix.set_available(1);
+    let fail_request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some("fail-replay".into()),
+    };
+    let err = target2_service
+        .pull_closure(fail_request.clone())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    let calls_after_fail = source_port.calls().len();
+    target2.nix.set_available(u64::MAX);
+    let replay = target2_service
+        .pull_closure(fail_request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(replay.code(), "store.disk_space");
+    assert_eq!(source_port.calls().len(), calls_after_fail);
+    assert!(target2.nix.import_order().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_roots_sharing_a_path_import_shared_path_once() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let base = source.nix.add_path("base", b"shared-base", &[], None, None);
+    let root1 = source
+        .nix
+        .add_path("root-one", b"root-one", &[&base], None, None);
+    let root2 = source
+        .nix
+        .add_path("root-two", b"root-two", &[&base], None, None);
+    let mut options = server_options(&source, &[], Vec::new());
+    options
+        .peer_grants
+        .insert(target.node_id, StorePeerGrant::default());
+    let source_service = source.service(options, None);
+    source_service
+        .publish_closure(&root1, "test", None)
+        .await
+        .unwrap();
+    source_service
+        .publish_closure(&root2, "test", None)
+        .await
+        .unwrap();
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let request = |root: &str| StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, "fake-ticket-1")],
+        root: root.to_string(),
+        closure_digest: None,
+        idempotency_key: None,
+    };
+    let (left, right) = tokio::join!(
+        target_service.pull_closure(request(&root1)),
+        target_service.pull_closure(request(&root2))
+    );
+    let left = left.unwrap();
+    let right = right.unwrap();
+    assert_eq!(left.paths_total, 2);
+    assert_eq!(right.paths_total, 2);
+    let order = target.nix.import_order();
+    assert_eq!(
+        order.iter().filter(|path| *path == &base).count(),
+        1,
+        "shared base imported once: {order:?}"
+    );
+    assert_eq!(order.len(), 3, "base + both roots imported once: {order:?}");
+    assert_eq!(target.gc.active_count(), 0);
+    let stats = target_service.ports().staging.stats().await.unwrap();
+    assert_eq!(stats.used_bytes, 0);
+}
+
+#[tokio::test]
+async fn published_root_lifecycle_drops_expired_and_stale_entries_on_initialize() {
+    use nod_domain::store_path::PublishedRoot;
+    let source = NodeKit::new(1);
+    let (_base, root) = normal_fixture(&source);
+    let _service = publish_source(&source, keypair(99).node_id(), &root).await;
+    let valid = source
+        .state
+        .load_published_roots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.root == root)
+        .unwrap();
+    let expired = PublishedRoot {
+        root: path("expired-root"),
+        expires_at: Some(nod_domain::time::from_unix_secs(1)),
+        ..valid.clone()
+    };
+    let stale = PublishedRoot {
+        root: path("stale-root"),
+        closure_digest: ArtifactHash::of_bytes(b"stale"),
+        ..valid.clone()
+    };
+    source
+        .state
+        .save_published_roots(&[valid.clone(), expired.clone(), stale.clone()])
+        .await
+        .unwrap();
+    let reloaded = source.service(server_options(&source, &[], Vec::new()), None);
+    reloaded.initialize().await.unwrap();
+    let published = reloaded.published_roots();
+    assert_eq!(published.len(), 1, "only the still-valid root reloads");
+    assert_eq!(published[0].root, valid.root);
+    let persisted = source.state.load_published_roots().await.unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].root, valid.root);
+    // Unpublish removes the entry and emits a publication event; second
+    // unpublish is idempotent.
+    reloaded.unpublish_closure(&valid.root).await.unwrap();
+    reloaded.unpublish_closure(&valid.root).await.unwrap();
+    assert!(reloaded.published_roots().is_empty());
+    assert!(source
+        .state
+        .load_published_roots()
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(source.gc.active_count(), 0);
+}
+
+#[tokio::test]
+async fn stale_source_closure_fails_over_to_consistent_source() {
+    let source1 = NodeKit::new(1);
+    let source2 = NodeKit::new(3);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source1);
+    let base2 = source2.nix.add_path(
+        "base",
+        b"base-content-for-store-path-tests",
+        &[],
+        None,
+        None,
+    );
+    let root2 = source2.nix.add_path(
+        "root",
+        b"root-content-for-store-path-tests!",
+        &[&base2],
+        None,
+        None,
+    );
+    assert_eq!(base, base2);
+    assert_eq!(root, root2);
+    let service1 = publish_source(&source1, target.node_id, &root).await;
+    let service2 = publish_source(&source2, target.node_id, &root).await;
+    // Source1 changes after publication: its published closure is now stale.
+    source1
+        .nix
+        .update_content(&base, b"changed-base-content-after-publish");
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source1.node_id, service1);
+    source_port.add_server(source2.node_id, service2);
+    let target_service = target.service(
+        target_options(&target, &[source1.node_id, source2.node_id]),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(target_service.is_source_quarantined(source1.node_id));
+    assert!(!target_service.is_source_quarantined(source2.node_id));
 }
