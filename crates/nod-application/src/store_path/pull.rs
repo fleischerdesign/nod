@@ -925,11 +925,13 @@ impl StoreDistributionService {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .clone();
+                        let mut wave_progress = false;
                         for (index, hash, raw_len) in downloaded {
                             if remaining.remove(&index).is_some() {
                                 staged_hashes.insert(hash);
                                 chunks_downloaded += 1;
                                 bytes_downloaded = bytes_downloaded.saturating_add(raw_len);
+                                wave_progress = true;
                             }
                         }
                         if cancelled {
@@ -938,6 +940,13 @@ impl StoreDistributionService {
                         if let Some(error) = failures.into_iter().next() {
                             self.record_source_failure(source.node_id, &error);
                             last_chunk_error = Some(error);
+                            // Keep verified chunks from this wave and retry the
+                            // remainder on the next source/attempt instead of
+                            // turning transient Busy/partial-wave failures
+                            // into a whole-pull failure.
+                            if wave_progress {
+                                made_progress = true;
+                            }
                             break;
                         }
                         made_progress = true;

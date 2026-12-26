@@ -3,12 +3,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
-use nod_domain::ports::store_path::{StorePathGcLeasePort, StorePathNixPort};
+use nod_application::store_path::{StoreDistributionOptions, StoreDistributionService};
+use nod_domain::identity::NodeId;
+use nod_domain::ports::store_path::{
+    StorePathDistributionPort, StorePathGcLeasePort, StorePathNixPort,
+};
 use nod_domain::store_path::{
-    path_hash_key, StoreClosureEntry, StorePathLimits, StorePathValidity,
+    path_hash_key, StoreClosureEntry, StorePathLimits, StorePathValidity, StoreStagingLimits,
 };
 use nod_infrastructure::store_path::nix::LocalStorePathNix;
+use nod_infrastructure::store_path::runtime::{StorePathInfrastructure, StorePathRuntimeOptions};
+use nod_infrastructure::store_path::staging::StagingClock;
 
 fn nix_available() -> bool {
     Command::new("nix")
@@ -275,6 +282,12 @@ async fn gc_root_leases_and_persistent_roots_are_cleaned_and_scoped() {
     let source = adapter(&fixture.source_store, temp.path(), "source");
     let gc = source.gc_roots();
 
+    let missing_error = gc
+        .register_export_lease("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-missing")
+        .await
+        .unwrap_err();
+    assert_eq!(missing_error.code(), "store.not_found");
+
     let lease = gc.register_export_lease(&fixture.root).await.unwrap();
     assert_eq!(lease.entries.len(), 1);
     let link = PathBuf::from(&lease.entries[0].root_link);
@@ -454,4 +467,35 @@ async fn metadata_export_import_preserve_symlinks_executables_and_multi_referenc
         fs::read_link(&bin_link).unwrap(),
         PathBuf::from("../data.txt")
     );
+}
+
+#[tokio::test]
+async fn missing_closure_summary_is_not_found_not_gc_root_error() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    let clock: StagingClock = Arc::new(nod_domain::time::now);
+    let infrastructure = StorePathInfrastructure::open_configured(
+        &StorePathRuntimeOptions {
+            store_dir: temp.path().join("shared/store"),
+            nix_store_root: Some(store),
+            temp_dir: None,
+            staging_limits: StoreStagingLimits::default(),
+            stale_lease_ttl_secs: 0,
+        },
+        clock,
+    )
+    .unwrap();
+    let service = StoreDistributionService::new(
+        infrastructure.ports(),
+        StoreDistributionOptions::new(NodeId::parse_hex(&"a".repeat(64)).unwrap()),
+    );
+    let missing = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-missing";
+    let error = service.closure_summary(missing).await.unwrap_err();
+    assert_eq!(error.code(), "store.not_found");
+    assert!(!error.to_string().contains("GC root"));
 }

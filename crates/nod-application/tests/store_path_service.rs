@@ -1149,6 +1149,7 @@ enum Fault {
     TamperClosurePage,
     TamperManifestHeader,
     TamperChunkOnce,
+    BusyAfterFirstChunk,
 }
 
 #[derive(Clone)]
@@ -1213,6 +1214,8 @@ struct TamperedChunkStream {
     inner: Box<dyn StorePathChunkStream>,
     tampered: bool,
     cancel_after_first: Option<StorePathCancellation>,
+    fail_after_first: bool,
+    yielded_first: bool,
     tracker: Option<Arc<Mutex<FakeSourceInner>>>,
 }
 
@@ -1228,9 +1231,16 @@ impl Drop for TamperedChunkStream {
 #[async_trait]
 impl StorePathChunkStream for TamperedChunkStream {
     async fn next_chunk(&mut self) -> Result<Option<StorePathChunkData>, StorePathError> {
+        if self.fail_after_first && self.yielded_first {
+            self.fail_after_first = false;
+            return Err(StorePathError::Busy(
+                "simulated transient chunk stream busy".into(),
+            ));
+        }
         tokio::task::yield_now().await;
         let mut chunk = self.inner.next_chunk().await?;
         if let Some(chunk) = chunk.as_mut() {
+            self.yielded_first = true;
             if !self.tampered && !chunk.data.is_empty() {
                 chunk.data[0] ^= 0xff;
                 self.tampered = true;
@@ -1380,13 +1390,17 @@ impl StorePathSourcePort for FakeSourcePort {
             } else {
                 None
             };
+            let fault = inner
+                .faults
+                .get(&source.node_id)
+                .cloned()
+                .unwrap_or(Fault::None);
+            if matches!(fault, Fault::BusyAfterFirstChunk) {
+                inner.faults.insert(source.node_id, Fault::None);
+            }
             (
                 inner.servers.get(&source.node_id).cloned(),
-                inner
-                    .faults
-                    .get(&source.node_id)
-                    .cloned()
-                    .unwrap_or(Fault::None),
+                fault,
                 inner.client_peer,
                 cancel,
             )
@@ -1403,6 +1417,7 @@ impl StorePathSourcePort for FakeSourcePort {
         let server = server.ok_or_else(|| StorePathError::Unavailable("missing source".into()))?;
         let inner = server.chunks(client_peer, request.clone()).await?;
         let tamper = matches!(fault, Fault::TamperChunkOnce);
+        let fail_after_first = matches!(fault, Fault::BusyAfterFirstChunk);
         {
             let mut state = self.inner.lock().unwrap();
             state.chunk_streams_opened += 1;
@@ -1416,6 +1431,8 @@ impl StorePathSourcePort for FakeSourcePort {
             inner,
             tampered: !tamper,
             cancel_after_first: cancel,
+            fail_after_first,
+            yielded_first: false,
             tracker: Some(tracker),
         }) as Box<dyn StorePathChunkStream>)
     }
@@ -2438,6 +2455,38 @@ async fn parallel_chunk_streams_are_bounded_and_request_batches_resume() {
     );
     // base (1 chunk) + root (25 chunks at 4 per request -> 7 streams).
     assert_eq!(opened, 8, "opened chunk streams: {opened}");
+}
+
+#[tokio::test]
+async fn partial_wave_progress_retries_remaining_chunks_after_transient_busy() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let content: Vec<u8> = (0..100u32).map(|index| (index % 251) as u8).collect();
+    let root = source
+        .nix
+        .add_path("partial-root", &content, &[], None, None);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_fault(source.node_id, Fault::BusyAfterFirstChunk);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.paths.max_chunk_request_entries = 4;
+    options.limits.transfer.max_parallel_chunks = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 1);
+    assert_eq!(target.nix.import_order(), vec![root]);
 }
 
 #[tokio::test]

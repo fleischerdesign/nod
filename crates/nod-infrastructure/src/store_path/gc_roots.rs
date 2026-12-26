@@ -116,6 +116,10 @@ impl LocalStorePathGcRoots {
                 StorePathError::StoreDb(stderr)
             } else if lower.contains("permission denied") || lower.contains("read-only") {
                 StorePathError::StorePermissions(stderr)
+            } else if lower.contains("don't know how to build these paths")
+                || lower.contains("is required, but there is no substituter")
+            {
+                StorePathError::NotFound(stderr)
             } else {
                 StorePathError::GcRoot(format!("nix-store {} failed: {stderr}", args.join(" ")))
             });

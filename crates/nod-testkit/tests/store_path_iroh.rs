@@ -1055,7 +1055,7 @@ async fn real_iroh_drop_mid_chunk_resume_and_concurrent_pulls() {
             .with_serving(false, Vec::new());
         options.trust.trusted_nodes = vec![source_id];
         options.trust.require_nix_signatures = false;
-        options.limits.transfer.quarantine_secs = 0;
+        options.limits.transfer.quarantine_secs = 1;
         options
     }));
     faulty_service.initialize().await.unwrap();
@@ -1079,6 +1079,8 @@ async fn real_iroh_drop_mid_chunk_resume_and_concurrent_pulls() {
         error.code()
     );
     assert!(faulty_service.ports().staging.stats().await.unwrap().chunks >= 1);
+    // Release the one-second source quarantine before resuming the pull.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let resumed = faulty_service.pull_closure(request).await.unwrap();
     assert_eq!(resumed.paths_total, 2);
     assert_eq!(resumed.paths_imported, 1);

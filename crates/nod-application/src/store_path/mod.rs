@@ -787,6 +787,10 @@ impl StoreDistributionService {
         &self,
         root: &str,
     ) -> Result<LocalClosureIndex, StorePathError> {
+        // Check local presence before registering the export lease so a
+        // missing/collected root reports store.not_found instead of a GC-root
+        // add-root failure.
+        let _ = self.ports.nix.query_path_metadata(root).await?;
         let lease = self.ports.gc_leases.register_export_lease(root).await?;
         let result = self.local_closure_index_leased(root).await;
         let _ = self.ports.gc_leases.release_lease(&lease).await;
