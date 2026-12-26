@@ -10,8 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use nod_domain::artifact::{validate_nix_store_path, ArtifactHash};
-pub use nod_domain::artifact::{ArtifactChunk, ArtifactManifest};
+use nod_domain::artifact::ArtifactHash;
 pub use nod_domain::build::lease::BuildLease;
 pub use nod_domain::build::message::{
     BuildCancel, BuildClaim, BuildLeaseAck, BuildProgress, BuildStepResultAck,
@@ -25,6 +24,7 @@ use nod_domain::identity::{
     RotationStatement, Signature,
 };
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
+use nod_domain::store_path::validate_nix_store_path;
 use nod_domain::store_path::{ChunkingSpec, StorePathLimits};
 pub use nod_domain::store_path::{
     StoreClosurePage, StoreClosurePageRequest, StorePathChunkRequest, StorePathManifestChunkPage,
@@ -40,7 +40,6 @@ use crate::handshake::{HandshakeFinish, NodeHello, NodeHelloAck};
 const MAX_ID_LEN: usize = 256;
 const MAX_TEXT_LEN: usize = 4096;
 const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ARTIFACT_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_STORE_PATH_CHUNK_WIRE_BYTES: usize = 1024 * 1024;
 
 /// Transport envelope carrying correlation metadata and one protocol message.
@@ -130,20 +129,6 @@ pub enum Message {
     SubscriptionAccepted(SubscriptionAccepted),
     /// Subscription closed.
     SubscriptionClosed(SubscriptionClosed),
-    /// Artifact manifest.
-    ArtifactManifest(ArtifactManifest),
-    /// Artifact pull request.
-    ArtifactPull(ArtifactPull),
-    /// Artifact chunk data.
-    ArtifactChunk(ArtifactChunkData),
-    /// Artifact verification request.
-    ArtifactVerify(ArtifactVerify),
-    /// Artifact verification result.
-    ArtifactVerifyResult(ArtifactVerifyResult),
-    /// Blob serve request.
-    BlobServe(BlobServe),
-    /// Blob serve chunk.
-    BlobServeChunk(BlobServeChunk),
     /// Core/cache store-path closure page request (`store-path-v1`).
     StoreClosurePageRequest(StoreClosurePageRequest),
     /// Signed store-path closure page response.
@@ -245,15 +230,6 @@ impl Message {
             Message::EventUnsubscribe(value) => value.validate(),
             Message::SubscriptionAccepted(value) => value.validate(),
             Message::SubscriptionClosed(value) => value.validate(),
-            Message::ArtifactManifest(value) => value
-                .validate()
-                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
-            Message::ArtifactPull(value) => value.validate(),
-            Message::ArtifactChunk(value) => value.validate(),
-            Message::ArtifactVerify(value) => value.validate(),
-            Message::ArtifactVerifyResult(value) => value.validate(),
-            Message::BlobServe(value) => value.validate(),
-            Message::BlobServeChunk(value) => value.validate(),
             Message::StoreClosurePageRequest(value) => value
                 .validate(&StorePathLimits::default())
                 .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
@@ -1125,179 +1101,6 @@ impl SubscriptionClosed {
     }
 }
 
-/// Artifact pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactPull {
-    /// Transfer id.
-    pub transfer_id: String,
-    /// Artifact id.
-    pub artifact_id: String,
-    /// Expected content hash.
-    pub content_hash: String,
-    /// Optional resume chunk index.
-    #[serde(default)]
-    pub resume_from_chunk: Option<u32>,
-}
-
-impl ArtifactPull {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
-        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
-        validate_hash("content_hash", &self.content_hash)
-    }
-}
-
-/// Artifact chunk data message (base64 payload, bounded).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactChunkData {
-    /// Transfer id.
-    pub transfer_id: String,
-    /// Artifact id.
-    pub artifact_id: String,
-    /// Chunk index.
-    pub index: u32,
-    /// Byte offset.
-    pub offset: u64,
-    /// Base64-encoded chunk bytes.
-    pub data_base64: String,
-    /// Chunk content hash.
-    pub hash: String,
-}
-
-impl ArtifactChunkData {
-    /// Validates fields and decoded chunk size.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
-        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
-        validate_hash("hash", &self.hash)?;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&self.data_base64)
-            .map_err(|_| {
-                ProtocolFailure::InvalidMessage("artifact chunk is not valid base64".into())
-            })?;
-        if decoded.len() > MAX_ARTIFACT_CHUNK_BYTES {
-            return Err(ProtocolFailure::InvalidMessage(format!(
-                "artifact chunk exceeds {MAX_ARTIFACT_CHUNK_BYTES} bytes"
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Artifact verification request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactVerify {
-    /// Transfer id.
-    pub transfer_id: String,
-    /// Artifact id.
-    pub artifact_id: String,
-    /// Expected content hash.
-    pub expected_hash: String,
-}
-
-impl ArtifactVerify {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
-        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
-        validate_hash("expected_hash", &self.expected_hash)
-    }
-}
-
-/// Artifact verification result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactVerifyResult {
-    /// Transfer id.
-    pub transfer_id: String,
-    /// Artifact id.
-    pub artifact_id: String,
-    /// Verification outcome.
-    pub verified: bool,
-    /// Bytes received.
-    pub bytes_received: u64,
-    /// Optional error body.
-    #[serde(default)]
-    pub error: Option<ProtocolErrorBody>,
-}
-
-impl ArtifactVerifyResult {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("transfer_id", &self.transfer_id, MAX_ID_LEN, false)?;
-        validate_text("artifact_id", &self.artifact_id, MAX_ID_LEN, false)?;
-        if let Some(error) = &self.error {
-            error.validate()?;
-        }
-        Ok(())
-    }
-}
-
-/// Blob serve request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BlobServe {
-    /// Request id.
-    pub request_id: String,
-    /// Blob content hash.
-    pub blob_hash: String,
-    /// Optional chunk index selection.
-    #[serde(default)]
-    pub chunks: Option<Vec<u32>>,
-}
-
-impl BlobServe {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
-        validate_hash("blob_hash", &self.blob_hash)?;
-        if let Some(chunks) = &self.chunks {
-            validate_collection("chunks", chunks.len(), 100_000)?;
-        }
-        Ok(())
-    }
-}
-
-/// Blob serve chunk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BlobServeChunk {
-    /// Request id.
-    pub request_id: String,
-    /// Blob content hash.
-    pub blob_hash: String,
-    /// Chunk index.
-    pub index: u32,
-    /// Base64-encoded bytes.
-    pub data_base64: String,
-    /// Chunk content hash.
-    pub hash: String,
-}
-
-impl BlobServeChunk {
-    /// Validates fields.
-    pub fn validate(&self) -> Result<(), ProtocolFailure> {
-        validate_text("request_id", &self.request_id, MAX_ID_LEN, false)?;
-        validate_hash("blob_hash", &self.blob_hash)?;
-        validate_hash("hash", &self.hash)?;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&self.data_base64)
-            .map_err(|_| {
-                ProtocolFailure::InvalidMessage("blob chunk is not valid base64".into())
-            })?;
-        if decoded.len() > MAX_ARTIFACT_CHUNK_BYTES {
-            return Err(ProtocolFailure::InvalidMessage(format!(
-                "blob chunk exceeds {MAX_ARTIFACT_CHUNK_BYTES} bytes"
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// One verified raw chunk in a store-path chunk stream (wire base64 form).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1911,15 +1714,6 @@ impl HealthResult {
     }
 }
 
-fn validate_hash(field: &str, value: &str) -> Result<(), ProtocolFailure> {
-    if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(ProtocolFailure::InvalidMessage(format!(
-            "{field} must be 64 hex characters"
-        )));
-    }
-    Ok(())
-}
-
 /// Encodes and validates an envelope as a length-prefixed frame.
 pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, ProtocolFailure> {
     envelope.validate()?;
@@ -1942,7 +1736,7 @@ pub fn default_limits() -> &'static nod_domain::canonical::JsonLimits {
 mod tests {
     use super::*;
     use crate::error::ProtocolErrorKind;
-    use nod_domain::artifact::{ArtifactHash, ArtifactKind};
+    use nod_domain::artifact::{ArtifactChunk, ArtifactHash, ArtifactKind, ArtifactManifest};
     use nod_domain::capability::{NodeCapabilitySet, NodeLimits};
     use nod_domain::time::from_unix_secs;
 
@@ -2202,28 +1996,6 @@ mod tests {
     }
 
     #[test]
-    fn artifact_chunks_are_bounded_and_base64_validated() {
-        let data = base64::engine::general_purpose::STANDARD.encode(b"hello");
-        let chunk = ArtifactChunkData {
-            transfer_id: "t-1".into(),
-            artifact_id: "a-1".into(),
-            index: 0,
-            offset: 0,
-            data_base64: data,
-            hash: "a".repeat(64),
-        };
-        chunk.validate().unwrap();
-        let mut bad = chunk.clone();
-        bad.data_base64 = "not base64!".into();
-        assert!(bad.validate().is_err());
-        let mut oversized = chunk;
-        oversized.data_base64 =
-            base64::engine::general_purpose::STANDARD
-                .encode(vec![0u8; MAX_ARTIFACT_CHUNK_BYTES + 1]);
-        assert!(oversized.validate().is_err());
-    }
-
-    #[test]
     fn manifest_checks_contiguous_chunks() {
         let manifest = ArtifactManifest {
             artifact_id: "a-1".into(),
@@ -2245,8 +2017,6 @@ mod tests {
                     hash: ArtifactHash::parse_hex(&"c".repeat(64)).unwrap(),
                 },
             ],
-            nix_store_path: None,
-            nix: None,
             serving_node_id: NodeKeypair::from_secret_bytes([3; 32]).node_id(),
             manifest_signature: None,
             created_at: now(),

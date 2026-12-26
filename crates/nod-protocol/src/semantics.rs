@@ -74,8 +74,6 @@ pub enum CriticalSection {
     Rollback,
     /// Store/artifact import.
     Import,
-    /// Artifact verification.
-    ArtifactVerify,
     /// Build operation.
     Build,
 }
@@ -87,7 +85,6 @@ impl CriticalSection {
             CriticalSection::Activate => "activate",
             CriticalSection::Rollback => "rollback",
             CriticalSection::Import => "import",
-            CriticalSection::ArtifactVerify => "artifact_verify",
             CriticalSection::Build => "build",
         }
     }

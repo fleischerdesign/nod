@@ -13,17 +13,15 @@ use crate::codec::ProtocolVersion;
 use crate::error::{ProtocolErrorBody, ProtocolErrorKind};
 use crate::handshake::{HandshakeFinish, NodeHello, NodeHelloAck, SessionParameters};
 use crate::messages::{
-    ArtifactChunk, ArtifactChunkData, ArtifactManifest, ArtifactPull, ArtifactVerify,
-    ArtifactVerifyResult, AuditAck, AuditForward, AuditRecord, BlobServe, BlobServeChunk,
-    BuildCancel, BuildClaim, BuildLease, BuildLeaseAck, BuildProgress, BuildRequest, BuildResult,
-    BuildStepResultAck, BuildStepResultMessage, CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate,
-    DesiredStateAck, DesiredStateUpdate, Envelope, EventMessage, EventSubscribe, EventUnsubscribe,
-    HealthProbe, HealthResult, Heartbeat, LeaseAck, LeaseRenew, LeaseRevoke, Message,
-    OperationAccepted, OperationCancel, OperationCancelled, OperationError, OperationProgress,
-    OperationRequest, OperationResult, PolicyUpdate, Presence, StoreClosurePage,
-    StoreClosurePageRequest, StorePathChunkData, StorePathChunkEnd, StorePathChunkRequest,
-    StorePathManifestChunkPage, StorePathManifestHeader, StorePathManifestRequest,
-    SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
+    AuditAck, AuditForward, AuditRecord, BuildCancel, BuildClaim, BuildLease, BuildLeaseAck,
+    BuildProgress, BuildRequest, BuildResult, BuildStepResultAck, BuildStepResultMessage,
+    CapabilitiesGet, CapabilitiesUpdate, ConfigUpdate, DesiredStateAck, DesiredStateUpdate,
+    Envelope, EventMessage, EventSubscribe, EventUnsubscribe, HealthProbe, HealthResult, Heartbeat,
+    LeaseAck, LeaseRenew, LeaseRevoke, Message, OperationAccepted, OperationCancel,
+    OperationCancelled, OperationError, OperationProgress, OperationRequest, OperationResult,
+    PolicyUpdate, Presence, StoreClosurePage, StoreClosurePageRequest, StorePathChunkData,
+    StorePathChunkEnd, StorePathChunkRequest, StorePathManifestChunkPage, StorePathManifestHeader,
+    StorePathManifestRequest, SubscriptionAccepted, SubscriptionClosed, TrustUpdate,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -65,14 +63,6 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("event_unsubscribe", schema::<EventUnsubscribe>()),
         ("subscription_accepted", schema::<SubscriptionAccepted>()),
         ("subscription_closed", schema::<SubscriptionClosed>()),
-        ("artifact_manifest", schema::<ArtifactManifest>()),
-        ("artifact_chunk", schema::<ArtifactChunk>()),
-        ("artifact_pull", schema::<ArtifactPull>()),
-        ("artifact_chunk_data", schema::<ArtifactChunkData>()),
-        ("artifact_verify", schema::<ArtifactVerify>()),
-        ("artifact_verify_result", schema::<ArtifactVerifyResult>()),
-        ("blob_serve", schema::<BlobServe>()),
-        ("blob_serve_chunk", schema::<BlobServeChunk>()),
         (
             "store_closure_page_request",
             schema::<StoreClosurePageRequest>(),

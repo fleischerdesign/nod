@@ -201,11 +201,10 @@ fn cancellation_state_machine_keeps_terminal_states_and_defers_in_critical_secti
                     }
                 }
                 1 => {
-                    let section = match rng.range(5) {
+                    let section = match rng.range(4) {
                         0 => CriticalSection::Activate,
                         1 => CriticalSection::Rollback,
                         2 => CriticalSection::Import,
-                        3 => CriticalSection::ArtifactVerify,
                         _ => CriticalSection::Build,
                     };
                     let result = operation.enter_critical(section);
