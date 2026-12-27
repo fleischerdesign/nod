@@ -196,18 +196,24 @@ Feature: The fleet use case bounds in-flight hosts and applies a rollout strateg
     And the retried target succeeds without activating on the failed builder
 
   Scenario: a remote builder result is verified before distribution
-    Given a remote builder returning a closure, provenance and artifact metadata
+    Given a remote builder returning a closure, provenance and store_closure
+      (StoreClosureRef: root, closure_digest, source_node_id, source_ticket)
     When the executor verifies the result
     Then the closure path must equal the plan's declared output path
-    And the builder node identity and artifact serving node must match the candidate
-    And the artifact manifest hash must be well formed
-    And a missing artifact or source ticket fails that target before activation
+    And the builder node identity and closure source_node_id must match the
+      candidate
+    And the closure digest must be valid (64-hex BLAKE3)
+    And a missing store closure reference or source ticket fails that target
+      before activation
 
   Scenario: distribution chooses the trusted source path before activation
     Given a realized closure with builder provenance
-    When the target trusts the builder node id
-    Then the target pulls directly from the builder artifact source
-    And when only the executor trusts the builder the executor pulls and serves the closure
+    When the target trusts the builder node id in [store.trust].trusted_nodes
+    Then the target pulls the store closure directly from the builder store
+    And when only the executor trusts the builder the executor pulls the store
+      closure and serves it to the target
+    And optional trusted earlier-wave store peers are appended as deterministic
+      fallback candidates
     And when no trust path exists the target fails with a typed capability trust error
 
   Scenario: fail-fast aborts before activation on a build failure
@@ -228,8 +234,9 @@ Feature: Pull targets execute signed permits locally and report through polling
   Scenario: coordinator sends a permit and completes only after closure and health
     Given a pull-enabled target in the fleet plan
     When the coordinator executes the target
-    Then it signs a permit with plan hash, authority epoch and monotonic sequence
-    And it sends the permit over gitops-permit-v1 and waits for an acknowledged queue
+    Then it signs a permit with plan hash, expected closure digest, store
+      sources, authority epoch and monotonic sequence
+    And it sends the permit over gitops-permit-v2 and waits for an acknowledged queue
     And it polls exec.status gitops_pull and current_closure (for switch) plus exec.health
     And the target completes only when the expected closure matches and health is healthy
 
@@ -245,11 +252,13 @@ Feature: Pull targets execute signed permits locally and report through polling
     Then the host ends Failed without a rollback permit
     And a later cycle retries it with a new authority epoch and monotonic sequence
 
-  Scenario: pull target artifact sources follow trust fallback order
+  Scenario: pull target store sources follow trust fallback order
     Given a built closure with provenance
-    When pull artifact sources are prepared
-    Then a trusted builder direct source is first
-    And an executor pull-and-serve source is an ordered fallback when both executor and target trust permit it
+    When pull store sources and expected closure digest are prepared
+    Then a trusted builder direct store source is first
+    And an executor pull-and-serve store source is an ordered fallback when
+      both executor and target trust permit it
+    And optional trusted earlier-wave store sources are appended when available
     And no permitted source fails typed before activation
 
   Scenario: target policy denies the permit signer before activation

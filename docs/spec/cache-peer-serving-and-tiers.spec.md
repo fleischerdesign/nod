@@ -1,11 +1,13 @@
 # nod — Cache Storage Tiers, Peer Serving and Rollout Seeding Specification
 
 > Gherkin feature specification for ADR-073
-> (`../adr/073-cache-tiers-peer-serving-and-rollout-seeding.md`). It defines
-> storage tiers, Tier 0/1/1b/2 behavior, explicit peer authorization, the Iroh
-> cache-peer protocol, availability hints, rollout-aware source selection,
-> multi-source fetch and explicit prefetch. The cache engine/storage/HTTP and
-> trust/key/build-through/hardening are in ADR-072/074 specifications.
+> (`../adr/073-cache-tiers-peer-serving-and-rollout-seeding.md`), amended by
+> ADR-084 (`../adr/084-store-path-distribution.md`). It defines storage tiers,
+> Tier 0/1/1b/2 behavior, explicit peer authorization, the shared Iroh
+> `store-path-v1` cache-scope protocol, availability hints, rollout-aware
+> source selection, multi-source fetch and explicit prefetch. The cache
+> engine/storage/HTTP and trust/key/build-through/hardening are in ADR-072/074
+> specifications.
 
 ---
 
@@ -65,12 +67,15 @@ Feature: Cache storage is split into explicit bounded tiers
 Feature: Authorized peers can serve local Nix store paths without duplicate storage
 
   Scenario: [store.serve] policy and grant gating
-    Given `[store.serve] enabled = true` with non-empty explicit namespaces
-    And an explicit `[peers.<name>]` namespace grant
-    When an authorized peer requests a manifest/chunk for a local store path
+    Given `[cache] enabled = true`, capability `store.serve` and
+      `[store.serve] enabled = true`
+    And an explicit `[peers.<name>]` namespace grant and cache-only path
+      allowlist `[cache.peer].allow_store_paths`
+    When an authorized peer requests a cache-scope manifest/chunk for a local
+      store path
     Then the path must be in an allowed namespace, match optional
-      allow_store_paths (empty allows any valid local path), and be present in
-      the local Nix store
+      allow_store_paths (empty allows any valid local path in an authorized
+      namespace), and be present in the local Nix store
     And an unknown peer, empty namespace grant, disallowed namespace/path or
       unconfigured capability fails closed with denied metrics/event/audit
 
@@ -185,7 +190,8 @@ Feature: Peer serving uses the Iroh node protocol with explicit grants
   Scenario: protocol messages and feature negotiation
     Then cache scope requires the `store-path-v1` protocol feature
     And `StorePathManifestRequest {request_id, scope: {cache: {namespace}},
-      store_path, deriver_hint?}` streams `StorePathManifestHeader` plus
+      store_path, optional expected_nar_hash, optional closure_binding,
+      deriver_hint?}` streams `StorePathManifestHeader` plus
       `StorePathManifestChunkPage` messages reconstructing the shared
       `StorePathManifest` (namespace remains an index/auth scope, not a signed
       manifest field) with optional cache `tier`
@@ -343,10 +349,16 @@ Feature: Prefetch warms configured nodes or Tier 1b without fleet-wide replicati
 Feature: Tier, peer and prefetch configuration is strict and observable
 
   Scenario: strict config sections
-    Then `[store.serve]` is enabled(false), namespaces(required when enabled),
-      allow_store_paths, max_concurrent_exports(1..=64, default 4),
-      max_requests_per_sec(0 unlimited), max_bandwidth_bytes_per_sec
-      (0 unlimited), manifest_cache_entries(1..=4096, default 256), temp_dir
+    Then `[store.serve]` is core config: enabled(false), serve_paths,
+      max_concurrent_exports(1..=64, default 4), max_requests_per_sec
+      (0 unlimited), max_bandwidth_bytes_per_sec(0 unlimited),
+      manifest_cache_entries(1..=4096, default 256), temp_dir; no namespaces
+      or allow_store_paths fields exist there
+    And `[cache.peer]` has enabled(false), max_bytes(1 GiB),
+      max_disk_percent, namespaces, allow_store_paths (cache-only Tier 0
+      allowlist), ttl_secs(86400), max_concurrent_requests(1..=64, default 8),
+      max_requests_per_sec, max_bytes_per_sec, max_manifests(4096),
+      eviction_policy(lru|fifo)
     And `[cache.stage]` has max_bytes(256 MiB), max_disk_percent(1..=90),
       ttl_secs(3600), max_concurrent_transfers(1..=64, default 4),
       cleanup_interval_secs(30)
@@ -354,10 +366,6 @@ Feature: Tier, peer and prefetch configuration is strict and observable
       max_parallel_sources(1..=16, default 2), availability_ttl_secs(300),
       availability_max_entries(1..=100000, default 1024),
       request_timeout_secs(30), quarantine_secs(60)
-    And `[cache.peer]` has enabled(false), max_bytes(1 GiB),
-      max_disk_percent, namespaces, ttl_secs(86400),
-      max_concurrent_requests(1..=64, default 8), max_requests_per_sec,
-      max_bytes_per_sec, max_manifests(4096), eviction_policy(lru|fifo)
     And `[cache.seeding]` has wave_preference(true), rollout_wave, rollback,
       max_chunks_per_peer(1..=100000, default 64),
       max_parallel_chunks_per_peer(1..=64, default 4),
@@ -365,14 +373,16 @@ Feature: Tier, peer and prefetch configuration is strict and observable
     And `[cache.prefetch]` has enabled(false), namespaces, allow_store,
       allow_tier1b, max_paths(1..=4096, default 256)
     And `[peers.<name>]` has node_id, endpoint, expected_capabilities,
-      namespaces, max_concurrent_requests(1..=256), max_bytes_per_sec
+      namespaces, store_serve (core grant), max_concurrent_requests(1..=256),
+      max_bytes_per_sec
     And the NixOS module mirrors all options and enforces non-empty namespace/
       target assertions
 
   Scenario: state layout and permissions
     Then `<cache>/stage` (Tier 1), optional `<cache>/peer-cache` (Tier 1b),
-      `<cache>/gc-roots` and `<cache>/tier0-gc-root-leases` are the tier/
-      export state
+      `<cache>/gc-roots` and `<cache>/tier0-gc-root-leases` are the cache tier/
+      export state (shared Nix/GC/staging primitives underneath)
+    And core store-path state lives separately under `<state>/shared/store`
     And shared directories/files use 2770/0660 and ephemeral/scratch content
       is cleaned on startup/shutdown/crash
 

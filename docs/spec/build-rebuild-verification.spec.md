@@ -1,7 +1,8 @@
 # RebuildVerify Independent Rebuild Verification
 
-Status: implemented (D3), hardened and verified (D4). Related: ADR-080,
-ADR-081, ADR-082, ADR-083,
+Status: implemented (D3), hardened and verified (D4; store-closure evidence
+and remote verification per ADR-084). Related: ADR-080, ADR-081, ADR-082,
+ADR-083, ADR-084,
 [distributed-build-core.spec.md](distributed-build-core.spec.md),
 [build-system-adapter-contract.spec.md](build-system-adapter-contract.spec.md).
 
@@ -19,7 +20,7 @@ ADR-081, ADR-082, ADR-083,
   `nod.node.build.adapterSettings`; comma/whitespace-separated names bounded
   to 256 characters each);
 - an adapter `BuildStepVerifierPort` providing canonical output digests
-  (NAR/content digests, never timestamped artifact `manifest_hash`).
+  (NAR/content digests, never a timestamped transfer/manifest hash).
 
 Missing metadata is a typed `build.verification_failed` (or
 `build.verification_unsupported` at plan descriptor validation); the campaign
@@ -39,28 +40,29 @@ is not an `auto` fallback path: `auto` fallback is limited to
    and verification mode); fewer is typed `build.verification_failed` before
    any lease.
 2. The first successful result is fully validated (signature, provenance,
-   lease/fencing, declared outputs, expected identities if any, artifact
-   presence/materialization, and remote artifact manifest/payload NAR digest
+   lease/fencing, declared outputs, expected identities if any, reference
+   presence/materialization, and remote store-closure digest/NAR streaming
    verification so an existing same-path local store entry is never trusted
-   as the new artifact). The adapter verifier recomputes canonical digests.
+   as the new output). The adapter verifier recomputes canonical digests.
    Evidence digests must match the recomputed digests. The step moves
    `OutputAvailable -> Ready` via `StepRebuildPending`, retaining the first
-   evidence/digests and acquiring GC roots (first result accepted
-   provisionally).
+   evidence/digests and acquiring/reconciling GC roots (first result accepted
+   provisionally without importing its closure on the coordinator).
 3. The scheduler dispatches a second attempt explicitly excluding the first
    builder (and all earlier tried builders), alone rather than batched. If no
    independent second builder is eligible, the step fails typed with
    `build.verification_failed`; no lease/activation occurs.
-4. The second successful result is validated identically, including fetching
-   and verifying its remote artifact payload/manifest rather than reusing the
+4. The second successful result is validated identically, including streaming
+   and verifying its remote store closure digest/NAR rather than reusing the
    first result's local store path. Its builder must differ from the first;
    both signed outputs and recomputed canonical digests are compared with
-   `compare_rebuild_digests` before any store import: output name sets and
-   every digest must match exactly (order-independent, duplicates normalized;
-   missing/extra outputs or conflicting duplicate digests fail). The final
-   step keeps the first outputs, records the matching second builder, and
-   transitions to `Verified` through `StepRebuildVerified`; mismatch
-   fails/quarantines the step and campaign before activation.
+   `compare_rebuild_digests` before importing the chosen closure: output name
+   sets and every digest must match exactly (order-independent, duplicates
+   normalized; missing/extra outputs or conflicting duplicate digests fail).
+   The final step keeps the first outputs, materializes the chosen closure
+   delta on match, records the matching second builder, and transitions to
+   `Verified` through `StepRebuildVerified`; mismatch fails/quarantines the
+   step and campaign before activation.
 5. Duplicate first/second results are acknowledged idempotently without
    mutating state; failed/timed-out second attempts follow the normal retry
    budget and exclude tried builders.
@@ -74,25 +76,28 @@ and resume validation; changed plan/verification policy is refused as
 ## Canonical digests and evidence
 
 - Nix canonical output digests are `sha256:<lowercase hex>` converted from the
-  Nix NAR hash (`sha256-<base64>` from path info/query), not an artifact
-  manifest hash; content-addressed artifact refs also carry BLAKE3 content
-  hashes.
-- `BuildOutputEvidence` binds output name, artifact ref, canonical digest,
-  provenance (step/graph/builder/adapter/action digest, input digests,
-  lease/fencing), verification record and builder signature.
-- Remote transfer verification recomputes the manifest hash and payload
-  content digest and exposes `verify_artifact_digest` so the coordinator
-  compares the verified second artifact's canonical digest rather than
-  trusting a same-path local copy.
-- Artifact manifests keep `created_at` and a timestamped `manifest_hash` for
-  transport/idempotency; plans, leases, provenance and rebuild comparisons use
-  canonical content/NAR digests only.
+  Nix NAR hash (`sha256-<base64>` from path info/query), not a manifest hash;
+  generic content-addressed artifact refs also carry BLAKE3 content hashes
+  where opaque adapters use them.
+- `BuildOutputEvidence` binds output name, `BuildContentRef` reference
+  (`StoreClosureRef` for Nix outputs), canonical digest, provenance
+  (step/graph/builder/adapter/action digest, input digests, lease/fencing),
+  verification record and builder signature.
+- Remote closure verification streams closure pages/manifests/chunks from the
+  source, verifies signatures/digests/NAR hashes without importing, and
+  exposes the root canonical NAR digest so the coordinator compares the
+  verified second closure's canonical digest rather than trusting a same-path
+  local copy.
+- Generic artifact manifests keep `created_at` and a transport manifest hash
+  for opaque content/idempotency; plans, leases, closure refs, provenance and
+  rebuild comparisons use canonical content/NAR/closure digests only.
 
 ## Failure semantics
 
 - Mismatched canonical digests, wrong/undeclared outputs, tampered evidence
   signatures/provenance, untrusted builder, missing verifier/metadata,
-  missing independent builder or missing/corrupt artifact are typed failures
+  missing independent builder or missing/corrupt closure/reference are typed
+  failures
   (`build.verification_failed`, `build.output_mismatch`,
   `build.output_corrupt`, `build.input_untrusted`,
   `build.verification_unsupported`, `build.builder_untrusted`,
@@ -117,6 +122,10 @@ and resume validation; changed plan/verification policy is refused as
   match, tampered second-builder mismatch with no completed step/activation,
   explicit metadata requirement and rebuilt resume state through normal
   campaign execution.
+- `crates/nod-infrastructure/tests/build_store_closure.rs`:
+  `rebuild_verify_store_closure_digest_mismatch_quarantines_without_import`
+  covers remote store-closure digest verification and mismatch quarantine with
+  artifacts disabled.
 - `crates/nod-infrastructure/tests/build_distributed.rs`: Nix verifier
   content-addressed/rebuild/metadata-driven eligibility tests.
 - `crates/nod-infrastructure/tests/build_hardening.rs`: D4 input/output
@@ -139,9 +148,10 @@ and resume validation; changed plan/verification policy is refused as
   `Comparable`/`ContentAddressed`, opt-in names or FOD content hashes) and at
   least two distinct eligible builders per step; a single-builder fleet fails
   typed rather than skipping verification.
-- CppNix CA/dynamic/impure fixtures remain a CI/environment constraint; Lix
-  2.95.x rejects CA/impure derivations and the adapter reports typed
-  unsupported rather than downgrading.
+- CppNix has not been live-tested in this environment; Lix 2.95.4 rejects
+  CA/impure derivations and the adapter reports typed unsupported rather than
+  downgrading. CppNix CA/dynamic/impure fixtures remain an open testing
+  constraint.
 - Non-deterministic builds are expected to fail `RebuildVerify`; there is no
   allowance for legitimate differences beyond the exact canonical digest
   match contract.

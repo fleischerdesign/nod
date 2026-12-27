@@ -1,10 +1,21 @@
 # ADR-076: Deterministic GitOps Plan, Source Pinning and Plan Hash
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-003 (deployment state machine and plan preview), ADR-004 (configuration hierarchy), ADR-028 (GitOps reconciler semantics), ADR-051 (plan binding in policy), ADR-060 (daemon-mediated approvals), ADR-071 (evaluate once, realize once)
 - **Related:** ADR-075 (optional GitOps workers), ADR-077 (build placement and distribution), ADR-078 (rollout state/authority), ADR-079 (pull permits), [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** `GitOpsPlan` schema version is 2.
+> Distribution source kinds are `target_existing`, `local_existing`,
+> `executor_serve`, `builder_store` (store closure from the builder),
+> `executor_pull_from_builder` and optional `earlier_wave_store`; trust
+> requirements refer to `[store.trust].trusted_nodes` and store closure
+> distribution instead of artifacts. Pinned source provisioning and builder
+> results use store closures (`StoreClosureRef`). Distribution remains part
+> of the canonical plan hash, so every existing plan hash changes and old
+> approvals are invalid (`plan.mismatch`) until re-planned/re-approved.
 
 ## Context
 
@@ -45,12 +56,12 @@ for resolution, remote build evaluation (ADR-077) and transfer. A rollout
 never mixes revisions. Missing metadata/tooling degrades to the checkout
 fallback rather than dropping source identity.
 
-### 2. `GitOpsPlan` value model (schema version 1)
+### 2. `GitOpsPlan` value model (schema version 2)
 
 `nod-domain::gitops` defines the serializable plan carried in sync, fleet-plan
 and deployment outputs:
 
-- `schema_version` (`GITOPS_PLAN_SCHEMA_VERSION = 1`), `action` (deployment
+- `schema_version` (`GITOPS_PLAN_SCHEMA_VERSION = 2`), `action` (deployment
   action name), `revision`, `source` (`remote`, `branch`, `revision`,
   `source_path`, `digest`, `pinned`), normalized `scope`
   (`ScopeSummary { targets, all, tag, role }`), and `plan_hash`.
@@ -65,9 +76,11 @@ and deployment outputs:
 - `build_groups`: `primary`, full ordered `candidates` and sorted `targets`.
 - `distribution`: per target `host`, `target_closure`, `builder`,
   `builder_node_id` and ordered `sources` (`kind`
-  `target_existing`|`local_existing`|`executor_serve`|`builder_artifact`|
-  `executor_pull_from_builder`, optional `node_id`, sorted `requires_trust`,
-  optional `detail`).
+  `target_existing`|`local_existing`|`executor_serve`|`builder_store`|
+  `executor_pull_from_builder`|`earlier_wave_store`, optional `node_id`, sorted
+  `requires_trust` under `[store.trust].trusted_nodes`, optional `detail`).
+  `earlier_wave_store` entries are deterministic optional fallback candidates
+  derived from plan waves/inventory/trust, not live availability.
 - `waves`: `strategy`, `batch_size`, `concurrency`, `fail_fast`,
   `auto_rollback`, optional `canary_host`, `canary_hold_secs`,
   `require_canary_healthy`, `last_hosts` and ordered `waves` of host names.
@@ -90,8 +103,9 @@ order is fallback precedence.
 `plan_hash` cleared (via the shared `plan_hash` canonical serializer). Any
 change to source/revision/digest/pin state, target closures, scope,
 declared/current drift status, candidates/candidate order, groups,
-distribution order/sources/trust requirements, wave options/order, authority
-or action changes the hash; volatile timestamps, durations and live events are
+distribution order/sources/trust requirements (including store source
+kinds/optional earlier-wave candidates), wave options/order, authority or
+action changes the hash; volatile timestamps, durations and live events are
 not plan fields. `with_hash()` normalizes and stamps the hash;
 `verify_hash()` recomputes and rejects tampering.
 

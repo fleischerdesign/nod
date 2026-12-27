@@ -32,7 +32,8 @@ Feature: `nod daemon` runs the node runtime and optional workers independently
     And it does not acquire the GitOps writer lock (`shared/sync.lock`)
     And it does not run ownership preflight, local self-check or gate/sweep
       scheduling
-    And it starts configured transports, artifacts, cache and node protocol
+    And it starts configured transports, core store-path distribution when
+      enabled, artifacts, cache and node protocol
     And it sets lifecycle `running`, emits `daemon_started` and serves
       status/metrics/events/control
     And `workers.gitops`, `workers.providers` and `workers.pull` are false
@@ -173,11 +174,13 @@ Feature: GitOps node configuration is strict and normalized
     Then config validation fails naming `desired.gitops`
     Given `pull.enabled = true`
     Then `[authority]` is required
-    And `[artifacts] enabled = true` is required
+    And node identity and `[transport.iroh] enabled = true` are required
     And `store.pull`, `exec.health` and `exec.status` are required
     And `exec.activate` is required when any action other than `rollback` is
       allowed
     And `exec.rollback` is required when `rollback` is allowed
+    And `[artifacts] enabled = true` is NOT required (store trust uses
+      `[store.trust]`)
     And any missing requirement fails config validation
 
   Scenario: node-config defaults overlay CLI overrides
@@ -318,7 +321,7 @@ Feature: Previews produce one deterministic plan with a canonical hash
       `unpinned:<locked path>`, or `unpinned:<checkout path>`) and is non-empty
 
   Scenario: plan contents
-    Then the `GitOpsPlan` carries schema_version 1, action, revision, source
+    Then the `GitOpsPlan` carries schema_version 2, action, revision, source
       (remote/branch/revision/source_path/digest/pinned), normalized scope,
       sorted targets (closure_attr, declared drv/out, current/target closure,
       drifted, status, detail, execution capability|pull, wave, depends_on,
@@ -327,7 +330,10 @@ Feature: Previews produce one deterministic plan with a canonical hash
     And each build candidate records kind, optional host, pinned node_id,
       local flag and selector
     And each distribution entry records target closure, builder/builder node
-      id and ordered sources with kinds, node ids and required trust
+      id and ordered sources with kinds (`target_existing`, `local_existing`,
+      `executor_serve`, `builder_store`, `executor_pull_from_builder` and
+      optional deterministic `earlier_wave_store`), node ids and required
+      trust under `[store.trust].trusted_nodes`
     And waves record strategy, batch size, concurrency, fail-fast,
       auto-rollback, canary host/hold/health, last_hosts and ordered waves
     And when `build.distributed` is `auto|required`, `distributed_build`
@@ -349,8 +355,10 @@ Feature: Previews produce one deterministic plan with a canonical hash
       plan with `plan_hash` cleared
     And reordering unordered host collections leaves the hash unchanged
     And changing source/revision/digest, target closure, candidates,
-      distribution, scope, waves/rollout options, authority or action changes
-      the hash
+      distribution (including store source kinds/earlier-wave candidates),
+      scope, waves/rollout options, authority or action changes the hash
+    And existing schema-version-1 plan hashes/approvals are invalid
+      (`plan.mismatch` until re-planned/re-approved)
     And when distributed build is enabled, changing the embedded
       `distributed_build` mode/verification/target plans or fallback decision
       changes the GitOps plan hash and invalidates approvals

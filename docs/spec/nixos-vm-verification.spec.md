@@ -2,15 +2,20 @@
 
 > Current verification matrix for the flake checks `providers`, `module-eval`,
 > `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`,
-> `vm-gitops-distributed`, `vm-gitops-federation`, `vm-artifacts`, `vm-cache`,
-> `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`
-> (14 checks). VM checks use
+> `vm-gitops-distributed`, `vm-gitops-federation`, `vm-store-path`,
+> `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+> `vm-cache-build` and `vm-cache-fleet` (15 checks). The optional >8 GiB
+> `vm-store-path-heavy` check is exposed under
+> `legacyPackages.<system>.vm-store-path-heavy` (two VMs, 64 GiB VM disks) and
+> is deliberately not part of the default `nix flake check` gate. VM checks use
 > `pkgs.testers.nixosTest`, are deterministic/offline, and use loopback or a
 > local self-hosted relay only; no public relays, SSH daemon or substituters.
 > The default package builds with `doCheck = false`; the full Rust suite runs
 > via `cargo test --no-fail-fast --offline` and the detailed gate/recorded
 > counts are in [verification-matrix.md](../verification-matrix.md).
-> Cache contract details live in
+> Store-path distribution contracts live in
+> [store-path-distribution.spec.md](store-path-distribution.spec.md) (ADR-084);
+> cache contract details live in
 > [cache-engine-and-http.spec.md](cache-engine-and-http.spec.md),
 > [cache-peer-serving-and-tiers.spec.md](cache-peer-serving-and-tiers.spec.md)
 > and
@@ -26,16 +31,18 @@
   optional `--flake`/`--config`/`--policy`/`--event-notify`/extraArgs; no
   GitOps sync/selection flags or `--reconcile-providers`), permissions,
   generated `node.toml` (including `transport.iroh`, `transport.tls_fallback`,
-  `artifacts`, `cache` including storage/scrub options, `audit.forward`, relay
-  TLS roots, `providers.reconcile` and the complete `[gitops]`/build/pull
-  rendering), runtime-only/pull/provider-loop configurations, builder-node
-  `nod.node.build` mirror and appended `build.execute`/`store.serve`/
-  `store.pull` capabilities, distributed GitOps controller fixture,
-  non-participating runtime node without build fields, `desired.gitops`
-  capability append, and default/disabled/assertion cases (package,
-  state-dir match, GitOps/provider flake or config paths, pull authority,
-  build adapters/artifacts/store serving, distributed requires build,
-  verification requires distributed).
+  core `[store]`/`[store.serve]`/`[store.trust]`/limits/transfer/staging/
+  cleanup with no retired namespace/allowlist fields, generic-only
+  `[artifacts]` with retired Nix fields absent, `cache` including storage/
+  scrub options, `audit.forward`, relay TLS roots, `providers.reconcile` and
+  the complete `[gitops]`/build/pull rendering), runtime-only/pull/
+  provider-loop configurations, builder-node `nod.node.build` mirror and
+  appended `build.execute`/`store.serve`/`store.pull` capabilities (artifacts
+  not required), distributed GitOps controller fixture, non-participating
+  runtime node without build fields, `desired.gitops` capability append, and
+  default/disabled/assertion cases (package, state-dir match, GitOps/provider
+  flake or config paths, pull authority, build adapters/store serving,
+  distributed requires build, verification requires distributed).
 - `vm-daemon`: boots one NixOS VM with systemd and the module. It verifies the
   service user/group, socket mode 0660, private/shared state modes, node key
   generation with 0600, a ready direct-only Iroh transport, no `openssh`
@@ -52,27 +59,30 @@
   desired-state authority revision.
 - `vm-gitops-build`: boots a controller and two runtime-only builders plus two
   runtime-only targets over direct Iroh. It verifies deterministic pool plan
-  output (`build_groups`, ordered candidates, direct `builder_artifact`
-  distribution and plan hash), pinned source provisioning to builders through
-  the artifact plane, real batched `exec.build` fan-out with one closure per
-  builder, direct target `store.pull` distribution and activation, fallback of
-  only the failed target to the next builder when the primary builder is
-  stopped, and typed pre-activation refusal when no artifact trust path exists.
-  Wrong-output and malformed-artifact verification are covered by the mock
-  executor tests in `nod-application`.
+  output (`build_groups`, ordered candidates, direct `builder_store`
+  store-closure distribution and plan hash), pinned source provisioning to
+  builders through core store serving (`store.serve`/`store.pull`), real
+  batched `exec.build` fan-out with one closure per builder, direct target
+  `store.pull` distribution and activation, fallback of only the failed target
+  to the next builder when the primary builder is stopped, and typed
+  pre-activation refusal when store trust is removed; artifacts and cache are
+  disabled. Wrong-output and malformed-closure verification are covered by the
+  mock executor tests in `nod-application`.
 - `vm-gitops-pull`: boots a controller CLI node and a runtime-only target over
-  direct Iroh. It verifies signed `gitops-permit-v1` delivery, target policy
-  denial before activation, offline target failure without silent success and
-  retry on a later run with a newer authority epoch and monotonic permit
-  sequence, artifact transfer and verification through the controller's
-  artifact service, local activation under the target deployment lock, health
-  polling, persisted rollout and target pull-permit state, and target daemon
-  status/worker snapshot.
+  direct Iroh. It verifies signed `gitops-permit-v2` delivery (store closure
+  digest + store sources), target policy denial before activation, offline
+  target failure without silent success and retry on a later run with a newer
+  authority epoch and monotonic permit sequence, store-closure transfer and
+  verification through the controller's core store-path serving, local
+  activation under the target deployment lock, health polling, persisted
+  rollout and target pull-permit state (schema version 2), and target daemon
+  status/worker snapshot; cache and artifacts are disabled.
 - `vm-gitops-distributed`: boots a GitOps controller daemon, two distributed
-  builders (`build.execute`, artifacts, `store.serve`), a capability target
-  and a pull-permit target over direct-only Iroh. It verifies a
-  daemon-managed distributed campaign with real Nix DAG fan-out across both
-  builders, artifact-plane graph/input/output/closure transfer, G2/G3
+  builders (`build.execute`, `store.serve`), a capability target and a
+  pull-permit target over direct-only Iroh. It verifies a daemon-managed
+  distributed campaign with real Nix DAG fan-out across both builders,
+  generic artifact graph transport (small `[artifacts].max_blob_bytes` only for
+  graph documents) plus core store-path input/output/closure transfer, G2/G3
   capability and pull-permit distribution/rollout, offline builder failover,
   controller restart/resume of an incomplete persisted campaign, explicit-
   opt-in real Nix `RebuildVerify` mismatch refusal without activation,
@@ -82,7 +92,18 @@
   one shared distributed builder with explicit per-coordinator grants and
   two global slots plus two capability targets; both real Nix campaigns
   complete and roll out while quota rejections/no double booking are observed
-  in builder metrics and state.
+  in builder metrics and state. `[artifacts]` is enabled only for graph
+  documents with a 16 KiB blob cap; native closures use core store-path
+  distribution with cache/artifacts not required for closure transfer.
+- `vm-store-path`: boots four VMs (source/controller, builder, peer and target)
+  over direct-only Iroh with cache and artifacts disabled (apart from an
+  explicit tiny `[artifacts].max_blob_bytes` scale proof). It verifies cold and
+  near-seeded delta pulls with source/destination byte metrics, signed closure/
+  manifest trust and revocation denials, source offline/restart resume, source
+  GC fallback to a trusted earlier-wave peer, corrupt-source failover, target
+  daemon restart, path conflict, >1 KiB closure under a 1 KiB artifact limit,
+  concurrent pulls, partly-GC'd rollback closure, target GC during pull and
+  strict config rejection.
 - `vm-cache`: boots cache, builder and target VMs with separate Nix store roots.
   The cache VM runs `nod daemon` with the opt-in HTTP binary-cache listener,
   mapped `[cache]` config, server Nix signing key, hashed basic/bearer auth and
@@ -117,9 +138,15 @@
   relay-only fetch with loopback-bound endpoints, and cleanup of staging/tmp
   state.
 - `vm-artifacts`: boots source and target VMs with separate Nix store roots and
-  verifies real Nix store path export, `iroh-blobs` transfer, BLAKE3/Nix
-  signature verification, import, GC root creation and idempotent replay over
-  direct Iroh.
+  verifies real two-VM core store-path transfer over direct-only Iroh
+  (`store-path-v1`), signed Nix key verification, GC root creation, idempotent
+  replay and cache/artifacts-disabled assertions. Generic `iroh-blobs`
+  artifact transfer remains covered by integration/property tests and the
+  small graph-document cap in the distributed/federation VMs.
+- `legacyPackages.<system>.vm-store-path-heavy` (optional, not a flake check):
+  boots source and target VMs with 64 GiB disks and transfers a >8 GiB sparse
+  store path over direct-only Iroh under a tiny `[artifacts]` blob cap,
+  verifying import, GC root and `nix-store --verify-path`.
 
 ## Deliberate VM limits
 
@@ -138,6 +165,11 @@
   agnosticism and release benchmark coverage runs outside VMs
   (`build_hardening`, `build_hardening_properties`,
   `build_protocol_hardening`, `build_adapter_agnosticism`, `build_benchmark`).
+- Store-path VM/transport limits: CppNix is not live-tested (Lix 2.95.4 is
+  tested; JSON shape/format tests cover newer Nix formats); the >8 GiB heavy
+  check is optional/tagged and excluded from the default gate; no public
+  relay/WAN benchmarks; source serving re-exports a path NAR per
+  manifest/chunk stream; no automatic source rebuild on a missing path.
 - Cache TLS/mTLS termination is not in core (plain opt-in HTTP listener behind
   a reverse proxy); xz/bzip2 codecs, real cloud S3 services, public discovery/
   WAN relays and multi-writer S3 coordination are explicit deferrals.

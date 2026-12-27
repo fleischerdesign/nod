@@ -1,7 +1,7 @@
 # GitOps Distributed Build Integration
 
-Status: implemented (D3, hardened D4). Related: ADR-077, ADR-078, ADR-080,
-ADR-081, ADR-082, ADR-083,
+Status: implemented (D3, hardened D4; store-closure transport per ADR-084).
+Related: ADR-077, ADR-078, ADR-080, ADR-081, ADR-082, ADR-083, ADR-084,
 [distributed-build-core.spec.md](distributed-build-core.spec.md),
 [build-rebuild-verification.spec.md](build-rebuild-verification.spec.md),
 [build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md).
@@ -42,21 +42,21 @@ Planning (`nod plan`, `fleet_plan`, `sync --plan/--dry-run`, daemon sweep
 preview) evaluates the pinned source snapshot for each planned target and
 builds a deterministic `BuildPlan` without invoking an executor/verifier or
 activating anything. GitOps candidates are derived from pool/target selectors
-against inventory builder nodes advertising `build.execute`, artifacts,
-`store.serve`, the configured adapter and declared platforms/features/slots:
+against inventory builder nodes advertising `build.execute`, `store.serve`,
+the configured adapter and declared platforms/features/slots:
 
 - local candidates use `[build].platforms` when set, otherwise the current
-  runtime platform; local requires `is_build_builder`, artifacts and
-  `store.serve` enabled;
+  runtime platform; local requires `is_build_builder` and `store.serve`
+  enabled (artifacts are not required for native closures);
 - remote candidates require the host's node config to advertise
-  `build.execute` (or expected capability), artifacts, `store.serve`, the
-  adapter and explicit non-empty `platforms` (remote candidates without
-  explicit platforms are skipped);
+  `build.execute` (or expected capability), `store.serve`, the adapter and
+  explicit non-empty `platforms` (remote candidates without explicit
+  platforms are skipped);
 - `exact`, `tag:`, `role:`, `local` and `target` pool selectors expand
   deterministically, duplicates removed by candidate id; an empty pool with
   `allow_self_build` allows an eligible target only;
 - trusted-builder mode derives explicit trusted builder node ids from
-  `[artifacts].trusted_nodes`; stronger modes set
+  `[store.trust].trusted_nodes`; stronger modes set
   `allow_untrusted_verified_builders` but still require adapter/verification
   support and canonical verification.
 
@@ -91,15 +91,17 @@ rather than dispatching an unverifiable plan.
    under the same authority/epoch; `fallback` targets keep the existing G2
    placement path;
 4. convert the completed campaign's verified target output into a
-   `RealizedClosure` with builder node id, artifact manifest/source ticket and
-   source provenance, then feed the existing G2/G3 target distribution,
-   pull-permit, trust verification and rollout paths unchanged.
+   `RealizedClosure` with builder node id, `StoreClosureRef` (root, closure
+   digest, source node id/source ticket) and source provenance, then feed the
+   existing G2/G3 target store-closure distribution, pull-permit, trust
+   verification and rollout paths unchanged.
 
 Build/distribution failures are pre-activation failures: the target fails and
 no activation/rollback occurs on untouched targets. Final closures are served
-from the final builder artifact source (or the executor's imported store) with
-the existing `store.serve`/`store.pull` and pull-permit flows. Expected closure
-path and target proof validation stay enforced.
+from the final builder store-closure source (or the executor's imported store)
+with core `store.serve`/`store.pull` (`store-path-v1`) and pull-permit flows.
+Expected closure path/closure digest and target proof validation stay enforced.
+Native closures need neither `[artifacts]` nor `[cache]`.
 
 Pull-mode builders additionally run a daemon claim loop for configured
 coordinator peers (`[build].pull_mode`; claim targets are derived from
@@ -112,9 +114,12 @@ The daemon binds one shared coordinator to the protocol server (composite
 handler routes lease/cancel/ack to the builder worker and claim/progress/
 result to the coordinator), so builder result messages arrive on the same
 campaign runtime that GitOps sweeps drive. Build stages share the build
-artifacts/registry wired with the daemon artifact service, using
-`RemoteBuildArtifactTransfer` to serve graph/external-input artifacts and pull
-builder outputs over Iroh blobs.
+registry wired with the daemon store distribution and optional artifact
+service, using `RemoteBuildArtifactTransfer` to move native store closures
+through core store-path distribution and graph documents/opaque external
+content through generic artifacts over Iroh. Cross-node distributed graph
+builds still require `[artifacts]` enabled for graph-document/opaque adapter
+content; closures do not.
 
 Daemon snapshot build status includes active campaign/lease/step/queue/slot
 counters, worker view (slots/active slots/active leases/unacked results) and
@@ -145,7 +150,12 @@ operations are added.
   terminal age/boundary/active/missing/future/locked retention, idempotent
   re-run and non-blocking cleanup failure (see the peer specs).
 - `crates/nod-infrastructure/tests/build_artifact_transfer.rs`: local Iroh
-  artifact-plane graph transfer between nodes.
+  generic-artifact graph/opaque-content transfer between nodes.
+- `crates/nod-infrastructure/tests/build_store_closure.rs`: store-closure
+  build flows with artifacts disabled (multi-output/external/upstream inputs,
+  delta materialization, remote RebuildVerify digest comparison without
+  import, cached-output verification rules, signed input-unavailable evidence,
+  builder restart republishing unacked closures).
 - `crates/nod-infrastructure/tests/build_hardening.rs`,
   `crates/nod-domain/tests/build_hardening_properties.rs` and
   `crates/nod-protocol/tests/build_protocol_hardening.rs`: D4 hardening/
@@ -165,8 +175,9 @@ operations are added.
 - Module/package checks: `module-eval` fixtures assert the builder node
   `nod.node.build` mirror/capability append, distributed GitOps controller
   config, non-participating runtime node and invalid combinations;
-  `providers`, `module-eval` and all 12 VM checks make up the 14 flake checks
-  listed in [verification-matrix.md](../verification-matrix.md).
+  `providers`, `module-eval` and all 13 VM checks make up the 15 flake checks
+  listed in [verification-matrix.md](../verification-matrix.md); the optional
+  >8 GiB `vm-store-path-heavy` check is under `legacyPackages`.
 
 ## Limits
 
@@ -188,7 +199,7 @@ operations are added.
   background pruner.
 - Gate note: `nix build .#default` builds the release binary with
   `doCheck = false`; the full test suite runs through
-  `cargo test --no-fail-fast --offline`, and `nix flake check` runs the 14
-  flake checks (providers, module-eval, 12 VMs including distributed and
-  federation). See [verification-matrix.md](../verification-matrix.md) for
-  recorded counts and commands.
+  `cargo test --no-fail-fast --offline`, and `nix flake check` runs the 15
+  flake checks (providers, module-eval, 13 VMs including store-path,
+  distributed and federation). See [verification-matrix.md](../verification-matrix.md)
+  for recorded counts and commands.

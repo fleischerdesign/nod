@@ -1,11 +1,12 @@
-# nod — GitOps Builder Pool Placement, Fan-out, Source Pinning and Artifact Distribution Specification
+# nod — GitOps Builder Pool Placement, Fan-out, Source Pinning and Store-Closure Distribution Specification
 
 > Gherkin feature specification for ADR-077
 > (`../adr/077-builder-pool-fanout-source-pinning-and-distribution.md`,
-> refining ADR-005, ADR-066, ADR-067 and ADR-071). It defines the
-> `[gitops.build]` pool, deterministic placement/fallback, batched fan-out,
-> pinned source provisioning to remote builders, result verification and
-> trust-aware artifact distribution before activation. The deterministic plan
+> refining ADR-005, ADR-066, ADR-067 and ADR-071; amended by ADR-084). It
+> defines the `[gitops.build]` pool, deterministic placement/fallback, batched
+> fan-out, pinned source provisioning to remote builders, result verification
+> and trust-aware store-closure distribution before activation (core
+> store-path distribution, no artifacts/cache dependency). The deterministic plan
 > and hash are in
 > [gitops-v2-model-and-plan.spec.md](gitops-v2-model-and-plan.spec.md).
 > Distributed build (`[gitops.build].distributed`/`verification`, graph plans
@@ -37,9 +38,10 @@ Feature: Build placement expands one validated pool policy deterministically
     Given discovered inventory hosts
     When pool selectors expand
     Then a remote host is eligible only when it is not self, admits
-      `exec.build`, and has `[artifacts] enabled = true` and
-      `[store.serve] enabled = true`
-    And a host without `exec.build`, artifacts or `store.serve` is excluded
+      `exec.build`, advertises `store.serve` and has `[store.serve].enabled =
+      true`
+    And a host without `exec.build` or core store serving is excluded
+    And `[artifacts]` and `[cache]` are not required
     And `tag:`/`role:` selectors expand over matching eligible hosts sorted by
       host name
     And exact-host selectors keep their declared order
@@ -140,19 +142,20 @@ Feature: Builds fan out across builder groups with bounded parallelism and fallb
 
 ```gherkin
 @gitops @build @source @adr-077 @adr-076
-Feature: Builders build from one pinned source and return verified artifacts
+Feature: Builders build from one pinned source and return verified store closures
 
   Scenario: pinned source transfer to remote builders
     Given a plan's source snapshot has a `/nix/store/...` source path
     When the executor is about to build on a remote builder
-    Then it exports/serves the pinned source through its artifact service
-      (`store.serve`) with an Iroh source ticket and manifest hash
-    And the builder imports it with `store.pull` over Iroh using an
-      idempotency key scoped to builder/source/manifest
+    Then it publishes/serves the pinned source closure through core store
+      serving (`store.serve`) with an Iroh source ticket and closure digest
+    And the builder pulls it with core `store.pull` over Iroh (`store-path-v1`)
+      using an idempotency key scoped to builder/source/closure digest
     And the builder must trust the executor node id in
-      `[artifacts].trusted_nodes` and hold `store.pull`
-    And the imported path is verified equal to the pinned source path
-    And missing artifact service/ticket/trust fails typed before building
+      `[store.trust].trusted_nodes` and hold `store.pull`
+    And the executor grants the builder `[peers.<builder>].store_serve = true`
+    And the imported closure/root/digest is verified equal to the pinned source
+    And missing store serving/ticket/trust fails typed before building
     Given the source is an unpinned checkout path
     Then the path is passed as-is
 
@@ -164,23 +167,25 @@ Feature: Builders build from one pinned source and return verified artifacts
       path
     And a mismatch returns a per-target failure and never reports success
 
-  Scenario: batch artifact export and provenance
-    Given a builder with `[artifacts] enabled`
+  Scenario: batch store-closure publication and provenance
+    Given a builder with core store serving enabled
     When it realizes closures
-    Then it exports each closure and returns per target: target, ok, closure,
-      builder_node_id, artifact, manifest_hash and source_ticket (plus
-      top-level builder_node_id/source_ticket)
-    And export failure marks that target failed
-    And the artifact manifest is signed by the builder
+    Then it publishes each closure and returns per target: target, ok,
+      closure, builder_node_id, store_closure (StoreClosureRef with root,
+      closure_digest, source_node_id, source_ticket) and source_ticket (plus
+      top-level builder_node_id)
+    And publication failure marks that target failed
+    And the closure is signed/served by the builder node key
 
   Scenario: executor verification of remote results
     When the executor consumes an `exec.build` batch result
     Then the closure path must equal the plan's declared output path
     And the builder node id must equal the intended candidate's node id
-    And artifact serving node id must equal the expected builder node id
-    And the artifact manifest hash must be non-empty and well-formed
-    And a target whose builder is remote (target != builder) must have artifact
-      metadata and a source ticket
+    And the store closure root must equal the realized path and its signer
+      node id must equal the expected builder node id
+    And the closure digest must be valid non-empty 64-hex BLAKE3
+    And a target whose builder is remote (target != builder) must have a store
+      closure reference and source ticket
     And missing/malformed/untrusted/wrong-node output fails that target before
       distribution or activation
 ```
@@ -196,61 +201,78 @@ Feature: Closures are delivered to targets through ordered trusted sources
   Scenario: distribution order in the plan
     Then each distribution entry records target closure, builder/builder node
       id and ordered sources with `kind`, optional node id and
-      `requires_trust` entries
+      `requires_trust` entries under `[store.trust].trusted_nodes`
     And source kinds are `target_existing`, `local_existing`,
-      `executor_serve`, `builder_artifact` and `executor_pull_from_builder`
+      `executor_serve`, `builder_store`, `executor_pull_from_builder` and
+      optional deterministic `earlier_wave_store`
     And the plan records trust requirements and the chosen builder
 
   Scenario: self build or local build target
     Given the target built its own closure or is the local executor
     Then the closure is already present (`target_existing`) and no transfer runs
 
-  Scenario: direct builder artifact pull
-    Given a remote builder realized the closure and the target's embedded node
-      metadata lists the builder node id in `[artifacts].trusted_nodes`
+  Scenario: direct builder store-closure pull
+    Given a remote builder realized/published the closure and the target's
+      embedded node metadata lists the builder node id in
+      `[store.trust].trusted_nodes`
     When distribution runs
-    Then the target pulls directly from the builder artifact ticket/manifest
-      via `store.pull` over Iroh
-    And the imported path is verified equal to the expected closure
-    And artifact signature/trust checks apply on the target
+    Then the target pulls directly from the builder store closure
+      ticket/closure digest via `store.pull` over Iroh (`store-path-v1`)
+    And the imported root/closure digest is verified equal to the expected
+      closure
+    And closure/manifest/Nix signature/trust checks apply on the target
 
   Scenario: executor-mediated fallback
     Given the target does not trust the builder
-    And the executor's node config trusts the builder
-    And the target trusts the executor node id
+    And the executor's node config trusts the builder in
+      `[store.trust].trusted_nodes`
+    And the target trusts the executor node id in `[store.trust].trusted_nodes`
     When distribution runs
-    Then the executor pulls the builder artifact into its own store via
-      `store.pull` (verifying the expected path)
+    Then the executor pulls the builder store closure into its own store via
+      `store.pull` (verifying root and closure digest)
     And the executor serves the closure (`store.serve`) and the target pulls it
       via `store.pull`
     And the executor must advertise `store.serve` and the target trust the
-      executor
+      executor; the executor/peer grants `store_serve` to the receiver
+
+  Scenario: optional earlier-wave store source
+    Given earlier-wave inventory hosts with `store.serve` enabled and node ids
+      trusted by the target
+    When the plan is built
+    Then deterministic `earlier_wave_store` sources are appended after primary
+      builder/executor sources
+    And runtime tries them only after primary/missing-path fallback; misses or
+      denials are skipped without correctness loss
+    And source closure digest is verified each time
 
   Scenario: no trust path fails before activation
     Given neither direct target->builder trust nor executor->builder plus
-      target->executor trust exists (or artifact/ticket is missing)
+      target->executor trust exists (or store closure/ticket is missing)
     When distribution runs
     Then the target fails before activation with `capability.trust` or
       `capability.precondition`
     And no activation occurs and no rollback is triggered
 
   Scenario: policy and capability requirements
-    Then artifact import/export policy on executor/target must grant catalog
+    Then store policy on executor/target must grant catalog
       `store_pull`/`store_serve` (and node `store.pull`/`store.serve`) for the
       acting peer
-    And `[artifacts].trusted_nodes` on each receiver lists the serving node id
+    And `[store.trust].trusted_nodes` on each receiver lists the serving node
+      id and each server grants the receiver `store_serve = true`
     And no fleet-wide cache replication or GitOps Tier-2 cache transfer occurs
+    And cache/artifacts stay disabled for the closure path
 
   Scenario: verification in VM
     Given `vm-gitops-build` with a controller, two runtime-only builders and
       two runtime-only targets
-    Then the plan has balanced build groups and direct `builder_artifact`
+    Then the plan has balanced build groups and direct `builder_store`
       distribution
-    And pinned source is provisioned to both builders
+    And pinned source is provisioned to both builders over core store serving
     And real batched builds fan out across builders
     And target closures are pulled directly from the trusted builder and
       activated
     And stopping the primary builder retries only its target on the second
       builder
-    And removing artifact trust refuses the target before activation
+    And removing store trust refuses the target before activation
+    And artifacts and cache are disabled in the VM configs
 ```

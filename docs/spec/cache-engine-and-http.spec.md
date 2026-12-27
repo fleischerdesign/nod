@@ -1,10 +1,11 @@
 # nod — Cache Engine and Nix HTTP Binary Cache Specification
 
 > Gherkin feature specification for ADR-072
-> (`../adr/072-cache-engine-chunks-index-and-nix-http.md`). It defines the
-> namespace-scoped cache engine, canonical manifests/narinfo, embedded index,
-> local storage, opt-in Nix HTTP binary-cache frontend, catalog/CLI surfaces
-> and engine invariants. Peer tiers/fetch/rollout are in
+> (`../adr/072-cache-engine-chunks-index-and-nix-http.md`), amended by ADR-084
+> (`../adr/084-store-path-distribution.md`). It defines the namespace-scoped
+> cache engine, shared canonical `StorePathManifest`/narinfo, redb index schema
+> v2, local storage, opt-in Nix HTTP binary-cache frontend, catalog/CLI
+> surfaces and engine invariants. Peer tiers/fetch/rollout are in
 > `cache-peer-serving-and-tiers.spec.md` (ADR-073); trust, build-through, key
 > lifecycle, S3 storage and scrub/repair are in
 > `cache-trust-build-through-and-keys.spec.md` (ADR-074). Scenarios are
@@ -30,27 +31,33 @@ Feature: Cache content is addressed by verified chunks and canonical manifests
 
   Scenario: FastCDC v1 chunking is deterministic and versioned
     Given chunking parameters min/avg/max
-    Then min >= 64, avg is a power of two, min <= avg <= max, max <= 8 MiB
+    Then min >= 64, avg is a power of two, min <= avg <= max, max <= 1 MiB
     And defaults are min=64 KiB, avg=256 KiB, max=1 MiB
-    And the manifest stores the identifier `fastcdc-v1:<min>/<avg>/<max>`
+    And the shared FastCDC v1 module stores the identifier
+      `fastcdc-v1:<min>/<avg>/<max>`
     And chunk_slice and streaming FastCdcReader produce identical chunks
     And concatenating chunks reproduces the input bytes exactly
     And changing parameters creates a new identifier without invalidating old
       manifests
     And no background rechunk/repack job is performed
 
-  Scenario: manifests are canonical and signed
-    Given a cache manifest version 1
-    Then it contains namespace, store path, nar_hash/nar_size (Nix SHA-256),
-      chunking id, ordered contiguous chunks with offsets/lengths/hashes,
+  Scenario: manifests are the shared canonical signed StorePathManifest
+    Given a cache manifest using shared StorePathManifest version 1
+    Then it contains store_path, nar_hash/nar_size (Nix SHA-256), chunking id,
+      ordered contiguous NarChunk descriptors (content_hash/offset/raw_len),
       sorted unique references, optional deriver/CA, unique-key Nix sigs,
-      bounded non-secret provenance, created_at
+      bounded non-secret StorePathProvenance, serving_node_id, optional
+      Ed25519 signature and created_at
+    And no namespace field exists in the signed manifest; namespace remains in
+      the cache index/storage/authorization scope
     And chunk lengths sum to nar_size and each chunk respects the chunking
       max and configured limits
-    And canonical bytes are deterministic
-    And manifest_signer/manifest_sig are either both absent or an Ed25519
-      signature over canonical JSON excluding manifest_sig verifies
-    And manifest_hash is BLAKE3-256 of canonical manifest bytes
+    And canonical bytes are deterministic and strict parsing rejects unknown
+      fields and malformed paths/CA/Nix signatures
+    And signing covers canonical JSON excluding only signature, and verification
+      checks the signature against serving_node_id
+    And manifest_hash is BLAKE3-256 of canonical manifest bytes including the
+      signature
 
   Scenario: Nix narinfo and nix-cache-info are protocol-correct
     Then `nix-cache-info` renders StoreDir `/nix/store`, WantMassQuery `1`
@@ -120,13 +127,16 @@ Feature: Every cache object and operation is namespace-scoped and bounded
 Feature: Metadata is stored in an embedded ACID index and is rebuildable
 
   Scenario: index schema is strict and rebuildable
-    Then `metadata.redb` uses schema version 1 and rejects unknown versions
-      with `cache.index_version` (rebuild instead of migrate)
+    Then `metadata.redb` uses schema version 2 and rejects v1/unknown versions
+      with `cache.index_version` (purge/rebuild instead of migrate)
+    And old v1 cache manifest objects are rejected by the shared strict
+      StorePathManifest parser and are not migrated
     And it stores namespaces, manifests/store-path mappings, chunks/encodings,
       variants/URL mappings, upload transactions, pins, conflicts, tombstones
       and metrics
     And large chunk bytes are never stored in the index
-    And `cache rebuild-index` can recover manifests/chunks from stored objects
+    And `cache rebuild-index` recovers valid shared manifests/chunks from
+      stored objects and counts/skips invalid ones
 
   Scenario: upload transaction state machine commits atomically
     Given a NAR upload into a namespace
@@ -322,10 +332,11 @@ Feature: Cache operations are one catalog contract across CLI and MCP
       quota, limits, trust, http, stage, fetch, peer, seeding, prefetch,
       signing_key_paths, signing, build_through, upstream_http_caches,
       storage, scrub
-    And `[store.serve]`, `[cache.stage]`, `[cache.fetch]`, `[cache.peer]`,
-      `[cache.seeding]`, `[cache.prefetch]`, `[cache.build_through]`,
-      `[cache.storage]`/`[cache.storage.s3]`, `[cache.scrub]`,
-      `[cache.signing]` and `[peers.<name>]` are strict
+    And `[cache.stage]`, `[cache.fetch]`, `[cache.peer]` (including
+      cache-only `allow_store_paths`), `[cache.seeding]`, `[cache.prefetch]`,
+      `[cache.build_through]`, `[cache.storage]`/`[cache.storage.s3]`,
+      `[cache.scrub]`, `[cache.signing]` and `[peers.<name>]` are strict;
+      core `[store.serve]` lives under `[store]` (ADR-084)
     And unknown fields/aliases are rejected; the NixOS module mirrors the
       options and generated schema
     And capability ids include cache.serve/status/push/verify/gc/pin/unpin/

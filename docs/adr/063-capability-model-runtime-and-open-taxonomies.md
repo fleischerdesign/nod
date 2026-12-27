@@ -1,10 +1,18 @@
 # ADR-063: Capability Model, Unified Node Runtime and Open Taxonomies
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-006 (unified target selection), ADR-018 (pluggable secrets), ADR-019 (store optimization), ADR-020 (topology export), ADR-021 (day-0 scaffolding), ADR-030 (provider protocol)
 - **Related:** ADR-064 (node protocol and identity), ADR-065 (Iroh transport), ADR-067 (SSH-free execution), [capability-model-and-open-taxonomies.spec.md](../spec/capability-model-and-open-taxonomies.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** `store.pull`/`store.serve` are core
+> store-path distribution capabilities with descriptor version `2` (nix,
+> network and Iroh requirements; no artifacts/cache feature gate).
+> `store.push` and cache/artifact capabilities retain their feature
+> requirements. Core artifact kind remains `generic`; open kind ids are carried
+> opaquely and no closure artifact kind exists in core.
 
 ## Context
 
@@ -55,9 +63,10 @@ resolved by adapters.
   preconditions detected locally (`CapabilityEnvironment`) ∩ local policy
   allowance (`policy_allowed`). No implicit all-capable default; empty enabled
   list advertises no capabilities. `exec.command` exists only when
-  `[exec.command] enabled = true`; artifact capabilities require
-  `[artifacts] enabled = true`; `transport.iroh`/`transport.tls` require the
-  configured transport readiness.
+  `[exec.command] enabled = true`; `store.pull`/`store.serve` require nix,
+  network and Iroh transport readiness (not artifacts/cache); `store.push` and
+  artifact/cache operations keep their feature preconditions; `transport.iroh`/
+  `transport.tls` require configured transport readiness.
 - `NodeDescriptor` is the secret-free advertisement: node id, tenant/trust
   domain, labels, tags, open roles, agent version, protocol versions,
   effective capabilities (version/features/limits/preconditions/stability),
@@ -106,9 +115,10 @@ through adapters/registries or generic protocol fields:
   (`.nod.toml` `[defaults]`/`[fleet]`, flake `config.nod.roles` lists, no
   `[nod]`/`role = "server"` legacy forms, no SSH).
 - **Artifact kinds and transports**: `ArtifactKind` is an open validated id
-  (core understands `generic` and `nix_store_closure`; other ids are carried
-  and validated by consumers); `ArtifactSource { transport, address }` uses an
-  open transport id resolved through registered source adapters (`iroh`,
+  (core default/understood kind is `generic`; other ids are carried opaquely
+  and validated by consumers); Nix closures use core store-path distribution
+  (ADR-084), not artifact kinds. `ArtifactSource { transport, address }` uses
+  an open transport id resolved through registered source adapters (`iroh`,
   `http`, plugins).
 - **Provider optional operations**: provider handshake/manifest `operations`
   is a list of advertised optional operation names; the core invokes them

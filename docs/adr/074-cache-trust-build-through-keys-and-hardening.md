@@ -1,10 +1,20 @@
 # ADR-074: Cache Trust, Build-Through, Key Lifecycle, Storage Hardening and Scrub
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-066 (artifacts and Nix store transfer), ADR-068 (remote trust, policy and audit), ADR-072 (cache engine), ADR-073 (cache tiers/peer serving), ADR-070 (verification and performance)
 - **Related:** ADR-063 (capabilities), ADR-064 (identity), ADR-067 (SSH-free execution), ADR-069 (coordinator boundary), [cache-trust-build-through-and-keys.spec.md](../spec/cache-trust-build-through-and-keys.spec.md), [operations guide](../operations/cache.md), [cache-positioning.md](../architecture/cache-positioning.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** Nix signature/revocation/CA and manifest
+> signature verification is shared with core store-path distribution through
+> `nod-domain::store_path::manifest`/`trust` and `nod-infrastructure::store_path`
+> adapters; cache manifests use the shared `StorePathManifest` format with a
+> cache namespace external in index/auth scope. Core `[store.trust]` carries
+> explicit revoked Nix keys; cache key lifecycle/revocation state,
+> conflict/PoP/trusted_builders/allow_unsigned policy, signing re-sign-on-read,
+> S3, scrub/repair and build-through remain cache policy/features.
 
 ## Context
 
@@ -24,16 +34,17 @@ not become a hosted SaaS or depend on a cloud provider for tests.
 
 - Each namespace stores a strict `CacheTrustPolicy`:
   `trusted_nix_keys` (`<name>:<base64>` unique key names),
-  `trusted_builders` (unique 64-hex node ids), `require_manifest_signature` and
-  `require_nix_signatures` (both default true), `allow_unsigned` (default
+  `trusted_builders` (unique 64-hex node ids), `require_manifest_signature`
+  and `require_nix_signatures` (both default true), `allow_unsigned` (default
   false), `conflict_policy` (`reject` default, `quarantine`,
   `allow_content_addressed`), `proof_of_possession` (`disabled` or
   `require_on_duplicate` default) and `require_closure_complete` (default true).
   Policy is stored in the namespace record; an optional `CacheTrustSourcePort`
   can supply a policy override (a hosted service can bind signed policy).
-- Manifest node signatures are Ed25519 over canonical manifest JSON excluding
-  `manifest_sig`; verification requires `manifest_signer` and checks that the
-  signer is in `trusted_builders` when that list is non-empty. Provenance
+- Manifest node signatures use the shared `StorePathManifest` fields
+  `serving_node_id`/`signature`: Ed25519 over canonical manifest JSON excluding
+  `signature`; verification requires a signer and checks that the signer is in
+  `trusted_builders` when that list is non-empty. Provenance
   `builder_node_id` is also checked against trusted builders. Nix signatures
   cover the canonical Nix store-path fingerprint and are verified against
   configured trusted Nix public keys; CA paths (`ca` present) are exempt from
@@ -282,9 +293,10 @@ not become a hosted SaaS or depend on a cloud provider for tests.
 
 ## Implementation
 
-`crates/nod-domain/src/cache/{keys,build_through,scrub,storage,model,config}.rs`,
+`crates/nod-domain/src/store_path/*`, `crates/nod-domain/src/cache/{keys,build_through,scrub,storage,model,config}.rs`,
 `crates/nod-domain/src/ports/cache.rs`,
 `crates/nod-application/src/{cache,cache_peer/build_through,operations/cache}.rs`,
+`crates/nod-infrastructure/src/store_path/{nix,nar,chunking,gc_roots,staging}.rs`,
 `crates/nod-infrastructure/src/cache/{signer,key_state,build_executor,
 s3_backend,object_backend}.rs`,
 `crates/nod-domain/src/cache/scrub.rs`, `crates/nod-testkit/src/{s3_server,

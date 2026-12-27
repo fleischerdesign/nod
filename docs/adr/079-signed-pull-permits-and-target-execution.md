@@ -1,10 +1,22 @@
-# ADR-079: Signed Pull Permits and Target-Side Pull Execution (`gitops-permit-v1`)
+# ADR-079: Signed Pull Permits and Target-Side Pull Execution (`gitops-permit-v2`)
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-047 (machine interface contract), ADR-064 (node protocol and identity), ADR-067 (SSH-free execution and target lock), ADR-068 (remote trust, policy, authority and audit), ADR-076 (deterministic plan and hash), ADR-078 (rollout state and authority)
 - **Related:** ADR-066 (artifacts), ADR-075 (optional workers), ADR-077 (distribution), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [daemon-control.spec.md](../spec/daemon-control.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** permits use optional feature
+> `gitops-permit-v2`, `StoreClosureSource` (`store_sources`),
+> `expected_closure_digest` and persisted state schema version 2. Targets pull
+> store closures with core `store.pull` and check `[store.trust].trusted_nodes`;
+> `[artifacts]`/artifacts enablement is no longer required. Rollback permits
+> may carry a previous-closure digest and store sources for target preflight
+> (the worker delta-ensures/verifies them before `exec.rollback`; empty digest
+> and sources skip the optional preflight, and the coordinator's auto-rollback
+> currently sends empty values). The previous permit feature/v1 fields and
+> `PullArtifactSource` are removed; old permit state is rejected.
 
 ## Context
 
@@ -29,18 +41,19 @@ observable result.
 
 Validation requires `desired.gitops` in `[capabilities].enabled` for any
 GitOps scope or enabled pull; enabled pull additionally requires
-`[authority]`, `[artifacts].enabled = true`, `store.pull`, `exec.health`,
+`[authority]`, node identity/Iroh transport, `store.pull`, `exec.health`,
 `exec.status`, `exec.activate` when any non-rollback action is allowed, and
-`exec.rollback` when `rollback` is allowed. A pull-only node needs no flake,
+`exec.rollback` when `rollback` is allowed. `[artifacts]` is not required
+(store-path trust uses `[store.trust]`). A pull-only node needs no flake,
 GitOps scope, sync lock or ownership preflight (ADR-075); it accepts permits
 only from the configured authority.
 
 ### 2. Protocol messages and optional feature
 
-A new optional `nod-node/1` feature `gitops-permit-v1` is advertised alongside
-`cache-peer-v1`; `capabilities-v1` remains required. Sessions negotiate the
-feature at hello; peers without it remain `nod-node/1`-compatible but can
-neither send nor receive permits:
+A new optional `nod-node/1` feature `gitops-permit-v2` is advertised alongside
+`store-path-v1` and `build-graph-v2`; `capabilities-v1` remains required.
+Sessions negotiate the feature at hello; peers without it remain
+`nod-node/1`-compatible but can neither send nor receive permits:
 
 - `Message::GitOpsPermit(Box<GitOpsPermit>)` and
   `Message::GitOpsPermitAck(GitOpsPermitAck)` are new signed/ack message pair
@@ -48,8 +61,9 @@ neither send nor receive permits:
 - `GitOpsPermit` fields: `permit_id`, `plan_hash`, `revision`, `target_host`,
   `action` (`switch`|`test`|`boot`|`rollback`), `expected_closure` (required
   valid Nix store path for non-rollback; empty or valid store path for
-  rollback), `artifact_sources` (ordered, max 8, each `PullArtifactSource
-  { node_id, source_ticket (1..=8192), manifest_hash (1..=256) }`, required
+  rollback), `expected_closure_digest` (64-hex BLAKE3, required for
+  non-rollback; optional/valid for rollback), `store_sources` (ordered, max 8,
+  each `StoreClosureSource { node_id, source_ticket (1..=8192) }`, required
   non-empty for activation actions), `authority_epoch` (> 0), `sequence`
   (> 0), optional `tenant`/`trust_domain`, `issued_at`, `expires_at`
   (after `issued_at`), `nonce`, `signer` node id and Ed25519 `signature` over
@@ -58,7 +72,7 @@ neither send nor receive permits:
 - `GitOpsPermitAck`: `permit_id`, `accepted`, `queued` (queued implies
   accepted), echoed `authority_epoch`/`sequence`, optional `code`/`message`.
   It confirms queueing or rejection, never execution completion.
-- Sending over a session that did not negotiate `gitops-permit-v1` is rejected
+- Sending over a session that did not negotiate `gitops-permit-v2` is rejected
   with `capability.version_mismatch`; the client checks the negotiated features
   before sending and refuses before side effects. A direct `GitOpsPermit` over
   an unnegotiated stream returns a protocol error and closes the stream.
@@ -91,7 +105,7 @@ verifies before any state change:
 8. nonce not replayed within expiry (`policy.replay` via replay guard).
 
 Accepted permits are persisted in target-private
-`<state-dir>/private/pull-permits.json` (schema version 1, mode `0600`, atomic
+`<state-dir>/private/pull-permits.json` (schema version 2, mode `0600`, atomic
 rename) with `target_host`, `authority_epoch`, `last_sequence`,
 `latest_permit`, sequence-ordered `pending`, bounded `executed_permit_ids`
 (max 512) and `results` (max 256), and `updated_at`. Accepting a higher
@@ -108,19 +122,25 @@ Corrupt/version-invalid/mismatched state fails closed with
 the queue in sequence under `PullPermitRuntime` state locking:
 
 1. Check the action is still locally allowed and the permit still verifies.
-2. For `rollback`: execute the local capability handler's `exec.rollback` with
+2. For `rollback`: before `exec.rollback`, run the optional rollback closure
+   preflight. When `expected_closure_digest` and `expected_closure` are both
+   present, either delta-pull/verify them through `store.pull` from
+   `store_sources` (when sources are present) or verify the local closure
+   summary digest; failure is `gitops.pull_closure_unavailable` without
+   touching the current generation. Empty digest/sources skip the optional
+   preflight. Then execute the local capability handler's `exec.rollback` with
    the permit actor context, observe health via `exec.health`, record
    `rollback`/`health`/`completed` stages.
-3. For activation actions: acquire the closure by iterating the permit's
-   ordered `artifact_sources`. Sources whose node id is not in local
-   `[artifacts].trusted_nodes` are skipped. Each permitted source executes the
-   local `store.pull` capability with its `source_ticket`, `manifest_hash` and
-   a bounded idempotency key (`gitops-permit-pull:<permit>:<index>`), verifies
-   the imported path equals `expected_closure`, and falls back to the next
-   source for transport/artifact failures. A local policy denial fails the
-   permit immediately (`stage: policy`, no later source); no source delivering
-   the closure fails `gitops.pull_closure_unavailable`. The target never
-   activates without a verified closure.
+3. For activation actions: acquire the closure by invoking the local
+   `store.pull` capability once with `root=expected_closure`,
+   `closure_digest=expected_closure_digest`, ordered `sources=store_sources`,
+   and bounded idempotency key `gitops-permit-pull:<permit>`. Core store
+   distribution enforces local `[store.trust].trusted_nodes`, performs ordered
+   source fallback and per-path delta, and verifies root/closure digest.
+   The returned root/digest must equal the permit values; a local policy denial
+   fails the permit immediately (`stage: policy`, no later source); no source
+   delivering the closure fails `gitops.pull_closure_unavailable`. The target
+   never activates without a verified closure.
 4. If the action is `switch` or `boot` and the current closure already equals
    `expected_closure`, activation is skipped (idempotent); otherwise execute
    `exec.activate` with `{host, closure, action, verbose:false}`. Activation
@@ -129,10 +149,10 @@ the queue in sequence under `PullPermitRuntime` state locking:
 
 Every capability call goes through the local capability handler with actor
 chain `[node:<signer> (tenant)]`, `plan_hash`, `authority_epoch`, operation id
-`gitops-permit:<id>:<operation>` and a distinct capability journal key
-(`<key>:request`) from the artifact journal key, so local policy, approvals,
-capability preconditions, artifact trust/signature checks, deploy lock and
-health verification are the same as pushed operations. Results are recorded
+`gitops-permit:<id>:<operation>` and distinct capability/idempotency journal
+keys, so local policy, approvals, capability preconditions, store trust/
+signature checks, deploy lock and health verification are the same as pushed
+operations. Results are recorded
 with `permit_id`, sequence, action, epoch, plan hash, target host, expected
 closure, status (`succeeded`|`failed`), terminal `stage`
 (`authorization`|`policy`|`pull`|`activation`|`health`|`rollback`|`completed`;
@@ -147,15 +167,18 @@ chain, plan hash, capability `gitops.pull` and stage detail.
 - The planner marks a target execution kind `pull` when the target's
   `node.gitops.pull.enabled` is true (visible in `GitOpsPlan.targets[].execution`
   and the rollout state).
-- `prepare_pull_artifact_sources` builds ordered permit sources: local build →
-  executor source(s); remote builder artifact → direct builder source when
-  the target trusts the builder, plus executor pull-and-serve source when the
-  target trusts the executor and the executor trusts the builder (direct
-  source first when both apply); typed failure when no permitted source
-  exists. This happens before issuing the permit.
+- `prepare_store_sources_with_digest` returns the pinned closure digest and
+  ordered permit `store_sources`: local build → executor source(s); remote
+  builder store closure → direct builder source when the target trusts the
+  builder in `[store.trust].trusted_nodes`, plus executor pull-and-serve source
+  when the target trusts the executor and the executor trusts the builder
+  (direct source first when both apply); optional trusted earlier-wave store
+  sources are appended from plan/rollout state. Typed failure when no
+  permitted source exists. This happens before issuing the permit.
 - The coordinator reserves a monotonic per-target sequence from the persisted
   rollout recorder, drafts a `GitOpsPermitDraft` with plan hash, revision,
-  action, expected closure, sources, authority epoch and sequence, signs it
+  action, expected closure, expected closure digest, sources, authority epoch
+  and sequence, signs it
   with the executing node keypair (`gitops.permit_signer_unavailable` if
   unavailable; default validity 300 s; fresh UUID permit id/nonce; tenant/
   trust-domain copied from node config), persists it as pending permit in
@@ -176,9 +199,10 @@ chain, plan hash, capability `gitops.pull` and stage detail.
   with **no** rollback, and activation/health stages to the activation-failure
   path. Timeout fails the host (no silent success).
 - Auto-rollback for a pull target sends a signed rollback permit (next
-  sequence, empty closure/sources, same plan hash/revision/epoch) when enabled,
-  persists it as pending, and polls to completion/health. Pre-activation
-  failures never send rollback.
+  sequence, empty closure/digest/sources, same plan hash/revision/epoch) when
+  enabled, persists it as pending, and polls to completion/health; a rollback
+  permit may optionally carry a previous closure/digest/sources for target
+  preflight. Pre-activation failures never send rollback.
 - Offline/unreachable targets fail permit delivery without silent success;
   pending is cleared and a later cycle retries with a new epoch/sequence
   (rollout state advancement). Push-configured targets continue to use the
@@ -216,7 +240,7 @@ chain, plan hash, capability `gitops.pull` and stage detail.
   two gauges.
 - VM `vm-gitops-pull` exercises real target policy denial before activation,
   offline failure without silent success, later retry with newer epoch/sequence,
-  artifact transfer/verification, local activation lock, health polling,
+  store-closure transfer/verification, local activation lock, health polling,
   persisted rollout and target pull-permit state, and daemon worker status.
 
 ## Consequences
@@ -249,13 +273,14 @@ chain, plan hash, capability `gitops.pull` and stage detail.
 - **Activate before verifying the pulled closure/health** — a malformed or
   untrusted artifact could activate; expected closure verification precedes
   activation and health discovery follows it.
-- **Trust permit artifact sources from the message alone** — target local
-  `[artifacts].trusted_nodes` is authoritative; untrusted sources are skipped
-  and no path fails closed.
-- **Carry secrets/credentials in permits** — artifacts use signed manifests/
-  tickets and node identity; permits stay secret-free.
-- **Require `gitops-permit-v1` for all peers** — would break `nod-node/1`
-  compatibility; negotiated optional feature keeps older peers functional.
+- **Trust permit store sources from the message alone** — target local
+  `[store.trust].trusted_nodes` is authoritative; untrusted sources fail
+  closed without transfer/activation.
+- **Carry secrets/credentials in permits** — store closures use signed
+  manifests/tickets and node identity; permits stay secret-free.
+- **Require `gitops-permit-v2` for all peers** — would make permit negotiation
+  mandatory; negotiated optional feature keeps non-permit peers functional,
+  while permit exchange requires both sides on v2 and fails typed otherwise.
 
 ## Implementation
 

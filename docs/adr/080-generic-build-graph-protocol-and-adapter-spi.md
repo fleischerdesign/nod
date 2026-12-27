@@ -1,10 +1,24 @@
 # ADR-080: Distributed Build Graph Protocol, Adapter SPI and Nix Boundary
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-25
 - **Deciders:** maintainers
 - **Refines:** ADR-005 (fleet concurrency), ADR-066 (artifacts, iroh-blobs and Nix store transfer), ADR-071 (evaluate once, realize once), ADR-077 (builder pool placement and artifact distribution)
 - **Related:** ADR-063 (capability model and open taxonomies), ADR-069 (coordinator/worker boundary), ADR-075 (unified runtime and runtime-only nodes), ADR-081 (distributed build leases, fencing, protocol feature and configuration), ADR-082 (verification modes and rebuild verification), ADR-083 (builder federation and shared builders), [distributed-build-d0-spike.md](../performance/distributed-build-d0-spike.md), [distributed-build-benchmark.md](../performance/distributed-build-benchmark.md), [build-system-adapter-contract.spec.md](../spec/build-system-adapter-contract.spec.md), [distributed-build-core.spec.md](../spec/distributed-build-core.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** native Nix step inputs/outputs/external
+> inputs use `BuildContentRef::StoreClosure(StoreClosureRef)` and core
+> store-path distribution (`store-path-v1`) with signed closure/NAR evidence;
+> generic artifacts (`iroh-blobs`) carry graph documents and non-Nix opaque
+> adapter content. Graph/plan/lease/result/message schema versions are 2,
+> the protocol feature is `build-graph-v2`, and builder role validation uses
+> `store.serve` rather than `[artifacts]`. Cross-node distributed graph builds
+> still require `[artifacts]` for graph documents/opaque content. Rebuild
+> comparison verifies remote closure digests/NAR streams without import using
+> canonical content/NAR digests, never timestamped manifest hashes. The D4
+> orchestration benchmark is historical; real store-path transport is measured
+> in [store-path-benchmark.md](../performance/store-path-benchmark.md).
 
 ## Context
 
@@ -13,16 +27,17 @@ target closure is built by one builder's Nix invocation, and splitting a
 single closure across builders was explicitly a non-goal in that effort. The
 distributed build capability evaluates one pinned source into a deterministic,
 build-system-agnostic `BuildGraph`, schedules its independent steps across
-builders under nod leases/trust/policy, and distributes the resulting outputs
-through the existing artifact plane. It is implemented complete through D4
+builders under nod leases/trust/policy, and distributes native store closure
+outputs through core store-path distribution and opaque content (graphs,
+non-Nix adapter payloads) through generic artifacts. It is implemented complete through D4
 (ADR-080–083, the four distributed build specs and the D0/D4 benchmark notes).
 
 D0 validated the two plausible integration models before product code:
 
 1. a **generic graph protocol** where a build-system adapter (Nix first)
    extracts a DAG, nod schedules steps with signed leases/fencing and moves
-   inputs/outputs through the existing content-addressed artifact plane, and
-   each builder executes one step locally; or
+   inputs/outputs through core store-path distribution (generic opaque
+   content through artifacts), and each builder executes one step locally; or
 2. a **Nix remote-store protocol over Iroh adapter**, where Nix itself
    schedules derivations against a remote store over the nod transport.
 
@@ -50,12 +65,12 @@ a concrete Nix-native use case justifies it; it must not replace or leak into
 the generic graph protocol. Rationale from D0 and the final implementation:
 
 - The repository already has the pieces the generic path needs: canonical
-  signed artifacts (`ArtifactManifest`, BLAKE3 chunk manifests, Nix
-  signatures/trust, Iroh blobs data plane, GC roots, idempotency journal),
-  signed node identity/grants/permits, policy/approvals/audit/events/metrics,
-  and runtime-only nodes. A remote-store adapter would bypass those models and
-  would need its own signed-request bridge to a Nix daemon/remote-store
-  protocol.
+  signed store closures/manifests (`StoreClosureRef`, `StorePathManifest`,
+  closure digest/NAR verification, GC-root leases, shared staging, idempotency
+  journal), signed node identity/grants/permits, policy/approvals/audit/events/
+  metrics, and runtime-only nodes. A remote-store adapter would bypass those
+  models and would need its own signed-request bridge to a Nix daemon/
+  remote-store protocol.
 - Lix 2.95.2 (the repository flake dev shell) and Lix 2.95.4 (the D0 host) do
   not support content-addressed or impure derivations (`error: ca derivations
   are not supported in Lix`, `error: impure derivations are not supported in
@@ -94,8 +109,9 @@ the generic graph protocol. Rationale from D0 and the final implementation:
   they are protocol/state semantics.
 - The core owns `BuildRequest`, `SourcePin`, `BuildGraph`, `BuildStep`,
   `BuildInput`, `BuildOutputSpec`, `BuildRequirements`, `ActionEnvelope`,
-  `ArtifactRef`, `BuildOutputEvidence`, `BuildProvenance`, usage and graph/
-  plan digests. Action payloads are opaque, bounded, content-addressed bytes
+  `ArtifactRef`, `BuildContentRef` (generic artifact or native store closure),
+  `StoreClosureRef`, `BuildOutputEvidence`, `BuildProvenance`, usage and
+  graph/plan digests. Action payloads are opaque, bounded, content-addressed bytes
   with adapter id, action kind and schema version; core validates envelopes
   and requirements, never action contents. Request/graph/step metadata maps
   are bounded and reject secret-like keys.
@@ -109,16 +125,19 @@ the generic graph protocol. Rationale from D0 and the final implementation:
   adapter's executor materialises inputs into the local store through the
   existing verified artifact/store path, invokes local Nix sandboxed builds
   for the step's declared outputs, checks outputs against declared
-  paths/identities, exports per-output artifacts/evidence and leaves outputs
-  present for dependent steps/the final closure builder. It has no implicit
+  paths/identities, publishes per-output store closures/evidence (or generic
+  artifact evidence for opaque content) and leaves outputs present for
+  dependent steps/the final closure builder. It has no implicit
   network except an explicit allowed FOD/network policy and never carries
   secrets in graph/action/evidence payloads.
-- `BuildArtifactTransferPort` covers input presence/fetch, canonical remote
-  artifact digest verification, per-output publish, content-addressed graph
-  storage/fetch, output cache presence and explicit GC-root lease/release
-  (`GcRootLease`); the existing `NixStorePort`/artifact service implement the
-  Nix store and Iroh transfer side. Adapters map native identities into
-  generic `ArtifactRef`/`CanonicalDigest`/`NativeLocator` values.
+- `BuildContentTransferPort` covers input presence/fetch, canonical remote
+  closure/artifact digest verification, per-output publish, content-addressed
+  graph storage/fetch, output cache presence and explicit GC-root lease/release
+  (`GcRootLease`); production wiring composes core store-path distribution with
+  the generic artifact service (`RemoteBuildArtifactTransfer`) so
+  `BuildContentRef::StoreClosure` uses delta store pulls/publishing and
+  `BuildContentRef::Artifact` uses generic artifacts/graphs. Adapters map native
+  identities into `BuildContentRef`/`CanonicalDigest`/`NativeLocator` values.
 - The complete adapter contract, bounds and error mapping are recorded in
   [build-system-adapter-contract.spec.md](../spec/build-system-adapter-contract.spec.md).
   A second non-Nix test adapter proves the SPI end-to-end in
@@ -154,7 +173,7 @@ The Nix adapter uses the stable Nix CLI JSON surface validated in D0 on Lix
 - Multi-output derivations expose every output in `outputs` and list selected
   output names in a dependent's `inputDrvs.<drv>.outputs` (verified with a
   `dev`-consuming parent). Output references are by name; packaging is one
-  artifact/evidence per output/closure.
+  content reference/evidence record per output/closure.
 - Fixed-output derivations are detected by `outputs.<name>.hash` +
   `hashAlgo` and/or `env.outputHash`/`outputHashAlgo`/`outputHashMode`; the
   fixed path/hash provides the expected output identity. They are classified
@@ -191,7 +210,7 @@ Classification summary (final implementation):
 | Shape | Representation / detection | Classification |
 |---|---|---|
 | Normal derivation | `inputDrvs`/`outputs`/`system` JSON | Distributable graph step |
-| Multi-output | `outputs` map; dependent `inputDrvs.*.outputs` | Distributable; output refs by name; one artifact/evidence per output |
+| Multi-output | `outputs` map; dependent `inputDrvs.*.outputs` | Distributable; output refs by name; one content reference/evidence per output |
 | Fixed-output (FOD) | output `hash`/`hashAlgo`, env `outputHash*` | Distributable only under explicit FOD/network policy; expected content hash verified (`ContentAddressed`, `sha256` only) |
 | Required features | `env.requiredSystemFeatures` split on whitespace | Open requirement/feature eligibility; missing feature rejects/refuses before dispatch |
 | IFD | eval fails with IFD disabled and fresh cache | `NotDistributable`/fallback (`auto`) or typed failure (`required`); never build during plan |
@@ -210,30 +229,33 @@ are in ADR-082 and
 [build-rebuild-verification.spec.md](../spec/build-rebuild-verification.spec.md):
 
 - **TrustedBuilder**: builder node is explicitly trusted through existing
-  trust/grants/policy; verify node identity, lease/fencing, builder
-  signature, declared output paths/identities and signed artifact
-  provenance/evidence (same trust model as `exec.build` and existing artifact
-  manifest/Nix signature checks).
+  trust/policy (`[store.trust].trusted_nodes` / plan trust policy); verify
+  node identity, lease/fencing, builder signature, declared output
+  paths/identities and signed store-closure provenance/evidence (manifest/
+  closure signatures, Nix signature/revocation policy, NAR/closure digest).
 - **ContentAddressed**: adapter supplies/derives expected output content
   identity/digest (FOD hash today; CA derivations only where a validated
-  adapter/runtime supports them), and the coordinator verifies exported
-  artifact content/NAR hash and path/identity before accepting it. Existing
-  artifact trust already exempts content-addressed Nix paths from Nix
-  signatures while still checking content hashes and manifest signatures.
+  adapter/runtime supports them), and the coordinator verifies the published
+  store closure NAR/closure digest and path/identity before accepting it.
+  Content-addressed Nix paths are exempt from Nix signatures only under
+  `[store.trust].content_addressed_exempt` while content hashes, manifest
+  signatures and closure digest still apply.
   Ordinary non-CA/non-FOD derivations have no pre-build content digest on
   Lix; requesting this mode for them is a typed unsupported combination
   rather than a silent downgrade.
 - **RebuildVerify**: explicit adapter/step metadata marks a step
   rebuildable/comparable (Nix: FOD `ContentAddressed` or an explicit
   `rebuild_verify_names` opt-in list; never inferred), and the coordinator
-  executes an independent second build on another eligible builder and
-  compares canonical content/NAR digests (never the timestamped artifact
-  manifest hash). Equality is required; mismatch/missing capability is a
-  typed verification failure/quarantine with no activation.
+  executes an independent second build on another eligible builder, verifies
+  the remote closure digest/NAR stream without importing it, and compares
+  canonical content/NAR digests (never a timestamped transfer/manifest hash).
+  Equality is required; mismatch/missing capability is a typed verification
+  failure/quarantine with no activation.
 
 ### 5. Federation, campaigns and integration
 
-Leases, fencing, protocol feature `build-graph-v1`, campaign state, builder
+Leases, fencing, protocol feature `build-graph-v2`, schema-v2 campaign/builder
+state, builder
 admission, configuration, catalog/CLI/MCP operations, events/metrics/usage and
 GitOps integration are recorded in ADR-081 and the specs
 [distributed-build-core.spec.md](../spec/distributed-build-core.spec.md),
@@ -280,8 +302,9 @@ D0–D4 are complete at the documented baseline:
   intentional second execution is `RebuildVerify`.
 - No arbitrary command execution, unsandboxed builds or secret provisioning
   into build steps; build isolation/network policy is adapter/local sandbox.
-- Lix 2.95.x cannot represent CA/dynamic/impure derivations; CppNix
-  compatibility and fixtures remain a CI constraint.
+- Lix 2.95.x cannot represent CA/dynamic/impure derivations; CppNix has not
+  been live-tested in this environment and compatibility/CA fixtures remain an
+  open CI/testing constraint.
 - Campaign GC-root release is best-effort during cleanup; failures are logged
   and can require manual root release. `[build].campaign_retention_secs` is
   enforced on new campaign creation in `start_campaign` (not resume/load,
@@ -328,7 +351,8 @@ D0–D4 are complete at the documented baseline:
 - Some Nix shapes remain unavailable in this environment (CA, impure, dynamic
   on Lix); they fail closed today and need CppNix/CI fixtures before they can
   be admitted as distributable.
-- Multi-output artifact packaging is one artifact per output/closure with
-  evidence listing all output refs; GC-root lifecycle uses the explicit
-  lease/release port; rebuild verifiability is explicit adapter metadata;
-  benchmark/verification evidence is reproducible from the committed suite.
+- Multi-output packaging is one store closure reference/evidence per output
+  (or generic artifact for opaque adapters); GC-root lifecycle uses the
+  explicit lease/release port; rebuild verifiability is explicit adapter
+  metadata; store-path transport benchmark and verification evidence are
+  reproducible from the committed suite.

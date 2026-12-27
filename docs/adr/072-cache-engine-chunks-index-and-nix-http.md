@@ -1,15 +1,28 @@
 # ADR-072: Cache Engine, Content-Addressed Chunks, Embedded Index and Nix HTTP Frontend
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-019 (store optimization and binary cache push — historical interface), ADR-066 (artifacts, `iroh-blobs` and Nix store transfer), ADR-063 (capability model and open taxonomies)
 - **Related:** ADR-065 (Iroh transport), ADR-067 (SSH-free execution), ADR-070 (verification and performance), ADR-073 (cache tiers and peer serving), ADR-074 (cache trust, build-through and hardening), [cache-engine-and-http.spec.md](../spec/cache-engine-and-http.spec.md), [operations guide](../operations/cache.md)
 
+
+> **Amended 2026-12-27 (ADR-084):** cache manifests are now the shared
+> `StorePathManifest` (namespace stays in index/storage/authorization scope,
+> not the signed manifest), the metadata index schema version is 2
+> (old index/manifest objects are rejected and must be purged/rebuild),
+> cache Tier 0/staging/GC/chunking/NAR/trust verification compose shared
+> `nod-domain::store_path` and `nod-infrastructure::store_path` primitives,
+> and cache peer transport uses `store-path-v1` cache scope (the previous
+> cache-specific peer feature/messages are removed). Cache-only storage,
+> HTTP/S3, tiers, build-through, key lifecycle, scrub/repair and namespaces
+> remain cache features.
+
 ## Context
 
-nod had a content-addressed artifact data plane (ADR-066) for closure transfer
-between nodes, but no self-hosted Nix binary cache: stock Nix clients could not
+nod had a generic content-addressed artifact data plane (ADR-066) that
+initially also carried whole-closure Nix transfer (later replaced by core
+store-path distribution, ADR-084), but no self-hosted Nix binary cache: stock Nix clients could not
 substitute from or push to a nod node, there was no embedded chunk/manifest
 index, no closure-aware cache GC or pins, and no namespace-scoped cache that a
 later hosted service could reuse without forking engine logic. At the same time
@@ -25,8 +38,9 @@ SaaS-agnostic.
 
 - **Domain** (`nod-domain::cache`): pure cache value objects and validation —
   `CacheNamespace`, `ChunkEncoding`/`ChunkRecord`, `ChunkingSpec`,
-  `CacheManifest`/`NarChunk`/`CacheProvenance`, `NarInfo`/`NixCacheInfo`
-  (`cache::nix`), `NarVariant`, `CachePin`/`CachePinKind`, `UploadTransaction`,
+  shared `StorePathManifest`/`NarChunk`/`StorePathProvenance` (re-exported;
+  namespace is external), `NarInfo`/`NixCacheInfo` (`cache::nix`), `NarVariant`,
+  `CachePin`/`CachePinKind`, `UploadTransaction`,
   `CacheGcPlan`, `CacheQuota`, `CacheTrustPolicy`, `CacheMetrics`,
   `CacheUsageEvent`, key lifecycle state, peer/availability/staging/build-through
   models and scrub/repair reports. No filesystem, index, HTTP, Nix or network
@@ -53,8 +67,8 @@ SaaS-agnostic.
   optional S3-compatible object backend, embedded `redb` index, FastCDC v1
   chunker, zstd/none codecs, NAR validation/reconstruction, Nix CLI
   export/import + GC roots, Nix signer/key-state adapters, HTTP binary-cache
-  server, Iroh cache-peer client/server wiring, staging, Tier 1b peer cache,
-  upstream HTTP adapter and runtime assembly. `nod-node` starts the cache
+  server, shared `store-path-v1` Iroh client/server cache-scope wiring, shared
+  staging, Tier 1b peer cache, upstream HTTP adapter and runtime assembly. `nod-node` starts the cache
   runtime when `[cache] enabled = true` (daemon or CLI cache commands).
 - **SaaS-ready boundary:** every cache object and operation is namespace-scoped
   from day one (no single-tenant or local-only shortcuts); security material
@@ -69,9 +83,10 @@ SaaS-agnostic.
   (1..=22), `encoded_hash = BLAKE3(encoded bytes)`, `raw_len` and
   `encoded_len`; one content hash may have multiple encodings. Reads verify the
   encoded hash/length, decode, then verify the raw hash/length (`verify_chunk`).
-- **Chunking** is deterministic FastCDC v1 with a fixed gear table, parameters
-  validated as `min >= 64`, `avg` a power of two, `min <= avg <= max` and
-  `max <= 8 MiB`. Defaults are `min=64 KiB`, `avg=256 KiB`, `max=1 MiB`; the
+- **Chunking** is deterministic shared FastCDC v1 with a fixed gear table,
+  parameters validated as `min >= 64`, `avg` a power of two,
+  `min <= avg <= max` and `max <= 1 MiB`. Defaults are `min=64 KiB`,
+  `avg=256 KiB`, `max=1 MiB`; the
   canonical versioned identifier `fastcdc-v1:<min>/<avg>/<max>` is stored in
   every manifest. Changing parameters creates a new chunking identifier and
   does not invalidate old manifests; no background rechunk/repack job exists.
@@ -83,15 +98,17 @@ SaaS-agnostic.
 
 ### 3. Canonical manifests, Nix narinfo and server variants
 
-- `CacheManifest` version 1 is canonical JSON: namespace, full store path,
+- `StorePathManifest` version 1 (shared with core store-path distribution;
+  namespace is not a manifest field) is canonical JSON: full store path,
   `nar_hash`/`nar_size` (SHA-256 in Nix base32 narinfo form), versioned
   chunking id, contiguous ordered chunks (`content_hash`, `offset`, `raw_len`),
   sorted/unique references, deriver, optional `ca`, unique-key Nix `sigs`,
-  bounded `provenance` (builder node id, builder label, derivation,
-  inputs_hash, built_at, source, <=16 non-secret metadata entries),
-  `manifest_signer`, optional Ed25519 `manifest_sig` and `created_at`. The
-  node signature covers canonical JSON without `manifest_sig`; the manifest
-  content hash is the BLAKE3-256 hash of canonical bytes.
+  bounded `provenance` (`StorePathProvenance`: builder node id, builder label,
+  derivation, inputs_hash, built_at, source, <=16 non-secret metadata
+  entries), `serving_node_id`, optional Ed25519 `signature` and `created_at`.
+  The node signature covers canonical JSON without `signature`; the manifest
+  content hash (`manifest_hash`) is the BLAKE3-256 hash of canonical bytes.
+  Cache namespace remains the index/storage/authorization scope.
 - `NarInfo` renders exactly Nix's fields: `StorePath`, `URL`,
   `Compression` (always explicit: `zstd` or `none`; omitted/bzip2/xz are
   rejected), `FileHash`/`FileSize` (SHA-256/size of the stored compressed
@@ -115,8 +132,10 @@ SaaS-agnostic.
 ### 4. Embedded ACID index and crash consistency
 
 - Metadata lives in an embedded `redb` database (`metadata.redb`) with schema
-  version 1; unknown versions are rejected and the index is rebuildable from
-  stored manifest/chunk objects instead of migrated. Tables store namespaces,
+  version 2; unknown/old versions (including v1) are rejected with
+  `cache.index_version` and the index is rebuildable from stored
+  manifest/chunk objects instead of migrated. Old v1 cache objects/manifests
+  are rejected by the shared strict canonical parser and are not migrated. Tables store namespaces,
   active manifests/store-path mappings, chunk/encoding metadata, variants and
   URL mappings, upload transactions, pins, conflicts, tombstones and additive
   metrics; large chunk bytes are never stored in the index.
@@ -212,11 +231,11 @@ SaaS-agnostic.
   `cache.gc`, `cache.pin`, `cache.unpin`, `cache.export`, `cache.delete`,
   `cache.rebuild`, `cache.fetch`, `cache.peers`, `cache.peer`,
   `cache.prefetch`, `cache.keys`, `cache.scrub`, `cache.repair`, and
-  `store.serve` for Tier 0 (ADR-073). The artifact `cache_serve` operation and
-  daemon Tier 2 cache serving both require `cache.serve`, but they remain
-  distinct paths: `cache_serve` allowlists artifact-cache blobs from ADR-066,
-  while Tier 2 serving answers nod cache-peer manifest/chunk requests from the
-  namespace cache.
+  `store.serve` for Tier 0 (ADR-073/ADR-084). The generic `cache_serve`
+  operation and daemon Tier 2 cache serving both require `cache.serve`, but
+  they remain distinct paths: `cache_serve` allowlists generic artifact-cache
+  blobs from ADR-066, while Tier 2 serving answers `store-path-v1` cache
+  scope manifest/chunk requests from the namespace cache.
 - Strict `[cache]` configuration defaults safely: disabled cache, HTTP listener
   off, isolated chunk pool, zstd default, bounded limits/quotas, trust required.
   Sub-sections `[cache.chunking]`, `[cache.quota]`, `[cache.limits]`,
@@ -224,7 +243,8 @@ SaaS-agnostic.
   `[cache.peer]`, `[cache.seeding]`, `[cache.prefetch]`, `[cache.signing]`
   (plus `signing_key_paths`), `[cache.build_through]`, `[cache.storage]`
   (`[cache.storage.s3]`), `[cache.scrub]`, `upstream_http_caches` and
-  `[store.serve]` are strict and mirrored by the NixOS module; the generated
+  `[cache.peer].allow_store_paths` are strict and mirrored by the NixOS
+  module; core `[store.serve]`/`[store.trust]` live in ADR-084. The generated
   schema is `docs/reference/schemas/node-config.schema.json`.
 - Every catalog operation is policy-authorized. Mutating/destructive
   operations use the shared approval enforcement where policy requires it
@@ -243,8 +263,9 @@ SaaS-agnostic.
   is accepted only when its references are present in the namespace; import
   verifies the complete closure.
 - **I3 Trust:** manifests/Nix signatures/trusted builders follow the namespace
-  trust policy; unsigned content requires explicit `allow_unsigned`; key
-  material stays private (ADR-074).
+  trust policy using shared verification (Nix signature/revocation verifier);
+  unsigned content requires explicit `allow_unsigned`; key material stays
+  private (ADR-074).
 - **I4 Conflict safety:** a store path never silently changes NAR hash;
   conflicting uploads are rejected or quarantined (`reject`/`quarantine`), with
   explicit `allow_content_addressed` limited to CA paths, and are recorded.
@@ -263,7 +284,8 @@ SaaS-agnostic.
   values.
 - **I10 Protocol conformance:** emitted `nix-cache-info`/narinfo/HTTP semantics
   are accepted by real Nix clients; client-supplied hashes/sizes are always
-  recomputed.
+  recomputed; peer/cache scope uses `store-path-v1` with the previous
+  cache-specific wire messages removed.
 
 ### 9. Failure model
 
@@ -313,14 +335,17 @@ closed without partial import.
 
 ## Implementation
 
-`crates/nod-domain/src/cache/{model,nix,config,keys,peer,scrub,storage}.rs`,
-`crates/nod-domain/src/ports/{cache,cache_peer}.rs`,
+`crates/nod-domain/src/store_path/*` (shared manifest/closure/trust/limits/
+errors), `crates/nod-domain/src/cache/{model,nix,config,keys,peer,scrub,
+storage}.rs`, `crates/nod-domain/src/ports/{cache,cache_peer,store_path}.rs`,
 `crates/nod-application/src/{cache,cache_peer,operations/cache}.rs`,
 `crates/nod-application/src/catalog.rs`,
-`crates/nod-infrastructure/src/cache/{storage,object_backend,s3_backend,index,
-fastcdc,compression,nar,nix_export,http,signer,key_state,runtime}.rs`,
-`src/commands/cache.rs`, `modules/nixos/default.nix`,
-`tests/nixos/vm-cache.nix`, `tests/nixos/vm-cache-fleet.nix`,
+`crates/nod-infrastructure/src/store_path/*` (shared Nix/NAR/chunking/GC/
+staging primitives), `crates/nod-infrastructure/src/cache/{storage,
+object_backend,s3_backend,index,fastcdc,compression,nar,nix_export,iroh_peer,
+http,signer,key_state,runtime}.rs`, `src/commands/cache.rs`,
+`modules/nixos/default.nix`, `tests/nixos/vm-cache.nix`,
+`tests/nixos/vm-cache-fleet.nix`,
 `crates/nod-infrastructure/tests/{cache_engine_integration,cache_http_integration}.rs`
 and property/failure tests. See
 [cache-engine-and-http.spec.md](../spec/cache-engine-and-http.spec.md),

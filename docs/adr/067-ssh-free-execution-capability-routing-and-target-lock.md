@@ -1,10 +1,19 @@
 # ADR-067: SSH-Free Execution, Capability Routing and Target Lock
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-003 (deployment state machine), ADR-005 (fleet concurrency), ADR-026 (universal target activation — historical), ADR-028 (GitOps reconciler), ADR-029 (health verdicts), ADR-050 (deployment locks)
 - **Related:** ADR-063 (capability model), ADR-064 (node protocol), ADR-065 (Iroh transport), ADR-066 (artifacts), [ssh-free-execution-and-routing.spec.md](../spec/ssh-free-execution-and-routing.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** `exec.build` batch/single results carry
+> `StoreClosureRef`/store closure metadata (not artifact manifests);
+> `store.pull`/`store.serve` transfer Nix store closures path-by-path via core
+> store-path distribution (`store-path-v1`) and `store` capabilities use
+> `[store.trust]`/peer `store_serve` grants. The generic artifact plane remains
+> for opaque content only. Target lock/capability routing/deploy semantics are
+> unchanged.
 
 ## Context
 
@@ -25,7 +34,7 @@ A node runtime executes local capability handlers through
 
 - `exec.eval` evaluates an expression in a host's flake context via the local
   evaluator; `exec.build` builds `system.build.toplevel` locally (with timeout,
-  progress, optional publish to artifacts).
+  progress, optional store closure publication for serving).
 - `exec.activate` runs the local deployer action (`switch`/`test`/`boot`/
   `reboot`) on a closure; `exec.rollback` rolls back one generation;
   `exec.health` observes local health; `exec.probe` checks reachability;
@@ -40,8 +49,9 @@ A node runtime executes local capability handlers through
 - `provider.run` executes declared provider operations locally with the
   configured command/settings/env, preserving provider protocol semantics,
   approvals/audit and scoping.
-- `store.pull`, `store.serve`, `cache.serve` and `exec.build` artifact
-  integration follow ADR-066.
+- `store.pull`/`store.serve` are path-wise store-closure distribution
+  capabilities (ADR-084); `cache.serve`/generic artifact integration follows
+  ADR-066; `exec.build` returns store closure refs for Nix outputs.
 - Every capability handler checks that the capability is advertised/effective
   and evaluates policy/approval context when the daemon enforces them; embedded
   single-shot CLI retains local OS-user authority but still supports the same
@@ -81,14 +91,15 @@ A node runtime executes local capability handlers through
   or SSH fallback.
 - `DeployerPort` maps `check_reachability` to `exec.probe`, `current_closure`
   to `exec.status` (`current_closure` kind), `deploy_and_activate` to
-  `store.serve`/`store.pull` closure transfer when available then
-  `exec.activate` (parsing the health verdict), `rollback` to
-  `exec.rollback`, `observe_health` to `exec.health`, `reboot` to
-  `exec.activate` action `reboot`.
+  ordered store-closure distribution (`store.serve`/`store.pull` with closure
+  digest verification) when available then `exec.activate` (parsing the health
+  verdict), `rollback` to `exec.rollback`, `observe_health` to `exec.health`,
+  `reboot` to `exec.activate` action `reboot`.
 - `build_toplevel_for` uses the selected builder host's `exec.build` when
   remote, a remote target's own `exec.build` when it advertises it, or builds
-  locally and transfers the closure via the artifact data plane. `StorePort`
-  methods route to `exec.store` actions.
+  locally and transfers the closure through core store-path distribution
+  (`store-path-v1`, ADR-084). `StorePort` methods route to `exec.store`
+  actions.
 - The request carries the local actor chain and optionally plan hash/approval
   assertion/deadline; the remote node verifies signature/policy/approval/
   authority before executing (ADR-068).

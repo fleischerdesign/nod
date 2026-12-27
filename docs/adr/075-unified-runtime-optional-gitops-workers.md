@@ -1,10 +1,18 @@
 # ADR-075: Unified Node Runtime with Optional GitOps Workers
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-028 (GitOps reconciler semantics), ADR-048 (daemon runtime and control protocol), ADR-050 (fleet ownership and deployment locks), ADR-052 (enforceable daemon ownership), ADR-063 (capability model and unified node runtime)
 - **Related:** ADR-067 (SSH-free execution), ADR-068 (remote trust and authority), ADR-076 (deterministic plan and hash), ADR-077 (builder pool and distribution), ADR-078 (rollout state and federation), ADR-079 (pull permits), [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md), [daemon-control.spec.md](../spec/daemon-control.spec.md), [daemon-ownership.spec.md](../spec/daemon-ownership.spec.md), [configuration reference](../reference/configuration.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** runtime startup also starts the core
+> store-path distribution service when `[store.serve].enabled` is set
+> (independent of cache/artifacts); enabled pull requires `[authority]`,
+> `store.pull`, `desired.gitops` and local capabilities, not `[artifacts]`.
+> `RuntimeSnapshot.metrics.store_distribution` joins JSON metrics; `[store]`
+> is the core distribution config.
 
 ## Context
 
@@ -38,8 +46,10 @@ control semantics that do not assume GitOps exists.
   agent credentials and operation journal;
 - identity/enrollment/revocation setup and remote security wiring;
 - transports (`[transport.iroh]`, optional `[transport.tls_fallback]`), node
-  protocol server, artifact service (`[artifacts] enabled`), namespace cache
-  (`[cache] enabled`) and provider capability runners;
+  protocol server, core store-path distribution (when `[store.serve].enabled`
+  or a store capability is enabled), generic artifact service (`[artifacts]
+  enabled`), namespace cache (`[cache] enabled`) and provider capability
+  runners;
 - the local capability handler and execution router used by capabilities,
   approval/control methods and workers.
 
@@ -49,14 +59,14 @@ Workers are optional and each is independently enabled by node config or CLI:
 |---|---|---|
 | GitOps coordinator (`workers.gitops`) | `[gitops]` with a non-empty scope (`targets`/`all`/`tag`/`role`), or a CLI sync scope | flake path, git checkout, declared matching GitOps scope, `desired.gitops` capability |
 | Provider reconciliation loop (`workers.providers`) | `[providers].reconcile = true` or `nod daemon --reconcile-providers` | flake path or `--config` file declarations |
-| Pull permit executor (`workers.pull`) | `[gitops.pull].enabled = true` | `[authority]`, `desired.gitops`, artifacts and the local capabilities a permit action needs |
+| Pull permit executor (`workers.pull`) | `[gitops.pull].enabled = true` | `[authority]`, `desired.gitops`, `store.pull`/store trust and the local capabilities a permit action needs (no artifacts requirement) |
 | Existing autonomous workers | cache scrub, audit forwarding, provider runners, future coordinator worker | their own node-config sections |
 
 A node with `[gitops]` configured only with `pull.enabled = true` is a valid
 pull-only target: it has no coordinator scope, no flake requirement, no sync
 lock and no ownership preflight. Absence of every optional worker leaves a
-fully functional runtime-only node that serves capabilities, cache, artifacts
-and control.
+fully functional runtime-only node that serves capabilities, store-path
+distribution, cache, optional artifacts and control.
 
 ### 2. Strict GitOps configuration and normalization
 
@@ -87,9 +97,9 @@ and control.
 
 A GitOps scope or enabled pull requires `desired.gitops` in
 `[capabilities].enabled`; enabled pull also requires `[authority]`,
-`[artifacts].enabled = true`, `store.pull`, `exec.health`, `exec.status`,
+node identity/Iroh transport, `store.pull`, `exec.health`, `exec.status`,
 `exec.activate` when any non-rollback action is allowed and `exec.rollback`
-when rollback is allowed. A `[gitops]` section with neither a scope nor
+when rollback is allowed; `[artifacts]` is not required. A `[gitops]` section with neither a scope nor
 enabled pull is a configuration error; the module and runtime both fail
 closed. Manual node configuration must state `desired.gitops` explicitly; the
 NixOS module appends it when `node.gitops` is set.
@@ -120,16 +130,17 @@ NixOS module appends it when `node.gitops` is set.
 
 - Without a GitOps worker, startup skips ownership preflight, local
   self-check, gate/sweep scheduling and the GitOps lock; it still initializes
-  security/transports/artifacts/cache/protocol, starts the pull worker or
+  security/transports/store-path/artifacts/cache/protocol, starts the pull worker or
   provider loop when configured, sets lifecycle `running` and emits
   `daemon_started`. `nod daemon` starts without a flake path when no worker
   needs one; GitOps or provider workers fail closed with a typed configuration
   error when their required flake/config path is absent.
 - `RuntimeSnapshot` makes GitOps fields optional (`schedule`, `scope`, `repo`,
   `branch`, `flake_path`, `last_cycle`, `last_gate`) and adds
-  `workers { gitops, providers, pull }`, an optional `rollout` summary and an
-  optional `pull` worker snapshot. `RuntimeMetrics` adds pull-permit and
-  rollout counters (see ADR-078/079).
+  `workers { gitops, providers, pull, build }`, an optional `rollout` summary,
+  optional `pull`/`build` snapshots and `metrics.store_distribution` (JSON).
+  `RuntimeMetrics` adds pull-permit, rollout and build counters (see
+  ADR-078/079 and ADR-084).
 - `daemon_trigger`: starts a sweep when GitOps is enabled (or queues it behind
   the active activity); when only provider reconciliation is enabled, starts a
   provider pass (or returns a configuration error if no providers are

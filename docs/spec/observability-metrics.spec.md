@@ -168,7 +168,10 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
       rejected/expired/cancelled, build_steps_completed/failed/cached/
       verified, build_retries, build_fallbacks, build_verification_failures,
       build_bytes_in/out, build_active_leases/steps/queue_depth/active_slots/
-      total_slots and uptime_secs
+      total_slots, `store_distribution` (pulls_completed/failed, paths_total/
+      imported/already_present, bytes_missing/downloaded, chunks_downloaded/
+      reused, served_requests/bytes, denied, publications, quarantines,
+      fallbacks, staging_bytes, active_exports) and uptime_secs
 
   Scenario: events update counters
     Given the event bus emits events
@@ -184,6 +187,8 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
       rollout_resets
     And build campaign/lease/step/verification events update the matching
       build counters and active lease/step/queue/slot gauges
+    And `store_path_pull_*`, `store_path_served/denied/publication_changed/
+      source_quarantined/fallback` events update `store_distribution` counters
 
   Scenario: uptime is computed when the snapshot is read
     Given a daemon started at a known time
@@ -202,16 +207,18 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And metric names include `nod_cycles_started_total`,
       `nod_events_emitted_total`, `nod_gate_checks_total` and
       `nod_provider_failures_total`
-    And it renders every `RuntimeMetrics` counter, including
-      `nod_permits_sent_total`, `nod_permits_accepted_total`,
+    And it renders the daemon/cycle/provider/permit/rollout/build counter sets,
+      including `nod_permits_sent_total`, `nod_permits_accepted_total`,
       `nod_permits_rejected_total`, `nod_permits_executed_total`,
       `nod_permits_failed_total`, `nod_rollout_resumes_total`,
       `nod_rollout_resets_total` and the `nod_build_*_total` build counters
       plus `nod_build_active_leases`, `nod_build_active_steps`,
       `nod_build_queue_depth`, `nod_build_active_slots` and
       `nod_build_total_slots` gauges
-    And the permit/rollout metrics match the JSON snapshot and `--format json`/
-      `--json` envelope values (Prometheus and JSON expose the same counters)
+    And `store_distribution` is exposed in the JSON snapshot/`daemon_metrics`
+      metrics object but is not currently Prometheus-rendered
+    And the permit/rollout/build metrics match the JSON snapshot and
+      `--format json`/`--json` envelope values
 
   Scenario: JSON format returns the daemon_metrics envelope
     When `nod daemon metrics --format json` runs

@@ -134,7 +134,7 @@ Feature: The engine routes operations to local or remote node capability executo
     Given a remote target advertising `exec.build`
     Then the target builds its own closure
     Otherwise the local build provider builds and deployment transfers the
-      closure through the artifact data plane
+      closure through core store-path distribution (`store-path-v1`, ADR-084)
 
   Scenario: cache build-through reuses exec.build on trusted builders
     Given `[cache.build_through]` explicitly configured with trusted builders

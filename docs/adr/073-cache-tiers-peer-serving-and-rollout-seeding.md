@@ -1,10 +1,23 @@
 # ADR-073: Cache Storage Tiers, Peer Serving, Rollout Seeding and Source Selection
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-24
 - **Deciders:** maintainers
 - **Refines:** ADR-066 (artifacts, `iroh-blobs` and Nix store transfer), ADR-072 (cache engine and HTTP frontend), ADR-065 (Iroh transport), ADR-069 (coordinator worker boundary)
 - **Related:** ADR-067 (SSH-free execution), ADR-070 (verification and performance), ADR-074 (cache trust, build-through, keys and hardening), [cache-peer-serving-and-tiers.spec.md](../spec/cache-peer-serving-and-tiers.spec.md), [operations guide](../operations/cache.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** cache peer transport now uses the shared
+> `store-path-v1` protocol with `StorePathScope::Cache`; the previous
+> cache-specific peer feature/messages and client are removed. Tier 0 cache
+> serving reuses the shared store-path exporter/manifest/staging/GC/NAR
+> primitives and shared `StorePathManifest`. `[store.serve]` is core
+> store-path serving config (`serve_paths`, export/rate/bandwidth/manifest
+> cache/temp dir); cache Tier 0 namespaces come from explicit peer
+> `[peers.<name>].namespaces` grants and its cache-only store-path allowlist
+> moves to `[cache.peer].allow_store_paths`. Core earlier-wave sources are
+> optional GitOps plan/rollout store sources (ADR-076/077/084), not cache
+> availability hints; cache wave/rollback hints remain cache-only.
 
 ## Context
 
@@ -23,20 +36,22 @@ deterministic fetch/source-selection pipeline.
 ### 1. Four storage tiers plus an external upstream source
 
 - **Tier 0 — on-demand local Nix store serving (zero extra persistent
-  storage).** Every node may expose `store.serve` (capability `store.serve` +
-  `[store.serve] enabled = true` with explicit namespaces and optional
-  `allow_store_paths`, export/rate/bandwidth caps, bounded manifest-metadata
-  cache and optional temp dir). Serving checks the requester's explicit
-  namespace grant, exports the NAR on demand under a temporary Nix GC-root
-  lease in `<cache>/tier0-gc-root-leases`, verifies NAR hash/size, chunks
-  deterministically with FastCDC v1, finalizes/signs a manifest (verifying Nix
+  storage).** Cache Tier 0 requires `[cache] enabled = true`, capability
+  `store.serve`, `[store.serve].enabled = true`, explicit peer namespace
+  grants (`[peers.<name>].namespaces`) and cache-only path allowlist
+  `[cache.peer].allow_store_paths` (empty allows any valid local path in an
+  authorized namespace). It exports the NAR on demand under a temporary Nix
+  GC-root lease in `<cache>/tier0-gc-root-leases` via the shared store-path
+  exporter, verifies NAR hash/size, chunks deterministically with shared
+  FastCDC v1, finalizes/signs the shared `StorePathManifest` (verifying Nix
   signatures/trust) and serves requested chunks in a verified stream. Only
   small manifest metadata is cached in memory (`manifest_cache_entries`,
   bounded oldest-insertion eviction); no chunk copy is persisted. Temporary
-  export files and GC-root leases are
-  released on completion/cancel/error and stale leases are cleaned on startup.
-  Stale cached manifests are dropped when the local path changes NAR hash;
-  tampered/missing local paths fail closed.
+  export files and GC-root leases are released on completion/cancel/error and
+  stale leases are cleaned on startup. Stale cached manifests are dropped when
+  the local path changes NAR hash; tampered/missing local paths fail closed.
+  Core-scope store serving uses the same service with `[store.serve]`,
+  published roots and `[peers.<name>].store_serve` grants (ADR-084).
 - **Tier 1 — bounded ephemeral staging (`[cache.stage]`).** A per-node scratch
   cache under `<cache>/stage` for in-flight/resumable raw chunks, namespace
   isolated, bounded by hard `max_bytes` and optional `max_disk_percent`
@@ -72,45 +87,53 @@ deterministic fetch/source-selection pipeline.
 
 ### 2. Serving resolution and authorization
 
-- A peer manifest/chunk request is authorized per **explicit** peer namespace
-  grant (`[peers.<name>].namespaces`; empty is default-deny; capability tiers
-  derive from `expected_capabilities`: `store.serve` → Tier 0, `cache.peer` →
-  Tier 1b, `cache.serve` → Tier 2). Requests without a grant, in an
-  unconfigured namespace, or from an unconfigured peer fail closed with
-  `Unauthorized` and emit a denied event/metric/audit entry.
+- A cache-scope manifest/chunk request is authorized per **explicit** peer
+  namespace grant (`[peers.<name>].namespaces`; empty is default-deny;
+  capability tiers derive from `expected_capabilities`: `store.serve` → Tier
+  0, `cache.peer` → Tier 1b, `cache.serve` → Tier 2). Core-scope requests use
+  `[peers.<name>].store_serve` and published roots (ADR-084). Requests without
+  a grant, in an unconfigured namespace/scope, or from an unconfigured peer
+  fail closed with `Unauthorized`/`store.denied` and emit a denied event/
+  metric/audit entry.
 - Serving resolution order for a store path is deterministic: **Tier 2** (when
   `cache.serve` and manifest exists) → **Tier 0** (when `store.serve` allows
   the namespace/path and the path is in the local Nix store; also drops a
   duplicate Tier 1b copy) → **Tier 1b** (when allowed/cached) → miss
   (`cache.not_found`), with optional policy-gated build-through on a Tier 2
   miss carrying a derivation hint (ADR-074).
-- Chunk requests must include `namespace`, `store_path` and the active
-  `manifest_hash`; serving verifies the manifest hash matches the resolved
-  entry. Chunks are returned by manifest index with content hash/length; a
-  raw hash alone cannot address chunks (no hash-only oracle). Per-peer rate,
-  concurrency and export caps plus configured bandwidth throttling apply, and
-  all requests are bounded/backpressured.
+- Cache-scope chunk requests include the cache `scope` (namespace),
+  `store_path` and the active `manifest_hash`; serving verifies the manifest
+  hash matches the resolved entry. Chunks are returned by manifest index with
+  content hash/length; a raw hash alone cannot address chunks (no hash-only
+  oracle). Per-peer rate, concurrency and export caps plus configured
+  bandwidth throttling apply, and all requests are bounded/backpressured.
 - No mDNS, public DHT or implicit discovery is used. Peers must be explicitly
   configured with NodeId, Iroh endpoint ticket and grants; the handshake pins
-  the expected peer NodeId and requires the `cache-peer-v1` protocol feature.
+  the expected peer NodeId and requires the shared `store-path-v1` protocol
+  feature (cache scope).
 
-### 3. Iroh-native cache-peer protocol
+### 3. Shared `store-path-v1` Iroh protocol (cache scope)
 
-- The existing node Iroh endpoint and `nod-node/1` handshake carry dedicated
-  messages (no new listener, no HTTP for nod peers):
-  `CacheManifestRequest {request_id, namespace, store_path, deriver?}` →
-  `CacheManifestResponse {request_id, namespace, store_path, manifest,
-  manifest_hash, tier}`; `CacheChunkRequest {request_id, namespace, store_path,
-  manifest_hash, chunks[]}` → stream of `CacheChunkData {…, chunk_index,
-  content_hash, raw_len, data_base64}` terminated by `CacheChunkEnd {chunks_sent,
-  bytes_sent}` or `OperationError`. Chunk payloads are bounded and base64
-  encoded on the wire; validation binds namespace/store path/manifest hash and
-  checks hash/length.
-- The client `IrohCachePeerClient` reuses the signed handshake and stream
-  framing, rejects tickets whose NodeId differs from the configured grant,
-  applies per-request timeouts, and returns typed errors; the server enforces
-  authorization, concurrency/rate/bandwidth caps and verifies every emitted
-  chunk against the manifest before sending.
+- The existing node Iroh endpoint and `nod-node/1` handshake carry the shared
+  store-path messages (no new listener, no HTTP for nod peers):
+  `StorePathManifestRequest {request_id, scope: {cache: {namespace}},
+  store_path, deriver_hint?}` streams `StorePathManifestHeader` (including
+  `manifest_hash`, optional cache `tier`) plus `StorePathManifestChunkPage`
+  messages reconstructing the shared `StorePathManifest`; and
+  `StorePathChunkRequest {request_id, scope, store_path, manifest_hash,
+  chunks[]}` streams verified `StorePathChunkData {…, chunk_index,
+  content_hash, raw_len, data_base64}` terminated by `StorePathChunkEnd
+  {chunks_sent, bytes_sent}` or `OperationError`. Namespace remains an
+  index/auth scope, not a signed manifest field. Chunk payloads are bounded
+  and base64 encoded on the wire; validation binds scope/store path/manifest
+  hash and checks hash/length.
+- `IrohStorePathCacheClient` composes the shared `StorePathIrohClient` with
+  cache scope, reuses the signed handshake/stream framing, rejects tickets
+  whose NodeId differs from the configured grant, applies per-request
+  timeouts and returns typed errors; the composite server routes cache scope
+  to `CachePeerService`, which enforces authorization, concurrency/rate/
+  bandwidth caps and verifies every emitted chunk against the manifest before
+  sending. Core and cache share one wire/trust/auth framing.
 - Stock Nix clients continue to use the opt-in HTTP frontend (ADR-072); peer
   serving over Iroh never requires or opens TCP.
 
@@ -228,25 +251,29 @@ deterministic fetch/source-selection pipeline.
 
 ### 8. Configuration, state and operations
 
-- `[store.serve]`: `enabled`, explicit `namespaces`, optional
-  `allow_store_paths`, `max_concurrent_exports` (1..=64, default 4),
-  `max_requests_per_sec` (0 unlimited), `max_bandwidth_bytes_per_sec`
-  (0 unlimited), `manifest_cache_entries` (1..=4096, default 256), optional
-  absolute `temp_dir`.
-- `[cache.stage]`, `[cache.fetch]`, `[cache.peer]`, `[cache.seeding]`,
-  `[cache.prefetch]` are strict with safe defaults (see configuration
-  reference); `peers.<name>` carries explicit `namespaces`,
-  `max_concurrent_requests` and `max_bytes_per_sec`.
+- `[store.serve]`: core store-path serving policy `enabled`, `serve_paths`,
+  `max_concurrent_exports` (1..=64, default 4), `max_requests_per_sec`
+  (0 unlimited), `max_bandwidth_bytes_per_sec` (0 unlimited),
+  `manifest_cache_entries` (1..=4096, default 256), optional absolute
+  `temp_dir`; cache Tier 0 additionally requires `[cache] enabled = true`,
+  peer namespace grants and `[cache.peer].allow_store_paths`.
+- `[cache.stage]`, `[cache.fetch]`, `[cache.peer]` (now including cache-only
+  `allow_store_paths`), `[cache.seeding]`, `[cache.prefetch]` are strict with
+  safe defaults (see configuration reference); `peers.<name>` carries explicit
+  `namespaces` (cache scope), `store_serve` (core scope), `max_concurrent_requests`
+  and `max_bytes_per_sec`.
 - State: local Nix store (Tier 0, authority by Nix GC/roots), ephemeral
   `<cache>/stage` (Tier 1), optional `<cache>/peer-cache` (Tier 1b),
   `<cache>/gc-roots` (persistent import roots), `<cache>/tier0-gc-root-leases`
-  (temporary export leases), plus Tier 2 under `<cache>` (ADR-072). Shared
+  (temporary export leases), plus Tier 2 under `<cache>` (ADR-072); core
+  store-path state lives under `<state>/shared/store` (ADR-084). Shared
   directories/files use `2770`/`0660`.
 - `nod cache status` and `nod cache peers` expose tier0/staging/tier1b/seeding/
   source metrics, per-peer load/grants, availability hints and quota; events
   include `cache_tier0_exported`, `cache_tier0_failed`, `cache_stage_evicted`,
   `cache_peer_denied`, `cache_peer_cache_evicted`, `cache_peer_fallback`,
-  `cache_fetch_completed`, `cache_prefetch_completed`.
+  `cache_fetch_completed`, `cache_prefetch_completed`; core serving/pull emits
+  `store_path_*` events and `store_distribution` JSON metrics (ADR-084).
 - Non-goals: full-mesh replication of fleet closures, persistent chunk caches
   on normal nodes, unbounded caches, DHT/public discovery, public relay
   dependency, inbound TCP for peer transport, SSH, and unauthorized or

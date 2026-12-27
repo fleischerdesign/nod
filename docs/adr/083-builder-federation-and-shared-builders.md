@@ -1,10 +1,21 @@
 # ADR-083: Builder Federation and Shared Builders Across Coordinators
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-25
 - **Deciders:** maintainers
 - **Refines:** ADR-005 (fleet concurrency), ADR-050 (fleet ownership and deployment locks), ADR-068 (remote trust, policy, approvals and authority), ADR-077 (builder pool placement and distribution), ADR-078 (rollout state, authority, resume and federation), ADR-081 (distributed build leases, fencing, protocol feature and config)
 - **Related:** ADR-080 (generic build graph protocol and adapter SPI), ADR-082 (verification modes and rebuild verification), [build-federation-and-shared-builders.spec.md](../spec/build-federation-and-shared-builders.spec.md), [distributed-build-core.spec.md](../spec/distributed-build-core.spec.md), [gitops-distributed-build.spec.md](../spec/gitops-distributed-build.spec.md), [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md), [verification-matrix.md](../verification-matrix.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** federated builders require explicit
+> store serving (`store.serve` capability + `[store.serve].enabled`) and
+> explicit store trust/peer grants (`[store.trust].trusted_nodes`,
+> `[peers.<coordinator>].store_serve`/peer grants) rather than artifacts;
+> native Nix outputs are published/verified as store closures
+> (`StoreClosureRef`/`BuildContentRef`) with schema-v2 build state/messages
+> (`build-graph-v2`). Quotas, local admission order, fairness reservation and
+> no shared rollout authority are unchanged. Cross-node graph documents remain
+> generic artifact content.
 
 ## Context
 
@@ -72,7 +83,7 @@ before acknowledging a lease:
      `build.quota_exceeded`);
    - fairness reservation (below);
 6. persist the accepted lease write-ahead in
-   `<state>/private/build/state.json` (mode `0600`, schema v1, bounded lease/
+   `<state>/private/build/state.json` (mode `0600`, schema version 2, bounded lease/
    nonce/result history); a failed save rolls back the in-memory state and
    refuses the lease so a failed admission cannot consume slots/replay state;
 7. return a signed `BuildLeaseAck` (`accepted=true`, `queued=true`) and emit
@@ -118,7 +129,9 @@ reason codes, events, audit and metrics (`build_leases_rejected`,
   advertised capabilities/platforms/features/slots determine eligibility.
   Explicit grants/quotas on the builder determine admission at execution time.
 - Remote builder results carry signed provenance (builder node, campaign, plan
-  hash, graph digest, lease/fencing, action/input digests, output evidence).
+  hash, graph digest, lease/fencing, action/input digests, store closure
+  evidence/reference and NAR/closure digests); builders need explicit store
+  serving/trust grants, not artifacts/cache, for native outputs.
   Each coordinator verifies results under its own verification policy
   (ADR-082) and rejects stale/foreign-epoch/foreign-tenant/revoked results.
 - Revocation/key rotation/policy reload applies to subsequent leases and
@@ -199,7 +212,9 @@ reason codes, events, audit and metrics (`build_leases_rejected`,
   authorize build operations under the wrong capability; explicit mappings are
   required.
 - **Use unknown/custom coordinator identifiers as implicit grants** — grants
-  are explicit configuration keys; missing grants fail closed.
+  are explicit configuration keys; missing grants fail closed; builder store
+  trust/serving grants are likewise explicit (`[store.trust].trusted_nodes`,
+  `[peers.<coordinator>].store_serve`).
 
 ## Implementation
 

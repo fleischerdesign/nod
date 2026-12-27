@@ -199,20 +199,28 @@ Feature: The state directory has one enforced private/shared layout
   Scenario: private state files live under private
     Then the layout holds node key, identity state, operation journal,
       approvals/requests/assertions, agent credentials, signed audit
-      log/key/head/lock, authority state, platform policy and
-      `pull-permits.json` (target pull-permit queue/result/history)
+      log/key/head/lock, authority state, platform policy,
+      `pull-permits.json` (target pull-permit queue/result/history, schema v2)
+      and builder `build/state.json` (schema v2)
     And `<state-dir>/audit.pub` is published at 0644
 
   Scenario: shared operational state lives under shared
     Then the layout holds `state.json`, `gitops-rollout.json` (persisted
-      GitOps rollout state), `sync.lock` (GitOps writer), `runtime.lock`
-      (daemon runtime), `events.jsonl` (rotated), `providers/`,
-      `coordinator-state.json`, the default artifact cache (`artifacts/`) and
-      the default namespace cache under `cache/` (`chunks/`, `manifests/`,
-      `variants/`, `metadata.redb`, ephemeral `stage/`, optional
-      `peer-cache/`, `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, scratch
-      `tmp/` and `staging/`; with S3 storage the immutable objects live in the
-      bucket and local state keeps index/staging/temp/keys)
+      GitOps rollout state, schema v2), `sync.lock` (GitOps writer),
+      `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `providers/`,
+      `coordinator-state.json`, the generic opaque artifact cache (`artifacts/`),
+      the core store-path distribution state under `store/` (`staging/` with
+      `chunks/<scope>/<2 hex>/<blake3>`, `ops/` and `tmp/`, short-lived `tmp/`,
+      temporary `leases/`, persistent `roots/`, `locks/` and `published.json`),
+      the content-addressed build graph/blob store
+      `build-artifacts/{graphs,blobs}`, build campaign documents/locks
+      `build-campaigns/<campaign-id>.{json,lock}` (schema v2) and the default
+      namespace cache under `cache/` (`chunks/`, shared `StorePathManifest`
+      objects under `manifests/ns-<namespace>/...`, `variants/`,
+      `metadata.redb` schema v2, ephemeral `stage/`, optional `peer-cache/`,
+      `keys/`, `gc-roots/`, `tier0-gc-root-leases/`, scratch `tmp/` and
+      `staging/`; with S3 storage the immutable objects live in the bucket and
+      local state keeps index/staging/temp/keys)
 
   Scenario: legacy layouts are rejected
     Given any of state.json, sync.lock, events.jsonl, approvals.json,

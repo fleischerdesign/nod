@@ -5,9 +5,9 @@
 > fan-out (ADR-077); previews (`nod plan`, `nod sync --plan`/`--dry-run`) no
 > longer realize the executing host's closure for unit detail (ADR-076);
 > approvals bind the deterministic GitOps `plan_hash`; remote builder results
-> are verified and distributed through artifact trust paths before activation
-> (ADR-077); rollouts persist/resume state and pull targets use signed permits
-> (ADR-078/079).
+> are verified and distributed through core store-path trust paths before
+> activation (ADR-077, amended by ADR-084); rollouts persist/resume state and
+> pull targets use signed `gitops-permit-v2` permits (ADR-078/079/084).
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
@@ -207,8 +207,9 @@ removes.
 - **Nix `--builders ssh://…` remote builders.** Rejected: SSH is not a nod
   transport. Remote builders are discovered node peers reached through their
   `exec.build` capability, keeping identity, policy and transport in one model;
-  ADR-077 adds the deterministic builder pool, pinned source provisioning and
-  artifact distribution around that same capability.
+  ADR-077 (amended by ADR-084) adds the deterministic builder pool, pinned
+  source provisioning and store-closure distribution around that same
+  capability.
 
 ## Compliance
 

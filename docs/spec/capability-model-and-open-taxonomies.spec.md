@@ -49,9 +49,12 @@ Feature: Capabilities are validated, described and registered
   Scenario: built-in registry lists all core capabilities
     Then `NodeCapabilitySet::builtin()` contains the built-in capability ids
       for exec, store, git/source, provider, coordinate, peer/transport,
-      audit/approval/desired, build (`build.execute`, requiring artifacts
-      feature precondition) and cache (cache.serve/status/push/verify/gc/pin/
-      unpin/export/delete/rebuild/fetch/peers/peer/prefetch/keys/scrub/repair)
+      audit/approval/desired, build (`build.execute`, no artifacts feature
+      precondition; builders use core store serving) and cache
+      (cache.serve/status/push/verify/gc/pin/unpin/export/delete/rebuild/
+      fetch/peers/peer/prefetch/keys/scrub/repair)
+    And `store.pull`/`store.serve` have descriptor version 2 with nix/network/
+      Iroh requirements and no artifacts/cache feature gate
     And `validate()` succeeds
 
   Scenario: plugin descriptors extend the registry without shadowing built-ins
@@ -102,9 +105,11 @@ Feature: Effective capabilities are configured ∩ runtime preconditions ∩ loc
     Given default node config
     Then the effective capability list is empty
     And `exec.command` requires `[exec.command] enabled = true` and features
-    And `build.execute` requires `[artifacts] enabled = true` and its adapter
-      registry/config preconditions
-    And artifact capabilities require `[artifacts] enabled = true`
+    And `build.execute` has no artifacts feature precondition; builders need
+      their adapter registry/config and core store serving
+    And `store.pull`/`store.serve` require nix, network and Iroh transport
+      readiness (not artifacts/cache); `store.push` and cache/artifact
+      capabilities keep their feature preconditions
     And transport capabilities require the corresponding enabled transport
 ```
 
@@ -227,8 +232,9 @@ Feature: User-extensible dimensions are open validated ids or generic data
     And a non-empty target directory is refused
 
   Scenario: artifact kinds and transports are open ids
-    Then core artifact kinds are `generic` and `nix_store_closure`
-    And any validated kind id 1..=64 chars is carried through
+    Then the core artifact default/understood kind is `generic`; no closure
+      artifact kind exists in core (Nix closures use store-path distribution)
+    And any validated kind id 1..=64 chars is carried through opaquely
     And `ArtifactSource {transport, address}` accepts an open transport id
     And an unregistered transport fails at pull as `artifact.unavailable`
     And `http(s)://` addresses resolve to `http` and other addresses default

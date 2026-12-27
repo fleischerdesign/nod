@@ -3,9 +3,9 @@
 > Gherkin feature specification for ADR-064 and ADR-068
 > (`../adr/064-node-protocol-and-ed25519-identity.md`,
 > `../adr/068-remote-trust-platform-policy-approvals-and-authority.md`),
-> extended by ADR-079 for the optional `gitops-permit-v1` message pair and
-> ADR-081 for the optional `build-graph-v1` distributed build message set
-> (`../adr/081-distributed-build-leases-fencing-protocol-and-config.md`):
+> extended by ADR-079/084 for the optional `gitops-permit-v2` message pair,
+> ADR-081/084 for the optional `build-graph-v2` distributed build message set
+> and ADR-084 for `store-path-v1` store closure/manifest/chunk messages:
 > canonical framing/messages, signed handshake, Ed25519 identity/enrollment/
 > rotation/revocation, principals/signed requests/grants/approval assertions,
 > replay guards and protocol server enforcement. Scenarios are observable
@@ -68,8 +68,7 @@ Feature: Session negotiation and operation semantics are deterministic
     And a missing required feature fails
 
   Scenario: safe cancellation defers inside critical sections
-    Given a running operation inside activate/rollback/import/artifact_verify/
-      build critical section
+    Given a running operation inside activate/rollback/import/build critical section
     When cancellation is requested
     Then it is deferred until leaving the critical section
     And the final state is reported as cancelled at a safe point
@@ -128,31 +127,79 @@ Feature: Peers prove NodeId possession and bind the session transcript
 
 ---
 
-## Feature: Signed GitOps pull permits (gitops-permit-v1)
+## Feature: Store-path distribution messages (`store-path-v1`)
 
 ```gherkin
-@protocol @gitops-permit @adr-064
-Feature: Optional signed pull-permit messages are negotiated and target-verified
+@protocol @store-path @adr-084
+Feature: Optional store-path-v1 messages move closures path-by-path
 
-  Scenario: gitops-permit-v1 is an optional feature
-    Given the protocol advertises capabilities-v1 as required plus cache-peer-v1
-      and gitops-permit-v1 as optional features
+  Scenario: store-path-v1 is an optional feature
+    Given the protocol advertises capabilities-v1 as required plus
+      store-path-v1, gitops-permit-v2 and build-graph-v2 as optional features
     When an older peer offers only capabilities-v1
     Then negotiation succeeds with capabilities-v1 only
-    And a newer peer negotiating gitops-permit-v1 may receive GitOpsPermit messages
+    And a newer peer negotiating store-path-v1 may exchange store-path messages
+    And no cache-specific peer feature or cache manifest/chunk messages exist
+
+  Scenario: unnegotiated store-path messages fail typed
+    Given a session that did not negotiate store-path-v1
+    When StoreClosurePageRequest/StorePathManifestRequest/
+      StorePathChunkRequest is sent over it
+    Then the server rejects it with store.unavailable.feature and no transfer
+    And the client refuses before sending when its handshake lacks the feature
+    And no legacy fallback to whole-closure artifacts or old cache messages exists
+
+  Scenario: store-path messages are strict, bounded and signed where required
+    Then StoreClosurePageRequest carries request_id, root, optional
+      closure_digest, offset and optional limit (<=max_closure_page_entries)
+    And StoreClosurePage carries version/request_id/root/closure_digest/
+      page_index/offset/total_paths/bounded sorted entries/next_offset/
+      complete/serving_node_id/signature
+    And StorePathManifestRequest carries request_id, scope (core or cache
+      namespace), store_path, optional expected_nar_hash, optional
+      closure_binding {root, closure_digest} and optional deriver_hint
+    And StorePathManifestHeader/StorePathManifestChunkPage carry canonical
+      manifest metadata/hash/signature, chunk_count, optional cache tier and
+      contiguous descriptors reconstructing the manifest
+    And StorePathChunkRequest carries request_id, scope, store_path,
+      manifest_hash and unique bounded chunk indices
+    And StorePathChunkData carries base64 raw chunk bytes <=1 MiB with
+      content_hash/raw_len/chunk_index and is followed by StorePathChunkEnd
+      {request_id, chunks_sent, bytes_sent} or OperationError
+    And chunk base64/hash/length/bounds and manifest/page bindings are validated
+    And JSON Schemas exist for all store-path messages and obsolete artifact
+      closure/cache-peer schemas are removed
+```
+
+---
+
+## Feature: Signed GitOps pull permits (`gitops-permit-v2`)
+
+```gherkin
+@protocol @gitops-permit @adr-079 @adr-084
+Feature: Optional signed pull-permit messages are negotiated and target-verified
+
+  Scenario: gitops-permit-v2 is an optional feature
+    Given the protocol advertises capabilities-v1 as required plus
+      store-path-v1 and gitops-permit-v2 as optional features
+    When an older peer offers only capabilities-v1
+    Then negotiation succeeds with capabilities-v1 only
+    And a newer peer negotiating gitops-permit-v2 may receive GitOpsPermit messages
 
   Scenario: unnegotiated permits are rejected with a typed error
-    Given a session that did not negotiate gitops-permit-v1
+    Given a session that did not negotiate gitops-permit-v2
     When GitOpsPermit is sent over it
     Then the server rejects it with capability.version_mismatch
     And the client refuses to send before messaging when its ack lacks the feature
 
   Scenario: GitOpsPermit and GitOpsPermitAck round-trip and validate
     Then GitOpsPermit carries permit_id, plan_hash, revision, target_host,
-      action, expected_closure, artifact_sources (node_id, source_ticket,
-      manifest_hash), authority_epoch, sequence, tenant/trust_domain,
+      action, expected_closure, expected_closure_digest, store_sources
+      (node_id, source_ticket), authority_epoch, sequence, tenant/trust_domain,
       issued_at/expires_at, nonce, signer and signature
-    And artifact sources are ordered and bounded
+    And activation permits require expected_closure_digest (64-hex BLAKE3) and
+      non-empty ordered store_sources (max 8); rollback permits allow empty or
+      valid closure/digest and optional sources
     And GitOpsPermitAck carries permit_id, accepted, queued, authority_epoch,
       sequence and optional rejection code/message
     And tampering with signed fields fails verification
@@ -166,40 +213,42 @@ Feature: Optional signed pull-permit messages are negotiated and target-verified
       peer binding, target host, allowed action, duplicate id, monotonic
       epoch/sequence, expiry and nonce replay
     And rejected permits never enter the private queue
-    And accepted permits are persisted atomically and acknowledged as queued
+    And accepted permits are persisted atomically (schema version 2) and
+      acknowledged as queued
 ```
 
 ---
 
-## Feature: Signed distributed build messages (build-graph-v1)
+## Feature: Signed distributed build messages (`build-graph-v2`)
 
 ```gherkin
-@protocol @build @adr-081
-Feature: Optional signed build-graph-v1 messages are negotiated and verified
+@protocol @build @adr-081 @adr-084
+Feature: Optional signed build-graph-v2 messages are negotiated and verified
 
-  Scenario: build-graph-v1 is an optional feature
+  Scenario: build-graph-v2 is an optional feature
     Given the protocol advertises capabilities-v1 as required plus
-      cache-peer-v1, gitops-permit-v1 and build-graph-v1 as optional features
+      store-path-v1, gitops-permit-v2 and build-graph-v2 as optional features
     When an older peer offers only capabilities-v1
     Then negotiation succeeds with capabilities-v1 only
-    And a newer peer negotiating build-graph-v1 may exchange build messages
+    And a newer peer negotiating build-graph-v2 may exchange build messages
     And the legacy build_request/build_result variants keep their existing wire
       tags and schemas
 
   Scenario: unnegotiated build messages are rejected with a typed error
-    Given a session that did not negotiate build-graph-v1
+    Given a session that did not negotiate build-graph-v2
     When a BuildLease/BuildClaim/BuildProgress/BuildCancel/BuildStepResult is
       sent over it
     Then the transport/server rejects it with capability.version_mismatch
     And the client refuses to send before messaging when its ack lacks the
       feature (no silent downgrade)
 
-  Scenario: build messages are canonical, signed and validated
-    Then build_lease (BuildLease) carries schema version, lease/campaign ids,
+  Scenario: build messages are canonical, signed and validated (schema version 2)
+    Then build_lease (BuildLease) carries schema version 2, lease/campaign ids,
       plan_hash, graph_digest, ordered step refs with action/input digests and
-      requirements, input refs, verification mode, coordinator/builder ids,
-      authority id/epoch/sequence, fencing token, nonce, issued/expires times,
-      policy constraints, optional graph_ref/tenant/trust_domain and signature
+      requirements, BuildContentRef input_refs, verification mode,
+      coordinator/builder ids, authority id/epoch/sequence, fencing token,
+      nonce, issued/expires times, policy constraints, optional graph_ref/
+      tenant/trust_domain and signature
     And build_lease_ack (BuildLeaseAck) carries acceptance/queueing, typed
       reason code/detail, echoed fencing/epoch/sequence, optional renewed
       expiry, binding/nonce/validity and builder signature
@@ -213,10 +262,12 @@ Feature: Optional signed build-graph-v1 messages are negotiated and verified
     And build_cancel (BuildCancel) carries lease/campaign/step ids,
       coordinator/authority/fencing, bounded reason, nonce/validity and
       signature
-    And build_step_result (BuildStepResult) carries graph/plan/step/attempt,
-      optional lease/fencing/authority/binding, builder id, terminal status,
-      signed per-output evidence, optional typed failure/usage/GC roots,
-      completion time, nonce/expiry and builder signature
+    And build_step_result (BuildStepResult) carries schema version 2,
+      graph/plan/step/attempt, optional lease/fencing/authority/binding,
+      builder id, terminal status, signed per-output BuildOutputEvidence with
+      BuildContentRef reference (StoreClosure for native outputs or Artifact
+      for opaque content), optional typed failure/usage/GC roots, completion
+      time, nonce/expiry and builder signature
     And build_step_result_ack (BuildStepResultAck) carries campaign/step/
       attempt, optional lease/fencing, accepted/duplicate, typed code/message,
       binding/nonce/validity, coordinator id and signature
@@ -227,7 +278,8 @@ Feature: Optional signed build-graph-v1 messages are negotiated and verified
       stale epochs/fencing are rejected typed
     And JSON Schemas for every message are included in the protocol
       envelope/message schema snapshots
-    And large graph/evidence/log payloads are content-addressed references,
+    And large graph/evidence/log payloads are content-addressed references
+      (graph documents via generic artifacts, closures via StoreClosureRef),
       never inline in signed frames
 ```
 

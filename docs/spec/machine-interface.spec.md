@@ -400,6 +400,11 @@ Feature: The catalog is the single source for operations, schemas and annotation
       campaign `plan_hash`
     And `build_plan`/`build_status`/`build_cancel` schemas are committed under
       `docs/reference/schemas/`
+    And `store_pull`/`store_serve` schemas expose path-wise closure
+      pull/publication (no legacy closure artifact manifest/flags), and
+      protocol schemas include `store_path_*`, `gitops_permit` v2 and
+      `build_*` v2 messages with removed cache-peer/artifact-closure schemas
+      absent
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
     Given the schema for `SyncRunInput` is generated with `schemars`

@@ -1,17 +1,29 @@
 # ADR-070: Verification, Property Tests, VM Matrix and Known Deferrals
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-057 (real NixOS VM verification — historical SSH-era matrix)
 - **Related:** ADR-064 (protocol/identity), ADR-065 (Iroh transport), ADR-066 (artifacts), ADR-068 (remote security), [verification-matrix.md](../verification-matrix.md), [docs/performance/iroh-baseline.md](../performance/iroh-baseline.md), [nixos-vm-verification.spec.md](../spec/nixos-vm-verification.spec.md)
 
+> **Amended 2026-12-27 (ADR-084):** the store-path suite adds
+> `vm-store-path` (four VMs, cache/artifacts disabled), store-path domain/
+> application/infrastructure/failure-injection/real-Iroh tests and the shared
+> `store-path-v1` protocol, so `nix flake check` now has 15 checks
+> (`vm-store-path` added); the optional >8 GiB `vm-store-path-heavy` check is
+> under `legacyPackages.<system>` and not in the default gate. The real-Iroh
+> release baseline is `docs/performance/store-path-benchmark.md`. The prior
+> VM/gate note below (14 checks, 1462 tests at 796e195) is historical; see
+> `verification-matrix.md` for the latest recorded slice-9 evidence and pending
+> final post-doc gate.
+>
 > **Amended 2026-12-25 (ADRs 072–083):** the current gate uses
 > `cargo clippy --all-targets --offline -- -D warnings`,
 > `cargo test --no-fail-fast --offline`, `nix build .#default --no-link
 > --print-out-paths` (package has `doCheck = false`; full suite runs via Cargo)
-> and `nix flake check`, which now runs 14 checks adding `vm-gitops-distributed`
-> and `vm-gitops-federation` plus the cache/tree checks. Distributed build
+> and `nix flake check`, which at that point ran 14 checks adding
+> `vm-gitops-distributed` and `vm-gitops-federation` plus the cache/tree checks.
+> Distributed build
 > tests and the D4 benchmark baseline (ADR-080–083) are mapped in
 > [verification-matrix.md](../verification-matrix.md); the latest recorded
 > full gate at baseline `796e195` passed 1462 tests, 0 failed, 13 ignored
@@ -50,11 +62,13 @@ explicit rather than implied.
   cover connection reuse/reconnect, connection/stream limits, invalid/closed/
   unreachable error mapping, idle timeout, local relay outage events/
   fail-closed and relay failover.
-- **Artifacts**: integration tests with real Nix stores cover
-  export/transfer/import over `iroh-blobs`, serving default-deny and partial
-  resume, optional HTTP cache source, large transfer (2 MiB fixture)
-  backpressure/cancel/resume, disk-full preflight, signature/trust/path
-  traversal/closure checks and idempotent replay.
+- **Store-path/artifacts**: core store-path tests (unit/property/integration/
+  failure-injection/real-Iroh) cover path manifests/closure digests, trust/
+  revocation/CA, delta pulls, conflicts, GC/staging/quota, bounded parallel/
+  disk-backed planning, resume/corruption/fallback, strict NAR validation and
+  idempotency; generic artifact tests cover opaque chunk transfer over
+  `iroh-blobs`, serving default-deny/resume, HTTP source, disk preflight and
+  opaque manifests (no Nix semantics).
 - **Coordinator/multi-node**: 2–3 node + coordinator integration tests over
   Iroh cover presence/heartbeat, desired-state offline queue and restart with
   new endpoint, reconnect, fleet capability routing, lease conflict/stale
@@ -66,8 +80,12 @@ explicit rather than implied.
   agent auth/audit verification; coordinator revocation/tenant tests.
 - **VM checks** (`pkgs.testers.nixosTest`, offline/loopback/local relay):
   `providers`; `module-eval` (unit flags, permissions, generated `node.toml`
-  with transport/artifacts/audit forwarding/relay TLS roots, GitOps/provider
-  config and runtime-only/default assertions, defaults); `vm-daemon`
+  with transport/store/artifacts/cache/audit forwarding/relay TLS roots,
+  GitOps/provider config and runtime-only/default assertions, defaults);
+  `vm-store-path` (four-VM core store-path distribution: cold/delta, trust/
+  revocation, GC/restart/resume, corrupt source fallback, conflict, tiny
+  artifact-limit scale proof, concurrent pulls, strict config);
+  `vm-daemon`
   (systemd unit/socket/state modes, node key 0600, ready direct-only Iroh
   transport, no `openssh` in closure, TLS fallback harness, event
   journal/follow, control operations, reader/agent auth, cross-user approvals,
@@ -76,10 +94,11 @@ explicit rather than implied.
   local manual-TLS `iroh-relay` restart forcing relay traffic and repeat
   switch, coordinator harness desired-state authority against real target
   daemon); `vm-gitops-build` (pool fan-out/fallback/source provisioning/direct
-  artifact distribution/trust refusal); `vm-gitops-pull` (signed permit
-  delivery/policy denial/offline retry/activation/health/persisted state);
-  `vm-artifacts` (real Nix store export/import over direct Iroh blobs,
-  signature verification, GC root, idempotent replay); and the I10
+  store-closure distribution/trust refusal); `vm-gitops-pull` (signed permit
+  delivery/policy denial/offline retry/store-closure pull/activation/health/
+  persisted state); `vm-artifacts` (real Nix store closure transfer over
+  direct Iroh store-path-v1, signature verification, GC root, idempotent
+  replay, cache/artifacts disabled); and the I10
   `vm-cache*` checks (cache HTTP/peer/build-through/rollout/fleet).
 - **No SSH/no TCP audit**: `ssh://`/`git+ssh://` store URIs and legacy config
   fields rejected; package closure checked for `openssh` in VM; no SSH
@@ -99,8 +118,8 @@ nix flake check
 
 `nix flake check` runs `providers`, `module-eval`, `vm-daemon`, `vm-fleet`,
 `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
-`vm-gitops-federation`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
-`vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` on
+`vm-gitops-federation`, `vm-store-path`, `vm-artifacts`, `vm-cache`,
+`vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet` on
 a KVM-capable Linux host. Schema snapshots under `docs/reference/schemas/`
 (both the main and protocol suites) are regenerated with
 `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` whenever contract DTOs
@@ -135,8 +154,9 @@ Documented in `docs/verification-matrix.md`:
 - OS-level network-change, NAT rebinding/CGNAT and IPv6-only behavior need
   host/VM network harnesses; loopback reconnect/relay outage/failover are
   covered.
-- VM artifact test uses real Nix stores over Iroh but does not fill a VM disk;
-  disk-full and large transfer/resume are integration tests.
+- `vm-artifacts`/`vm-store-path` use real Nix stores over Iroh and do not fill
+  a VM disk; disk-full and large transfer/resume are integration tests, with
+  the optional manual >8 GiB `vm-store-path-heavy` check available.
 - Long-running soak/leak testing is not part of the normal gate; ignored
   performance harnesses can be repeated.
 - Cache tiers/peer caching (I10) are implemented (ADR-072–074): cache engine

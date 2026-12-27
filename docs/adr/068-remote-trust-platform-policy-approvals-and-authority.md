@@ -1,10 +1,18 @@
 # ADR-068: Remote Trust, Platform Policy, Signed Requests, Approvals and Authority
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution) for store-path trust**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-051 (governance policy and actor audit), ADR-052 (enforceable daemon ownership), ADR-059 (policy composition)
 - **Related:** ADR-058 (agent actors), ADR-060 (approvals and state layout), ADR-061 (signed audit chain), ADR-064 (identity/protocol), ADR-069 (coordinator worker), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md), [approvals-and-state-layout.spec.md](../spec/approvals-and-state-layout.spec.md), [coordinator-authority-and-harness.spec.md](../spec/coordinator-authority-and-harness.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** store-path distribution adds its own
+> explicit local trust policy (`[store.trust]`: trusted source nodes, Nix keys,
+> revoked keys, manifest/Nix signature requirements) and serving grants
+> (`[peers.<name>].store_serve`), enforced per request on signed pages/
+> manifests/chunks without a hash-only oracle; node identity/handshake/tenant/
+> revocation/replay/audit rules below remain the transport/identity substrate.
 
 ## Context
 

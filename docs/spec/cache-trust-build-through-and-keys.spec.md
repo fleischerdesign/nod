@@ -1,11 +1,13 @@
 # nod — Cache Trust, Build-Through, Signing Keys, Storage Hardening and Scrub Specification
 
 > Gherkin feature specification for ADR-074
-> (`../adr/074-cache-trust-build-through-keys-and-hardening.md`). It defines
-> namespace trust/signature/conflict/proof-of-possession policy, policy-gated
-> build-through via `exec.build`, signing-key rotation/revocation, optional
-> S3-compatible object storage, scrub/repair and hardening verification.
-> Engine/HTTP and peer tiers are in ADR-072/073 specifications.
+> (`../adr/074-cache-trust-build-through-keys-and-hardening.md`), amended by
+> ADR-084 (`../adr/084-store-path-distribution.md`). It defines namespace
+> trust/signature/conflict/proof-of-possession policy with shared Nix
+> signature/revocation/manifest verification, policy-gated build-through via
+> `exec.build`, signing-key rotation/revocation, optional S3-compatible object
+> storage, scrub/repair and hardening verification. Engine/HTTP and peer tiers
+> are in ADR-072/073 specifications.
 
 ---
 
@@ -27,17 +29,20 @@ Feature: Cache content is only accepted and served under namespace trust policy
       policy (hosted/signed policy)
 
   Scenario: manifest and Nix signature verification
-    Then a required manifest signature verifies Ed25519 over canonical manifest
-      JSON excluding manifest_sig and matches manifest_signer
-    And trusted_builders (when non-empty) must contain manifest_signer and
+    Then cache manifests are shared StorePathManifest v1 (namespace external)
+      and a required manifest signature verifies Ed25519 over canonical manifest
+      JSON excluding signature and matches serving_node_id
+    And trusted_builders (when non-empty) must contain serving_node_id and
       provenance.builder_node_id
     And non-CA Nix paths require a valid Nix store-path fingerprint signature
-      by a trusted Nix public key; CA paths are exempt
+      by a trusted Nix public key verified through the shared store-path trust
+      verifier; CA paths are exempt
     And unsigned content is accepted only with explicit allow_unsigned
-    And revoked key names/trusted keys are excluded and fail closed when they
-      are the only signatures before serve/import/upstream/build-through
+    And revoked key names/trusted keys from namespace key state are excluded
+      through shared verification and fail closed (`cache.trust.nix`) when
+      they are the only signatures before serve/import/upstream/build-through
     And incomplete closures fail when require_closure_complete is true
-      (`artifact.closure`/cache closure errors)
+      (`cache.closure`)
     And manifest provenance metadata is <=16 entries, <=512 chars/control-free
       and rejects secret-like keys
 

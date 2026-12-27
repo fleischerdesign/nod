@@ -1,11 +1,12 @@
 # nod — Build System Adapter Contract Specification
 
 > Gherkin-style contract for the build-system adapter SPI of the distributed
-> build capability (ADR-080, ADR-081, ADR-082, ADR-083). It defines the
-> runtime-registered adapter descriptor, planner/executor/verifier
+> build capability (ADR-080, ADR-081, ADR-082, ADR-083, ADR-084). It defines
+> the runtime-registered adapter descriptor, planner/executor/verifier
 > responsibilities, the content-addressed graph/action/evidence model,
-> source/IFD/impure/CA classification, artifact/GC-root contracts, typed
-> errors and the vendor-isolation boundary. Scenarios are observable against
+> source/IFD/impure/CA classification, `BuildContentRef` store-closure/opaque
+> artifact and GC-root contracts, typed errors and the vendor-isolation
+> boundary. Scenarios are observable against
 > `nod-domain` build/ports types, the Nix adapter in `nod-infrastructure`,
 > the non-Nix test adapter and the D4 agnosticism proof; no network is
 > required.
@@ -180,7 +181,7 @@ Feature: Planning extracts a deterministic graph without building
 Feature: Build graphs are content-addressed, acyclic and adapter-opaque
 
   Scenario: graph structure and canonical digest
-    Given a `BuildGraph` with schema version 1, source, adapter id/version,
+    Given a `BuildGraph` with schema version 2, source, adapter id/version,
       descriptor schema version, steps, targets, metadata and optional
       adapter fallback marker
     When the graph is normalized and validated
@@ -199,8 +200,9 @@ Feature: Build graphs are content-addressed, acyclic and adapter-opaque
   Scenario: step requirements the core understands
     Given a `BuildStep`
     Then its `action` is an `ActionEnvelope` with matching adapter id
-    And its `inputs` are artifact refs, upstream step outputs, or adapter
-      external locators (with optional canonical digest)
+    And its `inputs` are `BuildContentRef` refs (native `StoreClosure` or
+      opaque `Artifact`), upstream step outputs, or adapter external locators
+      (with optional canonical digest)
     And its `depends_on` must exactly equal the sorted unique upstream
       step-output inputs
     And its `requirements` carry at least one open platform/system label
@@ -239,20 +241,24 @@ Feature: Executors build one step locally under lease and verification policy
     And the lease builder id must match the execution builder id
     And `ContentAddressed` requires expected identities on every output
     And `RebuildVerify` requires an explicit comparable/content-addressed step
-    And input manifest content hash must match its artifact ref
+    And input reference/content digest must match its `BuildContentRef`
+      (store closure digest or artifact content hash)
     And unsupported adapter/action/feature/isolation/network/verification
       requirements are rejected typed before execution
 
   Scenario: input materialization and output export
     When `BuildStepExecutorPort::execute` runs
-    Then inputs are materialized into the local store through the verified
-      artifact/store path (signature/trust/content/closure checks)
+    Then inputs are materialized into the local store through core store-path
+      delta pulls (`BuildContentRef::StoreClosure`) or the generic artifact
+      service (`BuildContentRef::Artifact`) with signature/trust/content/
+      closure checks
     And the step executes isolated in the adapter's sandbox under timeout and
       cooperative cancellation, with no implicit network beyond allowed
       FOD/network policy
     And produced outputs must match declared output names/paths/identities;
       mismatches are typed (`output_mismatch`/`output_corrupt`)
-    And each declared output produces one signed artifact and
+    And each declared output produces one `BuildContentRef` (native
+      `StoreClosureRef` for Nix, opaque artifact for generic adapters) and
       `BuildOutputEvidence` with canonical digest, provenance and verification
       record
     And evidence is signed by the builder node key over canonical bytes
@@ -263,7 +269,8 @@ Feature: Executors build one step locally under lease and verification policy
       (succeeded/failed/cancelled/timed_out) with stable `build.*` failure code
       and usage counters
     And the Nix executor leaves the realized final closure in the local store
-      so existing artifact serving/distribution serves targets unchanged
+      and publishes store closures so core `store.serve`/`store.pull` serves
+      targets unchanged
 
   Scenario: Nix step materialization and sandbox boundary
     Given a Nix action payload for a derivation step
@@ -271,8 +278,9 @@ Feature: Executors build one step locally under lease and verification policy
       paths against the store
     And it invokes local Nix sandbox builds without implicit network except
       allowed FOD/network policy, checking disk preflight before execution
-    And it exports per-output artifact manifests/evidence and computes
-      canonical NAR digests (`sha256:<hex>` from Nix NAR hashes)
+    And it publishes per-output store closures/evidence (with canonical NAR
+      digests `sha256:<hex>` from Nix NAR hashes) through core store-path
+      distribution
     And it never carries secrets in graph/action/evidence payloads
     And it never runs arbitrary host commands outside the sandbox or an
       unsandboxed build
@@ -299,8 +307,8 @@ Feature: Verifiers verify outputs and provide canonical comparable digests
   Scenario: canonical digests and rebuild comparison
     Given a produced result
     Then `canonical_digests` returns sorted output-name/canonical-digest pairs
-      using canonical content/NAR digests, never timestamped artifact
-      manifest hashes
+      using canonical content/NAR digests, never timestamped transfer/manifest
+      hashes
     And output sets and digests are normalized; duplicate output names with
       conflicting digests are a typed verification failure
     And `compare_rebuild_outputs` requires identical output sets and every
@@ -322,17 +330,22 @@ Feature: Verifiers verify outputs and provide canonical comparable digests
 
   Scenario: output evidence and provenance contract
     Given `BuildOutputEvidence`
-    Then it carries output name, `ArtifactRef`, `canonical_digest`,
+    Then it carries output name, `reference: BuildContentRef` (`StoreClosure`
+      with `StoreClosureRef` for native Nix outputs or `Artifact` with
+      `ArtifactRef` for opaque content), `canonical_digest`,
       `BuildProvenance` (step/graph/builder/adapter/action digest, sorted
       unique input digests, optional lease/fencing), `VerificationRecord` and
       optional builder signature
+    And `StoreClosureRef` carries root, 64-hex BLAKE3 `closure_digest`,
+      `source_node_id` and optional `source_ticket`
     And signature verification binds the provenance builder node id
     And canonical digests use `<algorithm>:<lowercase hex>` with 32..=128 even
-      hex characters; NAR/content digests are `sha256:<hex>` and artifact
-      content hashes also use BLAKE3 (`blake3:<hex>`)
-    And `ArtifactRef` carries content hash, size, optional id/native locator/
-      manifest hash/source ticket and bounded signatures (manifest_hash is a
-      transfer handle, not output identity)
+      hex characters; NAR/content digests are `sha256:<hex>` and artifact/
+      closure content hashes also use BLAKE3 (`blake3:<hex>`)
+    And `ArtifactRef` (opaque content only) carries content hash, size,
+      optional id/native locator/transfer manifest hash/source ticket and
+      bounded signatures (manifest hash is a generic transfer handle, not
+      output identity)
 ```
 
 ---
@@ -395,23 +408,28 @@ Feature: Adapter and core failures use stable build.* codes
 
 ---
 
-## Feature: Artifact plane, GC roots and content-addressed storage
+## Feature: Content transfer, store closures, GC roots and generic artifacts
 
 ```gherkin
-@build @artifacts @gc-root @adr-066 @adr-080
-Feature: Builds reuse the verified artifact plane and explicit GC-root leases
+@build @artifacts @store-path @gc-root @adr-066 @adr-080 @adr-084
+Feature: Builds reuse core store closures and generic artifacts with explicit GC-root leases
 
   Scenario: transfer port contract
-    Given `BuildArtifactTransferPort`
-    Then `has_artifact` checks verified local presence
-    And `fetch_input` materializes an input artifact and returns bytes
-      transferred
-    And `verify_artifact_digest` fetches/verifies a remote artifact payload/
-      manifest and returns its canonical digest without trusting a same-path
-      local store entry
-    And `publish_output` publishes one signed output artifact/evidence
+    Given `BuildContentTransferPort`
+    Then `has_reference` checks verified local presence for a `BuildContentRef`
+      (store closure or generic artifact)
+    And `materialize_reference` delta-pulls/materializes an input reference
+      and returns bytes transferred
+    And `verify_reference_digest` verifies a remote store closure
+      digest/manifests/chunks/NAR stream (no import) and returns the canonical
+      output digest without trusting a same-path local store entry; generic
+      artifact verification returns `None` when unsupported
+    And `publish_output` publishes one output store closure/evidence (or
+      generic artifact for opaque adapters)
+    And `prepare_external_input` turns `/nix/store/...` locators into store
+      closures and opaque locators into generic artifact refs or `None`
     And `put_graph`/`fetch_graph` store/fetch the content-addressed graph
-      document
+      document via generic artifacts
     And `cached_outputs` returns verified cache presence for a step's outputs
       under the required verification mode
     And `acquire_gc_roots`/`release_gc_roots`/`has_gc_roots` manage explicit
@@ -421,12 +439,16 @@ Feature: Builds reuse the verified artifact plane and explicit GC-root leases
       signed protocol frames
 
   Scenario: local store and remote transfer composition
-    Then local build artifacts are stored under
+    Then local graph/blob content is stored under
       `<state>/shared/build-artifacts/{graphs,blobs}` atomically and verified
-      on read
-    And production wiring composes the local store with the artifact service
-      as `RemoteBuildArtifactTransfer` for graph/input/output transfer over
-      Iroh blobs
+      on read; store closure staging/published roots use
+      `<state>/shared/store/...`
+    And production wiring composes `RemoteBuildArtifactTransfer` with core
+      `StoreDistributionService` for native closures and the generic artifact
+      service for graph documents/opaque adapter content
+    And cross-node graph-document/opaque transfer fails typed
+      `artifact.unavailable` when `[artifacts]` is disabled; native closures
+      require neither `[artifacts]` nor `[cache]`
     And GC-root lease release is attempted on completion/failure/cancel;
       failure is logged best-effort and may leave roots requiring manual
       cleanup
@@ -444,6 +466,8 @@ Feature: Builds reuse the verified artifact plane and explicit GC-root leases
     And a complete second non-Nix test adapter (`test`/`test.action`) runs
       plan preview, signed two-builder campaign execution, artifact transfer,
       status and coordinator restart/resume end-to-end through the same SPI
+    And native store-closure build flows with artifacts disabled are covered
+      by `crates/nod-infrastructure/tests/build_store_closure.rs`
 ```
 
 ---
@@ -485,5 +509,9 @@ Feature: A new build system is added by registering an adapter, not editing core
 - D4 hardening/failure-injection/crash matrices and protocol codec/fuzz
   hardening: `crates/nod-infrastructure/tests/build_hardening.rs`,
   `crates/nod-protocol/tests/build_protocol_hardening.rs`.
+- Store-closure build flows with artifacts disabled:
+  `crates/nod-infrastructure/tests/build_store_closure.rs`.
 - Benchmark baseline and limits:
-  `docs/performance/distributed-build-benchmark.md`.
+  `docs/performance/distributed-build-benchmark.md` (orchestration/local
+  baseline, not real store-path transport) and
+  `docs/performance/store-path-benchmark.md` (real Iroh store-path transport).

@@ -1,7 +1,8 @@
 # Build Federation and Shared Builder Grants
 
-Status: implemented (D3), hardened and verified (D4). Related: ADR-077,
-ADR-078, ADR-081, ADR-083,
+Status: implemented (D3), hardened and verified (D4; store-closure outputs and
+store trust grants per ADR-084). Related: ADR-077, ADR-078, ADR-081, ADR-083,
+ADR-084,
 [distributed-build-core.spec.md](distributed-build-core.spec.md),
 [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md).
 
@@ -44,9 +45,14 @@ Admission is authoritative and local to the builder:
 Multiple coordinators therefore share one builder without double booking,
 oversubscription or consensus. Deployment scopes/dependencies remain disjoint
 per G3; builder pool membership is independent of scope but trust and grants
-are explicit. Cancellation/crash recovery accounts slots per coordinator from
-persisted lease state. Each campaign has one coordinator authority/epoch/
-sequence; takeover invalidates outstanding leases/fencing tokens.
+are explicit: builders require `store.serve` + `[store.serve].enabled`
+(not `[artifacts]`) and publish native Nix outputs as store closures
+(`StoreClosureRef`/`BuildContentRef`), with coordinator trust via
+`[store.trust].trusted_nodes` and peer `store_serve` grants. Cross-node graph
+documents remain generic artifact content and still require `[artifacts]`.
+Cancellation/crash recovery accounts slots per coordinator from persisted lease
+state. Each campaign has one coordinator authority/epoch/sequence; takeover
+invalidates outstanding leases/fencing tokens.
 
 ## Policy, audit, events, metrics, usage
 
@@ -94,3 +100,6 @@ sequence; takeover invalidates outstanding leases/fencing tokens.
   fair-share scheduler; no consensus, leader election, CRDT, dynamic
   membership or shared rollout authority is implemented; a campaign has one
   authority and every campaign document has one shared-state writer lock.
+  `vm-gitops-federation` enables `[artifacts]` with a 16 KiB blob cap only for
+  graph documents; native closures use core store-path distribution with
+  cache/artifacts not required for closure transfer.

@@ -1,10 +1,19 @@
 # ADR-064: Node Protocol and Ed25519 Identity Lifecycle
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-079/081/084**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-047 (machine interface contract / error taxonomy), ADR-048 (daemon runtime and control protocol)
 - **Related:** ADR-058 (agent credentials), ADR-059 (policy composition), ADR-063 (capability model), ADR-065 (Iroh transport), ADR-068 (remote trust and authority), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** the message set carries the shared
+> `store-path-v1` closure/manifest/chunk messages; optional features are
+> `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` (previous cache
+> peer/permit/build feature names and old artifact manifest/pull/chunk/verify/
+> blob-serve wire types are removed). Safe cancellation critical sections are
+> activate/rollback/import/build. Identity/handshake/replay/semantics below are
+> unchanged.
 
 ## Context
 
@@ -35,9 +44,12 @@ bounds; and keep node identity material private and rotatable/revocable.
   heartbeat/presence, config/policy/trust updates, enrollment request/response,
   rotation and revocation, operation request/accepted/progress/result/error/
   cancel/cancelled, event subscribe/message/unsubscribe/subscription accepted/
-  closed, artifact manifest/pull/chunk/verify/verify result, blob serve/chunk,
-  build request/result, audit record/forward/ack, desired-state update/ack,
-  lease renew/revoke/ack, health probe/result.
+  closed, store closure page/manifest/chunk messages (`store-path-v1`), build
+  request/result and signed build lease/claim/progress/cancel/step-result
+  messages (`build-graph-v2`), signed pull permit/ack (`gitops-permit-v2`),
+  audit record/forward/ack, desired-state update/ack, lease renew/revoke/ack,
+  health probe/result. Old artifact manifest/pull/chunk/verify/blob-serve wire
+  messages and cache-specific peer messages/features are removed.
 - `ProtocolErrorBody { kind, code, message, retryable, hint?, details? }` with
   kinds `auth|policy|plan|approval|capability|transport|conflict|unavailable|
   timeout|internal`; conversion from the catalog `NodError`/`ApiError` keeps
@@ -46,7 +58,7 @@ bounds; and keep node identity material private and rotatable/revocable.
 - Pure semantics: version negotiation selects the highest common supported
   version; feature negotiation returns the sorted intersection and requires
   every required feature; deadline checks; safe cancellation state machine
-  with critical sections (activate, rollback, import, artifact verify, build)
+  with critical sections (activate, rollback, import, build)
   where cancellation is deferred to a safe point and final state is reported;
   in-flight limiter per peer/capability; idempotency journal (ADR-063
   semantics) with bounded 4096 records/24 h retention keyed by peer and
@@ -146,7 +158,7 @@ operation journal in private state.
   self-authorize; requests and delegation grants are signed by the authority
   and verified against anchors (ADR-068).
 - **Synchronous command/exit-code RPC only** — loses typed progress,
-  subscriptions, artifacts, audit/authority messages and safe cancellation.
+  subscriptions, store-path/artifact/audit/authority messages and safe cancellation.
 - **Persist plaintext node keys or serialize keypairs** — leaks identity
   through config/schema/audit; the key stays in private state and only ids
   appear on the wire.

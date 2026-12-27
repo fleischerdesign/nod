@@ -1,7 +1,8 @@
 # Distributed Build Core
 
-Status: implemented (D1–D2, extended D3–D4). Related: ADR-080, ADR-081,
-ADR-082, ADR-083, ADR-053, ADR-064, ADR-077, ADR-078,
+Status: implemented (D1–D2, extended D3–D4; schema 2/store closures per
+ADR-084). Related: ADR-080, ADR-081, ADR-082, ADR-083, ADR-084, ADR-053,
+ADR-064, ADR-077, ADR-078,
 [build-system-adapter-contract.spec.md](build-system-adapter-contract.spec.md),
 [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md),
 [build-rebuild-verification.spec.md](build-rebuild-verification.spec.md),
@@ -35,14 +36,16 @@ policy, sandboxed isolation and per-step verification requirements before any
 step executes. Details of adapter responsibilities are in
 [build-system-adapter-contract.spec.md](build-system-adapter-contract.spec.md).
 
-## Protocol `build-graph-v1`
+## Protocol `build-graph-v2`
 
-`nod-node/1` advertises optional feature `build-graph-v1` alongside
-`cache-peer-v1` and `gitops-permit-v1`; `capabilities-v1` remains the only
+`nod-node/1` advertises optional feature `build-graph-v2` alongside
+`store-path-v1` and `gitops-permit-v2`; `capabilities-v1` remains the only
 required feature. Build messages are refused with typed
-`capability.version_mismatch` when the feature was not negotiated; there is no
-silent downgrade. Wire tags are distinct from existing `build_request` /
-`build_result`:
+`capability.version_mismatch` when the feature was not negotiated (old peers
+speaking earlier build features fail typed, never fall back to artifacts);
+there is no silent downgrade. Build graph/plan/lease/result/message and
+campaign/builder state schema versions are 2. Wire tags are distinct from
+existing `build_request` / `build_result`:
 
 - `build_lease` (`BuildLease`), `build_lease_ack` (`BuildLeaseAck`)
 - `build_claim` (`BuildClaim`)
@@ -58,19 +61,24 @@ nonce, validity window and an Ed25519 signature over canonical fields excluding
 authenticated peer and builder/coordinator identity binding, epoch/sequence,
 bounded clock skew (`MAX_CLOCK_SKEW_SECS`), nonce replay and active lease
 fencing. Graph/evidence/log payloads stay content-addressed and are referenced
-by digest rather than embedded in signed frames. Schemas are generated under
+by digest rather than embedded in signed frames: native Nix inputs/outputs use
+`BuildContentRef::StoreClosure` (`StoreClosureRef`), while graph documents and
+opaque adapter payloads use `BuildContentRef::Artifact` through generic
+artifacts. Schemas are generated under
 `docs/reference/schemas/protocol/`. D4 codec/fuzz/negotiation hardening lives
 in `crates/nod-protocol/tests/build_protocol_hardening.rs` and
 `crates/nod-infrastructure/src/node_protocol.rs` tests.
 
 ## Builder worker and private state
 
-Builder nodes advertise open node capability `build.execute` with the
-`artifacts` runtime precondition. Role-aware config validation requires
-`build.execute`, at least one `[build].adapters` id, `[artifacts].enabled`,
-`store.serve` capability and `[store.serve].enabled` for builders;
-coordinator-only nodes need no builder capability. The NixOS module appends
-`build.execute`/`store.serve`/`store.pull` when `nod.node.build` is rendered.
+Builder nodes advertise open node capability `build.execute` with no
+artifacts runtime precondition. Role-aware config validation requires
+`build.execute`, at least one `[build].adapters` id, `store.serve` capability
+and `[store.serve].enabled` for builders; `[artifacts]` is not required for
+closure transfer (cross-node graph-document/opaque adapter content still
+requires it). Coordinator-only nodes need no builder capability. The NixOS
+module appends `build.execute`/`store.serve`/`store.pull` when
+`nod.node.build` is rendered.
 
 The builder worker:
 
@@ -82,12 +90,14 @@ The builder worker:
   (`[build].coordinator_quotas`, fail-closed when configured) and the
   federated one-slot fairness reservation;
 - persists accepted leases write-ahead in `<state>/private/build/state.json`
-  (owner-only 0600, schema v1, bounded lease/nonce/result history) and rolls
-  back in-memory state if a save fails;
+  (owner-only 0600, schema version 2, bounded lease/nonce/result history) and
+  rolls back in-memory state if a save fails;
 - executes steps through `BuildStepExecutorPort`, publishes/signs per-output
-  artifacts/evidence and retains unacknowledged signed results for idempotent
-  resend after restart; stale epochs/sequences, fencing mismatches,
-  duplicate/conflicting results and cancelled leases are rejected;
+  store closures (`BuildContentRef::StoreClosure`/`StoreClosureRef` for Nix;
+  generic artifact refs for opaque adapters) with evidence, and retains
+  unacknowledged signed results for idempotent resend after restart; stale
+  epochs/sequences, fencing mismatches, duplicate/conflicting results and
+  cancelled leases are rejected;
 - marks interrupted active steps failed with signed results during restart
   recovery and expires out-of-date leases;
 - supports outbound pull/claim mode (`[build].pull_mode` plus configured
@@ -101,8 +111,8 @@ Admission/restart semantics are covered by
 ## Coordinator campaigns
 
 Campaign documents live under
-`<state>/shared/build-campaigns/<campaign-id>.json` (atomic 0660, schema v1,
-validated on load/save) guarded by a per-campaign shared lock
+`<state>/shared/build-campaigns/<campaign-id>.json` (atomic 0660, schema
+version 2, validated on load/save) guarded by a per-campaign shared lock
 (`<campaign-id>.lock`, 0660 exclusive `flock`, typed conflict when held).
 Campaign state carries plan hash/graph digest/source/adapter/verification,
 authority id/epoch/sequence, phase (`planned`/`running`/`paused`/`completed`/
@@ -125,10 +135,11 @@ The coordinator:
   epoch/sequence and per-campaign/per-step fencing tokens; acknowledgements
   confirm queueing only;
 - skips verified cached outputs (or rebuilds untrusted/missing outputs) via
-  artifact presence/cache checks with provenance;
+  content-ref/store-closure presence and cache checks with provenance;
 - accepts signed step results only from the active lease/fence and verifies
-  signed provenance, expected identities/digests, artifact presence, remote
-  payload/manifest verification and the campaign verification mode
+  signed provenance, expected identities/digests, reference presence, remote
+  store-closure digest/NAR streaming verification without import (or generic
+  artifact verification for opaque content) and the campaign verification mode
   (`TrustedBuilder`, `ContentAddressed` or `RebuildVerify` independent
   second-builder comparison); mismatches quarantine/fail the step without
   activation;
@@ -155,8 +166,11 @@ The coordinator:
 
 The planner normalizes both the legacy `nix derivation show` map output (Lix)
 and Nix 2.34 format 4 (`derivations` wrapper with relative store-path
-keys/outputs). Remote artifact graph/input/output transfer over Iroh blobs
-uses `RemoteBuildArtifactTransfer` with verified manifests/payloads.
+keys/outputs). `RemoteBuildArtifactTransfer` composes core store-path
+distribution (path-level closure delta publish/pull/verify, artifacts/iroh-blobs
+not involved) with optional generic artifact transfer for graph documents and
+opaque adapter payloads; cross-node graph transfer errors typed
+`artifact.unavailable` when `[artifacts]` is disabled.
 
 ## Policy, events, audit, usage and metrics
 
@@ -197,9 +211,9 @@ Catalog operations (single source in `nod-application/src/catalog.rs`):
   id; verification defaults to `[build].default_verification`;
 - `build_builders`, `build_queue` and `build_leases` are read-only
   catalog/MCP inspection operations (no duplicate CLI leaf);
-- artifact CLI commands bind explicit `--node-config` `state.root` rather
-  than the ambient default; distributed CLI paths bind state/artifacts the
-  same way.
+- artifact/store CLI commands bind explicit `--node-config` `state.root`
+  rather than the ambient default; distributed CLI paths bind
+  state/store/artifacts the same way.
 
 ## D4 hardening, agnosticism, benchmarks and coverage
 
@@ -225,14 +239,20 @@ Catalog operations (single source in `nod-application/src/catalog.rs`):
 - Release benchmark baseline: `build_benchmark.rs` and
   [distributed-build-benchmark.md](../performance/distributed-build-benchmark.md)
   (campaign scaling, batching, cache presence, scheduler/hash primitives,
-  protocol message overhead, local artifact transfer/GC roots, real Nix
+  protocol message overhead, local transfer/GC roots, real Nix
   planner/local step). Numbers are single-host loopback baselines, not WAN/
   real-build throughput; batched comparison used larger slot/max_parallel as
-  documented.
-- Multi-node VM checks: `vm-gitops-distributed` and `vm-gitops-federation`
-  (see [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md)
-  and
-  [build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md)).
+  documented. D4 orchestration numbers cover scheduler/hash/protocol primitives
+  and local test transfer, not the real store-path transport; real path
+  transport is measured in
+  [store-path-benchmark.md](../performance/store-path-benchmark.md).
+- Multi-node VM checks: `vm-store-path`, `vm-gitops-distributed` and
+  `vm-gitops-federation` (see
+  [store-path-distribution.spec.md](store-path-distribution.spec.md),
+  [gitops-distributed-build.spec.md](gitops-distributed-build.spec.md) and
+  [build-federation-and-shared-builders.spec.md](build-federation-and-shared-builders.spec.md));
+  cross-node graph-document transfer uses `[artifacts]` with a tiny blob cap
+  while closures use `store-path-v1`.
 - Campaign retention pruning: `campaign_retention_prunes_only_expired_terminal_states`,
   `campaign_retention_skips_locked_campaigns` and
   `campaign_retention_runs_automatically_on_new_campaign_creation_only` in
@@ -240,7 +260,6 @@ Catalog operations (single source in `nod-application/src/catalog.rs`):
   age/boundary/active/missing/future/locked retention, idempotent re-run,
   automatic new-campaign-only pruning, exclusion of resume/load and the
   current campaign id, and cleanup failure logged without blocking creation.
-- Last recorded full gate at baseline `796e195`: 1462 tests passed, 0 failed,
-  13 ignored; 5 ignored release benchmarks passed separately. Acceptance gate
-  commands, `doCheck = false` package nuance and flake check list are in
-  [verification-matrix.md](../verification-matrix.md).
+- Recorded gate evidence and pending final post-documentation gate are in
+  [verification-matrix.md](../verification-matrix.md); acceptance gate
+  commands and the `doCheck = false` package nuance are recorded there.

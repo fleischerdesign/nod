@@ -1,10 +1,22 @@
 # ADR-081: Distributed Build Leases, Fencing, Protocol Feature and Configuration
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-25
 - **Deciders:** maintainers
 - **Refines:** ADR-050 (fleet ownership and deployment locks), ADR-063 (capability model and open taxonomies), ADR-064 (node protocol and Ed25519 identity), ADR-068 (remote trust, policy, approvals and authority), ADR-075 (unified runtime and optional workers), ADR-076 (deterministic plan and hash), ADR-077 (builder pool and distribution), ADR-078 (rollout state, authority and federation), ADR-079 (signed pull permits)
 - **Related:** ADR-053 (observability, streaming and metrics), ADR-060 (daemon-mediated approvals and state layout), ADR-066 (artifacts), ADR-071 (evaluate once, realize once), ADR-080 (graph protocol and adapter SPI), ADR-082 (verification modes and rebuild verification), ADR-083 (builder federation and shared builders), [distributed-build-d0-spike.md](../performance/distributed-build-d0-spike.md), [distributed-build-benchmark.md](../performance/distributed-build-benchmark.md)
+
+
+> **Amended 2026-12-27 (ADR-084):** `BuildLease.input_refs`,
+> `BuildOutputEvidence.reference`, input materialization and cached presence
+> carry `BuildContentRef` (`StoreClosure` for native Nix closures, `Artifact`
+> for opaque generic content). Schema versions for lease/messages/graph/plan/
+> step result and builder/campaign state are 2; the optional protocol feature
+> is `build-graph-v2`. Builder role validation requires `store.serve`
+> capability + `[store.serve].enabled` (not artifacts); Nix outputs are
+> published store closures with signed closure refs/evidence, GC-root leases and remote
+> closure-digest verification. Cross-node graph builds still need
+> `[artifacts]` enabled for the graph document/opaque adapter content.
 
 ## Context
 
@@ -67,11 +79,11 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   cross-coordinator double booking or consensus/CRDT claim (ADR-083).
 - **State layout.** Coordinator campaign documents live under shared state
   (`<state>/shared/build-campaigns/<campaign-id>.json`, atomic shared write,
-  mode `0660`, schema v1, validated on load/save, bounded lease ledger and
+  mode `0660`, schema version 2, validated on load/save, bounded lease ledger and
   failure detail) with a per-campaign lock (`<campaign-id>.lock`, `0660`,
   non-blocking exclusive `flock`, typed conflict when held). Builder lease/
   fencing/result replay state lives in private state
-  (`<state>/private/build/state.json`, atomic owner-only `0600`, schema v1,
+  (`<state>/private/build/state.json`, atomic owner-only `0600`, schema version 2,
   bounded lease history 512, nonce history 4096, result history 512). Local
   content-addressed build graphs/blobs use
   `<state>/shared/build-artifacts/{graphs,blobs}`. These follow the existing
@@ -98,12 +110,12 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   results idempotently until acknowledged. A failed write-ahead save rolls
   back in-memory builder state instead of admitting phantom slots/leases.
 
-### 2. Protocol feature `build-graph-v1` and message constraints
+### 2. Protocol feature `build-graph-v2` and message constraints
 
-- The optional node-protocol feature `build-graph-v1`
-  (`nod-protocol/src/lib.rs:18`) is advertised alongside `cache-peer-v1` and
-  `gitops-permit-v1`; `capabilities-v1` remains the only required feature so
-  `nod-node/1` compatibility is preserved. The protocol server/client require
+- The optional node-protocol feature `build-graph-v2`
+  (`nod-protocol/src/lib.rs:21`) is advertised alongside `store-path-v1` and
+  `gitops-permit-v2`; `capabilities-v1` remains the only required feature so
+  base `nod-node/1` compatibility is preserved. The protocol server/client require
   feature negotiation before sending or accepting build messages and reject
   unnegotiated peers with typed `capability.version_mismatch` and no silent
   downgrade (same pattern as `require_gitops_permit_feature`).
@@ -121,8 +133,11 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   Ed25519 signature over canonical fields excluding `signature`, tenant/
   trust-domain and authenticated-peer binding, nonce/expiry/clock-skew
   validation and bounded collections. Large graphs, evidence, logs and
-  content-addressed outputs are referenced by digest through the artifact
-  plane rather than embedded inline (`graph_ref`/content-addressed stores).
+  content-addressed graph documents are referenced by digest through generic
+  artifacts and native closures through `StoreClosureRef` rather than embedded
+  inline (`graph_ref`/content-addressed stores): graph documents/opaque
+  adapter content through the generic artifact plane and native store closures
+  through `StoreClosureRef`.
   Every new message has validation, protocol schema snapshots under
   `docs/reference/schemas/protocol/` and D4 codec/fuzz hardening tests
   (`crates/nod-protocol/tests/build_protocol_hardening.rs`).
@@ -133,7 +148,7 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   binding, duplicate id/stale epoch/sequence/fencing/nonce replay checks,
   persisted private/public state write-ahead before ack/execution, and
   audit/event emission. Rejected leases/results never mutate state. Results
-  carry signed provenance/output artifact refs/status/usage and are verified
+  carry signed provenance/output `BuildContentRef`/status/usage and are verified
   under the campaign's verification mode before acceptance; secrets never
   appear in messages, leases, results, plans, events, audit or logs.
 - Remote transport remains the node protocol over Iroh (optional outbound TLS
@@ -144,11 +159,12 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
 ### 3. Capability, catalog, policy, audit and observability
 
 - `build.execute` is a builtin open capability id
-  (`nod-domain/src/capability.rs`, advertised via `NodeDescriptor` with the
-  artifacts precondition). Builders require `build.execute`,
-  `[artifacts].enabled = true`, `store.serve` capability and
-  `[store.serve].enabled = true`; the NixOS builder helper and module append
-  build/store capabilities when builder config is rendered. Open adapter/
+  (`nod-domain/src/capability.rs`, advertised via `NodeDescriptor`; no
+  artifacts feature precondition). Builders require `build.execute`, an
+  adapter, `store.serve` capability and `[store.serve].enabled = true`; the
+  NixOS builder helper and module append build/store capabilities when builder
+  config is rendered. `[artifacts]` remains required only for cross-node
+  graph-document/opaque content transport. Open adapter/
   feature/platform metadata stays in descriptors, never closed enums.
 - **Policy mapping is explicit.** `policy_capability_for_node` and governance
   mappings include build capability/operation names (`build.execute`,
@@ -206,8 +222,9 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
     `[lease]` desired-state authority lease config. Strict cross-field
     validation fails closed with typed config errors. Role-aware validation
     requires a builder (`build.execute` capability or `pull_mode`) to have
-    `build.execute`, a non-empty adapter list, artifacts and store-serving
-    configuration; coordinator-only nodes need no builder capability.
+    `build.execute`, a non-empty adapter list, `store.serve` capability and
+    `[store.serve].enabled = true`; coordinator-only nodes need no builder
+    capability. Artifacts are not required for closure transfer.
   - `[gitops.build]` extends with `distributed = off|auto|required` (default
     `off`; `auto` falls back deterministically to the existing single-builder
     closure build before build when the graph is not distributable or
@@ -228,8 +245,9 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
     `features`, `adapterSettings`) and `node.gitops.build.distributed`/
     `verification`. `nodeCapabilitiesEnabled` appends `build.execute`,
     `store.serve` and `store.pull` when `node.build` is set; assertions
-    require non-empty adapters, artifacts/store serving, distributed modes
-    require `node.build`, and non-default verification requires `distributed`.
+    require non-empty adapters and store serving (not artifacts), distributed
+    modes require `node.build`, and non-default verification requires
+    `distributed`.
     `nod.node.build` is distinct from the flake per-host `options.nod.build`
     (`buildHost`/substituters/etc.). `nod.daemon` remains the single runtime
     service/process; module-eval fixtures cover builder node, distributed
@@ -240,30 +258,30 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
 - **CLI state/config binding fixed.** `nod build --node-config/--status/
   --plan/--cancel/--distributed` binds the configured node-config
   `state.root` through `governance.with_state_dir` and
-  `production_with_node_config` (and artifact runtime where execution needs
-  it), rather than relying on the ambient default state directory. Artifact
-  commands accept `--node-config` with the same state binding; the D0 gap is
-  closed for build/plan/status/cancel paths.
+  `production_with_node_config` (and store-path runtime/optional artifact
+  runtime where execution needs it), rather than relying on the ambient default
+  state directory. Store/artifact CLI commands accept `--node-config` with the
+  same state binding; the D0 gap is closed for build/plan/status/cancel paths.
 
-### 5. Verification policy, artifact plane and GC roots
+### 5. Verification policy, store-closure transfer and GC roots
 
 - Verification modes are recorded in ADR-080/082 and
-  `build-rebuild-verification.spec.md`. Existing artifact trust checks
-  (`ArtifactTrustPolicy`: trusted serving nodes, signed manifests, Nix
-  signatures for non-content-addressed paths, content-address exemption)
-  cover `TrustedBuilder` and `ContentAddressed`; `RebuildVerify` compares
-  canonical content/NAR digests on an independent eligible second builder and
-  is never a silent downgrade. Policy can strengthen modes; unsupported
-  combinations fail typed.
-- Artifact-plane lifecycle is implemented: explicit GC-root lease/release
+  `build-rebuild-verification.spec.md`. Core store-path trust checks (pinned
+  source, signed closure pages/manifests, Nix signature/revocation/CA policy,
+  closure digest/NAR hashes) cover `TrustedBuilder` and `ContentAddressed`
+  (`[store.trust].trusted_nodes` for builder ids); `RebuildVerify` verifies
+  the remote closure digest/NAR stream without import and compares canonical
+  content/NAR digests on an independent eligible second builder, never a
+  silent downgrade or timestamped manifest hash. Policy can strengthen modes;
+  unsupported combinations fail typed.
+- Store-closure lifecycle is implemented: explicit GC-root lease/release
   port (`GcRootLeasePort`/`GcRootLease`, per-campaign lease records),
-  per-output artifact/evidence packaging (one signed artifact per declared
-  output/closure; `ArtifactManifest` remains single-root and timestamped and
-  is never used as output identity), content-addressed local graph/blob
-  store, and remote artifact transfer (`RemoteBuildArtifactTransfer`) that
-  fetches/verifies graph and input/output payloads over Iroh/artifact
-  service. GC roots are acquired for materialised campaign inputs/outputs and
-  released on completion, failure and cancellation.
+  per-output `BuildOutputEvidence.reference = BuildContentRef::StoreClosure`
+  packaging (Nix) or `Artifact` (opaque adapters), content-addressed local
+  graph/blob store, and `RemoteBuildArtifactTransfer` composing core store
+  distribution with the generic artifact service for graph documents and
+  opaque content. GC roots are acquired for materialized campaign inputs/
+  outputs and released on completion, failure and cancellation.
 - **Best-effort GC-root cleanup limit.** `cleanup_gc_roots` clears the
   campaign's recorded root leases and logs release failures; if release fails
   (for example the builder/store is unavailable), root links may remain and
@@ -309,8 +327,9 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
 ## Consequences
 
 - The build-graph protocol composes with `nod-node/1` feature negotiation,
-  Ed25519 identity/permit verification, artifact trust/transfer and existing
-  policy/approval/audit conventions without a second transport or listener.
+  Ed25519 identity/permit verification, core store-path trust/transfer,
+  generic artifact transfer and existing policy/approval/audit conventions
+  without a second transport or listener.
 - Dedicated campaign/builder lease/fencing state and message set coexist with
   desired-state authority leases and legacy `build_request`/`build_result`
   messages untouched.
@@ -318,7 +337,7 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   policy mappings, CLI/MCP/schema coverage, module fixtures and both schema
   snapshot suites.
 - The Nix adapter and distributed CLI use explicit state/config binding,
-  per-output artifact/evidence packaging and GC-root lease release; D4
+  per-output store-closure evidence packaging and GC-root lease release; D4
   hardening tests cover the observed failure/crash windows and benchmark
   numbers document orchestration overhead.
 - Known limits: GC-root release is best-effort; campaign retention pruning is
@@ -351,7 +370,7 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   counter model; a generic build usage extension is implemented.
 - **Let node config/CLI infer state and trust from ambient defaults** —
   fail-closed configuration and explicit node-config binding are required;
-  the D0 CLI gap is fixed for build/plan/status/cancel and artifact commands.
+  the D0 CLI gap is fixed for build/plan/status/cancel and store/artifact commands.
 
 ## Implementation status
 
@@ -359,13 +378,14 @@ D0 established the spike and ADR decisions (ADR-080, ADR-081, this ADR's
 primitives and the D0 spike notes). D1 implements domain graph/plan/hash/state/
 lease/scheduler primitives, the strict `[build]` config section, plan
 assembly/fallback without network, the Nix adapter planner/local executor/
-verifier with per-output artifacts and explicit GC-root lease/release, and
-atomic campaign state. D2 implements `build-graph-v1`, signed canonical
-schemas/messages, builder worker admission/private state, coordinator
-campaign state/locks/scheduling/verification/artifact-GC-root lifecycle,
+verifier with per-output store closure publication/evidence and explicit
+GC-root lease/release, and atomic campaign state. D2 originally implemented the signed canonical protocol (`build-graph-v1`,
+now replaced by `build-graph-v2` per ADR-084), builder worker admission/private state, coordinator
+campaign state/locks/scheduling/verification/store-closure/GC-root lifecycle,
 explicit build policy mappings, `build_*` catalog/CLI/MCP operations, CLI
 node-config state binding, role-aware `[build]` validation and build
-events/metrics/usage (`distributed-build-core.spec.md`). D3 adds GitOps plan/
+events/metrics/usage (`distributed-build-core.spec.md`); ADR-084 updates the
+wire/state schema to version 2 and moves Nix closure transfer to `store-path-v1`. D3 adds GitOps plan/
 hash/approval integration and daemon campaigns, independent-builder
 `RebuildVerify`, federated shared grants/fairness, `nod.node.build`/module
 fixtures and the `vm-gitops-distributed`/`vm-gitops-federation` checks
@@ -378,4 +398,5 @@ configuration reference, verification matrix, architecture/roadmap,
 CHANGELOG, benchmark and ADR/specs 080–083). Package `nix build .#default`
 now skips the duplicate release test compile (`doCheck = false`) while the
 full suite runs through `cargo test --no-fail-fast --offline`; `nix flake
-check` covers all 14 checks including both distributed VM checks.
+check` covers 15 checks including both distributed VM checks and
+`vm-store-path`.

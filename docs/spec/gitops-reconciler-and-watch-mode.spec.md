@@ -12,14 +12,14 @@ duplication:
   ownership derivation, status/control and the deterministic `GitOpsPlan`,
   source pinning and plan hash (ADR-075/076).
 - [gitops-builder-placement-and-distribution.spec.md](gitops-builder-placement-and-distribution.spec.md)
-  — builder pool placement, fan-out, source provisioning and artifact
-  distribution (ADR-077).
+  — builder pool placement, fan-out, source provisioning and store-closure
+  distribution (ADR-077/084).
 - [gitops-rollout-state-and-authority.spec.md](gitops-rollout-state-and-authority.spec.md)
   — rollout state/resume, changed-plan/corrupt-state handling, authority
   epochs, federation and cross-scope validation (ADR-078).
 - [gitops-pull-permits.spec.md](gitops-pull-permits.spec.md) — signed
-  `gitops-permit-v1` pull permits, target worker and coordinator flow
-  (ADR-079).
+  `gitops-permit-v2` pull permits, target worker and coordinator flow
+  (ADR-079/084).
 
 ## Motivation
 Provide developers with live change previews (`nod watch`) and automated pull-based GitOps synchronization (`nod sync` / `nod daemon`).
