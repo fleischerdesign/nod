@@ -414,6 +414,7 @@ struct ManifestBaseFieldsView<'a> {
     created_at: Timestamp,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canonical_manifest_base_bytes(
     version: u32,
     store_path: &str,

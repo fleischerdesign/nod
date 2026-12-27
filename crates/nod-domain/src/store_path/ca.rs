@@ -374,7 +374,6 @@ pub fn verify_store_path_ca_with_content(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store_path::path::nix_base32_decode;
 
     // Real Lix path metadata examples (Lix 2.95.4) used to pin the derivation
     // formula.
@@ -476,8 +475,6 @@ mod tests {
             NixSha256::of_bytes(b"nar")
         )
         .is_err());
-        // sanity: decode canonical digest used in test path
-        let _ = nix_base32_decode(&format!("{}", content_digest.to_narinfo())[7..]).unwrap();
         let _ = ref_path;
     }
 }

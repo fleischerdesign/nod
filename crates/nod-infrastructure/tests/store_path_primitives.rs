@@ -336,10 +336,12 @@ async fn real_lix_ca_bindings_accept_valid_and_reject_forged_under_require_nix_s
     };
     let recursive_manifest = manifest_for(&recursive_meta);
     let flat_manifest = manifest_for(&flat_meta);
-    let mut policy = nod_domain::store_path::StoreTrustPolicy::default();
-    policy.require_nix_signatures = true;
-    policy.content_addressed_exempt = true;
-    policy.trusted_nix_keys = Vec::new();
+    let policy = nod_domain::store_path::StoreTrustPolicy {
+        require_nix_signatures: true,
+        content_addressed_exempt: true,
+        trusted_nix_keys: Vec::new(),
+        ..Default::default()
+    };
     // Valid fixed:r CA path accepted without Nix signatures.
     policy
         .verify_manifest_nix_signatures_with_content(&recursive_manifest, None)

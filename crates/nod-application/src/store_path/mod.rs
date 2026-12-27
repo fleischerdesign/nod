@@ -768,8 +768,7 @@ impl StoreDistributionService {
             let global_cap = if self.options.max_requests_per_sec > 0 {
                 self.options
                     .max_requests_per_sec
-                    .min(MAX_DENIED_EVENTS_GLOBAL_PER_SEC)
-                    .max(1)
+                    .clamp(1, MAX_DENIED_EVENTS_GLOBAL_PER_SEC)
             } else {
                 MAX_DENIED_EVENTS_GLOBAL_PER_SEC
             };

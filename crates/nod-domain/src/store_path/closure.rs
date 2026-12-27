@@ -879,7 +879,7 @@ mod tests {
         let ca_root = entry(&roots[1].path, &[&ca_path], b"root");
         let mut changed = vec![ca_entry, ca_root];
         changed.sort_by(|left, right| left.path.cmp(&right.path));
-        assert_ne!(closure_digest(&root, &changed, &limits).unwrap(), digest);
+        assert_ne!(closure_digest(root, &changed, &limits).unwrap(), digest);
     }
 
     #[test]

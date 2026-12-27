@@ -776,7 +776,7 @@ impl ClosurePlan {
         let mut index = 0u64;
         while let Some(entry) = reader.next_entry()? {
             cancellation.check()?;
-            if index % 1024 == 0 && min_free_bytes > 0 {
+            if index.is_multiple_of(1024) && min_free_bytes > 0 {
                 let available = staging.available_bytes().await?;
                 if available < min_free_bytes {
                     return Err(StorePathError::DiskSpace {
@@ -883,7 +883,7 @@ impl ClosurePlan {
         let mut cached_index = 0u64;
         while let Some(entry) = reader.next_entry()? {
             cancellation.check()?;
-            if index % 1024 == 0 && min_free_bytes > 0 {
+            if index.is_multiple_of(1024) && min_free_bytes > 0 {
                 let available = staging.available_bytes().await?;
                 if available < min_free_bytes {
                     return Err(StorePathError::DiskSpace {
