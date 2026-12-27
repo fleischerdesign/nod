@@ -26,6 +26,21 @@ use crate::state::shared::ensure_shared_dir;
 
 static GC_ROOT_ANCHOR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn gc_process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    if result == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
 /// Local Nix GC-root lease/persistent-root adapter.
 #[derive(Debug, Clone)]
 pub struct LocalStorePathGcRoots {
@@ -286,7 +301,10 @@ impl LocalStorePathGcRoots {
         }
     }
 
-    /// Removes `.root` links (and stale anchor dirs) in `dir`.
+    /// Removes `.root` links (and stale anchor dirs) in `dir`. With a TTL
+    /// configured, links owned by a dead process are removed immediately and
+    /// links owned by a live process are left alone so concurrent runtime
+    /// opens never delete in-flight exports/imports.
     pub async fn cleanup_dir(
         &self,
         dir: &Path,
@@ -314,18 +332,41 @@ impl LocalStorePathGcRoots {
             if !is_root_link && !is_anchor {
                 continue;
             }
+            let owner_pid = name
+                .split('-')
+                .find_map(|token| {
+                    token
+                        .strip_prefix('p')
+                        .or_else(|| {
+                            token
+                                .strip_prefix('.')
+                                .and_then(|rest| rest.strip_prefix("anchor-p"))
+                        })
+                        .and_then(|value| value.parse::<u32>().ok())
+                })
+                .or_else(|| {
+                    name.strip_prefix(".anchor-")
+                        .and_then(|rest| rest.split('-').next())
+                        .and_then(|value| value.parse::<u32>().ok())
+                });
             if let Some(cutoff) = cutoff {
-                let modified = entry
-                    .metadata()
-                    .await
-                    .ok()
-                    .and_then(|metadata| metadata.modified().ok());
-                let Some(modified) = modified else {
+                let mut aged_out = false;
+                if let Some(pid) = owner_pid {
+                    if !gc_process_is_alive(pid) {
+                        aged_out = true;
+                    }
+                } else {
+                    let modified = entry
+                        .metadata()
+                        .await
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok());
+                    if let (Some(modified), Some(cutoff)) = (modified, cutoff) {
+                        aged_out = modified <= cutoff;
+                    }
+                }
+                if !aged_out {
                     continue;
-                };
-                match cutoff {
-                    Some(cutoff) if modified <= cutoff => {}
-                    _ => continue,
                 }
             }
             let remove_result = if is_anchor && path.is_dir() {
@@ -392,7 +433,12 @@ impl StorePathGcLeasePort for LocalStorePathGcRoots {
         store_path: &str,
     ) -> Result<StorePathGcLease, StorePathError> {
         let path_key = path_hash_key(store_path)?;
-        let label = format!("lease-export-{}-{}", &path_key[..16], Uuid::new_v4());
+        let label = format!(
+            "lease-export-p{}-{}-{}",
+            std::process::id(),
+            &path_key[..16],
+            Uuid::new_v4()
+        );
         let link = self
             .register_link_in(&self.leases_dir, &label, store_path, None)
             .await?;
@@ -426,7 +472,8 @@ impl StorePathGcLeasePort for LocalStorePathGcRoots {
         for (index, store_path) in sorted.iter().enumerate() {
             let path_key = path_hash_key(store_path)?;
             let label = format!(
-                "lease-import-{owner_key}-{}-{index}-{}",
+                "lease-import-p{}-{owner_key}-{}-{index}-{}",
+                std::process::id(),
                 &path_key[..16],
                 Uuid::new_v4()
             );

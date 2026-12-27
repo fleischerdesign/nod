@@ -9,10 +9,13 @@
 //! behavior: verify/retain staged chunks until TTL, remove temp/ops debris).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -292,6 +295,7 @@ struct StagedChunk {
 struct StagedOperation {
     scope: String,
     owner: String,
+    owner_pid: u32,
     expires_at: Timestamp,
     needs: BTreeMap<ArtifactHash, u64>,
     touched: BTreeSet<ArtifactHash>,
@@ -308,9 +312,127 @@ struct PersistedOperation {
     id: Uuid,
     scope: String,
     owner: String,
+    #[serde(default)]
+    owner_pid: u32,
     expires_at: Timestamp,
     needs: BTreeMap<ArtifactHash, u64>,
     touched: Vec<ArtifactHash>,
+}
+
+static ACTIVE_TEMP_PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn active_temp_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
+    ACTIVE_TEMP_PATHS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    if result == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+fn temp_owner_pid(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    name.split('-')
+        .find_map(|token| token.strip_prefix("pid")?.parse::<u32>().ok())
+}
+
+fn cleanup_stale_temp_entries(tmp_dir: &Path, ttl_secs: u64) -> Result<u64, StagingError> {
+    if !tmp_dir.exists() {
+        return Ok(0);
+    }
+    let mut active = active_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    active.retain(|path| path.exists());
+    let now = SystemTime::now();
+    let ttl = Duration::from_secs(ttl_secs.max(1));
+    let mut removed = 0u64;
+    let entries = fs::read_dir(tmp_dir).map_err(|error| {
+        StagingError::Io(format!(
+            "cannot scan staging tmp dir {}: {error}",
+            tmp_dir.display()
+        ))
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let should_remove = if active.contains(&path) {
+            false
+        } else if let Some(pid) = temp_owner_pid(&path) {
+            if pid == std::process::id() {
+                true
+            } else {
+                !process_is_alive(pid)
+            }
+        } else {
+            // Legacy/untagged temp file: only remove once older than TTL.
+            entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= ttl)
+        };
+        if !should_remove {
+            continue;
+        }
+        let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => {
+                active.remove(&path);
+                removed = removed.saturating_add(1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(StagingError::Io(format!(
+                    "cannot clean temporary path {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(removed)
+}
+
+struct EngineLock<'a> {
+    file: &'a File,
+}
+
+impl Drop for EngineLock<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_engine_lock(file: &File) -> Result<EngineLock<'_>, StagingError> {
+    loop {
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result == 0 {
+            return Ok(EngineLock { file });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(StagingError::Io(format!(
+            "cannot lock staging state: {error}"
+        )));
+    }
 }
 
 struct StagingInner {
@@ -451,6 +573,7 @@ impl StagingInner {
             id: op_id,
             scope: op.scope.clone(),
             owner: op.owner.clone(),
+            owner_pid: op.owner_pid,
             expires_at: op.expires_at,
             needs: op.needs.clone(),
             touched: op.touched.iter().copied().collect(),
@@ -460,12 +583,141 @@ impl StagingInner {
         write_atomic_shared(&self.ops_dir.join(format!("{op_id}.json")), &bytes)
             .map_err(|error| StagingError::Io(format!("cannot write staging op: {error}")))
     }
+
+    fn chunk_file_path(&self, scope: &str, hash: &ArtifactHash) -> PathBuf {
+        self.chunks_dir
+            .join(scope)
+            .join(&hash.to_hex()[..2])
+            .join(hash.to_hex())
+    }
+
+    /// Cross-process recovery/sync: reload live operation records from disk,
+    /// remove dead/expired records, adopt chunks written by other processes,
+    /// and rebuild chunk refs/reservations so cleanup never deletes chunks
+    /// still referenced by a live process.
+    fn reload_disk_ops(&mut self, now: Timestamp) -> Result<(), StagingError> {
+        if !self.persist_ops {
+            return Ok(());
+        }
+        let mut loaded: BTreeMap<Uuid, StagedOperation> = BTreeMap::new();
+        if self.ops_dir.exists() {
+            if let Ok(entries) = fs::read_dir(&self.ops_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let bytes = match fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        Err(_) => continue,
+                    };
+                    let persisted: PersistedOperation = match serde_json::from_slice(&bytes) {
+                        Ok(persisted) => persisted,
+                        Err(_) => {
+                            let _ = fs::remove_file(&path);
+                            continue;
+                        }
+                    };
+                    let expected_name = format!("{}.json", persisted.id);
+                    if path.file_name().and_then(|name| name.to_str()) != Some(&expected_name) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    let alive = process_is_alive(persisted.owner_pid);
+                    let expired = now >= persisted.expires_at;
+                    if !alive || expired {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    validate_scope(&persisted.scope)?;
+                    loaded.insert(
+                        persisted.id,
+                        StagedOperation {
+                            scope: persisted.scope,
+                            owner: persisted.owner,
+                            owner_pid: persisted.owner_pid,
+                            expires_at: persisted.expires_at,
+                            needs: persisted.needs,
+                            touched: persisted.touched.into_iter().collect(),
+                        },
+                    );
+                }
+            }
+        }
+        // Remove chunks whose backing files vanished and clear process-local
+        // refs before rebuilding from the cross-process operation records.
+        let missing: Vec<ChunkKey> = self
+            .chunks
+            .iter()
+            .filter_map(|(key, chunk)| (!chunk.path.is_file()).then_some(key.clone()))
+            .collect();
+        for key in missing {
+            if let Some(chunk) = self.chunks.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(chunk.size);
+            }
+        }
+        for chunk in self.chunks.values_mut() {
+            chunk.refs.clear();
+        }
+        self.reservations.clear();
+        for (op_id, op) in &loaded {
+            for hash in &op.touched {
+                let key = (op.scope.clone(), *hash);
+                if !self.chunks.contains_key(&key) {
+                    let path = self.chunk_file_path(&op.scope, hash);
+                    if let Ok(metadata) = fs::metadata(&path) {
+                        if metadata.is_file()
+                            && metadata.len() > 0
+                            && metadata.len() <= HARD_MAX_CHUNK_BYTES
+                        {
+                            let size = metadata.len();
+                            self.used_bytes = self.used_bytes.saturating_add(size);
+                            self.chunks.insert(
+                                key.clone(),
+                                StagedChunk {
+                                    path,
+                                    size,
+                                    refs: BTreeSet::new(),
+                                    expires_at: op.expires_at,
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(chunk) = self.chunks.get_mut(&key) {
+                    chunk.refs.insert(*op_id);
+                    if op.expires_at > chunk.expires_at {
+                        chunk.expires_at = op.expires_at;
+                    }
+                }
+            }
+            for (hash, len) in &op.needs {
+                let key = (op.scope.clone(), *hash);
+                if self.chunks.contains_key(&key) {
+                    continue;
+                }
+                let reservation = self.reservations.entry(key).or_insert_with(|| Reservation {
+                    size: *len,
+                    refs: BTreeSet::new(),
+                });
+                if reservation.size != *len {
+                    return Err(StagingError::Corrupt(
+                        "cross-process staging reservation size conflict".into(),
+                    ));
+                }
+                reservation.refs.insert(*op_id);
+            }
+        }
+        self.operations = loaded;
+        Ok(())
+    }
 }
 
 /// Shared staging engine (synchronous internals protected by a mutex).
 pub struct StagingEngine {
     clock: StagingClock,
     inner: Mutex<StagingInner>,
+    lock_file: Option<File>,
 }
 
 impl std::fmt::Debug for StagingEngine {
@@ -489,24 +741,9 @@ impl StagingEngine {
     ) -> Result<Self, StagingError> {
         config.validate()?;
         let root = root.into();
-        match mode {
-            StagingMode::Ephemeral => {
-                if root.exists() {
-                    cleanup_files_recursive(&root).map_err(|error| {
-                        StagingError::Io(format!("cannot clean staging root: {error}"))
-                    })?;
-                }
-            }
-            StagingMode::Persistent => {
-                if root.exists() {
-                    let tmp = root.join("tmp");
-                    if tmp.exists() {
-                        cleanup_files_recursive(&tmp).map_err(|error| {
-                            StagingError::Io(format!("cannot clean staging tmp: {error}"))
-                        })?;
-                    }
-                }
-            }
+        if matches!(mode, StagingMode::Ephemeral) && root.exists() {
+            cleanup_files_recursive(&root)
+                .map_err(|error| StagingError::Io(format!("cannot clean staging root: {error}")))?;
         }
         let chunks_dir = root.join("chunks");
         let tmp_dir = root.join("tmp");
@@ -540,17 +777,30 @@ impl StagingEngine {
         let now = clock();
         let mut chunks = BTreeMap::new();
         let mut used_bytes = 0u64;
-        if matches!(mode, StagingMode::Persistent) {
-            // Persistent crash recovery: verify staged chunk files, quarantine
-            // corrupt files, drop stale operation records and retain verified
-            // chunks until their TTL expires.
-            if ops_dir.exists() {
-                if let Ok(entries) = fs::read_dir(&ops_dir) {
-                    for entry in entries.flatten() {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
+        let lock_file = if persist_ops {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o660)
+                .open(root.join(".lock"))
+                .map_err(|error| {
+                    StagingError::Io(format!(
+                        "cannot open staging lock {}: {error}",
+                        root.join(".lock").display()
+                    ))
+                })?;
+            Some(file)
+        } else {
+            None
+        };
+        let startup_lock = lock_file.as_ref().map(acquire_engine_lock).transpose()?;
+        if persist_ops {
+            // Persistent crash recovery is non-destructive for live
+            // processes: remove only stale/dead-owned temp files and op
+            // records, and retain verified chunks until TTL expiry.
+            cleanup_stale_temp_entries(&tmp_dir, config.ttl_secs)?;
             if let Ok(scopes) = fs::read_dir(&chunks_dir) {
                 for scope_entry in scopes.flatten() {
                     let scope_path = scope_entry.path();
@@ -642,7 +892,7 @@ impl StagingEngine {
                 }
             }
         }
-        let inner = StagingInner {
+        let mut inner = StagingInner {
             root,
             chunks_dir,
             tmp_dir,
@@ -664,10 +914,19 @@ impl StagingEngine {
             evicted_chunks: 0,
             bytes_evicted: 0,
         };
+        if persist_ops {
+            inner.reload_disk_ops(now)?;
+        }
+        drop(startup_lock);
         Ok(Self {
             clock,
             inner: Mutex::new(inner),
+            lock_file,
         })
+    }
+
+    fn engine_lock(&self) -> Result<Option<EngineLock<'_>>, StagingError> {
+        self.lock_file.as_ref().map(acquire_engine_lock).transpose()
     }
 
     /// Staging root path.
@@ -744,10 +1003,12 @@ impl StagingEngine {
         validate_scope(scope)?;
         validate_owner(owner)?;
         let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let _ = inner.cleanup_locked(now);
         let active_ops = inner
             .operations
@@ -817,6 +1078,7 @@ impl StagingEngine {
         let mut op = StagedOperation {
             scope: scope.to_string(),
             owner: owner.to_string(),
+            owner_pid: std::process::id(),
             expires_at,
             needs: unique.clone(),
             touched: BTreeSet::new(),
@@ -866,6 +1128,7 @@ impl StagingEngine {
     ) -> Result<(), StagingError> {
         validate_scope(&lease.scope)?;
         let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         if data.is_empty() || data.len() as u64 > max_chunk_bytes {
             return Err(StagingError::Limit(format!(
                 "staged chunk length {} is outside 1..={max_chunk_bytes}",
@@ -887,11 +1150,17 @@ impl StagingEngine {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let op = inner
             .operations
             .get(&lease_id)
             .cloned()
             .ok_or_else(|| StagingError::Expired("staging operation is not active".into()))?;
+        if op.owner_pid != std::process::id() {
+            return Err(StagingError::Expired(
+                "staging lease belongs to another process".into(),
+            ));
+        }
         if op.scope != lease.scope {
             return Err(StagingError::Invalid("staging lease scope mismatch".into()));
         }
@@ -982,10 +1251,13 @@ impl StagingEngine {
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StagingError> {
         validate_scope(scope)?;
+        let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let key = StagingInner::key(scope, *content_hash);
         let Some(chunk) = inner.chunks.get(&key).cloned() else {
             return Ok(None);
@@ -1034,10 +1306,13 @@ impl StagingEngine {
         max_chunk_bytes: u64,
     ) -> Result<(), StagingError> {
         validate_scope(scope)?;
-        let inner = self
+        let now = (self.clock)();
+        let _lock = self.engine_lock()?;
+        let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let mut output = fs::File::create(destination).map_err(|error| {
             StagingError::Io(format!(
                 "cannot create assembled NAR {}: {error}",
@@ -1124,11 +1399,13 @@ impl StagingEngine {
             .parse()
             .map_err(|_| StagingError::Invalid("staging lease id is invalid".into()))?;
         let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         let imported: BTreeSet<ArtifactHash> = imported_hashes.iter().copied().collect();
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let Some(op) = inner.operations.remove(&lease_id) else {
             return Ok(StorePathStageRelease {
                 chunks_reclaimed: 0,
@@ -1197,10 +1474,12 @@ impl StagingEngine {
             .parse()
             .map_err(|_| StagingError::Invalid("staging lease id is invalid".into()))?;
         let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         let Some(op) = inner.operations.remove(&lease_id) else {
             return Ok(());
         };
@@ -1225,10 +1504,12 @@ impl StagingEngine {
     /// Expires TTL operations and chunks.
     pub fn cleanup_expired(&self) -> Result<StagingCleanupReport, StagingError> {
         let now = (self.clock)();
+        let _lock = self.engine_lock()?;
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.reload_disk_ops(now)?;
         Ok(inner.cleanup_locked(now))
     }
 
@@ -1272,7 +1553,16 @@ impl StagingEngine {
             .clone();
         ensure_shared_dir(&tmp_dir)
             .map_err(|error| StagingError::Io(format!("cannot create staging tmp dir: {error}")))?;
-        Ok(tmp_dir.join(format!("{prefix}-{}.tmp", Uuid::new_v4())))
+        let path = tmp_dir.join(format!(
+            "{prefix}-pid{}-{}.tmp",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        active_temp_paths()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.clone());
+        Ok(path)
     }
 
     /// Removes a temporary file strictly inside `staging/tmp`.
@@ -1288,6 +1578,10 @@ impl StagingEngine {
                 "temporary path is outside staging tmp directory".into(),
             ));
         }
+        active_temp_paths()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1298,43 +1592,18 @@ impl StagingEngine {
         }
     }
 
-    /// Cleans all orphan temporary files/directories under `staging/tmp`.
+    /// Cleans only stale/dead-owned/orphan temporary files/directories under
+    /// `staging/tmp`; live in-flight artifacts of concurrent processes remain.
     pub fn cleanup_temp(&self) -> Result<u64, StagingError> {
-        let tmp_dir = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .tmp_dir
-            .clone();
-        if !tmp_dir.exists() {
-            return Ok(0);
-        }
-        let mut removed = 0u64;
-        let entries = fs::read_dir(&tmp_dir).map_err(|error| {
-            StagingError::Io(format!(
-                "cannot scan staging tmp dir {}: {error}",
-                tmp_dir.display()
-            ))
-        })?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let result = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            match result {
-                Ok(()) => removed = removed.saturating_add(1),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(StagingError::Io(format!(
-                        "cannot clean temporary path {}: {error}",
-                        path.display()
-                    )))
-                }
-            }
-        }
-        Ok(removed)
+        let _lock = self.engine_lock()?;
+        let (tmp_dir, ttl_secs) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (inner.tmp_dir.clone(), inner.ttl_secs)
+        };
+        cleanup_stale_temp_entries(&tmp_dir, ttl_secs)
     }
 }
 
@@ -1700,7 +1969,7 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&corrupt_path, b"corrupt").unwrap();
-        let tmp_path = root.join("tmp/orphan.tmp");
+        let tmp_path = root.join("tmp/orphan-pid65534-dead.tmp");
         std::fs::create_dir_all(root.join("tmp")).unwrap();
         std::fs::write(&tmp_path, b"orphan").unwrap();
         drop(engine);
@@ -1780,7 +2049,15 @@ mod tests {
         let path = engine.create_temp_path("import").unwrap();
         std::fs::write(&path, b"temp").unwrap();
         assert!(engine.remove_temp_path(Path::new("/etc/passwd")).is_err());
+        // An active temp file owned by a live process is not removed.
+        assert_eq!(engine.cleanup_temp().unwrap(), 0);
+        assert!(path.exists());
+        let dead = temp.path().join("stage/tmp/orphan-pid65534-token.tmp");
+        std::fs::write(&dead, b"stale").unwrap();
         assert_eq!(engine.cleanup_temp().unwrap(), 1);
+        assert!(!dead.exists());
+        assert!(path.exists());
+        engine.remove_temp_path(&path).unwrap();
         assert!(!path.exists());
     }
 }

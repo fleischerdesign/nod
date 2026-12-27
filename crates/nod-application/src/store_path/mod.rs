@@ -436,11 +436,11 @@ impl StoreDistributionService {
         let loaded = self.ports.state.load_published_roots().await?;
         let mut state = PublishedState::default();
         let mut reloaded = Vec::new();
+        let mut dropped_roots = Vec::new();
         for entry in loaded {
-            if entry.validate().is_err() {
-                continue;
-            }
-            if entry.is_expired(now_ts) {
+            let valid = entry.validate().is_ok() && !entry.is_expired(now_ts);
+            if !valid {
+                dropped_roots.push(entry.root.clone());
                 continue;
             }
             match self.local_closure_index(&entry.root).await {
@@ -463,11 +463,15 @@ impl StoreDistributionService {
                         },
                     );
                 }
-                _ => {}
+                _ => dropped_roots.push(entry.root.clone()),
             }
         }
-        let roots: Vec<PublishedRoot> = state.roots.values().cloned().collect();
-        self.ports.state.save_published_roots(&roots).await?;
+        // Reconcile only dropped entries under the state flock rather than
+        // replacing the full registry, so concurrent publications from other
+        // processes are never lost.
+        for root in dropped_roots {
+            self.ports.state.remove_published_root(&root).await?;
+        }
         {
             let mut published = self
                 .published

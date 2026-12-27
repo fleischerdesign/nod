@@ -1,6 +1,9 @@
 //! Persistent state adapter for core store-path distribution: atomic
 //! `published.json` root registry under `<state>/shared/store`.
 
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -11,11 +14,25 @@ use nod_domain::store_path::{PublishedRoot, StorePathError};
 
 use crate::state::shared::{ensure_shared_dir, write_atomic_shared};
 
-/// Filesystem-backed published-root registry.
+struct StateFlock {
+    file: File,
+}
+
+impl Drop for StateFlock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Filesystem-backed published-root registry with cross-process flock around
+/// every load/merge/save mutation.
 #[derive(Debug)]
 pub struct FileStorePathState {
     root: PathBuf,
     path: PathBuf,
+    flock_path: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -30,9 +47,11 @@ impl FileStorePathState {
             ))
         })?;
         let path = root.join("published.json");
+        let flock_path = root.join("locks").join("published.lock");
         Ok(Self {
             root,
             path,
+            flock_path,
             lock: Mutex::new(()),
         })
     }
@@ -45,6 +64,46 @@ impl FileStorePathState {
     /// Published root registry file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn acquire_flock(&self) -> Result<StateFlock, StorePathError> {
+        let parent = self
+            .flock_path
+            .parent()
+            .ok_or_else(|| StorePathError::Io("published lock path has no parent".into()))?;
+        ensure_shared_dir(parent).map_err(|error| {
+            StorePathError::Io(format!(
+                "cannot create state lock directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o660)
+            .open(&self.flock_path)
+            .map_err(|error| {
+                StorePathError::Io(format!(
+                    "cannot open published state lock {}: {error}",
+                    self.flock_path.display()
+                ))
+            })?;
+        loop {
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if result == 0 {
+                return Ok(StateFlock { file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(StorePathError::Io(format!(
+                "cannot lock published state {}: {error}",
+                self.flock_path.display()
+            )));
+        }
     }
 
     fn load_sync(&self) -> Result<Vec<PublishedRoot>, StorePathError> {
@@ -92,17 +151,20 @@ impl FileStorePathState {
 impl StorePathStatePort for FileStorePathState {
     async fn load_published_roots(&self) -> Result<Vec<PublishedRoot>, StorePathError> {
         let _guard = self.lock.lock().await;
+        let _flock = self.acquire_flock()?;
         self.load_sync()
     }
 
     async fn save_published_roots(&self, roots: &[PublishedRoot]) -> Result<(), StorePathError> {
         let _guard = self.lock.lock().await;
+        let _flock = self.acquire_flock()?;
         self.save_sync(roots)
     }
 
     async fn put_published_root(&self, root: &PublishedRoot) -> Result<(), StorePathError> {
         root.validate()?;
         let _guard = self.lock.lock().await;
+        let _flock = self.acquire_flock()?;
         let mut roots = self.load_sync()?;
         roots.retain(|existing| existing.root != root.root);
         roots.push(root.clone());
@@ -111,6 +173,7 @@ impl StorePathStatePort for FileStorePathState {
 
     async fn remove_published_root(&self, root: &str) -> Result<(), StorePathError> {
         let _guard = self.lock.lock().await;
+        let _flock = self.acquire_flock()?;
         let mut roots = self.load_sync()?;
         let before = roots.len();
         roots.retain(|existing| existing.root != root);
