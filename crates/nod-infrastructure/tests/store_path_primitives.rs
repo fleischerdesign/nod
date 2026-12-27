@@ -255,7 +255,11 @@ async fn metadata_export_import_preserve_nix_signatures_and_ca() {
         .import_nar_metadata(&root_nar, &tampered, &limits)
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "store.hash_mismatch");
+    assert_eq!(
+        err.code(),
+        "store.invalid",
+        "CA hash binding rejects tampered metadata before import"
+    );
     let mut wrong_size = root_meta.clone();
     wrong_size.nar_size += 1;
     let err = clean_target
@@ -263,12 +267,179 @@ async fn metadata_export_import_preserve_nix_signatures_and_ca() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "store.hash_mismatch");
-    // A conflicting local path is never overwritten.
+    // A conflicting local path is never overwritten (use non-CA metadata so
+    // the check reaches the local store conflict path).
+    let mut conflicting = root_meta.clone();
+    conflicting.nar_hash = nod_domain::store_path::NixSha256::of_bytes(b"other");
+    conflicting.ca = None;
     let err = target
-        .import_nar_metadata(&root_nar, &tampered, &limits)
+        .import_nar_metadata(&root_nar, &conflicting, &limits)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "store.path.conflict");
+}
+
+#[tokio::test]
+async fn real_lix_ca_bindings_accept_valid_and_reject_forged_under_require_nix_signatures() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    // Verified against Lix 2.95.4; CppNix live verification remains
+    // unavailable in this environment, so the pure Nix path derivation formula
+    // is pinned by `store_path::ca` tests and here against real Lix metadata.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("ca-store");
+    fs::create_dir_all(&store).unwrap();
+    let flat_file = temp.path().join("flat.txt");
+    fs::write(&flat_file, b"flat content-addressed bytes").unwrap();
+    let flat_path = run(Command::new("nix")
+        .arg("store")
+        .arg("add-file")
+        .arg("--store")
+        .arg(&store)
+        .arg(&flat_file));
+    let recursive_file = temp.path().join("recursive.txt");
+    fs::write(&recursive_file, b"recursive content-addressed bytes").unwrap();
+    let recursive_path = run(Command::new("nix-store")
+        .arg("--store")
+        .arg(&store)
+        .arg("--add")
+        .arg(&recursive_file));
+    let nix = adapter(&store, temp.path(), "ca-nix");
+    let limits = StorePathLimits::default();
+    let flat_meta = nix.query_path_metadata(&flat_path).await.unwrap();
+    let recursive_meta = nix.query_path_metadata(&recursive_path).await.unwrap();
+    assert!(
+        flat_meta
+            .ca
+            .as_deref()
+            .is_some_and(|ca| ca.starts_with("fixed:sha256:")),
+        "expected flat fixed CA metadata: {flat_meta:?}"
+    );
+    assert!(
+        recursive_meta
+            .ca
+            .as_deref()
+            .is_some_and(|ca| ca.starts_with("fixed:r:sha256:")),
+        "expected recursive fixed CA metadata: {recursive_meta:?}"
+    );
+    let manifest_for = |metadata: &nod_domain::store_path::StorePathMetadata| {
+        nod_domain::store_path::StorePathManifest::from_metadata(
+            metadata,
+            nod_domain::store_path::ChunkingSpec::default(),
+            Vec::new(),
+            Default::default(),
+            keypair(7).node_id(),
+            nod_domain::time::from_unix_secs(1_700_000_000),
+        )
+    };
+    let recursive_manifest = manifest_for(&recursive_meta);
+    let flat_manifest = manifest_for(&flat_meta);
+    let mut policy = nod_domain::store_path::StoreTrustPolicy::default();
+    policy.require_nix_signatures = true;
+    policy.content_addressed_exempt = true;
+    policy.trusted_nix_keys = Vec::new();
+    // Valid fixed:r CA path accepted without Nix signatures.
+    policy
+        .verify_manifest_nix_signatures_with_content(&recursive_manifest, None)
+        .unwrap();
+    // Valid flat CA path requires the real raw content digest.
+    assert_eq!(
+        policy
+            .verify_manifest_nix_signatures_with_content(&flat_manifest, None)
+            .unwrap_err()
+            .code(),
+        "store.trust.nix"
+    );
+    let nar_path = temp.path().join("flat.nar");
+    nix.export_nar(&flat_path, &nar_path, &limits)
+        .await
+        .unwrap();
+    let content_digest = nix
+        .flat_nar_content_digest(&nar_path, &limits)
+        .await
+        .unwrap()
+        .expect("flat CA root is a regular file");
+    let expected = nod_domain::store_path::ContentAddress::parse(flat_meta.ca.as_deref().unwrap())
+        .unwrap()
+        .digest;
+    assert_eq!(content_digest, expected);
+    policy
+        .verify_manifest_nix_signatures_with_content(&flat_manifest, Some(content_digest))
+        .unwrap();
+    // Wrong content digest fails closed.
+    assert_eq!(
+        policy
+            .verify_manifest_nix_signatures_with_content(
+                &flat_manifest,
+                Some(nod_domain::store_path::NixSha256::of_bytes(
+                    b"wrong content"
+                )),
+            )
+            .unwrap_err()
+            .code(),
+        "store.trust.nix"
+    );
+    // Forged CA digest/path binding fails closed even for a trusted node.
+    let mut forged = recursive_meta.clone();
+    let other_digest = nod_domain::store_path::NixSha256::of_bytes(b"forged nar");
+    forged.ca = Some(format!("fixed:r:{}", other_digest.to_narinfo()));
+    forged.nar_hash = other_digest;
+    let forged_manifest = manifest_for(&forged);
+    assert_eq!(
+        policy
+            .verify_manifest_nix_signatures_with_content(&forged_manifest, None)
+            .unwrap_err()
+            .code(),
+        "store.trust.nix"
+    );
+    let mut malformed = recursive_meta.clone();
+    malformed.ca = Some("fixed:r:sha256:abc".into());
+    let malformed_manifest = manifest_for(&malformed);
+    assert_eq!(
+        policy
+            .verify_manifest_nix_signatures_with_content(&malformed_manifest, None)
+            .unwrap_err()
+            .code(),
+        "store.trust.nix"
+    );
+
+    // Cache trust policy applies the same CA binding (never exempts on the
+    // presence of an unverified `ca` string).
+    let cache_policy = nod_domain::cache::model::CacheTrustPolicy::default();
+    cache_policy
+        .verify_nix_signatures_with_revoked_and_content(
+            &recursive_manifest,
+            &std::collections::BTreeSet::new(),
+            None,
+        )
+        .unwrap();
+    assert!(cache_policy
+        .verify_nix_signatures_with_revoked_and_content(
+            &flat_manifest,
+            &std::collections::BTreeSet::new(),
+            None,
+        )
+        .is_err());
+    cache_policy
+        .verify_nix_signatures_with_revoked_and_content(
+            &flat_manifest,
+            &std::collections::BTreeSet::new(),
+            Some(content_digest),
+        )
+        .unwrap();
+    assert!(cache_policy
+        .verify_nix_signatures_with_revoked_and_content(
+            &forged_manifest,
+            &std::collections::BTreeSet::new(),
+            None,
+        )
+        .is_err());
+}
+
+fn keypair(seed: u8) -> nod_domain::identity::NodeKeypair {
+    nod_domain::identity::NodeKeypair::from_secret_bytes([seed; 32])
 }
 
 #[tokio::test]

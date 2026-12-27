@@ -117,17 +117,26 @@ fn closure_digest_is_permutation_and_metadata_invariant_but_content_sensitive() 
         closure_digest(&root, &different_refs, &limits).unwrap(),
         baseline
     );
-    let mut different_root = entries.clone();
+    let different_root = entries.clone();
     assert_ne!(
         closure_digest(&path("other"), &different_root, &limits).unwrap(),
         baseline
     );
-    different_root[0].ca = Some("fixed:r:sha256:abc".into());
-    different_root[0].content_addressed = true;
-    assert_ne!(
-        closure_digest(&root, &different_root, &limits).unwrap(),
-        baseline
-    );
+    let ca_hash = NixSha256::of_bytes(b"ca-digest");
+    let ca = format!("fixed:r:{}", ca_hash.to_narinfo());
+    let ca_path = nod_domain::store_path::derive_ca_store_path(&ca, "zca", &[], ca_hash).unwrap();
+    let mut with_ca = entries.clone();
+    with_ca.push(StoreClosureEntry {
+        path: ca_path,
+        references: Vec::new(),
+        deriver: None,
+        nar_hash: ca_hash,
+        nar_size: 10,
+        sigs: Vec::new(),
+        ca: Some(ca),
+        content_addressed: true,
+    });
+    assert_ne!(closure_digest(&root, &with_ca, &limits).unwrap(), baseline);
 }
 
 #[test]

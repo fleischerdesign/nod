@@ -1218,6 +1218,22 @@ mod tests {
             Ok(())
         }
 
+        async fn validate_nar_file(
+            &self,
+            _nar_path: &Path,
+            _limits: &StorePathLimits,
+        ) -> Result<(), StorePathError> {
+            Err(StorePathError::Unavailable("not used".into()))
+        }
+
+        async fn flat_nar_content_digest(
+            &self,
+            _nar_path: &Path,
+            _limits: &StorePathLimits,
+        ) -> Result<Option<NixSha256>, StorePathError> {
+            Err(StorePathError::Unavailable("not used".into()))
+        }
+
         async fn available_bytes(&self) -> Result<u64, StorePathError> {
             Ok(u64::MAX)
         }

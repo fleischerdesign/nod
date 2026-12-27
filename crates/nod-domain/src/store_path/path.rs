@@ -342,22 +342,14 @@ pub fn parse_nix_public_key(value: &str) -> Result<(String, [u8; 32]), StorePath
     Ok((name.to_string(), bytes))
 }
 
-/// Validates a Nix CA field (`text:...` or `fixed:...`).
+/// Validates a strict canonical Nix CA field.
+///
+/// Accepted forms are limited to the SHA-256 forms nod can cryptographically
+/// bind: `text:sha256:<nix-base32>`, `fixed:sha256:<...>` and
+/// `fixed:r:sha256:<...>`. Unknown methods/algorithms and malformed digests
+/// fail closed.
 pub fn validate_ca_field(value: &str) -> Result<(), StorePathError> {
-    if value.is_empty()
-        || value.len() > 256
-        || value.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(StorePathError::Invalid(
-            "CA field must be a bounded token without whitespace".into(),
-        ));
-    }
-    if !(value.starts_with("text:") || value.starts_with("fixed:")) {
-        return Err(StorePathError::Invalid(format!(
-            "CA field `{value}` must start with `text:` or `fixed:`"
-        )));
-    }
-    Ok(())
+    crate::store_path::ca::ContentAddress::parse(value).map(|_| ())
 }
 
 /// Builds the Nix store-path fingerprint signed by Nix keys.
@@ -470,7 +462,11 @@ mod tests {
         assert_eq!(name, "test-1");
         assert_eq!(key.len(), 32);
         assert!(parse_nix_public_key("test-1:AA==").is_err());
-        assert!(validate_ca_field("fixed:r:sha256:abc").is_ok());
+        assert!(validate_ca_field(
+            "fixed:r:sha256:1yrab2k3yya8g4vip5dz8ry61jwbmnpmy3hsfxk03j6883sy0smc"
+        )
+        .is_ok());
+        assert!(validate_ca_field("fixed:r:sha256:abc").is_err());
         assert!(validate_ca_field("sha256:abc").is_err());
     }
 

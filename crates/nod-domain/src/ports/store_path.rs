@@ -119,6 +119,21 @@ pub trait StorePathNixPort: Send + Sync {
         limits: &StorePathLimits,
     ) -> Result<StorePathImportOutcome, StorePathError>;
 
+    /// Strictly validates a raw NAR file under `limits` without importing it.
+    async fn validate_nar_file(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<(), StorePathError>;
+
+    /// Validates a raw NAR file and returns the SHA-256 of the root regular
+    /// file's raw contents (`None` when the root is not a regular file).
+    async fn flat_nar_content_digest(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<Option<crate::store_path::NixSha256>, StorePathError>;
+
     /// Chunks a raw NAR file deterministically with the shared FastCDC v1
     /// chunker (`fastcdc-v1` spec), returning contiguous descriptors.
     async fn chunk_nar_file(

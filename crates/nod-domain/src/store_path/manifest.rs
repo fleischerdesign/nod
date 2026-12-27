@@ -344,6 +344,7 @@ impl StorePathMetadata {
         }
         if let Some(ca) = &self.ca {
             validate_ca_field(ca)?;
+            crate::store_path::ca::verify_metadata_ca_static(self)?;
         }
         validate_sig_list(&self.signatures)?;
         Ok(())
@@ -486,6 +487,7 @@ impl StorePathManifest {
         }
         if let Some(ca) = &self.ca {
             validate_ca_field(ca)?;
+            crate::store_path::ca::verify_manifest_ca_static(self)?;
         }
         validate_sig_list(&self.sigs)?;
         self.provenance.validate()?;
@@ -660,6 +662,12 @@ impl StorePathManifestHeader {
         }
         if let Some(ca) = &self.ca {
             validate_ca_field(ca)?;
+            crate::store_path::ca::verify_store_path_ca_static(
+                &self.store_path,
+                &self.references,
+                ca,
+                self.nar_hash,
+            )?;
         }
         validate_sig_list(&self.sigs)?;
         self.provenance.validate()?;

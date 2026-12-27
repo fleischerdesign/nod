@@ -140,6 +140,18 @@ impl FakeNix {
         signer: Option<&NixSigningKey>,
     ) -> String {
         let store_path = path(name);
+        self.add_path_at(&store_path, content, references, ca, signer)
+    }
+
+    fn add_path_at(
+        &self,
+        store_path: &str,
+        content: &[u8],
+        references: &[&str],
+        ca: Option<&str>,
+        signer: Option<&NixSigningKey>,
+    ) -> String {
+        let store_path = store_path.to_string();
         let mut refs: Vec<String> = references.iter().map(|item| (*item).to_string()).collect();
         refs.sort();
         refs.dedup();
@@ -518,6 +530,32 @@ impl StorePathNixPort for FakeNix {
             // callers use non-empty fixtures.
         }
         Ok(chunks)
+    }
+
+    async fn validate_nar_file(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<(), StorePathError> {
+        let metadata = std::fs::metadata(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot stat NAR file: {error}")))?;
+        if limits.max_nar_bytes > 0 && metadata.len() > limits.max_nar_bytes {
+            return Err(StorePathError::Limit("nar too large".into()));
+        }
+        Ok(())
+    }
+
+    async fn flat_nar_content_digest(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<Option<NixSha256>, StorePathError> {
+        let bytes = std::fs::read(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot read NAR: {error}")))?;
+        if limits.max_nar_bytes > 0 && bytes.len() as u64 > limits.max_nar_bytes {
+            return Err(StorePathError::Limit("nar too large".into()));
+        }
+        Ok(Some(NixSha256::of_bytes(&bytes)))
     }
 
     async fn available_bytes(&self) -> Result<u64, StorePathError> {
@@ -1913,11 +1951,15 @@ async fn manifest_trust_nix_signatures_and_ca_exemption_matrix() {
     let signed = source
         .nix
         .add_path("signed", b"signed-path-content", &[], None, Some(&signer));
-    let ca_path = source.nix.add_path(
-        "ca-path",
+    let ca_digest = NixSha256::of_bytes(b"content-addressed-path");
+    let ca_field = format!("fixed:r:{}", ca_digest.to_narinfo());
+    let ca_store_path =
+        nod_domain::store_path::derive_ca_store_path(&ca_field, "ca-path", &[], ca_digest).unwrap();
+    let ca_path = source.nix.add_path_at(
+        &ca_store_path,
         b"content-addressed-path",
         &[],
-        Some("fixed:r:sha256:abc"),
+        Some(&ca_field),
         None,
     );
     let root = source.nix.add_path(

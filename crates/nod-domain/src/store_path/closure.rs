@@ -75,6 +75,7 @@ impl StoreClosureEntry {
         validate_sig_list(&self.sigs)?;
         if let Some(ca) = &self.ca {
             validate_ca_field(ca)?;
+            crate::store_path::ca::verify_closure_entry_ca_static(self)?;
         }
         if self.content_addressed != self.ca.is_some() {
             return Err(StorePathError::Invalid(format!(
@@ -859,10 +860,24 @@ mod tests {
         let mut changed = entries.clone();
         changed[1].references = vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-other".into()];
         assert_ne!(closure_digest(root, &changed, &limits).unwrap(), digest);
-        let mut changed = entries;
-        changed[0].ca = Some("fixed:r:sha256:abc".into());
-        changed[0].content_addressed = true;
-        assert_ne!(closure_digest(root, &changed, &limits).unwrap(), digest);
+        let roots = entries;
+        let ca_hash = NixSha256::of_bytes(b"ca-content");
+        let ca = format!("fixed:r:{}", ca_hash.to_narinfo());
+        let ca_path = crate::store_path::derive_ca_store_path(&ca, "ca", &[], ca_hash).unwrap();
+        let ca_entry = StoreClosureEntry {
+            path: ca_path.clone(),
+            references: Vec::new(),
+            deriver: None,
+            nar_hash: ca_hash,
+            nar_size: 10,
+            sigs: Vec::new(),
+            ca: Some(ca),
+            content_addressed: true,
+        };
+        let ca_root = entry(&roots[1].path, &[&ca_path], b"root");
+        let mut changed = vec![ca_entry, ca_root];
+        changed.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_ne!(closure_digest(&root, &changed, &limits).unwrap(), digest);
     }
 
     #[test]

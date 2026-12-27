@@ -415,7 +415,7 @@ fn narinfo_parse_serialize_roundtrip_and_framing_edges() {
             },
             sigs: Vec::new(),
             ca: if seed % 5 == 0 {
-                Some(format!("text:sha256-{}", "A".repeat(43)))
+                Some("text:sha256:1yrab2k3yya8g4vip5dz8ry61jwbmnpmy3hsfxk03j6883sy0smc".into())
             } else {
                 None
             },

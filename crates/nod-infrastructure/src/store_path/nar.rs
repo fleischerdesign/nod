@@ -8,7 +8,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use nod_domain::store_path::StorePathError;
+use nod_domain::store_path::{NixSha256, StorePathError};
+use sha2::{Digest, Sha256};
 
 /// NAR validation bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,15 +43,21 @@ struct NarReader<R: Read> {
     entries: usize,
     bytes_read: u64,
     limits: NarValidationLimits,
+    capture_flat_content: bool,
+    root_regular_hasher: Option<Sha256>,
+    root_regular_content_digest: Option<NixSha256>,
 }
 
 impl<R: Read> NarReader<R> {
-    fn new(inner: R, limits: NarValidationLimits) -> Self {
+    fn new(inner: R, limits: NarValidationLimits, capture_flat_content: bool) -> Self {
         Self {
             inner,
             entries: 0,
             bytes_read: 0,
             limits,
+            capture_flat_content,
+            root_regular_hasher: None,
+            root_regular_content_digest: None,
         }
     }
 
@@ -105,7 +112,7 @@ impl<R: Read> NarReader<R> {
             .map_err(|_| StorePathError::Invalid("NAR token is not valid UTF-8".into()))
     }
 
-    fn skip_contents(&mut self, max_len: u64) -> Result<(), StorePathError> {
+    fn skip_contents(&mut self, max_len: u64, hash_contents: bool) -> Result<(), StorePathError> {
         let len = self.read_u64()?;
         if len > max_len {
             return Err(StorePathError::Limit(format!(
@@ -117,6 +124,11 @@ impl<R: Read> NarReader<R> {
         while remaining > 0 {
             let take = remaining.min(buffer.len() as u64) as usize;
             self.read_exact(&mut buffer[..take])?;
+            if hash_contents {
+                if let Some(hasher) = self.root_regular_hasher.as_mut() {
+                    hasher.update(&buffer[..take]);
+                }
+            }
             remaining -= take as u64;
         }
         let padding = (8 - (len as usize % 8)) % 8;
@@ -155,6 +167,10 @@ impl<R: Read> NarReader<R> {
         let kind = self.read_string(32)?;
         match kind.as_str() {
             "regular" => {
+                let root_regular = depth == 0 && self.capture_flat_content;
+                if root_regular {
+                    self.root_regular_hasher = Some(Sha256::new());
+                }
                 let mut saw_contents = false;
                 loop {
                     let token = self.read_string(64)?;
@@ -174,7 +190,7 @@ impl<R: Read> NarReader<R> {
                                     "NAR regular file has duplicate contents".into(),
                                 ));
                             }
-                            self.skip_contents(self.limits.max_file_bytes)?;
+                            self.skip_contents(self.limits.max_file_bytes, root_regular)?;
                             saw_contents = true;
                         }
                         other => {
@@ -188,6 +204,14 @@ impl<R: Read> NarReader<R> {
                     return Err(StorePathError::Invalid(
                         "NAR regular file missing contents".into(),
                     ));
+                }
+                if root_regular {
+                    if let Some(hasher) = self.root_regular_hasher.take() {
+                        let digest = hasher.finalize();
+                        let mut bytes = [0u8; 32];
+                        bytes.copy_from_slice(&digest);
+                        self.root_regular_content_digest = Some(NixSha256::from_bytes(bytes));
+                    }
                 }
             }
             "symlink" => {
@@ -287,7 +311,15 @@ pub fn validate_nar_reader_with_limits<R: Read>(
     reader: R,
     limits: &NarValidationLimits,
 ) -> Result<(), StorePathError> {
-    let mut nar = NarReader::new(reader, *limits);
+    validate_nar_reader_internal(reader, limits, false).map(|_| ())
+}
+
+fn validate_nar_reader_internal<R: Read>(
+    reader: R,
+    limits: &NarValidationLimits,
+    capture_flat_content: bool,
+) -> Result<Option<NixSha256>, StorePathError> {
+    let mut nar = NarReader::new(reader, *limits, capture_flat_content);
     if nar.read_string(64)? != "nix-archive-1" {
         return Err(StorePathError::Invalid(
             "NAR archive does not start with nix-archive-1".into(),
@@ -296,7 +328,7 @@ pub fn validate_nar_reader_with_limits<R: Read>(
     nar.parse_node(0)?;
     let mut trailing = [0u8; 1];
     match nar.inner.read(&mut trailing) {
-        Ok(0) => Ok(()),
+        Ok(0) => Ok(nar.root_regular_content_digest),
         Ok(_) => Err(StorePathError::Invalid(
             "trailing bytes after NAR root node".into(),
         )),
@@ -319,6 +351,24 @@ pub fn validate_nar_file_with_limits(
     path: &Path,
     limits: &NarValidationLimits,
 ) -> Result<(), StorePathError> {
+    inspect_nar_file(path, limits, false).map(|_| ())
+}
+
+/// Validates a raw NAR file and, when its root node is a regular file,
+/// returns the SHA-256 of the root file's raw contents (used for Nix
+/// `text:` or flat `fixed:` content-address verification).
+pub fn flat_content_digest_file(
+    path: &Path,
+    limits: &NarValidationLimits,
+) -> Result<Option<NixSha256>, StorePathError> {
+    inspect_nar_file(path, limits, true)
+}
+
+fn inspect_nar_file(
+    path: &Path,
+    limits: &NarValidationLimits,
+    capture_flat_content: bool,
+) -> Result<Option<NixSha256>, StorePathError> {
     let file = File::open(path).map_err(|error| {
         StorePathError::Io(format!("cannot open NAR file {}: {error}", path.display()))
     })?;
@@ -334,7 +384,7 @@ pub fn validate_nar_file_with_limits(
             )));
         }
     }
-    validate_nar_reader_with_limits(BufReader::new(file), limits)
+    validate_nar_reader_internal(BufReader::new(file), limits, capture_flat_content)
 }
 
 #[cfg(test)]

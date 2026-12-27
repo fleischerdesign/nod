@@ -4,16 +4,25 @@
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::ports::store_path::{StorePathNixPort, StorePathSourcePort};
 use nod_domain::store_path::{
-    validate_closure, ClosureDigestAccumulator, NarChunk, StoreClosureEntry, StorePathCancellation,
-    StorePathError, StorePathLimits, StorePathManifest, StorePathManifestChunkPage,
-    StorePathManifestHeader, StorePathManifestRequest, StorePathSource, StoreTrustPolicy,
+    validate_closure, verify_manifest_ca_static, CaBinding, ClosureDigestAccumulator,
+    ManifestTrustOutcome, NarChunk, StoreClosureEntry, StorePathCancellation, StorePathError,
+    StorePathLimits, StorePathManifest, StorePathManifestChunkPage, StorePathManifestRequest,
+    StorePathSource, StoreTrustPolicy,
 };
+
+/// Fetched, verified manifest plus any pending flat/text content-address
+/// proof that the caller must verify against the NAR content before import.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedManifest {
+    pub(crate) manifest: StorePathManifest,
+    pub(crate) pending_ca: Option<CaBinding>,
+}
 
 /// Fetches a manifest header + descriptor pages, reconstructs and validates
 /// the canonical manifest, verifies its hash/signature/metadata binding and
 /// Nix signatures under `trust`.
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_verified_manifest(
+pub(crate) async fn fetch_verified_manifest(
     source_port: &dyn StorePathSourcePort,
     source: &StorePathSource,
     request: &StorePathManifestRequest,
@@ -21,13 +30,13 @@ pub async fn fetch_verified_manifest(
     limits: &StorePathLimits,
     trust: &StoreTrustPolicy,
     cancellation: &StorePathCancellation,
-) -> Result<(StorePathManifest, StorePathManifestHeader), StorePathError> {
+) -> Result<VerifiedManifest, StorePathError> {
     request.validate()?;
     cancellation.check()?;
     let mut stream = source_port
         .open_manifest_stream(source, request, limits)
         .await?;
-    let result: Result<(StorePathManifest, StorePathManifestHeader), StorePathError> = async {
+    let result: Result<VerifiedManifest, StorePathError> = async {
         let header = stream.header().clone();
         header.validate(limits)?;
         if header.request_id != request.request_id
@@ -116,8 +125,21 @@ pub async fn fetch_verified_manifest(
                 "manifest NAR hash/size does not match closure entry".into(),
             ));
         }
-        trust.verify_manifest(source.node_id, &manifest, expected_entry)?;
-        Ok((manifest, header))
+        let trust_outcome =
+            trust.verify_manifest_deferred_ca(source.node_id, &manifest, expected_entry)?;
+        let static_binding = verify_manifest_ca_static(&manifest)?;
+        let pending_ca = match trust_outcome {
+            ManifestTrustOutcome::PendingCaContent(binding) => Some(binding),
+            ManifestTrustOutcome::Verified => match static_binding {
+                Some(binding) if binding.requires_content_proof() => Some(binding),
+                _ => None,
+            },
+        };
+        let _ = header;
+        Ok(VerifiedManifest {
+            manifest,
+            pending_ca,
+        })
     }
     .await;
     let _ = stream.close().await;

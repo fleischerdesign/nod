@@ -8,6 +8,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::NodeId;
+use crate::store_path::ca::{verify_manifest_ca_static, CaBinding};
+
+/// Result of trust verification when a flat/text CA path may still need a
+/// content-digest proof before import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestTrustOutcome {
+    /// Node signature/trust and Nix signature (or verified CA exemption) pass.
+    Verified,
+    /// Node/manifest binding passed; flat/text CA exemption requires the
+    /// caller to verify the root-file content digest before import.
+    PendingCaContent(CaBinding),
+}
 use crate::store_path::closure::{StoreClosureEntry, StoreClosurePage};
 use crate::store_path::error::StorePathError;
 use crate::store_path::manifest::StorePathManifest;
@@ -135,6 +147,66 @@ impl StoreTrustPolicy {
         manifest: &StorePathManifest,
         expected_entry: &StoreClosureEntry,
     ) -> Result<(), StorePathError> {
+        self.verify_manifest_with_required_content(source_node, manifest, expected_entry, None)
+    }
+
+    /// Verifies a manifest with an optional verified raw-content digest for
+    /// flat/text content-addressed paths.
+    pub fn verify_manifest_with_required_content(
+        &self,
+        source_node: NodeId,
+        manifest: &StorePathManifest,
+        expected_entry: &StoreClosureEntry,
+        content_digest: Option<NixSha256>,
+    ) -> Result<(), StorePathError> {
+        self.verify_manifest_metadata(source_node, manifest, expected_entry)?;
+        self.verify_manifest_nix_signatures_with_content(manifest, content_digest)
+    }
+
+    /// Verifies a manifest and returns a pending content proof when a flat or
+    /// text `ca` field still needs the verified root-file digest before an
+    /// exemption can be granted. All node signature/metadata binding checks
+    /// are performed before returning `PendingCaContent`.
+    pub fn verify_manifest_deferred_ca(
+        &self,
+        source_node: NodeId,
+        manifest: &StorePathManifest,
+        expected_entry: &StoreClosureEntry,
+    ) -> Result<ManifestTrustOutcome, StorePathError> {
+        self.verify_manifest_metadata(source_node, manifest, expected_entry)?;
+        self.validate()?;
+        if !self.require_nix_signatures {
+            return Ok(ManifestTrustOutcome::Verified);
+        }
+        if let Some(_ca) = &manifest.ca {
+            if self.content_addressed_exempt {
+                let binding = verify_manifest_ca_static(manifest).map_err(|error| {
+                    StorePathError::TrustNix(format!(
+                        "content-addressed binding is invalid: {}",
+                        error.detail()
+                    ))
+                })?;
+                match binding {
+                    Some(CaBinding::NarHashBound) => return Ok(ManifestTrustOutcome::Verified),
+                    Some(CaBinding::NeedsContentProof { .. }) => {
+                        return Ok(ManifestTrustOutcome::PendingCaContent(
+                            binding.expect("checked Some"),
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.verify_manifest_nix_signatures_with_content(manifest, None)?;
+        Ok(ManifestTrustOutcome::Verified)
+    }
+
+    fn verify_manifest_metadata(
+        &self,
+        source_node: NodeId,
+        manifest: &StorePathManifest,
+        expected_entry: &StoreClosureEntry,
+    ) -> Result<(), StorePathError> {
         self.verify_source_node(source_node)?;
         if manifest.serving_node_id != source_node {
             return Err(StorePathError::TrustSignature(format!(
@@ -182,22 +254,72 @@ impl StoreTrustPolicy {
                 "manifest ca field does not match closure entry".into(),
             ));
         }
-        self.verify_manifest_nix_signatures(manifest)?;
         Ok(())
     }
 
+    /// Verifies a pending flat/text content-address proof before import or
+    /// acceptance.
+    pub fn verify_pending_ca_content(
+        &self,
+        pending: CaBinding,
+        content_digest: NixSha256,
+    ) -> Result<(), StorePathError> {
+        pending
+            .verify_content_digest(content_digest)
+            .map_err(|error| {
+                StorePathError::TrustNix(format!(
+                    "content-addressed path content proof failed: {}",
+                    error.detail()
+                ))
+            })
+    }
+
     /// Verifies Nix signatures on a manifest under this policy (CA exemption
-    /// and revocation rules included).
+    /// and revocation rules included). Flat/text CA paths fail closed unless
+    /// a verified content digest is supplied via
+    /// [`Self::verify_manifest_nix_signatures_with_content`].
     pub fn verify_manifest_nix_signatures(
         &self,
         manifest: &StorePathManifest,
+    ) -> Result<(), StorePathError> {
+        self.verify_manifest_nix_signatures_with_content(manifest, None)
+    }
+
+    /// Verifies Nix signatures with an optional verified raw-content digest
+    /// for flat/text CA paths.
+    pub fn verify_manifest_nix_signatures_with_content(
+        &self,
+        manifest: &StorePathManifest,
+        content_digest: Option<NixSha256>,
     ) -> Result<(), StorePathError> {
         self.validate()?;
         if !self.require_nix_signatures {
             return Ok(());
         }
-        if manifest.ca.is_some() && self.content_addressed_exempt {
-            return Ok(());
+        if let Some(_ca) = &manifest.ca {
+            if self.content_addressed_exempt {
+                let binding = verify_manifest_ca_static(manifest).map_err(|error| {
+                    StorePathError::TrustNix(format!(
+                        "content-addressed binding is invalid: {}",
+                        error.detail()
+                    ))
+                })?;
+                match binding {
+                    Some(CaBinding::NarHashBound) => return Ok(()),
+                    Some(CaBinding::NeedsContentProof { .. }) => {
+                        let binding = binding.expect("checked Some");
+                        let Some(digest) = content_digest else {
+                            return Err(StorePathError::TrustNix(format!(
+                                "content-addressed path `{}` requires a verified content digest",
+                                manifest.store_path
+                            )));
+                        };
+                        self.verify_pending_ca_content(binding, digest)?;
+                        return Ok(());
+                    }
+                    None => {}
+                }
+            }
         }
         let fingerprint = manifest.fingerprint()?;
         match verify_nix_signatures_with_revocation(
@@ -715,8 +837,16 @@ mod tests {
             .unwrap();
 
         // CA path exempt when configured, still requires signature if exemption off.
-        let mut ca_entry = entry;
-        ca_entry.ca = Some("fixed:r:sha256:abc".into());
+        let ca_nar_hash = NixSha256::of_bytes(b"ca-nar-bytes");
+        let ca = format!("fixed:r:{}", ca_nar_hash.to_narinfo());
+        let ca_path =
+            crate::store_path::derive_ca_store_path(&ca, "ca-root", &[], ca_nar_hash).unwrap();
+        let mut ca_entry = entry.clone();
+        ca_entry.path = ca_path;
+        ca_entry.nar_hash = ca_nar_hash;
+        ca_entry.nar_size = 10;
+        ca_entry.references = Vec::new();
+        ca_entry.ca = Some(ca.clone());
         ca_entry.content_addressed = true;
         let mut ca_manifest = manifest_for(&ca_entry);
         ca_manifest.sigs = Vec::new();
@@ -724,7 +854,7 @@ mod tests {
         policy
             .verify_manifest(node_key(1).node_id(), &ca_manifest, &ca_entry)
             .unwrap();
-        let mut strict = policy;
+        let mut strict = policy.clone();
         strict.content_addressed_exempt = false;
         assert_eq!(
             strict
@@ -733,6 +863,82 @@ mod tests {
                 .code(),
             "store.trust.nix"
         );
+
+        // Forged/mismatched CA fields fail closed under require_nix_signatures.
+        let mut forged_entry = ca_entry.clone();
+        forged_entry.nar_hash = NixSha256::of_bytes(b"other-nar");
+        let mut forged_manifest = manifest_for(&forged_entry);
+        forged_manifest.sigs = Vec::new();
+        forged_manifest.sign(&node_key(1)).unwrap();
+        assert_eq!(
+            policy
+                .verify_manifest(node_key(1).node_id(), &forged_manifest, &forged_entry)
+                .unwrap_err()
+                .code(),
+            "store.trust.nix"
+        );
+        // Valid grammar but wrong store path derivation fails closed.
+        let mut wrong_path_entry = ca_entry.clone();
+        wrong_path_entry.path = PATH.into();
+        let mut wrong_path_manifest = manifest_for(&wrong_path_entry);
+        wrong_path_manifest.sigs = Vec::new();
+        wrong_path_manifest.sign(&node_key(1)).unwrap();
+        assert_eq!(
+            policy
+                .verify_manifest(
+                    node_key(1).node_id(),
+                    &wrong_path_manifest,
+                    &wrong_path_entry
+                )
+                .unwrap_err()
+                .code(),
+            "store.trust.nix"
+        );
+
+        // Flat/text CA paths require a verified content digest; unverified
+        // source strings never grant an exemption.
+        let content_digest = NixSha256::of_bytes(b"flat-file-bytes");
+        let flat_ca = format!("fixed:{}", content_digest.to_narinfo());
+        let flat_path = crate::store_path::derive_ca_store_path(
+            &flat_ca,
+            "flat",
+            &[],
+            NixSha256::of_bytes(b"nar"),
+        )
+        .unwrap();
+        let mut flat_entry = entry.clone();
+        flat_entry.path = flat_path;
+        flat_entry.references = Vec::new();
+        flat_entry.nar_hash = NixSha256::of_bytes(b"nar");
+        flat_entry.nar_size = 10;
+        flat_entry.ca = Some(flat_ca);
+        flat_entry.content_addressed = true;
+        let mut flat_manifest = manifest_for(&flat_entry);
+        flat_manifest.sigs = Vec::new();
+        flat_manifest.sign(&node_key(1)).unwrap();
+        assert_eq!(
+            policy
+                .verify_manifest(node_key(1).node_id(), &flat_manifest, &flat_entry)
+                .unwrap_err()
+                .code(),
+            "store.trust.nix"
+        );
+        policy
+            .verify_manifest_with_required_content(
+                node_key(1).node_id(),
+                &flat_manifest,
+                &flat_entry,
+                Some(content_digest),
+            )
+            .unwrap();
+        assert!(policy
+            .verify_manifest_with_required_content(
+                node_key(1).node_id(),
+                &flat_manifest,
+                &flat_entry,
+                Some(NixSha256::of_bytes(b"wrong-content")),
+            )
+            .is_err());
     }
 
     #[test]

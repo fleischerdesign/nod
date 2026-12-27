@@ -31,7 +31,7 @@ use nod_domain::time::now;
 
 use super::fetch_plan::{chunk_batches, ordered_sources, staging_overhead};
 use super::plan::{ClosurePlan, ClosureSpool, ClosureSpoolWriter};
-use super::verify::{fetch_verified_manifest, verify_local_closure_spool};
+use super::verify::{fetch_verified_manifest, verify_local_closure_spool, VerifiedManifest};
 use super::StoreDistributionService;
 
 struct PullJournalKey {
@@ -721,7 +721,7 @@ impl StoreDistributionService {
         sources: &[StorePathSource],
         preferred_source: Option<NodeId>,
         cancellation: &StorePathCancellation,
-    ) -> Result<(StorePathManifest, NodeId), StorePathError> {
+    ) -> Result<(VerifiedManifest, NodeId), StorePathError> {
         let Some(source_port) = self.ports.source.clone() else {
             return Err(StorePathError::Unavailable(
                 "no store-path source transport is configured".into(),
@@ -782,8 +782,8 @@ impl StoreDistributionService {
                 )
                 .await
                 {
-                    Ok((manifest, _header)) => {
-                        return Ok((manifest, source.node_id));
+                    Ok(verified) => {
+                        return Ok((verified, source.node_id));
                     }
                     Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
                     Err(error) => {
@@ -851,7 +851,7 @@ impl StoreDistributionService {
                 ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Manifest)
             },
         );
-        let (mut manifest, source_node) = self
+        let (verified_manifest, source_node) = self
             .fetch_manifest_with_fallback(
                 root,
                 closure_digest,
@@ -861,6 +861,8 @@ impl StoreDistributionService {
                 cancellation,
             )
             .await?;
+        let mut manifest = verified_manifest.manifest;
+        let mut pending_ca = verified_manifest.pending_ca;
         let mut manifest_hash = manifest.manifest_hash()?;
         let mut manifest_source = source_node;
         let needs = super::fetch_plan::staged_chunk_needs(&manifest.chunks);
@@ -946,7 +948,8 @@ impl StoreDistributionService {
                         )
                         .await
                         {
-                            Ok((new_manifest, _)) => {
+                            Ok(verified_new) => {
+                                let new_manifest = verified_new.manifest;
                                 if new_manifest.chunks != manifest.chunks
                                     || new_manifest.nar_hash != manifest.nar_hash
                                     || new_manifest.nar_size != manifest.nar_size
@@ -957,6 +960,7 @@ impl StoreDistributionService {
                                 }
                                 manifest_hash = new_manifest.manifest_hash()?;
                                 manifest = new_manifest;
+                                pending_ca = verified_new.pending_ca;
                                 manifest_source = source.node_id;
                                 preferred = Some(source.node_id);
                             }
@@ -1106,6 +1110,22 @@ impl StoreDistributionService {
                 )
                 .await
                 .map_err(normalize_io)?;
+            if let Some(binding) = pending_ca {
+                let content_digest = self
+                    .ports
+                    .nix
+                    .flat_nar_content_digest(&temp, &self.options.limits.paths)
+                    .await?
+                    .ok_or_else(|| {
+                        StorePathError::Invalid(
+                            "flat/text content-addressed path NAR root must be a regular file"
+                                .into(),
+                        )
+                    })?;
+                self.options
+                    .trust
+                    .verify_pending_ca_content(binding, content_digest)?;
+            }
             cancellation.check()?;
             emit_progress(progress, StorePathProgress {
                 phase: nod_domain::store_path::StorePathPhase::Import,

@@ -468,6 +468,32 @@ impl StorePathNixPort for BenchNix {
         Ok(chunks)
     }
 
+    async fn validate_nar_file(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<(), StorePathError> {
+        let metadata = std::fs::metadata(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot stat NAR file: {error}")))?;
+        if limits.max_nar_bytes > 0 && metadata.len() > limits.max_nar_bytes {
+            return Err(StorePathError::Limit("nar too large".into()));
+        }
+        Ok(())
+    }
+
+    async fn flat_nar_content_digest(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<Option<NixSha256>, StorePathError> {
+        let bytes = std::fs::read(nar_path)
+            .map_err(|error| StorePathError::Io(format!("cannot read NAR: {error}")))?;
+        if limits.max_nar_bytes > 0 && bytes.len() as u64 > limits.max_nar_bytes {
+            return Err(StorePathError::Limit("nar too large".into()));
+        }
+        Ok(Some(NixSha256::of_bytes(&bytes)))
+    }
+
     async fn available_bytes(&self) -> Result<u64, StorePathError> {
         Ok(64 * 1024 * 1024 * 1024)
     }

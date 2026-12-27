@@ -797,20 +797,61 @@ impl CacheTrustPolicy {
         Ok(())
     }
 
-    /// Verifies Nix signatures for a manifest, preserving CA exemptions.
+    /// Verifies Nix signatures for a manifest, preserving strict CA
+    /// exemptions (flat/text CA paths fail closed without content proof).
     pub fn verify_nix_signatures(&self, manifest: &StorePathManifest) -> Result<(), ArtifactError> {
         self.verify_nix_signatures_with_revoked(manifest, &BTreeSet::new())
     }
 
     /// Verifies Nix signatures while excluding revoked key ids (fail-closed).
+    /// Flat/text CA paths require a verified content digest through
+    /// [`Self::verify_nix_signatures_with_revoked_and_content`].
     pub fn verify_nix_signatures_with_revoked(
         &self,
         manifest: &StorePathManifest,
         revoked_key_names: &BTreeSet<String>,
     ) -> Result<(), ArtifactError> {
+        self.verify_nix_signatures_with_revoked_and_content(manifest, revoked_key_names, None)
+    }
+
+    /// Verifies Nix signatures with an optional verified raw-content digest
+    /// for flat/text CA paths.
+    pub fn verify_nix_signatures_with_revoked_and_content(
+        &self,
+        manifest: &StorePathManifest,
+        revoked_key_names: &BTreeSet<String>,
+        content_digest: Option<NixSha256>,
+    ) -> Result<(), ArtifactError> {
         self.validate()?;
-        if self.allow_unsigned || !self.require_nix_signatures || manifest.ca.is_some() {
+        if self.allow_unsigned || !self.require_nix_signatures {
             return Ok(());
+        }
+        if manifest.ca.is_some() {
+            let binding =
+                crate::store_path::ca::verify_manifest_ca_static(manifest).map_err(|error| {
+                    cache_trust_nix(format!(
+                        "content-addressed binding for {} is invalid: {}",
+                        manifest.store_path,
+                        error.detail()
+                    ))
+                })?;
+            match binding {
+                Some(crate::store_path::ca::CaBinding::NarHashBound) => return Ok(()),
+                Some(crate::store_path::ca::CaBinding::NeedsContentProof { .. }) => {
+                    let Some(digest) = content_digest else {
+                        return Err(cache_trust_nix(format!(
+                            "content-addressed path {} requires a verified content digest",
+                            manifest.store_path
+                        )));
+                    };
+                    binding
+                        .expect("checked Some above")
+                        .verify_content_digest(digest)
+                        .map_err(|error| cache_trust_nix(error.detail()))?;
+                    return Ok(());
+                }
+                None => {}
+            }
         }
         let fingerprint = manifest.cache_fingerprint()?;
         let revoked: Vec<String> = revoked_key_names.iter().cloned().collect();
@@ -1935,8 +1976,37 @@ mod tests {
         manifest.provenance.builder_node_id =
             Some(NodeKeypair::from_secret_bytes([8; 32]).node_id());
         assert!(policy.verify_manifest(&manifest).is_err());
-        manifest.ca = Some("fixed:sha256:abc".into());
+        // Valid recursive CA binding is exempt when signed path metadata is
+        // consistent; malformed or mismatched CA strings fail closed.
+        let nar_hash = manifest.nar_hash;
+        let ca = format!("fixed:r:{}", nar_hash.to_narinfo());
+        let ca_path =
+            crate::store_path::derive_ca_store_path(&ca, "ca-root", &[], nar_hash).unwrap();
+        let previous_path = manifest.store_path.clone();
+        let previous_refs = manifest.references.clone();
+        manifest.store_path = ca_path;
+        manifest.references = Vec::new();
+        manifest.ca = Some(ca.clone());
         policy.verify_nix_signatures(&manifest).unwrap();
+        manifest.ca = Some(format!("fixed:sha256:{}", nar_hash.to_narinfo()));
+        assert!(policy.verify_nix_signatures(&manifest).is_err());
+        let flat_digest = NixSha256::of_bytes(b"flat-content");
+        let flat_ca = format!("fixed:{}", flat_digest.to_narinfo());
+        manifest.store_path =
+            crate::store_path::derive_ca_store_path(&flat_ca, "ca-root", &[], nar_hash).unwrap();
+        manifest.ca = Some(flat_ca.clone());
+        assert!(policy.verify_nix_signatures(&manifest).is_err());
+        policy
+            .verify_nix_signatures_with_revoked_and_content(
+                &manifest,
+                &BTreeSet::new(),
+                Some(flat_digest),
+            )
+            .unwrap();
+        manifest.ca = Some("fixed:sha256:abc".into());
+        assert!(policy.verify_nix_signatures(&manifest).is_err());
+        manifest.store_path = previous_path;
+        manifest.references = previous_refs;
         manifest.ca = None;
         assert!(policy.verify_nix_signatures(&manifest).is_err());
         policy.allow_unsigned = true;

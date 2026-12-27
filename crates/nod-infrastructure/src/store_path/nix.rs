@@ -517,6 +517,25 @@ impl LocalStorePathNix {
             ..Default::default()
         };
         validate_nar_file_with_limits(nar_path, &nar_limits)?;
+        if let Some(ca) = &metadata.ca {
+            let binding = nod_domain::store_path::verify_store_path_ca_static(
+                &metadata.store_path,
+                &metadata.references,
+                ca,
+                metadata.nar_hash,
+            )?;
+            if binding.requires_content_proof() {
+                let digest =
+                    crate::store_path::nar::flat_content_digest_file(nar_path, &nar_limits)?
+                        .ok_or_else(|| {
+                            StorePathError::Invalid(
+                                "flat/text content-addressed path NAR root must be a regular file"
+                                    .into(),
+                            )
+                        })?;
+                binding.verify_content_digest(digest)?;
+            }
+        }
         self.add_to_store_nar(nar_path, metadata).await?;
         let local = self
             .query_path_metadata_opt(&metadata.store_path)
@@ -1267,6 +1286,44 @@ impl StorePathNixPort for LocalStorePathNix {
         self.import_nar_metadata(nar_path, &metadata, limits).await
     }
 
+    async fn validate_nar_file(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<(), StorePathError> {
+        limits.validate()?;
+        let path = nar_path.to_path_buf();
+        let max_nar_bytes = limits.max_nar_bytes;
+        tokio::task::spawn_blocking(move || {
+            let nar_limits = NarValidationLimits {
+                max_nar_bytes,
+                ..Default::default()
+            };
+            validate_nar_file_with_limits(&path, &nar_limits)
+        })
+        .await
+        .map_err(|error| StorePathError::Io(format!("NAR validation task failed: {error}")))?
+    }
+
+    async fn flat_nar_content_digest(
+        &self,
+        nar_path: &Path,
+        limits: &StorePathLimits,
+    ) -> Result<Option<NixSha256>, StorePathError> {
+        limits.validate()?;
+        let path = nar_path.to_path_buf();
+        let max_nar_bytes = limits.max_nar_bytes;
+        tokio::task::spawn_blocking(move || {
+            let nar_limits = NarValidationLimits {
+                max_nar_bytes,
+                ..Default::default()
+            };
+            crate::store_path::nar::flat_content_digest_file(&path, &nar_limits)
+        })
+        .await
+        .map_err(|error| StorePathError::Io(format!("NAR validation task failed: {error}")))?
+    }
+
     async fn chunk_nar_file(
         &self,
         nar_path: &Path,
@@ -1473,7 +1530,15 @@ mod tests {
     #[test]
     fn parses_lix_array_and_nix_233_object_shapes() {
         let base = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-base";
-        let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        let nar_hash = NixSha256::of_bytes(b"nar");
+        let ca = format!("fixed:r:{}", nar_hash.to_narinfo());
+        let root = nod_domain::store_path::derive_ca_store_path(
+            &ca,
+            "root",
+            std::slice::from_ref(&base.to_string()),
+            nar_hash,
+        )
+        .unwrap();
         let array = serde_json::json!([
             {
                 "path": base,
@@ -1484,12 +1549,12 @@ mod tests {
             },
             {
                 "path": root,
-                "narHash": "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
+                "narHash": nar_hash.to_sri(),
                 "narSize": 20,
                 "references": [base],
                 "deriver": "unknown-deriver",
                 "signatures": [],
-                "ca": "fixed:r:sha256:abc"
+                "ca": ca
             },
             {"path": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gone", "valid": false}
         ])
@@ -1499,10 +1564,10 @@ mod tests {
         assert_eq!(parsed[1].store_path, root);
         assert_eq!(parsed[1].references, vec![base.to_string()]);
         assert_eq!(parsed[1].deriver, None);
-        assert_eq!(parsed[1].ca.as_deref(), Some("fixed:r:sha256:abc"));
+        assert_eq!(parsed[1].ca.as_deref(), Some(ca.as_str()));
 
         let base_name = "0123456789abcdfghijklmnpqrsvwxyz-base";
-        let root_name = "0123456789abcdfghijklmnpqrsvwxyz-root";
+        let root_name = root.strip_prefix("/nix/store/").unwrap();
         let format2 = serde_json::json!({
             "storeDir": "/nix/store",
             "version": 2,
@@ -1514,10 +1579,10 @@ mod tests {
                     "signatures": []
                 },
                 root_name: {
-                    "narHash": "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
+                    "narHash": nar_hash.to_sri(),
                     "narSize": 20,
                     "references": [base],
-                    "ca": "fixed:r:sha256:abc"
+                    "ca": ca
                 }
             }
         })

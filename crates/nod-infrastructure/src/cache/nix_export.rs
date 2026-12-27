@@ -329,7 +329,15 @@ mod tests {
     #[test]
     fn parses_nix_path_info_shapes_into_store_metadata() {
         let base = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-base";
-        let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        let nar_hash = nod_domain::store_path::NixSha256::of_bytes(b"nar");
+        let ca = format!("fixed:r:{}", nar_hash.to_narinfo());
+        let root_path = nod_domain::store_path::derive_ca_store_path(
+            &ca,
+            "root",
+            std::slice::from_ref(&base.to_string()),
+            nar_hash,
+        )
+        .unwrap();
         let raw = serde_json::json!([
             {
                 "path": base,
@@ -340,13 +348,13 @@ mod tests {
                 "signatures": []
             },
             {
-                "path": root,
-                "narHash": "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
+                "path": root_path,
+                "narHash": nar_hash.to_sri(),
                 "narSize": 20,
                 "references": [base],
                 "deriver": "unknown-deriver",
                 "signatures": [],
-                "ca": "fixed:sha256:abc"
+                "ca": ca
             }
         ])
         .to_string();
@@ -362,11 +370,11 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         let root = parsed
             .iter()
-            .find(|entry| entry.store_path == root)
+            .find(|entry| entry.store_path == root_path)
             .unwrap();
         assert_eq!(root.nar_size, 20);
         assert_eq!(root.references, vec![base.to_string()]);
         assert_eq!(root.deriver, None);
-        assert_eq!(root.ca.as_deref(), Some("fixed:sha256:abc"));
+        assert_eq!(root.ca.as_deref(), Some(ca.as_str()));
     }
 }

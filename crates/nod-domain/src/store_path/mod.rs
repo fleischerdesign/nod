@@ -5,6 +5,7 @@
 //!
 //! This module is pure: no filesystem, subprocess, transport or network I/O.
 
+pub mod ca;
 pub mod closure;
 pub mod error;
 pub mod limits;
@@ -15,6 +16,11 @@ pub mod request;
 pub mod scope;
 pub mod trust;
 
+pub use ca::{
+    derive_ca_store_path, verify_closure_entry_ca_static, verify_manifest_ca_static,
+    verify_metadata_ca_static, verify_store_path_ca_static, verify_store_path_ca_with_content,
+    CaBinding, ContentAddress, ContentAddressKind,
+};
 pub use closure::{
     closure_digest, topological_order, validate_closure, ClosureDigestAccumulator,
     ClosurePageValidator, StoreClosureBinding, StoreClosureEntry, StoreClosureHeader,
@@ -47,6 +53,6 @@ pub use request::{
 };
 pub use scope::StorePathScope;
 pub use trust::{
-    closure_entry_fingerprint, verify_nix_signatures_with_revocation, NixSignatureVerification,
-    StoreTrustPolicy,
+    closure_entry_fingerprint, verify_nix_signatures_with_revocation, ManifestTrustOutcome,
+    NixSignatureVerification, StoreTrustPolicy,
 };

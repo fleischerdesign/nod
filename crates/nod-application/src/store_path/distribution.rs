@@ -66,7 +66,7 @@ impl StoreDistributionService {
         for index in 0..entry_count {
             cancellation.check()?;
             let entry = verified.spool.entry_at(index)?;
-            let (manifest, source_node) = self
+            let (verified_manifest, source_node) = self
                 .fetch_manifest_with_fallback(
                     &reference.root,
                     reference.closure_digest,
@@ -76,6 +76,8 @@ impl StoreDistributionService {
                     &cancellation,
                 )
                 .await?;
+            let manifest = verified_manifest.manifest;
+            let pending_ca = verified_manifest.pending_ca;
             preferred_source = Some(source_node);
             let manifest_hash = manifest.manifest_hash()?;
             let request = StorePathChunkRequest {
@@ -125,6 +127,7 @@ impl StoreDistributionService {
                         manifest.chunks.len()
                     )));
                 }
+                let _ = pending_ca;
                 Ok(())
             }
             .await;
