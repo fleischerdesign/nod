@@ -4,10 +4,15 @@ This guide covers running `nod cache` self-hosted: deployment topologies,
 network/firewall requirements, NixOS module usage, key lifecycle, backup and
 restore, scrub/repair, quota/GC/pins, monitoring and troubleshooting. It
 describes the implementation at the commit where it was written; contracts and
-bounds live in ADR-072–074 and the three cache specifications under
-`docs/spec/`. Cache is a capability/role preset on the single `nod` binary —
-there is no separate cache service, no license gate, no phone-home and no SaaS
-dependency.
+bounds live in ADR-072–074 (amended by ADR-084) and the three cache
+specifications under `docs/spec/`. Cache is a capability/role preset on the
+single `nod` binary — there is no separate cache service, no license gate, no
+phone-home and no SaaS dependency. Cache now shares the `StorePathManifest`,
+`store-path-v1` cache-scope wire framing, Nix/NAR/FastCDC/staging/GC
+primitives and Nix signature/revocation verifier with core store-path
+distribution (see [store-distribution.md](store-distribution.md)); its redb
+index schema is version 2 and old v1 index/manifest objects are rejected
+without migration.
 
 ## Deployment topologies
 
@@ -52,11 +57,17 @@ dependency.
 
 ### Peer mesh and rollout waves
 
-- Every node that should serve its local `/nix/store` needs `[cache] enabled =
-  true`, `transport.iroh.enabled = true`, `store.serve` capability and
-  `[store.serve] enabled = true` with explicit `namespaces` (and optional
-  `allow_store_paths`). Tier 0 serves verified local paths on demand under a
-  temporary GC-root lease with zero persistent chunk copies.
+- Every node that should serve its local `/nix/store` for cache Tier 0 needs
+  `[cache] enabled = true`, `transport.iroh.enabled = true`, `store.serve`
+  capability and core `[store.serve] enabled = true`; the cache-specific
+  store-path allowlist is `[cache.peer] allow_store_paths` (empty allows any
+  valid local path in an authorized namespace) and explicit peer namespace
+  grants are `[peers.<name>] namespaces = [...]` (no `namespaces` or
+  `allow_store_paths` fields under `[store.serve]`). Tier 0 serves verified
+  local paths on demand over `store-path-v1` cache scope under a temporary
+  GC-root lease with zero persistent chunk copies. Core store-path serving
+  uses the same `[store.serve]` config plus peer `store_serve = true` and
+  published closure roots (see [store-distribution.md](store-distribution.md)).
 - Peers are explicit: `[peers.<name>]` requires `node_id` (64-hex), an
   `endpoint` Iroh ticket and explicit `namespaces`; empty grants are
   default-deny. `expected_capabilities` determine the tiers offered by that
@@ -64,7 +75,8 @@ dependency.
   Optional per-peer `max_concurrent_requests` (1..=256) and
   `max_bytes_per_sec` cap load; enabled peer tiers are bounded further by
   `[store.serve] max_concurrent_exports`/rate/bandwidth and `[cache.fetch]`
-  limits.
+  limits. `[peers.<name>].store_serve = true` grants core store-path serving
+  (independent of cache namespaces).
 - Tier 1b (optional peer cache) is opt-in on nodes with spare capacity:
   `[cache.peer] enabled = true`, non-empty `namespaces`, hard
   `max_bytes`/`max_disk_percent`, `ttl_secs`, `max_manifests`,
@@ -87,8 +99,8 @@ dependency.
 - Prefetch the delta to cache nodes or designated seed nodes before a wave:
   `nod cache prefetch --path <closure path> --target store` (or `--target
   tier1b` on a Tier 1b node). Target nodes fetch their own required closure via
-  `nod cache fetch`/deployment artifact transfer. Nothing mirrors fleet
-  closures automatically.
+  `nod store pull` (core closures) or `nod cache fetch` (cache sources).
+  Nothing mirrors fleet closures automatically.
 
 ### Build-through topology
 
@@ -101,12 +113,13 @@ dependency.
   The cache node needs Iroh enabled, a node identity keypair and an outbound
   peer client (both from `transport.iroh`).
 - Builder node: capabilities `exec.build` and `store.serve`, Iroh endpoint,
-  `[store.serve] enabled = true` with a namespace grant for the cache node's
-  NodeId, and a `[peers.<cache>]` entry with `namespaces` and
+  core `[store.serve] enabled = true` (no namespace fields there), and a
+  `[peers.<cache>]` entry with `namespaces = ["<cache namespace>"]` and
   `expected_capabilities` including `cache.fetch` (the builder must accept the
-  cache node's Tier 0 manifest/chunk requests). Policy must allow the cache
-  node's `node:<hex>` principal to invoke `exec.build` and the cache node's
-  policy/trust must accept the builder as trusted.
+  cache node's cache-scope `store-path-v1` Tier 0 manifest/chunk requests).
+  Policy must allow the cache node's `node:<hex>` principal to invoke
+  `exec.build` and the cache node's policy/trust must accept the builder as
+  trusted.
 - Trigger only happens on an authorized Tier 2 `cache.serve`/fetch miss that
   carries a derivation hint: `nod cache fetch --path <path> --deriver
   <path>.drv` or peer manifest request metadata. There is no local implicit
@@ -207,10 +220,11 @@ without SSH packages. Example cache-node configuration:
           verifyVariants = true;
           autoRepair = false;
         };
+        peer.allowStorePaths = [ ];
       };
       store.serve = {
         enabled = true;
-        namespaces = [ "default" ];
+        servePaths = [ ];
         maxConcurrentExports = 4;
       };
     };
@@ -221,12 +235,15 @@ without SSH packages. Example cache-node configuration:
 Notes:
 
 - Daemon peer serving requires the matching enabled capabilities
-  (`store.serve` Tier 0, `cache.serve` Tier 2, `cache.peer` Tier 1b,
+  (`store.serve` Tier 0/core, `cache.serve` Tier 2, `cache.peer` Tier 1b,
   `cache.prefetch` prefetch) in addition to config; the remaining cache
   capabilities advertise/route the catalog operations (and `cache.fetch` etc.
   for capability-based execution). CLI cache admin commands require
   `[cache] enabled = true` and policy authorization; they use the node config
   (`--node-config`/`NOD_NODE_CONFIG`/`/etc/nod/node.toml`).
+- Cache manifests are the shared `StorePathManifest` (namespace external);
+  index schema v2 rejects old `metadata.redb`/v1 manifests/objects. See
+  Migration below.
 - NixOS module assertions require non-empty namespaces when enabling peer
   prefetch/Tier 1b/build-through, at least one prefetch target, S3
   endpoint+bucket and exactly one credential mode for `s3`, and default S3
@@ -296,8 +313,9 @@ Revocation (compromise/emergency):
 ## Backup and restore
 
 - **What is authoritative:** content-addressed objects (local `chunks/`,
-  `manifests/`, `variants/` or the configured S3 bucket prefix) and private
-  signing keys; the redb metadata index is rebuildable. Pins/conflicts/
+  shared `StorePathManifest` objects under `manifests/ns-<namespace>/...`,
+  `variants/` or the configured S3 bucket prefix) and private signing keys;
+  the redb metadata index (schema version 2) is rebuildable. Pins/conflicts/
   tombstones/metrics and public key lifecycle state are separate local/public
   metadata.
 - **Export:** `nod cache export --destination /var/backups/nod-cache
@@ -318,20 +336,28 @@ Revocation (compromise/emergency):
   quota/trust updates are applied on startup.
 - **Local/object restore and index rebuild:** with the daemon stopped, restore
   the content-addressed object tree in its live layout (`chunks/<scope>/...`,
-  `manifests/ns-<namespace>/...`, `variants/ns-<namespace>/...` or the same
-  keys under the S3 prefix), key files (`0600`), `<cache>/keys/<namespace>.json`,
-  node config and auth/credential references. Note `cache export` writes a
-  flat backup layout (`manifests/<hash>.json`, `chunks/<hash>.<codec>`,
-  `variants/...`) and there is no automated import command; rebuild a new
-  cache by repushing/refetching paths or by placing exported objects under
-  their live content-addressed keys. If `metadata.redb` is missing or corrupt,
-  move it aside (it is rebuildable); starting the cache runtime recreates the
-  empty index and namespace record. Then run `nod cache rebuild-index --reset
-  --node-config /etc/nod/node.toml` to rescan and verify stored manifest/chunk
-  objects (invalid objects are counted; objects with wrong canonical hash/
-  namespace/signature are skipped). Recreate pins (`cache pin`) and run `cache
-  verify`/`cache scrub`; Tier 1 `stage/` and scratch `tmp/`/`staging/` are
-  ephemeral and not backed up.
+  shared `StorePathManifest` objects under `manifests/ns-<namespace>/...`,
+  `variants/ns-<namespace>/...` or the same keys under the S3 prefix), key
+  files (`0600`), `<cache>/keys/<namespace>.json`, node config and
+  auth/credential references. Note `cache export` writes a flat backup layout
+  (`manifests/<hash>.json`, `chunks/<hash>.<codec>`, `variants/...`) and there
+  is no automated import command; rebuild a new cache by repushing/refetching
+  paths or by placing exported objects under their live content-addressed keys.
+  If `metadata.redb` is missing or corrupt, move it aside (it is rebuildable);
+  starting the cache runtime recreates the empty index and namespace record.
+  Then run `nod cache rebuild-index --reset --node-config /etc/nod/node.toml`
+  to rescan and verify stored manifest/chunk objects (invalid objects are
+  counted; objects with wrong canonical hash/namespace/signature are skipped).
+  Recreate pins (`cache pin`) and run `cache verify`/`cache scrub`; Tier 1
+  `stage/` and scratch `tmp/`/`staging/` are ephemeral and not backed up.
+- **Migration from pre-ADR-084 cache state:** the index schema is now version
+  2 and manifests are the shared namespace-free `StorePathManifest`; old
+  `metadata.redb` v1 state and old v1 manifest objects are rejected
+  (`cache.index_version` / strict manifest parse), not migrated. Remove the
+  old cache state (or start a fresh cache directory), then rebuild by
+  repushing/refetching the needed paths; `cache rebuild-index` only recovers
+  valid current-format manifest objects. Old `cache-peer-v1` peers are
+  incompatible: upgrade nodes together.
 - **Backup checklist:** node config (`node.toml`), private signing key files
   (encrypted/out-of-band), `<cache>/keys/`, `export.json` + exported objects or
   provider-native bucket backup, auth file if HTTP is enabled (hashed secrets),
@@ -469,7 +495,7 @@ Revocation (compromise/emergency):
 | HTTP 413/429/503/507 | Exceeded `max_body_bytes` / rate limit / concurrent limit / namespace quota; adjust limits, back off or reclaim quota. |
 | `cache.conflict` | Same store path with a different NAR hash. Check build reproducibility/inputs; conflict recorded in `cache status` conflicts/event; do not disable conflict guard casually. |
 | `cache.proof_of_possession` | Metadata-only/dedup push lacked proof; use normal streamed push/HTTP PUT or provide proof. |
-| `artifact.trust` / `artifact.trust.nix` | Missing/untrusted manifest or Nix signature, untrusted builder or revoked key; inspect `cache keys status`, `[cache.trust]`, client trust policy. |
+| `artifact.trust` / `cache.trust.nix` / `cache.closure` | Missing/untrusted manifest or Nix signature, untrusted builder, revoked key or incomplete closure; inspect `cache keys status`, `[cache.trust]` and client trust policy. |
 | `artifact.limit` / `artifact.disk_space` | Quota/limit exceeded or disk preflight failed; run GC/delete, raise quota, free disk/local state space (also for S3 staging). |
 | `cache.stage.quota` | Staging hard quota reached; reduce concurrent transfers, increase `[cache.stage] max_bytes`/disk, let TTL cleanup run after failures. |
 | Peer fetch fails/falls back | Check explicit `[peers.<name>]` grants (namespaces + expected capabilities), NodeId/endpoint ticket, Iroh UDP/relay reachability, remote `store.serve`/`cache.serve` enabled, quarantine backoff (`quarantine_secs`), and `cache peers` load/fallback reasons. |
@@ -478,8 +504,8 @@ Revocation (compromise/emergency):
 | Key command errors | Key must be loaded via `signing_key_paths` (0600, valid Nix secret key), not retired/revoked; primary cannot be retired; restart after config changes; check contracts `cache.keys.*`. |
 | `cache verify_failed`/`cache.scrub_failed` | Findings reported in report; inspect `cache scrub`, then dry-run/approve `cache repair`; refetch/repush unavailable paths; verify key trust/signature policy. |
 | S3 errors (`cache.s3.*`) | Check endpoint origin (no path/query/userinfo), bucket/prefix/region/path_style, exactly one credential mode (0600 files or env vars), retry/timeouts, conditional/ETag/read-your-writes; ensure only one writer per namespace prefix; remember local disk preflight/staging still needed. |
-| `cache.index_version`/index corruption | Stop daemon, move aside `metadata.redb`, restore objects/key state/config, start cache runtime to recreate empty index, run `cache rebuild-index --reset`; preserve key files and `keys/` state. |
-| `nod cache serve` does nothing for peer clients | That leaf is the ADR-066 artifact allowlist (`--artifact-id`/`--hash`), not namespace Tier 2 serving; enable `[cache]` + `cache.serve` in daemon and grant peers `namespaces`. |
+| `cache.index_version`/index corruption | Stop daemon. For old v1 state or old manifest objects, purge the cache state and repush/refetch (no migration); otherwise move aside `metadata.redb`, restore current-format objects/key state/config, start cache runtime to recreate the empty index, and run `cache rebuild-index --reset`. Preserve key files and `keys/` state. |
+| `nod cache serve` does nothing for peer clients | That leaf is the ADR-066 generic artifact allowlist (`--artifact-id`/`--hash`), not namespace Tier 2 or core store-path serving; enable `[cache]` + `cache.serve` and grant peers `namespaces`, or use `[store.serve]`/peer `store_serve` for core store paths. |
 
 ## Limits and deferrals
 
@@ -500,5 +526,7 @@ Revocation (compromise/emergency):
   automatic repair refetch.
 - No SaaS API/billing/UI/tenant provisioning in core; namespaces and generic
   ports are SaaS-ready for a separate future service.
+- Core Nix closure transfer is now store-path distribution (ADR-084); see
+  `docs/operations/store-distribution.md` and `docs/spec/store-path-distribution.spec.md`.
 - See `docs/architecture/cache-positioning.md` for the comparison with existing
   Nix caches and the full limits list.
