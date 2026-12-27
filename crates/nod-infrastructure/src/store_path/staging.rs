@@ -1751,13 +1751,27 @@ pub struct LocalStorePathScratch;
 
 impl StorePathScratchPort for LocalStorePathScratch {
     fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
-        let file = OpenOptions::new()
+        active_temp_paths()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_path_buf());
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o660)
-            .open(path)?;
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                active_temp_paths()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(path);
+                return Err(error);
+            }
+        };
         Ok(Box::new(LocalScratchFile { file }))
     }
 
@@ -1772,6 +1786,10 @@ impl StorePathScratchPort for LocalStorePathScratch {
     }
 
     fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        active_temp_paths()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2232,6 +2250,33 @@ mod tests {
         assert!(matches!(error, StagingError::Quota(_)), "{error:?}");
         assert_eq!(engine.stats().used_bytes, 12);
         engine.remove_temp_path(&temp_path).unwrap();
+    }
+
+    #[test]
+    fn scratch_derived_files_stay_active_across_temp_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let (clock, _) = clock_at(100);
+        let engine = StagingEngine::open(
+            temp.path().join("stage"),
+            config(16, 60),
+            clock,
+            StagingMode::Ephemeral,
+        )
+        .unwrap();
+        let tmp_dir = engine.inner.lock().unwrap().tmp_dir.clone();
+        let path = tmp_dir.join(format!(
+            "closure-spool-pid{}-derived.tmp.states",
+            std::process::id()
+        ));
+        let scratch = LocalStorePathScratch;
+        let mut file = scratch.create(&path).unwrap();
+        file.write_all(b"states").unwrap();
+        file.flush().unwrap();
+        engine.cleanup_temp().unwrap();
+        assert!(path.exists());
+        drop(file);
+        scratch.remove_file(&path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
