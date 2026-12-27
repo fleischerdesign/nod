@@ -236,6 +236,8 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+    [store.staging]
+    min_free_bytes = 0
 
     [peers.target]
     node_id = "{target_id}"
@@ -285,6 +287,8 @@ in
     [store.trust]
     trusted_nodes = ["{control_id}"]
     require_nix_signatures = false
+    [store.staging]
+    min_free_bytes = 0
     [authority]
     kind = "local_gitops"
 

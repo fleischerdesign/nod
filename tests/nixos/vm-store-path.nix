@@ -304,6 +304,9 @@ in
     enabled = {str(serve_enabled).lower()}
     serve_paths = [{serve_toml}]
     {peers}
+
+    [store.staging]
+    min_free_bytes = 0
     """
 
     start_all()

@@ -196,6 +196,9 @@ in
     trusted_nodes = ["{target_id}"]
     require_nix_signatures = true
 
+    [store.staging]
+    min_free_bytes = 0
+
     [peers.target]
     node_id = "{target_id}"
     store_serve = true
@@ -222,6 +225,9 @@ in
     trusted_nodes = ["{source_id}"]
     trusted_nix_keys = ["{public_key}"]
     require_nix_signatures = true
+
+    [store.staging]
+    min_free_bytes = 0
     """
     source.succeed(f"cat > /root/source-node.toml <<'EOF'\n{source_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")

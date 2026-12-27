@@ -333,6 +333,8 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+    [store.staging]
+    min_free_bytes = 0
 
     {peer_blocks}
     """
@@ -373,6 +375,8 @@ in
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
+    [store.staging]
+    min_free_bytes = 0
 
     [peers.control]
     node_id = "{control_id}"
@@ -412,6 +416,8 @@ in
 
     [store.serve]
     enabled = true
+    [store.staging]
+    min_free_bytes = 0
 
     [peers.builder-a]
     node_id = "{builder_a_id}"
