@@ -593,7 +593,7 @@ fn staging_reservations_percent_quota_and_restart_are_fail_closed() {
         std::fs::create_dir_all(parent).unwrap();
     }
     std::fs::write(&corrupt, b"corrupt").unwrap();
-    let temp_file = root.join("tmp/orphan.tmp");
+    let temp_file = root.join("tmp/orphan-pid65534-dead.tmp");
     std::fs::write(&temp_file, b"orphan").unwrap();
     drop(engine);
     let reopened = StagingEngine::open(&root, config, clock, StagingMode::Persistent).unwrap();
@@ -607,10 +607,13 @@ fn staging_reservations_percent_quota_and_restart_are_fail_closed() {
     assert_eq!(reopened.get_chunk("core", &ha, 1024).unwrap().unwrap(), a);
     reopened.finish_success(&resumed, &[ha]).unwrap();
 
-    // Temp paths are confined and cleanup bounded.
+    // Temp paths are confined; cleanup is non-destructive for live/active
+    // temp files and only removes explicit/dead artifacts.
     let tmp = reopened.create_temp_path("import").unwrap();
     std::fs::write(&tmp, b"temp").unwrap();
     assert!(reopened.remove_temp_path(Path::new("/etc/passwd")).is_err());
-    assert!(reopened.cleanup_temp().unwrap() >= 1);
+    assert_eq!(reopened.cleanup_temp().unwrap(), 0);
+    assert!(tmp.exists());
+    reopened.remove_temp_path(&tmp).unwrap();
     assert!(!tmp.exists());
 }
