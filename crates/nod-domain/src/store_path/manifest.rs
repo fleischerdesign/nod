@@ -14,7 +14,7 @@ use crate::canonical::{
 };
 use crate::identity::{NodeId, NodeKeypair, Signature};
 use crate::store_path::error::StorePathError;
-use crate::store_path::limits::StorePathLimits;
+use crate::store_path::limits::{StorePathLimits, MIN_CANONICAL_NAR_CHUNK_BYTES};
 use crate::store_path::path::{
     parse_nix_signature, store_path_fingerprint, validate_ca_field, validate_nix_store_path,
     NixSha256,
@@ -396,6 +396,132 @@ pub fn validate_sig_list(sigs: &[String]) -> Result<(), StorePathError> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ManifestBaseFieldsView<'a> {
+    version: u32,
+    store_path: &'a str,
+    nar_hash: NixSha256,
+    nar_size: u64,
+    chunking: &'a str,
+    chunks: &'a [NarChunk],
+    references: &'a [String],
+    deriver: &'a Option<String>,
+    ca: &'a Option<String>,
+    sigs: &'a [String],
+    provenance: &'a StorePathProvenance,
+    serving_node_id: NodeId,
+    signature: &'a Option<Signature>,
+    created_at: Timestamp,
+}
+
+fn canonical_manifest_base_bytes(
+    version: u32,
+    store_path: &str,
+    nar_hash: NixSha256,
+    nar_size: u64,
+    chunking: &str,
+    references: &[String],
+    deriver: &Option<String>,
+    ca: &Option<String>,
+    sigs: &[String],
+    provenance: &StorePathProvenance,
+    serving_node_id: NodeId,
+    signature: &Option<Signature>,
+    created_at: Timestamp,
+) -> Result<usize, StorePathError> {
+    let view = ManifestBaseFieldsView {
+        version,
+        store_path,
+        nar_hash,
+        nar_size,
+        chunking,
+        chunks: &[],
+        references,
+        deriver,
+        ca,
+        sigs,
+        provenance,
+        serving_node_id,
+        signature,
+        created_at,
+    };
+    let bytes =
+        canonical_json(&view).map_err(|error| StorePathError::Invalid(error.to_string()))?;
+    Ok(bytes.len())
+}
+
+fn manifest_base_canonical_bytes(manifest: &StorePathManifest) -> Result<usize, StorePathError> {
+    canonical_manifest_base_bytes(
+        manifest.version,
+        &manifest.store_path,
+        manifest.nar_hash,
+        manifest.nar_size,
+        &manifest.chunking,
+        &manifest.references,
+        &manifest.deriver,
+        &manifest.ca,
+        &manifest.sigs,
+        &manifest.provenance,
+        manifest.serving_node_id,
+        &manifest.signature,
+        manifest.created_at,
+    )
+}
+
+fn chunk_canonical_bytes(chunk: &NarChunk) -> Result<usize, StorePathError> {
+    canonical_json(chunk)
+        .map(|bytes| bytes.len())
+        .map_err(|error| StorePathError::Invalid(error.to_string()))
+}
+
+fn add_chunk_bytes(
+    total: &mut usize,
+    chunk_bytes: usize,
+    separator: bool,
+    limit: usize,
+) -> Result<(), StorePathError> {
+    let next = total
+        .checked_add(chunk_bytes)
+        .and_then(|value| value.checked_add(usize::from(separator)))
+        .ok_or_else(|| StorePathError::Limit("manifest size overflow".into()))?;
+    if next > limit {
+        return Err(StorePathError::Limit(format!(
+            "manifest canonical size exceeds {limit} bytes"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
+fn validate_manifest_chunk_budget(
+    manifest: &StorePathManifest,
+    limits: &StorePathLimits,
+) -> Result<(), StorePathError> {
+    if manifest.chunks.len() > limits.effective_max_chunks() {
+        return Err(StorePathError::Limit(format!(
+            "manifest has {} chunks, maximum is {}",
+            manifest.chunks.len(),
+            limits.effective_max_chunks()
+        )));
+    }
+    let mut total = manifest_base_canonical_bytes(manifest)?;
+    if total > limits.max_manifest_bytes {
+        return Err(StorePathError::Limit(format!(
+            "manifest canonical size exceeds {} bytes",
+            limits.max_manifest_bytes
+        )));
+    }
+    for (index, chunk) in manifest.chunks.iter().enumerate() {
+        add_chunk_bytes(
+            &mut total,
+            chunk_canonical_bytes(chunk)?,
+            index > 0,
+            limits.max_manifest_bytes,
+        )?;
+    }
+    Ok(())
+}
+
 impl StorePathManifest {
     /// Builds an unsigned manifest skeleton from local metadata and chunks.
     #[allow(clippy::too_many_arguments)]
@@ -425,8 +551,10 @@ impl StorePathManifest {
         }
     }
 
-    /// Validates structure, bounds, chunk map, references and signature.
-    pub fn validate(&self, limits: &StorePathLimits) -> Result<(), StorePathError> {
+    /// Validates structure, bounds, chunk map and metadata without performing
+    /// canonical serialization/signature verification. Canonical byte bounds
+    /// are checked incrementally before any full serialization.
+    pub fn validate_fields(&self, limits: &StorePathLimits) -> Result<(), StorePathError> {
         validate_nix_store_path(&self.store_path)?;
         if self.version != STORE_PATH_MANIFEST_VERSION {
             return Err(StorePathError::Invalid(format!(
@@ -446,11 +574,11 @@ impl StorePathManifest {
             )));
         }
         let spec = ChunkingSpec::parse(&self.chunking)?;
-        if self.chunks.len() > limits.max_chunks {
+        if self.chunks.len() > limits.effective_max_chunks() {
             return Err(StorePathError::Limit(format!(
                 "manifest has {} chunks, maximum is {}",
                 self.chunks.len(),
-                limits.max_chunks
+                limits.effective_max_chunks()
             )));
         }
         if self.chunks.is_empty() {
@@ -491,15 +619,22 @@ impl StorePathManifest {
         }
         validate_sig_list(&self.sigs)?;
         self.provenance.validate()?;
-        if let Some(_signature) = &self.signature {
-            self.verify_signature()?;
-        }
+        validate_manifest_chunk_budget(self, limits)?;
+        Ok(())
+    }
+
+    /// Validates structure, bounds, chunk map, references and signature.
+    pub fn validate(&self, limits: &StorePathLimits) -> Result<(), StorePathError> {
+        self.validate_fields(limits)?;
         let encoded_len = self.canonical_bytes()?.len();
         if encoded_len > limits.max_manifest_bytes {
             return Err(StorePathError::Limit(format!(
                 "manifest size {encoded_len} exceeds {} bytes",
                 limits.max_manifest_bytes
             )));
+        }
+        if let Some(_signature) = &self.signature {
+            self.verify_signature()?;
         }
         Ok(())
     }
@@ -676,10 +811,24 @@ impl StorePathManifestHeader {
                 "manifest header chunk_count must be greater than zero".into(),
             ));
         }
-        if self.chunk_count > limits.max_chunks as u64 {
+        if self.chunk_count > limits.effective_max_chunks() as u64 {
             return Err(StorePathError::Limit(format!(
                 "manifest header chunk_count {} exceeds {}",
-                self.chunk_count, limits.max_chunks
+                self.chunk_count,
+                limits.effective_max_chunks()
+            )));
+        }
+        let count = usize::try_from(self.chunk_count).map_err(|_| {
+            StorePathError::Limit("manifest header chunk_count exceeds addressable size".into())
+        })?;
+        let min_descriptor_bytes = count
+            .checked_mul(MIN_CANONICAL_NAR_CHUNK_BYTES)
+            .and_then(|bytes| bytes.checked_add(count.saturating_sub(1)))
+            .ok_or_else(|| StorePathError::Limit("manifest chunk byte budget overflow".into()))?;
+        if min_descriptor_bytes > limits.max_manifest_bytes {
+            return Err(StorePathError::Limit(format!(
+                "manifest header chunk_count {} cannot fit in max_manifest_bytes {}",
+                self.chunk_count, limits.max_manifest_bytes
             )));
         }
         match (&self.scope, self.tier) {
@@ -704,7 +853,15 @@ impl StorePathManifestHeader {
         chunks: Vec<NarChunk>,
         limits: &StorePathLimits,
     ) -> Result<StorePathManifest, StorePathError> {
-        let mut manifest = StorePathManifest {
+        self.validate(limits)?;
+        if chunks.len() != self.chunk_count as usize {
+            return Err(StorePathError::ManifestMismatch(format!(
+                "manifest reconstruction has {} chunks but header declares {}",
+                chunks.len(),
+                self.chunk_count
+            )));
+        }
+        let manifest = StorePathManifest {
             version: self.version,
             store_path: self.store_path.clone(),
             nar_hash: self.nar_hash,
@@ -720,6 +877,10 @@ impl StorePathManifestHeader {
             signature: self.signature,
             created_at: self.created_at,
         };
+        // Validate bounds and structural fields before canonical
+        // serialization/hash so an untrusted chunk list cannot trigger a
+        // large allocation before limits are checked.
+        manifest.validate_fields(limits)?;
         // Check the canonical hash before signature verification so a
         // mismatched/wrong chunk list is reported as a manifest mismatch.
         if manifest.manifest_hash()? != self.manifest_hash {
@@ -728,8 +889,144 @@ impl StorePathManifestHeader {
             ));
         }
         manifest.validate(limits)?;
-        let _ = &mut manifest;
         Ok(manifest)
+    }
+}
+
+/// Incrementally validates manifest descriptor pages with configured count
+/// and canonical-byte budgets. It never preallocates from the untrusted
+/// header's declared chunk count.
+#[derive(Debug)]
+pub struct ManifestChunkCollector {
+    header: StorePathManifestHeader,
+    limits: StorePathLimits,
+    chunks: Vec<NarChunk>,
+    total_bytes: usize,
+    expected_page_index: u64,
+    expected_offset: u64,
+    complete: bool,
+}
+
+impl ManifestChunkCollector {
+    /// Starts collecting descriptor pages for `header`.
+    pub fn new(
+        header: StorePathManifestHeader,
+        limits: &StorePathLimits,
+    ) -> Result<Self, StorePathError> {
+        header.validate(limits)?;
+        let base_bytes = canonical_manifest_base_bytes(
+            header.version,
+            &header.store_path,
+            header.nar_hash,
+            header.nar_size,
+            &header.chunking,
+            &header.references,
+            &header.deriver,
+            &header.ca,
+            &header.sigs,
+            &header.provenance,
+            header.serving_node_id,
+            &header.signature,
+            header.created_at,
+        )?;
+        let mut total_bytes = base_bytes;
+        let count = usize::try_from(header.chunk_count).map_err(|_| {
+            StorePathError::Limit("manifest chunk_count exceeds addressable size".into())
+        })?;
+        let min_extra = count
+            .checked_mul(MIN_CANONICAL_NAR_CHUNK_BYTES)
+            .and_then(|bytes| bytes.checked_add(count.saturating_sub(1)))
+            .ok_or_else(|| StorePathError::Limit("manifest byte budget overflow".into()))?;
+        add_chunk_bytes(
+            &mut total_bytes,
+            min_extra,
+            false,
+            limits.max_manifest_bytes,
+        )?;
+        if total_bytes > limits.max_manifest_bytes {
+            return Err(StorePathError::Limit(format!(
+                "manifest canonical size would exceed {} bytes",
+                limits.max_manifest_bytes
+            )));
+        }
+        Ok(Self {
+            header,
+            limits: limits.clone(),
+            chunks: Vec::new(),
+            total_bytes: base_bytes,
+            expected_page_index: 0,
+            expected_offset: 0,
+            complete: false,
+        })
+    }
+
+    /// Validates and appends one descriptor page.
+    pub fn push_page(&mut self, page: &StorePathManifestChunkPage) -> Result<(), StorePathError> {
+        if self.complete {
+            return Err(StorePathError::Invalid(
+                "manifest descriptor page received after final page".into(),
+            ));
+        }
+        page.validate(&self.limits, &self.header)?;
+        if page.page_index != self.expected_page_index {
+            return Err(StorePathError::ManifestMismatch(format!(
+                "manifest chunk page index {} does not match expected {}",
+                page.page_index, self.expected_page_index
+            )));
+        }
+        for chunk in &page.chunks {
+            if chunk.offset != self.expected_offset {
+                return Err(StorePathError::ManifestMismatch(
+                    "manifest chunk offsets are not contiguous".into(),
+                ));
+            }
+            self.expected_offset = self
+                .expected_offset
+                .checked_add(chunk.raw_len)
+                .ok_or_else(|| StorePathError::Limit("manifest chunk offset overflow".into()))?;
+            if self.chunks.len() >= self.limits.effective_max_chunks() {
+                return Err(StorePathError::Limit(format!(
+                    "manifest chunk count exceeds {}",
+                    self.limits.effective_max_chunks()
+                )));
+            }
+            if self.chunks.len() >= self.header.chunk_count as usize {
+                return Err(StorePathError::ManifestMismatch(
+                    "manifest descriptor pages contain more chunks than header chunk_count".into(),
+                ));
+            }
+            let chunk_bytes = chunk_canonical_bytes(chunk)?;
+            add_chunk_bytes(
+                &mut self.total_bytes,
+                chunk_bytes,
+                !self.chunks.is_empty(),
+                self.limits.max_manifest_bytes,
+            )?;
+            self.chunks.push(chunk.clone());
+        }
+        self.expected_page_index = self.expected_page_index.saturating_add(1);
+        if page.complete {
+            self.complete = true;
+        }
+        Ok(())
+    }
+
+    /// Finishes collection, validates completeness and reconstructs the
+    /// canonical manifest within all configured bounds.
+    pub fn finish(self) -> Result<StorePathManifest, StorePathError> {
+        if !self.complete {
+            return Err(StorePathError::Protocol(
+                "manifest descriptor stream ended before complete page".into(),
+            ));
+        }
+        if self.chunks.len() != self.header.chunk_count as usize {
+            return Err(StorePathError::ManifestMismatch(format!(
+                "manifest provided {} chunks but header declared {}",
+                self.chunks.len(),
+                self.header.chunk_count
+            )));
+        }
+        self.header.reconstruct(self.chunks, &self.limits)
     }
 }
 
@@ -973,5 +1270,132 @@ mod tests {
         let mut bad = valid;
         bad.ca = Some("bad".into());
         assert!(bad.validate().is_err());
+    }
+
+    fn budget_header(chunk_count: u64) -> StorePathManifestHeader {
+        StorePathManifestHeader {
+            request_id: "req-budget".into(),
+            scope: StorePathScope::Core,
+            version: STORE_PATH_MANIFEST_VERSION,
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            nar_hash: NixSha256::of_bytes(b"nar"),
+            nar_size: 200_000,
+            chunking: "fastcdc-v1:64/128/1048576".into(),
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            sigs: Vec::new(),
+            provenance: StorePathProvenance::default(),
+            serving_node_id: key(7).node_id(),
+            created_at: from_unix_secs(1_700_000_000),
+            manifest_hash: ArtifactHash::of_bytes(b"placeholder"),
+            signature: None,
+            chunk_count,
+            tier: None,
+        }
+    }
+
+    #[test]
+    fn manifest_collector_rejects_huge_headers_and_incremental_budget_overruns() {
+        let defaults = StorePathLimits::default();
+        let huge = budget_header(16_000_000);
+        assert!(matches!(
+            huge.validate(&defaults),
+            Err(StorePathError::Limit(_))
+        ));
+        assert!(matches!(
+            ManifestChunkCollector::new(huge.clone(), &defaults),
+            Err(StorePathError::Limit(_))
+        ));
+        // A low configured manifest bound rejects before any descriptor page
+        // arrives, even when max_chunks is huge.
+        let low = StorePathLimits {
+            max_chunks: 1_000_000,
+            max_manifest_bytes: 1024,
+            ..Default::default()
+        };
+        assert!(matches!(
+            ManifestChunkCollector::new(huge, &low),
+            Err(StorePathError::Limit(_))
+        ));
+
+        // Build an exact budget that only fits the minimum descriptor size;
+        // real descriptors with larger offsets/lengths exceed it while pages
+        // arrive, before finish/hash/serialization.
+        let header = budget_header(2);
+        let skeleton = StorePathManifest {
+            version: header.version,
+            store_path: header.store_path.clone(),
+            nar_hash: header.nar_hash,
+            nar_size: header.nar_size,
+            chunking: header.chunking.clone(),
+            chunks: Vec::new(),
+            references: header.references.clone(),
+            deriver: header.deriver.clone(),
+            ca: header.ca.clone(),
+            sigs: header.sigs.clone(),
+            provenance: header.provenance.clone(),
+            serving_node_id: header.serving_node_id,
+            signature: header.signature,
+            created_at: header.created_at,
+        };
+        let base_bytes = skeleton.canonical_bytes().unwrap().len();
+        let min_extra = 2 * MIN_CANONICAL_NAR_CHUNK_BYTES + 1;
+        let limits = StorePathLimits {
+            max_manifest_bytes: base_bytes + min_extra,
+            ..Default::default()
+        };
+        let mut collector = ManifestChunkCollector::new(header.clone(), &limits).unwrap();
+        let page = StorePathManifestChunkPage {
+            request_id: header.request_id.clone(),
+            scope: header.scope.clone(),
+            store_path: header.store_path.clone(),
+            manifest_hash: header.manifest_hash,
+            page_index: 0,
+            chunks: vec![
+                NarChunk {
+                    content_hash: ArtifactHash::of_bytes(b"a"),
+                    offset: 0,
+                    raw_len: 100_000,
+                },
+                NarChunk {
+                    content_hash: ArtifactHash::of_bytes(b"b"),
+                    offset: 100_000,
+                    raw_len: 100_000,
+                },
+            ],
+            complete: true,
+        };
+        assert_eq!(
+            collector.push_page(&page).unwrap_err().code(),
+            "store.limit"
+        );
+
+        // Wrong page index, gap offset, and incomplete stream fail closed.
+        let mut collector = ManifestChunkCollector::new(header.clone(), &defaults).unwrap();
+        let mut bad_page = page.clone();
+        bad_page.page_index = 1;
+        assert_eq!(
+            collector.push_page(&bad_page).unwrap_err().code(),
+            "store.manifest.mismatch"
+        );
+        let mut gap_page = page.clone();
+        gap_page.chunks[1].offset = 100_001;
+        assert_eq!(
+            collector.push_page(&gap_page).unwrap_err().code(),
+            "store.manifest.mismatch"
+        );
+        let truncated = ManifestChunkCollector::new(header.clone(), &defaults).unwrap();
+        assert_eq!(truncated.finish().unwrap_err().code(), "store.protocol");
+        let mut valid_header = header;
+        let mut manifest_for_hash = skeleton.clone();
+        manifest_for_hash.chunks = page.chunks.clone();
+        valid_header.manifest_hash = manifest_for_hash.manifest_hash().unwrap();
+        let mut valid_page = page.clone();
+        valid_page.manifest_hash = valid_header.manifest_hash;
+        let mut valid = ManifestChunkCollector::new(valid_header, &defaults).unwrap();
+        valid.push_page(&valid_page).unwrap();
+        let manifest = valid.finish().unwrap();
+        assert_eq!(manifest.chunks.len(), 2);
     }
 }

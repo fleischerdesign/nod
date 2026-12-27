@@ -5,9 +5,9 @@ use nod_domain::artifact::ArtifactHash;
 use nod_domain::ports::store_path::{StorePathNixPort, StorePathSourcePort};
 use nod_domain::store_path::{
     validate_closure, verify_manifest_ca_static, CaBinding, ClosureDigestAccumulator,
-    ManifestTrustOutcome, NarChunk, StoreClosureEntry, StorePathCancellation, StorePathError,
-    StorePathLimits, StorePathManifest, StorePathManifestChunkPage, StorePathManifestRequest,
-    StorePathSource, StoreTrustPolicy,
+    ManifestChunkCollector, ManifestTrustOutcome, StoreClosureEntry, StorePathCancellation,
+    StorePathError, StorePathLimits, StorePathManifest, StorePathManifestRequest, StorePathSource,
+    StoreTrustPolicy,
 };
 
 /// Fetched, verified manifest plus any pending flat/text content-address
@@ -60,64 +60,20 @@ pub(crate) async fn fetch_verified_manifest(
                 ));
             }
         }
-        let mut chunks: Vec<NarChunk> = Vec::new();
-        let mut expected_page_index = 0u64;
-        let mut expected_offset = 0u64;
-        let total_chunks = usize::try_from(header.chunk_count).map_err(|_| {
-            StorePathError::Limit("manifest chunk_count exceeds addressable size".into())
-        })?;
-        if total_chunks > limits.max_chunks {
-            return Err(StorePathError::Limit(format!(
-                "manifest chunk_count {total_chunks} exceeds max_chunks {}",
-                limits.max_chunks
-            )));
-        }
+        let mut collector = ManifestChunkCollector::new(header.clone(), limits)?;
         loop {
             cancellation.check()?;
-            let page: StorePathManifestChunkPage = match stream.next_page().await? {
-                Some(page) => page,
-                None => {
-                    return Err(StorePathError::Protocol(
-                        "manifest descriptor stream ended before complete page".into(),
-                    ))
-                }
+            let Some(page) = stream.next_page().await? else {
+                return Err(StorePathError::Protocol(
+                    "manifest descriptor stream ended before complete page".into(),
+                ));
             };
-            page.validate(limits, &header)?;
-            if page.page_index != expected_page_index {
-                return Err(StorePathError::ManifestMismatch(format!(
-                    "manifest chunk page index {} does not match expected {expected_page_index}",
-                    page.page_index
-                )));
-            }
-            for chunk in &page.chunks {
-                if chunk.offset != expected_offset {
-                    return Err(StorePathError::ManifestMismatch(
-                        "manifest chunk offsets are not contiguous".into(),
-                    ));
-                }
-                expected_offset = expected_offset.checked_add(chunk.raw_len).ok_or_else(|| {
-                    StorePathError::Limit("manifest chunk offset overflow".into())
-                })?;
-                if chunks.len() >= total_chunks {
-                    return Err(StorePathError::ManifestMismatch(
-                        "manifest descriptor pages contain more chunks than header chunk_count"
-                            .into(),
-                    ));
-                }
-                chunks.push(chunk.clone());
-            }
+            collector.push_page(&page)?;
             if page.complete {
                 break;
             }
-            expected_page_index = expected_page_index.saturating_add(1);
         }
-        if chunks.len() != total_chunks {
-            return Err(StorePathError::ManifestMismatch(format!(
-                "manifest provided {} chunks but header declared {total_chunks}",
-                chunks.len()
-            )));
-        }
-        let manifest = header.reconstruct(chunks, limits)?;
+        let manifest = collector.finish()?;
         if manifest.nar_hash != expected_entry.nar_hash
             || manifest.nar_size != expected_entry.nar_size
         {

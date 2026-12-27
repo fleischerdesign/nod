@@ -38,10 +38,12 @@ pub const DEFAULT_CACHE_NAMESPACE: &str = "default";
 pub const DEFAULT_MAX_NAR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Default maximum encoded chunk size (1 MiB).
 pub const DEFAULT_MAX_CACHE_CHUNK_BYTES: u64 = 1024 * 1024;
-/// Default maximum chunks per manifest.
-pub const DEFAULT_MAX_CACHE_CHUNKS: usize = 1_000_000;
 /// Default maximum canonical manifest size (64 MiB).
 pub const DEFAULT_MAX_CACHE_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum chunks per manifest, aligned with the canonical manifest
+/// byte budget and minimum canonical chunk descriptor size.
+pub const DEFAULT_MAX_CACHE_CHUNKS: usize =
+    DEFAULT_MAX_CACHE_MANIFEST_BYTES / crate::store_path::MIN_CANONICAL_NAR_CHUNK_BYTES;
 /// Default maximum narinfo size.
 pub const DEFAULT_MAX_NARINFO_BYTES: usize = 1024 * 1024;
 /// Default maximum closure paths per manifest.

@@ -2197,8 +2197,8 @@ in
                       };
                       maxChunks = lib.mkOption {
                         type = lib.types.ints.positive;
-                        default = 1000000;
-                        description = "Maximum chunks per manifest.";
+                        default = 633102;
+                        description = "Maximum chunks per manifest (aligned with maxManifestBytes / minimum descriptor size).";
                       };
                       maxManifestBytes = lib.mkOption {
                         type = lib.types.ints.positive;
@@ -2449,8 +2449,8 @@ in
                       };
                       maxChunks = lib.mkOption {
                         type = lib.types.ints.positive;
-                        default = 16000000;
-                        description = "Maximum chunks per path manifest.";
+                        default = 2532409;
+                        description = "Maximum chunks per path manifest (aligned with maxManifestBytes / minimum descriptor size).";
                       };
                       maxManifestBytes = lib.mkOption {
                         type = lib.types.ints.positive;

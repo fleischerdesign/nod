@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use nod_domain::cache::model::{cache_error_from_store_path, CacheNamespace};
+use nod_domain::cache::model::{
+    cache_error_from_store_path, cache_store_path_limits, CacheNamespace,
+};
 use nod_domain::cache::peer::{CachePeerChunkData, CachePeerChunkQuery, CachePeerManifestData};
 use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
@@ -18,8 +20,8 @@ use nod_domain::ports::cache::CachePeerCandidate;
 use nod_domain::ports::cache_peer::{CachePeerChunkStream, CachePeerClientPort};
 use nod_domain::ports::store_path::{StorePathChunkStream, StorePathSourcePort};
 use nod_domain::store_path::{
-    StorePathChunkData, StorePathChunkRequest, StorePathError, StorePathLimits, StorePathManifest,
-    StorePathManifestRequest, StorePathScope, StorePathSource,
+    ManifestChunkCollector, StorePathChunkData, StorePathChunkRequest, StorePathError,
+    StorePathLimits, StorePathManifest, StorePathManifestRequest, StorePathScope, StorePathSource,
 };
 
 use crate::store_path::iroh_client::StorePathIrohClient;
@@ -30,28 +32,54 @@ use crate::transport::IrohTransport;
 pub struct IrohStorePathCacheClient {
     shared: StorePathIrohClient,
     timeout: Duration,
+    limits: StorePathLimits,
 }
 
 impl std::fmt::Debug for IrohStorePathCacheClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IrohStorePathCacheClient")
             .field("timeout", &self.timeout)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
 
+/// Derives effective `store-path-v1` validation limits from the validated
+/// `[cache.limits]` configuration.
+pub fn cache_peer_store_path_limits(config: &NodeConfig) -> Result<StorePathLimits, NodError> {
+    config
+        .cache
+        .limits()
+        .map(|cache_limits| cache_store_path_limits(&cache_limits))
+}
+
 impl IrohStorePathCacheClient {
-    /// Builds the client over an existing Iroh endpoint.
+    /// Builds the client over an existing Iroh endpoint, deriving effective
+    /// validation limits from `[cache.limits]`.
     pub fn new(
         config: NodeConfig,
         keypair: Arc<NodeKeypair>,
         transport: Arc<IrohTransport>,
         timeout: Duration,
     ) -> Self {
+        let limits = cache_peer_store_path_limits(&config).unwrap_or_default();
         Self {
             shared: StorePathIrohClient::new(config, keypair, transport, timeout),
             timeout,
+            limits,
         }
+    }
+
+    /// Overrides the effective store-path validation limits (runtime wires
+    /// the validated `[cache.limits]` values explicitly).
+    pub fn with_limits(mut self, limits: StorePathLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Effective validation limits used for manifest streams.
+    pub fn limits(&self) -> &StorePathLimits {
+        &self.limits
     }
 
     fn source(candidate: &CachePeerCandidate) -> StorePathSource {
@@ -80,7 +108,7 @@ impl IrohStorePathCacheClient {
             closure_binding: None,
             deriver_hint: deriver.map(ToOwned::to_owned),
         };
-        let limits = StorePathLimits::default();
+        let limits = self.limits.clone();
         let mut stream = self
             .shared
             .open_manifest_stream(&source, &request, &limits)
@@ -88,17 +116,17 @@ impl IrohStorePathCacheClient {
             .map_err(map_store_error)?;
         let header = stream.header().clone();
         let result: Result<CachePeerManifestData, NodError> = async {
-            let total_chunks = usize::try_from(header.chunk_count).map_err(|_| {
-                NodError::artifact("cache.peer.invalid", "manifest chunk count overflows")
-            })?;
-            if total_chunks > limits.max_chunks {
+            if header.request_id != request.request_id
+                || header.scope != request.scope
+                || header.store_path != request.store_path
+            {
                 return Err(NodError::artifact(
                     "cache.peer.invalid",
-                    "manifest chunk count exceeds protocol bound",
+                    "manifest header does not match request",
                 ));
             }
-            let mut chunks = Vec::with_capacity(total_chunks);
-            let mut expected_page = 0u64;
+            let mut collector =
+                ManifestChunkCollector::new(header.clone(), &limits).map_err(map_store_error)?;
             loop {
                 let Some(page) = stream.next_page().await.map_err(map_store_error)? else {
                     return Err(NodError::artifact(
@@ -106,33 +134,12 @@ impl IrohStorePathCacheClient {
                         "manifest descriptor stream ended before complete page",
                     ));
                 };
-                if page.page_index != expected_page {
-                    return Err(NodError::artifact(
-                        "cache.peer.invalid",
-                        "manifest chunk page index mismatch",
-                    ));
-                }
-                chunks.extend(page.chunks.iter().cloned());
-                if chunks.len() > total_chunks {
-                    return Err(NodError::artifact(
-                        "cache.peer.invalid",
-                        "manifest descriptor pages exceed chunk count",
-                    ));
-                }
+                collector.push_page(&page).map_err(map_store_error)?;
                 if page.complete {
                     break;
                 }
-                expected_page = expected_page.saturating_add(1);
             }
-            if chunks.len() != total_chunks {
-                return Err(NodError::artifact(
-                    "cache.peer.invalid",
-                    "manifest descriptor pages are incomplete",
-                ));
-            }
-            let manifest = header
-                .reconstruct(chunks, &limits)
-                .map_err(map_store_error)?;
+            let manifest = collector.finish().map_err(map_store_error)?;
             let manifest_hash = manifest.manifest_hash().map_err(map_store_error)?;
             if manifest_hash != header.manifest_hash {
                 return Err(NodError::artifact(
@@ -295,3 +302,44 @@ impl CachePeerChunkStream for SharedCachePeerChunkStream {
 /// documentation and future direct adapters.
 #[allow(dead_code)]
 fn _shared_types(_: &StorePathChunkData, _: &StorePathManifest) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_domain::artifact::ArtifactHash;
+    use nod_domain::store_path::StorePathManifestHeader;
+
+    #[test]
+    fn configured_cache_limits_drive_manifest_collector_bounds() {
+        let mut config = NodeConfig::default();
+        config.cache.limits.max_manifest_bytes = 512;
+        config.cache.limits.max_chunks = 4;
+        let limits = cache_peer_store_path_limits(&config).unwrap();
+        assert_eq!(limits.max_manifest_bytes, 512);
+        assert_eq!(limits.max_chunks, 4);
+        assert_eq!(limits.effective_max_chunks(), 4);
+
+        let header = StorePathManifestHeader {
+            request_id: "req".into(),
+            scope: StorePathScope::Core,
+            version: 1,
+            store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+            nar_hash: nod_domain::store_path::NixSha256::of_bytes(b"nar"),
+            nar_size: 1,
+            chunking: "fastcdc-v1:64/128/512".into(),
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            sigs: Vec::new(),
+            provenance: Default::default(),
+            serving_node_id: NodeKeypair::from_secret_bytes([1; 32]).node_id(),
+            created_at: nod_domain::time::from_unix_secs(1),
+            manifest_hash: ArtifactHash::of_bytes(b"hash"),
+            signature: None,
+            chunk_count: 5,
+            tier: None,
+        };
+        let err = ManifestChunkCollector::new(header, &limits).unwrap_err();
+        assert_eq!(err.code(), "store.limit");
+    }
+}

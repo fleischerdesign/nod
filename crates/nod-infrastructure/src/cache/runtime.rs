@@ -169,13 +169,17 @@ impl RuntimeCache {
         let service = Arc::new(service);
 
         let peer_options = CachePeerServiceOptions::from_node_config(config)?;
+        let cache_store_limits = crate::cache::iroh_peer::cache_peer_store_path_limits(config)?;
         let peer_client: Option<Arc<dyn CachePeerClientPort>> = match (&iroh, &keypair) {
-            (Some(iroh), Some(keypair)) => Some(Arc::new(IrohStorePathCacheClient::new(
-                config.clone(),
-                keypair.clone(),
-                (*iroh).clone(),
-                Duration::from_secs(config.cache.fetch.request_timeout_secs),
-            ))),
+            (Some(iroh), Some(keypair)) => Some(Arc::new(
+                IrohStorePathCacheClient::new(
+                    config.clone(),
+                    keypair.clone(),
+                    (*iroh).clone(),
+                    Duration::from_secs(config.cache.fetch.request_timeout_secs),
+                )
+                .with_limits(cache_store_limits),
+            )),
             _ => None,
         };
         let upstream: Option<Arc<dyn CacheUpstreamHttpPort>> =

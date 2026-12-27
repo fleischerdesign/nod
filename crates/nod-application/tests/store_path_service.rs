@@ -1186,6 +1186,7 @@ enum Fault {
     FeatureUnavailable,
     TamperClosurePage,
     TamperManifestHeader,
+    HugeManifestHeader,
     TamperChunkOnce,
     BusyAfterFirstChunk,
 }
@@ -1318,6 +1319,27 @@ impl StorePathChunkStream for TamperedChunkStream {
     }
 }
 
+struct HugeManifestStream {
+    header: StorePathManifestHeader,
+}
+
+#[async_trait]
+impl StorePathManifestStream for HugeManifestStream {
+    fn header(&self) -> &StorePathManifestHeader {
+        &self.header
+    }
+
+    async fn next_page(&mut self) -> Result<Option<StorePathManifestChunkPage>, StorePathError> {
+        Err(StorePathError::Protocol(
+            "huge malicious header must be rejected before pages".into(),
+        ))
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        Ok(())
+    }
+}
+
 struct TamperedManifestStream {
     inner: Box<dyn StorePathManifestStream>,
     header: StorePathManifestHeader,
@@ -1441,6 +1463,31 @@ impl StorePathSourcePort for FakeSourcePort {
                     inner: stream,
                     header,
                 }) as Box<dyn StorePathManifestStream>);
+            }
+            Fault::HugeManifestHeader => {
+                let header = StorePathManifestHeader {
+                    request_id: request.request_id.clone(),
+                    scope: request.scope.clone(),
+                    version: 1,
+                    store_path: request.store_path.clone(),
+                    nar_hash: NixSha256::of_bytes(b"malicious-nar"),
+                    nar_size: 1,
+                    chunking: "fastcdc-v1:64/128/512".into(),
+                    references: Vec::new(),
+                    deriver: None,
+                    ca: None,
+                    sigs: Vec::new(),
+                    provenance: Default::default(),
+                    serving_node_id: client_peer,
+                    created_at: now(),
+                    manifest_hash: ArtifactHash::of_bytes(b"malicious-manifest"),
+                    signature: None,
+                    chunk_count: 100_000_000,
+                    tier: None,
+                };
+                return Ok(
+                    Box::new(HugeManifestStream { header }) as Box<dyn StorePathManifestStream>
+                );
             }
             _ => {}
         }
@@ -2100,6 +2147,57 @@ async fn manifest_trust_nix_signatures_and_ca_exemption_matrix() {
         .err()
         .unwrap();
     assert_eq!(err.code(), "store.trust.nix");
+}
+
+#[tokio::test]
+async fn manifest_fetch_enforces_huge_headers_and_configured_chunk_bounds() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+    source_port.set_fault(source.node_id, Fault::HugeManifestHeader);
+    let target_service = target.target_service_for(&source_port);
+    let err = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+    assert!(target.nix.import_order().is_empty());
+    assert!(source.nix.exports().is_empty());
+
+    // Configured low chunk/canonical limits reject a normal manifest before
+    // downloading chunks or importing.
+    let source_port2 = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port2.add_server(source.node_id, source_service);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.paths.max_chunks = 1;
+    let limited = target.service(options, Some(source_port2 as Arc<dyn StorePathSourcePort>));
+    let err = limited
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+    assert!(target.nix.import_order().is_empty());
 }
 
 #[tokio::test]

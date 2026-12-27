@@ -29,11 +29,11 @@ pub use closure::{
 pub use error::StorePathError;
 pub use limits::{
     StoreCleanupLimits, StorePathLimits, StoreStagingLimits, StoreTransferLimits,
-    HARD_MAX_CHUNK_BYTES,
+    DEFAULT_MAX_CHUNKS, HARD_MAX_CHUNK_BYTES, MIN_CANONICAL_NAR_CHUNK_BYTES,
 };
 pub use manifest::{
-    ChunkingSpec, NarChunk, StorePathManifest, StorePathManifestChunkPage, StorePathManifestHeader,
-    StorePathMetadata, StorePathProvenance,
+    ChunkingSpec, ManifestChunkCollector, NarChunk, StorePathManifest, StorePathManifestChunkPage,
+    StorePathManifestHeader, StorePathMetadata, StorePathProvenance,
 };
 pub use path::{
     decode_nix_sha256, nix_base32_decode, nix_base32_encode, parse_nix_public_key,

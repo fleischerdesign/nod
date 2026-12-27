@@ -662,7 +662,7 @@
           "$ref": "#/$defs/CacheLimitsConfig",
           "default": {
             "max_chunk_bytes": 1048576,
-            "max_chunks": 1000000,
+            "max_chunks": 633102,
             "max_closure_paths": 100000,
             "max_manifest_bytes": 67108864,
             "max_nar_bytes": 8589934592,
@@ -967,7 +967,7 @@
           "type": "integer"
         },
         "max_chunks": {
-          "default": 1000000,
+          "default": 633102,
           "description": "Maximum chunks per manifest.",
           "format": "uint32",
           "minimum": 0,
@@ -2741,7 +2741,7 @@
           "default": {
             "max_chunk_bytes": 1048576,
             "max_chunk_request_entries": 64,
-            "max_chunks": 16000000,
+            "max_chunks": 2532409,
             "max_closure_page_entries": 1024,
             "max_closure_paths": 1000000,
             "max_manifest_bytes": 268435456,
@@ -2838,7 +2838,7 @@
           "type": "integer"
         },
         "max_chunks": {
-          "default": 16000000,
+          "default": 2532409,
           "description": "Maximum chunks in one path manifest.",
           "format": "uint",
           "minimum": 0,
@@ -3363,7 +3363,7 @@
         },
         "limits": {
           "max_chunk_bytes": 1048576,
-          "max_chunks": 1000000,
+          "max_chunks": 633102,
           "max_closure_paths": 100000,
           "max_manifest_bytes": 67108864,
           "max_nar_bytes": 8589934592,
@@ -3590,7 +3590,7 @@
         "limits": {
           "max_chunk_bytes": 1048576,
           "max_chunk_request_entries": 64,
-          "max_chunks": 16000000,
+          "max_chunks": 2532409,
           "max_closure_page_entries": 1024,
           "max_closure_paths": 1000000,
           "max_manifest_bytes": 268435456,

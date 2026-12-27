@@ -9,10 +9,14 @@ use crate::store_path::error::StorePathError;
 pub const HARD_MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Default maximum chunk size (1 MiB).
 pub const DEFAULT_MAX_CHUNK_BYTES: u64 = HARD_MAX_CHUNK_BYTES;
-/// Default maximum chunks per path manifest.
-pub const DEFAULT_MAX_CHUNKS: usize = 16_000_000;
+/// Minimum canonical JSON size of one `NarChunk` descriptor (64 hex chars
+/// content hash plus minimal fixed keys/offset/raw_len syntax).
+pub const MIN_CANONICAL_NAR_CHUNK_BYTES: usize = 106;
 /// Default maximum canonical manifest size in bytes (256 MiB).
 pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+/// Default maximum chunks per path manifest, aligned with the canonical
+/// manifest byte budget and the minimum possible chunk descriptor size.
+pub const DEFAULT_MAX_CHUNKS: usize = DEFAULT_MAX_MANIFEST_BYTES / MIN_CANONICAL_NAR_CHUNK_BYTES;
 /// Default per-path NAR size guardrail (0 = unlimited).
 pub const DEFAULT_MAX_NAR_BYTES: u64 = 0;
 /// Default maximum paths in one closure.
@@ -142,6 +146,15 @@ impl StorePathLimits {
     /// Clamped effective chunk bound for the wire.
     pub fn normalized_chunk_bytes(&self) -> u64 {
         self.max_chunk_bytes.clamp(1, HARD_MAX_CHUNK_BYTES)
+    }
+
+    /// Effective chunk-count bound after aligning configured `max_chunks`
+    /// with the canonical manifest byte budget. A manifest cannot contain
+    /// more descriptors than fit in `max_manifest_bytes` at the minimum
+    /// canonical descriptor size.
+    pub fn effective_max_chunks(&self) -> usize {
+        self.max_chunks
+            .min(self.max_manifest_bytes / MIN_CANONICAL_NAR_CHUNK_BYTES)
     }
 }
 
@@ -438,7 +451,12 @@ mod tests {
     #[test]
     fn hamming_defaults_match_design() {
         let limits = StorePathLimits::default();
-        assert_eq!(limits.max_chunks, 16_000_000);
+        assert_eq!(limits.max_chunks, DEFAULT_MAX_CHUNKS);
+        assert_eq!(
+            limits.max_chunks,
+            (256 * 1024 * 1024) / MIN_CANONICAL_NAR_CHUNK_BYTES
+        );
+        assert_eq!(limits.effective_max_chunks(), limits.max_chunks);
         assert_eq!(limits.max_manifest_bytes, 256 * 1024 * 1024);
         assert_eq!(limits.max_closure_paths, 1_000_000);
         assert_eq!(limits.max_references_per_path, 100_000);
