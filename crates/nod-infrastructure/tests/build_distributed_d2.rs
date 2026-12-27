@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -276,6 +276,7 @@ struct TestTransfer {
     released: AtomicUsize,
     available: AtomicU64,
     cache: Mutex<BTreeMap<String, Vec<CachedOutputPresence>>>,
+    fail_fetch_graph: AtomicBool,
 }
 
 impl TestTransfer {
@@ -287,7 +288,12 @@ impl TestTransfer {
             released: AtomicUsize::new(0),
             available: AtomicU64::new(u64::MAX),
             cache: Mutex::new(BTreeMap::new()),
+            fail_fetch_graph: AtomicBool::new(false),
         }
+    }
+
+    fn set_fail_fetch_graph(&self, fail: bool) {
+        self.fail_fetch_graph.store(fail, Ordering::SeqCst);
     }
 
     async fn put_output(&self, bytes: &[u8]) -> ArtifactRef {
@@ -343,6 +349,11 @@ impl BuildContentTransferPort for TestTransfer {
         digest: &nod_domain::build::GraphDigest,
         reference: Option<&ArtifactRef>,
     ) -> Result<BuildGraph, NodError> {
+        if self.fail_fetch_graph.load(Ordering::SeqCst) {
+            return Err(NodError::build(BuildError::InputUnavailable(
+                "simulated graph fetch failure".into(),
+            )));
+        }
         self.inner.fetch_graph(digest, reference).await
     }
 
@@ -3001,4 +3012,91 @@ async fn campaign_retention_runs_automatically_on_new_campaign_creation_only() {
         .await
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn builder_execute_lease_early_failure_releases_slot_and_quota() {
+    let temp = tempfile::tempdir().unwrap();
+    let transfer = Arc::new(TestTransfer::new(temp.path()));
+    let coord = NodeKeypair::from_secret_bytes([1; 32]);
+    let mut config = builder_config(2);
+    config.coordinator_quotas = BTreeMap::from([(format!("node:{}", coord.node_id().to_hex()), 1)]);
+    let builder = make_builder(
+        temp.path().join("builder-early-fail").as_path(),
+        transfer.clone(),
+        config,
+    )
+    .await;
+    let issued = from_unix_secs(1_700_000_000);
+    let expires = from_unix_secs(1_700_000_060);
+    let now_ts = from_unix_secs(1_700_000_010);
+    let first = signed_lease(
+        &coord,
+        &builder.keypair,
+        "campaign-early-fail",
+        "lease-early-fail",
+        &["leaf"],
+        1,
+        1,
+        issued,
+        expires,
+    );
+    let ack = builder
+        .worker
+        .handle_lease(first.clone(), coord.node_id(), now_ts)
+        .await
+        .unwrap();
+    assert!(ack.accepted && ack.queued);
+    assert_eq!(builder.worker.active_slots().await, 1);
+
+    // A transient graph-fetch failure makes execute_lease return early
+    // without a step result. Before the fix this left the lease active and
+    // permanently consumed the coordinator quota slot.
+    transfer.set_fail_fetch_graph(true);
+    let error = builder
+        .worker
+        .execute_lease(&first.lease_id, now_ts)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("simulated graph fetch failure"),
+        "{error}"
+    );
+    let failures = builder
+        .worker
+        .fail_lease_execution(&first.lease_id, &error, now_ts)
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].status, BuildStepResultStatus::Failed);
+    assert_eq!(failures[0].lease_id.as_ref(), Some(&first.lease_id));
+    failures[0].verify_signature().unwrap();
+    assert_eq!(builder.worker.active_slots().await, 0);
+    let snapshot = builder.worker.state_snapshot().await;
+    assert_eq!(
+        snapshot.lease(&first.lease_id).unwrap().status,
+        BuilderLeaseStatus::Failed
+    );
+    assert_eq!(builder.worker.unacked_results().await.len(), 1);
+
+    // The coordinator can immediately retry under the freed quota slot.
+    transfer.set_fail_fetch_graph(false);
+    let retry = signed_lease(
+        &coord,
+        &builder.keypair,
+        "campaign-early-fail",
+        "lease-early-fail-retry",
+        &["leaf"],
+        2,
+        2,
+        issued,
+        expires,
+    );
+    let retry_ack = builder
+        .worker
+        .handle_lease(retry, coord.node_id(), now_ts)
+        .await
+        .unwrap();
+    assert!(retry_ack.accepted && retry_ack.queued);
+    assert_eq!(builder.worker.active_slots().await, 1);
 }

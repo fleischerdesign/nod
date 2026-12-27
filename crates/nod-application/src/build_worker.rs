@@ -4,7 +4,7 @@
 //! The worker is build-system agnostic: it composes the D1 `BuildSystemAdapter`
 //! SPI with artifact transfer, policy, events, audit and usage ports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -945,6 +945,65 @@ impl BuildBuilderWorker {
                     }
                 }
             }
+            results.push(result);
+        }
+        self.cancellations.lock().await.remove(lease_id);
+        Ok(results)
+    }
+
+    /// Produces and persists signed terminal failure results for any steps of
+    /// an active lease whose execution failed before producing a result.
+    ///
+    /// This keeps builder slot/quota accounting deterministic: a failed
+    /// execution transitions the lease to terminal and lets the coordinator
+    /// retry promptly instead of leaving the lease active until expiry.
+    pub async fn fail_lease_execution(
+        &self,
+        lease_id: &LeaseId,
+        error: &NodError,
+        now: Timestamp,
+    ) -> Result<Vec<BuildStepResult>, NodError> {
+        let (lease, completed) = {
+            let state = self.state.lock().await;
+            let Some(entry) = state.lease(lease_id) else {
+                return Ok(Vec::new());
+            };
+            if !entry.status.is_active() {
+                return Ok(Vec::new());
+            }
+            let completed: BTreeSet<StepId> = entry
+                .results
+                .iter()
+                .map(|record| record.result.step_id.clone())
+                .collect();
+            (entry.lease.clone(), completed)
+        };
+        let build_error = match error {
+            NodError::Build(build_error) => build_error.clone(),
+            other => BuildError::ExecutionFailed(other.to_string()),
+        };
+        let mut results = Vec::new();
+        for lease_step in &lease.steps {
+            if completed.contains(&lease_step.step_id) {
+                continue;
+            }
+            let result = self.build_terminal_result(
+                &lease,
+                &lease_step.step_id,
+                lease_step.attempt,
+                BuildStepResultStatus::Failed,
+                &build_error,
+                BuildUsage::default(),
+                now,
+            )?;
+            self.persist_result(result.clone(), now).await?;
+            self.record_usage(&lease, &result, now);
+            self.emit(BuildLifecycleEvent::StepFailed {
+                campaign_id: lease.campaign_id.clone(),
+                step_id: lease_step.step_id.clone(),
+                failure: BuildFailure::from_error(&build_error),
+                at: now,
+            });
             results.push(result);
         }
         self.cancellations.lock().await.remove(lease_id);

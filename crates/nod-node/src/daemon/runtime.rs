@@ -1627,6 +1627,46 @@ impl DaemonRuntime {
                                     }
                                     Err(error) => {
                                         tracing::warn!(%error, "build step execution failed");
+                                        let coordinator = entry.lease.coordinator_node_id;
+                                        match worker
+                                            .fail_lease_execution(
+                                                &entry.lease.lease_id,
+                                                &error,
+                                                now(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(results) => {
+                                                for result in results {
+                                                    match transport
+                                                        .send_step_result(coordinator, &result)
+                                                        .await
+                                                    {
+                                                        Ok(ack) => {
+                                                            let _ = worker
+                                                                .handle_result_ack(
+                                                                    &ack,
+                                                                    coordinator,
+                                                                    now(),
+                                                                )
+                                                                .await;
+                                                        }
+                                                        Err(error) => {
+                                                            tracing::debug!(
+                                                                %error,
+                                                                "failed build result delivery failed"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(fail_error) => {
+                                                tracing::warn!(
+                                                    %fail_error,
+                                                    "failed to persist terminal build failure"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
