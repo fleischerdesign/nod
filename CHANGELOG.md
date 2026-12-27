@@ -7,6 +7,126 @@ All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
 
+## Unreleased
+
+Core store-path distribution (`store-path-v1`, ADR-084) replaces whole-closure
+artifact transfer across deployments, GitOps, pull permits and distributed
+build. This is a breaking protocol/config/CLI/state change with no backward
+compatibility shims; no new release version or date is assigned here.
+
+### Highlights
+
+- **Core store-path distribution**: signed paginated closure graphs, signed
+  per-path `StorePathManifest`s (shared with cache), FastCDC/BLAKE3 NAR
+  chunks, delta pulls that skip locally valid paths, bounded parallel
+  paths/chunks and disk-backed bounded-memory closure planning, strict NAR
+  validation, trust/Nix-signature/revocation/CA checks, persistent staging
+  with quotas/refcounts/TTL resume, GC-root leases/roots, locks, disk
+  preflight, idempotency journal and typed `store.*` errors. `store.pull` and
+  `store.serve` keep their capability ids with descriptor version `2`
+  (`nix`/`network`/Iroh requirements, no artifacts/cache feature gate). No
+  whole-closure artifact and no closure-wide byte cap.
+- **Generic artifact plane**: `[artifacts]`/`iroh-blobs` now carries only
+  opaque content (build graph documents, non-Nix adapter payloads,
+  metadata/evidence blobs). `ArtifactManifest` and the artifact service no
+  longer carry Nix metadata, closure kinds, `export_store_path`, Nix store
+  trust/limits or `serve_store_paths`; `cache_serve` remains the generic
+  artifact-cache allowlist operation.
+- **Protocol/capability**: new optional `nod-node/1` feature `store-path-v1`
+  replaces `cache-peer-v1` and the cache manifest/chunk wire messages;
+  `gitops-permit-v2` replaces `gitops-permit-v1` (`StoreClosureSource`,
+  `store_sources`, `expected_closure_digest`); `build-graph-v2` replaces
+  `build-graph-v1` with schema version 2 messages/leases/results/evidence.
+  `capabilities-v1` remains required; mixed-version peers fail typed before
+  transfer with no fallback.
+- **GitOps and build**: `GitOpsPlan` schema version `2` distribution source
+  kinds (`builder_store`, `executor_pull_from_builder`, `executor_serve`,
+  `earlier_wave_store`) use store closures/`[store.trust]` instead of
+  artifacts; pinned source provisioning, builder results and pull permits use
+  `StoreClosureRef`/closure digests. `BuildContentRef` carries
+  `StoreClosure(StoreClosureRef)` for native Nix inputs/outputs/external inputs
+  and `Artifact(ArtifactRef)` for opaque adapter payloads; builders require
+  `store.serve` + `[store.serve].enabled` instead of `[artifacts]`. Cross-node
+  distributed graph builds still require `[artifacts] enabled = true` for
+  graph documents/opaque adapter content.
+- **Configuration and module**: new strict core `[store]` section
+  (`nix_store_root`, `state_dir`, `[store.serve]`, `[store.trust]`,
+  `[store.limits]`, `[store.transfer]`, `[store.staging]`, `[store.cleanup]`),
+  peer grants `[peers.<name>].store_serve = true`, cache-only Tier 0
+  allowlist `[cache.peer].allow_store_paths`, and NixOS module mirrors
+  `nod.node.store.*`, `nod.node.peers.<name>.storeServe`, and
+  `nod.node.cache.peer.allowStorePaths`. Cache Tier 0 uses `[store.serve]`,
+  peer `namespaces` grants and `cache.peer.allow_store_paths`; `[store.serve]`
+  no longer accepts `namespaces`/`allow_store_paths`.
+- **Cache**: shared `StorePathManifest` (namespace external), shared FastCDC/
+  NAR/staging/GC and Nix signature/revocation verification, `store-path-v1`
+  cache scope, cache index schema version 2; cache-only storage/HTTP/S3/Tier 2
+  retention/build-through/key lifecycle/scrub features stay cache-only.
+
+### Breaking changes and migration
+
+- **Protocol**: upgrade all nodes together; peers advertising only
+  `cache-peer-v1`/`gitops-permit-v1`/`build-graph-v1` cannot exchange store
+  closures, permits or build refs with new nodes and fail typed. Old
+  cache/artifact protocol messages and schemas are removed.
+- **Config/module**: strict config rejects removed fields
+  `[artifacts].nix_store_root`, `max_closure_paths`, `require_nix_signatures`,
+  `trusted_nix_public_keys`, `serve_store_paths`, and `[store.serve].namespaces`/
+  `allow_store_paths`. Move Nix trust/limits/serve settings to `[store]`/
+  `[store.trust]`/`[store.serve].serve_paths`, grants to
+  `[peers.*].store_serve`, and cache Tier 0 allowlisting to
+  `[cache.peer].allow_store_paths`; NixOS module options are renamed
+  accordingly and old options fail evaluation. Pull targets and builders no
+  longer require `[artifacts]`.
+- **CLI/catalog/MCP/schemas**: regenerate/commit schema snapshots. `nod store
+  pull --root <store-path> --source <node-id>=<ticket> [--closure-digest HEX]
+  [--idempotency-key KEY] [--approval-id ID]` and `nod store serve --root
+  <store-path> [--root ...] [--approval-id ID]` replace the closure-artifact
+  `store` inputs/outputs (old `manifest_hash`/closure artifact flags and
+  `--artifact-id`/manifest flags on store commands are removed). Operation
+  counts remain 58 catalog operations, 57 MCP tools, 29 read-only, 17
+  streaming.
+- **GitOps approvals**: `GitOpsPlan` schema v2 changes every plan hash; old
+  hashes/approvals fail `plan.mismatch` until re-planned/re-approved. Pull
+  permits use `gitops-permit-v2` with `expected_closure_digest` (required for
+  activation, optional for rollback) and ordered `store_sources` (max 8);
+  rollback closure preflight is optional and skipped when closure/digest/
+  sources are empty/absent (coordinator auto-rollback currently sends empty
+  values).
+- **State**: cache index schema v2 rejects v1 `metadata.redb` and old v1
+  manifest objects (`cache.index_version`/strict parse) — purge/clear old
+  cache state and repush/refetch (no migration). Target pull-permit state
+  schema v2 rejects old state (`gitops.pull_state_invalid`); reissue permits.
+  Rollout state schema v2, build campaign and builder state schema v2
+  (finish/abort old in-flight campaigns before upgrade; old state is refused/
+  resume impossible). Old artifact closure operation-journal entries are
+  invalid/rejected; old whole-closure artifact cache blobs and allowlist
+  entries may be deleted. Clean old lease/staging/temp state on startup.
+- **Rollout order**: deploy the upgraded binary/config/module to all nodes
+  together (or in a maintenance window), configure `[store.trust]`,
+  `[store.serve].serve_paths` and peer `store_serve`/cache `namespaces` grants, verify
+  `store.serve`/`store.pull` descriptor version `2` and `store-path-v1`
+  negotiation, then create fresh plans/deployments/permits. Verify
+  `gitops-permit-v2` and `build-graph-v2` before dependent GitOps/build runs.
+
+### Verification and limits
+
+- Store-path evidence (slice 9) is recorded in
+  [docs/verification-matrix.md](docs/verification-matrix.md): latest full
+  workspace run 1600 passed / 0 failed / 14 ignored, release store-path
+  benchmark in [docs/performance/store-path-benchmark.md](docs/performance/store-path-benchmark.md),
+  migrated/added VM checks, and optional manual 9 GiB
+  `legacyPackages.<system>.vm-store-path-heavy` pass. The final post-doc full
+  gate is pending; see the verification matrix.
+- CppNix is not live-tested (Lix 2.95.4 tested; JSON shapes for newer Nix
+  formats handled). The >8 GiB heavy VM check is optional/tagged and not part
+  of the default `nix flake check`. `[cache]` and `[artifacts]` remain
+  disabled by default and are not required for closures; distributed graph
+  documents/opaque adapter content still require `[artifacts]`. Source serving
+  re-exports a NAR per manifest/chunk stream; there is no WAN/public-relay
+  benchmark, no automatic source rebuild on missing path, no Nix daemon
+  remote-store protocol and no cross-node multi-writer state.
+
 ## 5.0.3 — 2026-12-26
 
 Patch release fixing GitOps source resolution under CppNix/Nix 2.35.6. No
