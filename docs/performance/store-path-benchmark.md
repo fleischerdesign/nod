@@ -1,6 +1,6 @@
 # Core store-path distribution Iroh benchmark baseline
 
-Measured on **2026-12-26** on `hom-wrk-01` (`develop` tree including slice 9,
+Measured on **2026-12-27** on `hom-wrk-01` (`develop` tree including slice 9 follow-up,
 optimized `--release` profile, Nix dev shell).
 
 ## Environment
@@ -54,9 +54,9 @@ The test is `#[ignore]` so the normal gate does not run it. It prints one
     chunks at default FastCDC parameters).
   - `parallel_chunk_bounds`: 8 paths × 4 MiB with chunk request batch size 2;
     compares `max_parallel_chunks=1` vs `8`.
-  - `parallel_path_bounds_sequential_gap`: 16 paths × 1 MiB; compares
-    `max_parallel_paths=1` vs `8`. Missing paths are currently processed
-    sequentially (see gap below).
+  - `parallel_path_bounds`: 16 independent 1 MiB fan-out leaves plus one
+    small root referencing all leaves; compares `max_parallel_paths=1` vs
+    `8` with real concurrent path scheduling.
   - `resume_after_mid_chunk_drop`: 16 MiB single path; first chunk stream is
     dropped after one chunk and the target retries after quarantine expiry.
   - `direct_vs_loopback_relay`: 8 MiB path over direct loopback vs a local
@@ -68,26 +68,26 @@ The test is `#[ignore]` so the normal gate does not run it. It prints one
   under `tempfile::TempDir` paths; the real-Nix custom store is made writable
   before removal.
 
-## Results (`--release`, 2026-12-26)
+## Results (`--release`, 2026-12-27)
 
 ### Synthetic store + real Iroh endpoints
 
 | Case | Raw bytes | Elapsed | Throughput | Source wire bytes | Wire ratio | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| `chain_1000_cold` | 102,400,000 | 7.58 s | 12.88 MiB/s | 161,991,619 | 1.58× | 131.9 paths/s; 1143 chunks; source exported 2000 calls / 204,800,000 B (2× NAR, manifest + chunk stream per path); target imported 1000 paths |
-| `chain_1000_delta_near_seeded` | 102,400 | 33.1 ms | 2.95 MiB/s (payload; closure 1000-path metadata dominates) | 471,831 | 4.61× | 999 already present, 1 missing, 1 chunk, 2 source exports; delta raw bytes are 0.1% of cold |
-| `many_small_paths_1000` | 4,096,000 | 5.91 s | 0.66 MiB/s | 27,861,085 | 6.80× | 1000 × 4 KiB; 5.91 ms/path; 169.2 paths/s; per-path protocol/export overhead dominates |
-| `huge_single_path_100mib` | 104,857,600 | 1.79 s | 55.99 MiB/s | 143,426,955 | 1.37× | 408 chunks; source exported 8 NAR streams = 838,860,800 B (manifest + chunk streams each re-export the NAR); target imported 1 path |
-| `parallel_chunk_bounds` (`max_parallel_chunks` 1 vs 8) | 29,705,212 | 808.4 ms / 639.2 ms | 35.04 / 44.32 MiB/s | — | — | 2-entry chunk request batches; ~1.26× speedup; source re-export CPU/disk and default source `max_concurrent_exports=4` limit parallel gain |
-| `parallel_path_bounds_sequential_gap` (`max_parallel_paths` 1 vs 8) | 16,073,724 | 358.3 ms / 353.0 ms | 42.78 / 43.43 MiB/s | — | — | **No benefit**: path scheduling is sequential; `max_parallel_paths` only feeds staging preflight overhead |
-| `resume_after_mid_chunk_drop` | 16,777,216 | 355.3 ms (resume; first failed attempt 54.7 ms) | 43.52 MiB/s | — | — | First error `store.unavailable`; resume reused 1 staged chunk, downloaded 54 chunks / 16,216,120 B; source exports 3 calls / 50,331,648 B |
-| `direct_vs_loopback_relay` (8 MiB) | 8,388,608 | 132.7 ms direct / 189.1 ms relay | 60.29 / 42.31 MiB/s | 11,495,349 / 11,506,560 | 1.37× | Local self-hosted relay-only loopback path |
+| `chain_1000_cold` | 102,400,000 | 7.60 s | 12.85 MiB/s | 161,989,616 | 1.58× | 131.6 paths/s; 1143 chunks; source exported 2000 calls / 204,800,000 B (2× NAR, manifest + chunk stream per path); target imported 1000 paths |
+| `chain_1000_delta_near_seeded` | 102,400 | 39.8 ms | 2.46 MiB/s (payload; closure 1000-path metadata dominates) | 471,832 | 4.61× | 999 already present, 1 missing, 1 chunk, 2 source exports; delta raw bytes are 0.1% of cold |
+| `many_small_paths_1000` | 4,096,000 | 5.93 s | 0.66 MiB/s | 27,862,179 | 6.80× | 1000 × 4 KiB; 5.93 ms/path; 168.7 paths/s; per-path protocol/export overhead dominates |
+| `huge_single_path_100mib` | 104,857,600 | 1.92 s | 52.13 MiB/s | 143,430,580 | 1.37× | 408 chunks; source exported 8 NAR streams = 838,860,800 B (manifest + chunk streams each re-export the NAR); target imported 1 path |
+| `parallel_chunk_bounds` (`max_parallel_chunks` 1 vs 8) | 29,705,212 | 848.5 ms / 668.2 ms | 33.39 / 42.40 MiB/s | — | — | 2-entry chunk request batches; ~1.27× speedup; source re-export CPU/disk and default source `max_concurrent_exports=4` limit parallel gain |
+| `parallel_path_bounds` (`max_parallel_paths` 1 vs 8) | 16,781,312 | 391.8 ms / 245.3 ms | 40.85 / 65.23 MiB/s | — | — | 16 independent 1 MiB leaves + small dependent root; **1.60× speedup** from bounded concurrent path scheduling (bounded by source export cap and per-path setup) |
+| `resume_after_mid_chunk_drop` | 16,777,216 | 206.7 ms (resume; first failed attempt 54.0 ms) | 74.83 MiB/s | — | — | First error `store.unavailable`; resume reused 1 staged chunk, downloaded 54 chunks / 16,216,120 B; source exports 3 calls / 50,331,648 B |
+| `direct_vs_loopback_relay` (8 MiB) | 8,388,608 | 119.0 ms direct / 174.0 ms relay | 67.25 / 45.97 MiB/s | 11,494,367 / 11,506,832 | 1.37× | Local self-hosted relay-only loopback path |
 
 ### Real Nix custom-store export/import cost
 
 | Case | NAR bytes | Export | Import | Total |
 |---|---:|---:|---:|---:|
-| `real_nix_100mib_export_import_cost` | 104,857,712 | 401.0 ms (249.4 MiB/s) | 1,226.4 ms (81.5 MiB/s) | 1.63 s |
+| `real_nix_100mib_export_import_cost` | 104,857,712 | 398.9 ms (250.7 MiB/s) | 1,221.1 ms (81.9 MiB/s) | 1.62 s |
 
 `import_ms` includes the real `nix-store --serve --write` import and
 verification path; `export_ms` includes `nix store dump-path` and streaming
@@ -108,19 +108,28 @@ SHA-256/NAR verification.
   require 7 chunk-request batches plus the manifest export; the 1000-path case
   shows 2× (manifest + chunk stream per path). This is a source CPU/disk cost
   and a future caching optimization target, not a correctness failure.
-- **Path-level pull parallelism remains unimplemented (explicit gap)**: design
-  §3.5/§6.1 allow independent missing paths to run up to
-  `max_parallel_paths`, but `process_missing_path` is still invoked in a
-  sequential loop. In this benchmark changing `max_parallel_paths` from 1 to 8
-  produced no measurable improvement (358 ms vs 353 ms on 16 × 1 MiB paths);
-  `max_parallel_paths` is currently read only by the staging-overhead preflight
-  formula. Implementing bounded concurrent path scheduling with dependency
-  ordering/GC/journal ordering remains follow-up work; it was deliberately not
-  rushed into slice 9 because the measured sequential delta path is already
-  dominated by per-path export/import, and the lock/GC ordering contract needs
-  its own hardening tests.
+- **Bounded path-level pull parallelism is implemented**: independent ready
+  missing paths run concurrently up to `max_parallel_paths` (default 2,
+  validated 1..=16) in deterministic path order; references are satisfied
+  before referrers and cycle fallback groups run sequentially. On the 16-leaf
+  independent fan-out, `max_parallel_paths=1` → `8` improved 391.8 ms → 245.3 ms
+  (~1.60×, 65.23 MiB/s); remaining limits are the source
+  `max_concurrent_exports=4` cap and per-path manifest/export setup. The
+  dependent root still waits for all leaves, so chain workloads remain
+  sequential as required by dependency order.
+- **Closure planning is disk-backed and bounded-memory**: verified closure
+  entries stay in a JSONL spool plus fixed-width offset index; delta states,
+  dependency counts, ready bitset and reverse edges are disk-backed, and
+  reverse edges are external-sorted in bounded 8,192-record runs (16-way
+  merge). The scheduler keeps at most `max_parallel_paths` in-flight entries,
+  one decoded entry per streaming check and the bounded largest-size list;
+  final local verification streams 1,024-entry batches against the spool.
+  Residual memory is bounded by the in-flight/frontier working set plus fixed
+  read/sort buffers (no O(closure paths) entry collection). A synthetic
+  100,000-entry deep-chain + wide-DAG + cycle test exercises this planner in
+  `crates/nod-application/src/store_path/plan.rs`.
 - **Parallel chunk streams help modestly**: with 2-entry batches, 8 parallel
-  chunk streams were ~1.26× faster than 1 on 8 × 4 MiB paths; source export
+  chunk streams were ~1.27× faster than 1 on 8 × 4 MiB paths; source export
   serialization/re-export cost and the default `max_concurrent_exports=4`
   server cap bound the benefit (concurrent export-limit `Busy` responses are
   retried within the same pull while preserving staged progress).

@@ -1031,6 +1031,23 @@ fn build_chain(nix: &BenchNix, count: u64, bytes_per_path: usize, seed: u64) -> 
     root
 }
 
+fn build_fanout(nix: &BenchNix, count: u64, bytes_per_path: usize, seed: u64) -> String {
+    let mut leaves = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let path = bench_path(index, &format!("leaf{index:03}"));
+        nix.add_path(
+            path.clone(),
+            pseudo_random_bytes(bytes_per_path, seed + index),
+            Vec::new(),
+        );
+        leaves.push(path);
+    }
+    leaves.sort();
+    let root = bench_path(count, &format!("fanout-root-{seed:x}"));
+    nix.add_path(root.clone(), pseudo_random_bytes(4096, seed), leaves);
+    root
+}
+
 fn build_single(nix: &BenchNix, label: &str, bytes: usize, seed: u64) -> String {
     let path = bench_path(0, label);
     nix.add_path(path.clone(), pseudo_random_bytes(bytes, seed), Vec::new());
@@ -1351,7 +1368,9 @@ async fn store_path_benchmark_suite() {
     }
     {
         let source_nix = BenchNix::new();
-        let root = build_chain(&source_nix, 16, 1024 * 1024, 0x5000);
+        // Independent fan-out leaves (plus a small root depending on all of
+        // them) so path-level parallelism can overlap real work.
+        let root = build_fanout(&source_nix, 16, 1024 * 1024, 0x5000);
         let mut results = Vec::new();
         for (label, paths) in [("paths_1", 1usize), ("paths_8", 8usize)] {
             let env = setup_env(
@@ -1375,6 +1394,7 @@ async fn store_path_benchmark_suite() {
             results.push(serde_json::json!({
                 "max_parallel_chunks": 8,
                 "max_parallel_paths": paths,
+                "paths": 17,
                 "elapsed_ms": elapsed_ms(elapsed),
                 "bytes_downloaded": report.bytes_downloaded,
                 "throughput_mib_s": throughput_mib_s(report.bytes_downloaded, elapsed),
@@ -1382,11 +1402,8 @@ async fn store_path_benchmark_suite() {
             env.shutdown().await;
         }
         emit(
-            "parallel_path_bounds_sequential_gap",
-            serde_json::json!({
-                "runs": results,
-                "note": "max_parallel_paths is currently used for staging preflight only; missing paths import sequentially",
-            }),
+            "parallel_path_bounds",
+            serde_json::json!({ "runs": results }),
         );
     }
 
