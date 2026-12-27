@@ -572,6 +572,7 @@ pub struct TestTransfer {
     pub fail_release: AtomicBool,
     pub fail_fetch: AtomicBool,
     pub fail_publish: AtomicBool,
+    pub released_references: AtomicUsize,
     pub cache: Mutex<BTreeMap<String, Vec<CachedOutputPresence>>>,
     pub store_network: Option<Arc<FakeStoreNetwork>>,
     pub store_node_id: Option<NodeId>,
@@ -593,6 +594,7 @@ impl TestTransfer {
             fail_release: AtomicBool::new(false),
             fail_fetch: AtomicBool::new(false),
             fail_publish: AtomicBool::new(false),
+            released_references: AtomicUsize::new(0),
             cache: Mutex::new(BTreeMap::new()),
             store_network: None,
             store_node_id: None,
@@ -767,6 +769,11 @@ impl BuildContentTransferPort for TestTransfer {
             return Ok(128);
         }
         self.inner.publish_output(evidence).await
+    }
+
+    async fn release_reference(&self, reference: &BuildContentRef) -> Result<(), NodError> {
+        self.released_references.fetch_add(1, Ordering::SeqCst);
+        self.inner.release_reference(reference).await
     }
 
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError> {

@@ -1231,8 +1231,13 @@ impl BuildBuilderWorker {
         for lease in &record.result.gc_root_leases {
             let _ = self.artifacts.release_gc_roots(lease).await;
         }
-        for evidence in &record.result.outputs {
-            let _ = self.artifacts.release_reference(&evidence.reference).await;
+        if !ack.accepted {
+            // Accepted outputs stay published for downstream consumers until
+            // the configured publication TTL; rejected results are never
+            // consumed and can release their serving references immediately.
+            for evidence in &record.result.outputs {
+                let _ = self.artifacts.release_reference(&evidence.reference).await;
+            }
         }
         Ok(())
     }

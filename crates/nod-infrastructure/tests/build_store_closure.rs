@@ -664,4 +664,7 @@ async fn retained_rebuild_result_ack_keeps_builder_gc_root_until_final_ack() {
         .unwrap();
     assert!(worker.unacked_results().await.is_empty());
     assert!(transfer.roots.lock().unwrap().is_empty());
+    // Accepted outputs remain published for downstream deployment pulls
+    // until publication TTL; only rejected/unservable results release them.
+    assert_eq!(transfer.released_references.load(Ordering::SeqCst), 0);
 }
