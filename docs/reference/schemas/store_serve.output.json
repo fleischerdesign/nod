@@ -225,7 +225,7 @@
         },
         "source_ticket": {
           "default": null,
-          "description": "Local Iroh endpoint ticket, when a transport is attached.",
+          "description": "Local public Iroh endpoint ticket (public node id and addressing\nmetadata; never a private key or credential), when a transport is\nattached.",
           "type": [
             "string",
             "null"

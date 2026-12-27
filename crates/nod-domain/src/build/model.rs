@@ -571,8 +571,9 @@ pub struct ArtifactRef {
     /// reference is transferable over the artifact plane.
     #[serde(default)]
     pub manifest_hash: Option<String>,
-    /// Iroh/endpoint ticket of the node serving this artifact, when known.
-    /// Runtime transfer metadata; never carries credentials.
+    /// Public Iroh/endpoint ticket of the node serving this artifact, when
+    /// known: public node id and addressing metadata only, never credentials
+    /// or private key material.
     #[serde(default)]
     pub source_ticket: Option<String>,
     /// Signatures/trust evidence attached to the artifact reference.

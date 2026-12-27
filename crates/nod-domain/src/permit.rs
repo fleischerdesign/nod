@@ -38,7 +38,8 @@ pub const MAX_PERMIT_RESULTS: usize = 256;
 pub struct StoreClosureSource {
     /// Node id that publishes/serves the closure.
     pub node_id: NodeId,
-    /// Iroh endpoint ticket for the source node.
+    /// Public Iroh endpoint ticket for the source node (public node id and
+    /// addressing metadata; never a secret key or credential).
     pub source_ticket: String,
 }
 

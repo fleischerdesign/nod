@@ -155,6 +155,10 @@ pub fn waves_for(
 /// Planned distribution order and trust requirements for one target closure.
 /// Earlier-wave store candidates are deterministic optional fallbacks derived
 /// from the plan waves, inventory store-serving metadata and target store trust.
+///
+/// Security coupling (design §4.1): all builder/store source trust decisions
+/// here use `[store.trust].trusted_nodes` only; generic artifact trust never
+/// authorizes store-path distribution.
 pub fn distribution_for(
     host: &HostEntity,
     target_closure: &str,
@@ -524,6 +528,38 @@ mod tests {
                 .unwrap()
                 .artifacts
                 .enabled
+        );
+    }
+
+    #[test]
+    fn builder_trust_coupling_uses_store_trust_only_not_artifact_trust() {
+        let builder_id = node_id(41);
+        let executor_id = node_id(42);
+        let mut target_config = node_config(None, &[], false);
+        // Artifact trust must not grant builder/store trust.
+        target_config.artifacts.trusted_nodes = vec![builder_id.to_hex()];
+        let target = host("target", node_id(40), target_config);
+        let local = node_config(Some(&executor_id.to_hex()), &[builder_id], false);
+        let distribution = distribution_for(
+            &target,
+            "/nix/store/00000000000000000000000000000000-target",
+            Some(&remote_candidate("builder-a", builder_id)),
+            Some(&local),
+            &[],
+            &[vec!["target".into()]],
+        );
+        let kinds: Vec<GitOpsDistributionSourceKind> = distribution
+            .sources
+            .iter()
+            .map(|source| source.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                GitOpsDistributionSourceKind::ExecutorPullFromBuilder,
+                GitOpsDistributionSourceKind::ExecutorServe
+            ],
+            "artifact-only trust must not create a direct BuilderStore source"
         );
     }
 

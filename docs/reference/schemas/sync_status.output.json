@@ -2445,7 +2445,7 @@
         },
         "source_ticket": {
           "default": null,
-          "description": "Optional Iroh endpoint ticket; no credentials.",
+          "description": "Optional public Iroh endpoint ticket (public node id and relay/direct\naddressing metadata only; never a private key, token or credential).",
           "type": [
             "string",
             "null"
@@ -2469,7 +2469,7 @@
           "type": "string"
         },
         "source_ticket": {
-          "description": "Iroh endpoint ticket for the source node.",
+          "description": "Public Iroh endpoint ticket for the source node (public node id and\naddressing metadata; never a secret key or credential).",
           "type": "string"
         }
       },

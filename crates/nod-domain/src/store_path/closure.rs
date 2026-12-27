@@ -250,8 +250,8 @@ impl StoreClosurePage {
 
     /// Signs the page with the serving node key.
     pub fn sign(&mut self, key: &NodeKeypair) -> Result<(), StorePathError> {
-        let bytes = self.signing_bytes()?;
         self.serving_node_id = key.node_id();
+        let bytes = self.signing_bytes()?;
         self.signature = Some(key.sign(&bytes));
         Ok(())
     }
@@ -281,7 +281,8 @@ pub struct StoreClosureRef {
     pub closure_digest: ArtifactHash,
     /// Serving node identity (must equal the ticket node id).
     pub source_node_id: NodeId,
-    /// Optional Iroh endpoint ticket; no credentials.
+    /// Optional public Iroh endpoint ticket (public node id and relay/direct
+    /// addressing metadata only; never a private key, token or credential).
     #[serde(default)]
     pub source_ticket: Option<String>,
 }
@@ -297,8 +298,9 @@ impl StoreClosureRef {
     }
 }
 
-/// Validates an Iroh source ticket string (bounded, control-free, no secrets
-/// marker).
+/// Validates an Iroh source ticket string. An endpoint ticket is public
+/// addressing metadata (public node id + addresses/relay URL), never secret
+/// key material or credentials; validation bounds its shape but not trust.
 pub fn validate_source_ticket(ticket: &str) -> Result<(), StorePathError> {
     if ticket.trim().is_empty() || ticket.len() > MAX_SOURCE_TICKET_BYTES {
         return Err(StorePathError::Invalid(
@@ -927,12 +929,24 @@ mod tests {
     }
 
     #[test]
+    fn page_signing_sets_serving_node_before_signature_bytes() {
+        let mut page = sample_pages(&sample_entries(), 1).remove(0);
+        page.serving_node_id = key(9).node_id();
+        page.signature = None;
+        page.sign(&key(7)).unwrap();
+        assert_eq!(page.serving_node_id, key(7).node_id());
+        page.verify_signature().unwrap();
+        let mut wrong = page.clone();
+        wrong.serving_node_id = key(9).node_id();
+        assert!(wrong.verify_signature().is_err());
+    }
+
+    #[test]
     fn page_bounds_and_tampering_are_rejected() {
         let entries = sample_entries();
         let pages = sample_pages(&entries, 2);
         let mut page = pages[0].clone();
-        page.signature = None;
-        page.sign(&key(9)).unwrap();
+        page.serving_node_id = key(9).node_id();
         assert!(page.verify_signature().is_err());
 
         let mut page = sample_pages(&entries, 1)[0].clone();

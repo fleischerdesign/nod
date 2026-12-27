@@ -287,6 +287,10 @@ pub async fn plan_gitops_distributed_builds(
 }
 
 fn trusted_builder_nodes(node_config: Option<&NodeConfig>) -> Vec<NodeId> {
+    // Security coupling (design §4.1): `[store.trust].trusted_nodes` is the
+    // single node trust list for store pulling and distributed-builder trust.
+    // Generic artifact trust (`[artifacts].trusted_nodes`) never grants store
+    // or builder eligibility.
     let mut nodes = Vec::new();
     if let Some(node) = node_config {
         nodes.extend(node.store.trust.trusted_nodes.iter().copied());
@@ -883,6 +887,20 @@ mod tests {
     use nod_domain::ports::evaluator::EvaluatorPort;
 
     use crate::build::InMemoryBuildAdapterRegistry;
+
+    #[test]
+    fn builder_trust_coupling_uses_store_trust_only() {
+        let store_trusted = NodeKeypair::from_secret_bytes([51; 32]).node_id();
+        let artifact_trusted = NodeKeypair::from_secret_bytes([52; 32]).node_id();
+        let mut config = NodeConfig::default();
+        config.store.trust.trusted_nodes = vec![store_trusted];
+        config.artifacts.trusted_nodes = vec![artifact_trusted.to_hex()];
+        assert_eq!(
+            trusted_builder_nodes(Some(&config)),
+            vec![store_trusted],
+            "builder trust must come from [store.trust].trusted_nodes only"
+        );
+    }
 
     struct NoEvaluator;
     #[async_trait]

@@ -35,7 +35,7 @@
           "type": "string"
         },
         "source_ticket": {
-          "description": "Iroh endpoint ticket for the source node.",
+          "description": "Public Iroh endpoint ticket for the source node (public node id and\naddressing metadata; never a secret key or credential).",
           "type": "string"
         }
       },

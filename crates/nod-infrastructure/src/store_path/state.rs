@@ -226,5 +226,14 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o660);
+        // Persistent state stores only public paths/digests/labels: no
+        // credentials, private keys or endpoint tickets.
+        let persisted = std::fs::read_to_string(state.path()).unwrap();
+        for forbidden in ["private_key", "secret", "credential", "ticket"] {
+            assert!(
+                !persisted.to_ascii_lowercase().contains(forbidden),
+                "published state contains `{forbidden}`"
+            );
+        }
     }
 }

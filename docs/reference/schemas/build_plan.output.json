@@ -381,7 +381,7 @@
             },
             "source_ticket": {
               "default": null,
-              "description": "Iroh/endpoint ticket of the node serving this artifact, when known.\nRuntime transfer metadata; never carries credentials.",
+              "description": "Public Iroh/endpoint ticket of the node serving this artifact, when\nknown: public node id and addressing metadata only, never credentials\nor private key material.",
               "type": [
                 "string",
                 "null"

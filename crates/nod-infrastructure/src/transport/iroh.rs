@@ -1466,6 +1466,42 @@ mod tests {
         assert_eq!(parsed.endpoint_addr(), &address);
         assert_eq!(parsed.node_id().unwrap(), keypair.node_id());
         assert_eq!(encoded.parse::<IrohEndpointTicket>().unwrap(), ticket);
+        // Tickets are public addressing metadata: no private key material or
+        // credential fields are ever encoded in them.
+        let payload = encoded.strip_prefix(TICKET_PREFIX).unwrap_or(&encoded);
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload.as_bytes())
+            .unwrap();
+        let secret_seed = [8u8; 32];
+        assert!(
+            !raw.windows(secret_seed.len())
+                .any(|window| window == secret_seed),
+            "ticket contains private seed bytes"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        fn assert_no_secret_fields(value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, nested) in map {
+                        let lower = key.to_ascii_lowercase();
+                        assert!(
+                            !["secret", "private", "token", "password", "credential"]
+                                .iter()
+                                .any(|needle| lower.contains(needle)),
+                            "ticket contains secret-like field `{key}`"
+                        );
+                        assert_no_secret_fields(nested);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        assert_no_secret_fields(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_no_secret_fields(&value);
         assert!(IrohEndpointTicket::parse("").is_err());
         assert!(IrohEndpointTicket::parse("nod-iroh:v1:not-base64!").is_err());
         assert!(IrohEndpointTicket::parse("{}").is_err());

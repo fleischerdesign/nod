@@ -49,7 +49,7 @@
         },
         "source_ticket": {
           "default": null,
-          "description": "Iroh/endpoint ticket of the node serving this artifact, when known.\nRuntime transfer metadata; never carries credentials.",
+          "description": "Public Iroh/endpoint ticket of the node serving this artifact, when\nknown: public node id and addressing metadata only, never credentials\nor private key material.",
           "type": [
             "string",
             "null"
@@ -122,7 +122,7 @@
             },
             "source_ticket": {
               "default": null,
-              "description": "Iroh/endpoint ticket of the node serving this artifact, when known.\nRuntime transfer metadata; never carries credentials.",
+              "description": "Public Iroh/endpoint ticket of the node serving this artifact, when\nknown: public node id and addressing metadata only, never credentials\nor private key material.",
               "type": [
                 "string",
                 "null"
@@ -160,7 +160,7 @@
             },
             "source_ticket": {
               "default": null,
-              "description": "Optional Iroh endpoint ticket; no credentials.",
+              "description": "Optional public Iroh endpoint ticket (public node id and relay/direct\naddressing metadata only; never a private key, token or credential).",
               "type": [
                 "string",
                 "null"

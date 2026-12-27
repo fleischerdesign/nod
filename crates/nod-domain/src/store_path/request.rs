@@ -22,7 +22,8 @@ use crate::time::Timestamp;
 pub struct StorePathSource {
     /// Expected source node id (pinned; must match the ticket/handshake).
     pub node_id: NodeId,
-    /// Iroh endpoint ticket; no credentials.
+    /// Public Iroh endpoint ticket (public node id and addressing metadata,
+    /// not a secret or credential).
     pub ticket: String,
 }
 
@@ -185,7 +186,9 @@ pub struct ServedStoreClosure {
 pub struct StoreServeOutput {
     /// Published closure roots.
     pub roots: Vec<ServedStoreClosure>,
-    /// Local Iroh endpoint ticket, when a transport is attached.
+    /// Local public Iroh endpoint ticket (public node id and addressing
+    /// metadata; never a private key or credential), when a transport is
+    /// attached.
     #[serde(default)]
     pub source_ticket: Option<String>,
 }
