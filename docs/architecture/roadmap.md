@@ -2,16 +2,19 @@
 
 > **Status:** Current — implemented `nod` v5 capabilities: I1–I10 engineering,
 > local security hardening (H1–H6), the Iroh-only transport migration, the
-> complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079)
-> and Distributed Build D0–D4 (ADRs 080–083), with docs synchronized for the
-> 5.0.3 release notes in `CHANGELOG.md`. Historical SSH/agentless entries in
-> older ADRs/specs are annotated as superseded.
+> complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
+> Distributed Build D0–D4 (ADRs 080–083) and core store-path distribution
+> (ADR-084), with documentation synchronized on `develop` and Unreleased
+> migration notes in `CHANGELOG.md`. Historical SSH/agentless entries in older
+> ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 5.0.3 is released (2026-12-26). Nixfiles migration to the
-> current `nod.node.gitops`/runtime-only/worker module options is in progress
-> as a consumer follow-up outside this repository; next features (F5→F9)
-> remain planned and not started. Nothing beyond the completed capabilities
-> below is claimed.
+> **Next:** `nod` 5.0.3 is released (2026-12-26). The store-path distribution
+> work is on `develop` awaiting its release/final full post-doc gate (see
+> `docs/verification-matrix.md`); Nixfiles migration to the current
+> `nod.node.gitops`/runtime-only/worker module options is in progress as a
+> consumer follow-up outside this repository; next features (F5→F9) remain
+> planned and not started. Nothing beyond the completed capabilities below is
+> claimed.
 
 ## Implemented capabilities
 
@@ -34,30 +37,35 @@
   validation; module split (`nod.daemon` runtime-only, `node.gitops`,
   `node.providers.reconcile`); ownership derived from `node.gitops`;
   updated daemon status/control/metrics/events.
-- Deterministic `GitOpsPlan` and canonical `plan_hash` with immutable source
-  snapshot resolution/pinning, approval binding and build-free previews;
+- Deterministic `GitOpsPlan` schema v2 and canonical `plan_hash` with immutable
+  source snapshot resolution/pinning, approval binding and build-free previews;
   `[gitops.build]` builder pool with deterministic balanced fan-out, ordered
-  fallbacks, pinned source provisioning to remote builders, verified artifact
-  provenance and trust-aware distribution (direct trusted builder pull or
-  executor pull-and-serve fallback); typed trust/precondition refusals before
-  activation.
-- Persistent rollout state (`shared/gitops-rollout.json`) with semantic resume,
-  changed-plan reset/refusal (`gitops.plan_changed`) and corrupt-state reset
-  (`gitops.rollout_state_invalid`), durable authority epochs and monotonic
-  per-target permit sequences; federation with disjoint scopes and
-  `gitops.cross_scope_dependency` rejection; self-scope worker.
-- Signed `gitops-permit-v1` pull permits and target pull worker: target
-  verification/private queue/policy/trust/audit, local pull/activate/health/
-  rollback under deploy lock, coordinator send/poll/rollback/offline retry,
+  fallbacks, pinned source provisioning to remote builders over core store
+  paths, verified signed `StoreClosureRef` provenance and trust-aware
+  distribution (`builder_store` direct pull, executor pull-and-serve fallback,
+  optional trusted `earlier_wave_store` peers); typed trust/precondition
+  refusals before activation. Existing plan hashes/approvals are invalid.
+- Persistent rollout state (`shared/gitops-rollout.json`, schema v2) with
+  semantic resume, changed-plan reset/refusal (`gitops.plan_changed`) and
+  corrupt-state reset (`gitops.rollout_state_invalid`), durable authority
+  epochs and monotonic per-target permit sequences; federation with disjoint
+  scopes and `gitops.cross_scope_dependency` rejection; self-scope worker.
+- Signed `gitops-permit-v2` pull permits and target pull worker: closure
+  digest + ordered `store_sources`, target verification/private queue schema
+  v2/policy/trust (`[store.trust]`, not artifacts)/audit, `store.pull`
+  acquisition + local activate/health/rollback under deploy lock, optional
+  rollback closure preflight, coordinator send/poll/rollback/offline retry,
   `pull_status`/`nod sync pull-status`/daemon pull snapshot and counters.
 - Verification: unit/integration/property tests, module-eval fixtures,
-  `vm-gitops-build` and `vm-gitops-pull`; docs/ADRs 075–079, four authoritative
-  GitOps specs, README/CHANGELOG/guide/reference/matrix synchronized.
+  `vm-gitops-build` and `vm-gitops-pull` (cache/artifacts disabled, core
+  store-path serving); docs/ADRs 075–079/084, four authoritative GitOps specs,
+  README/CHANGELOG/guide/reference/matrix synchronized.
   Explicit limits: no consensus/leader election, disjoint declared scopes only,
   no split derivation across builders in GitOps 2.0 itself (provided separately
-  by Distributed Build below), artifact data plane only (not cache Tier-2),
-  pull targets require authority/artifacts/capabilities. Daemon permit/rollout
-  counters are exposed in JSON and Prometheus (`nod_*_total`).
+  by Distributed Build below), core store-path closure transfer only (not cache
+  Tier-2), pull targets require authority/store trust/capabilities (not
+  artifacts). Daemon permit/rollout counters are exposed in JSON and Prometheus
+  (`nod_*_total`).
 
 ### Distributed Build (D0–D4)
 - Generic build-system-agnostic `BuildGraph`/adapter SPI with open descriptors
@@ -67,16 +75,20 @@
 - Nix adapter planner (IFD detection with disabled IFD + fresh eval cache,
   pure-only evaluation, CA/dynamic/impure typed rejection, FOD/feature/
   multi-output classification, no-build planning), local sandbox executor
-  (per-output artifact/evidence, canonical NAR digests, GC roots) and verifier
-  (TrustedBuilder/ContentAddressed/RebuildVerify with explicit
-  `rebuild_verify_names` metadata).
-- Distributed coordination: signed `build-graph-v1` leases/acks/claims/
-  progress/cancel/results (optional feature, typed mismatch refusal);
-  coordinator campaign state/locks/scheduling/batching/failover/retry/cache
-  presence/resume/epoch takeover; runtime-only builder worker with private
-  write-ahead state/admission/slots/quotas/disk preflight/cancel/resend;
-  remote artifact graph/input/output transfer over Iroh blobs; explicit
-  GC-root lease/release (best-effort cleanup).
+  (per-output `BuildContentRef::StoreClosure`/evidence, canonical NAR digests,
+  GC roots) and verifier (TrustedBuilder/ContentAddressed/RebuildVerify with
+  explicit `rebuild_verify_names` metadata, remote closure-digest/NAR streaming
+  without import).
+- Distributed coordination: signed `build-graph-v2` leases/acks/claims/
+  progress/cancel/results (optional feature, typed mismatch refusal, schema
+  version 2); coordinator campaign state/locks/scheduling/batching/failover/
+  retry/cache presence/resume/epoch takeover (schema v2); runtime-only builder
+  worker with private write-ahead state (schema v2)/admission/slots/quotas/
+  disk preflight/cancel/resend; native inputs/outputs/external inputs over
+  core store-path distribution, graph documents/opaque adapter content over
+  generic `iroh-blobs` artifacts; explicit GC-root lease/release (best-effort
+  cleanup). Builders need `store.serve` + `[store.serve].enabled` for closures
+  (not `[artifacts]`); cross-node graph builds still need `[artifacts]`.
 - Verification/federation: `RebuildVerify` independent second-builder
   canonical digest comparison, mismatch quarantine/no activation; explicit
   per-coordinator builder grants/quotas with fail-closed admission and one-slot
@@ -102,11 +114,51 @@
 - Limits: no splitting one atomic step/derivation across machines, no Nix
   remote-store wire protocol, no straggler speculation, no consensus/global
   fair-share scheduler, Lix CA/dynamic/impure unsupported (CppNix CI
-  constraint), RebuildVerify needs explicit metadata + two eligible builders,
-  GC-root release best-effort, campaign retention pruning on new campaign
-  creation only (terminal states older than `campaign_retention_secs` pruned
-  under per-campaign locks; active/recent/boundary/missing/future/locked
-  retained; no periodic background pruner).
+  constraint and not live-tested; JSON shapes handled), RebuildVerify needs
+  explicit metadata + two eligible builders, GC-root release best-effort,
+  campaign retention pruning on new campaign creation only (terminal states
+  older than `campaign_retention_secs` pruned under per-campaign locks;
+  active/recent/boundary/missing/future/locked retained; no periodic background
+  pruner).
+
+### Store-Path Distribution (ADR-084)
+- Core path-by-path Nix store closure distribution (`store-path-v1`) replaces
+  whole-closure artifacts across deployments, GitOps, pull permits, distributed
+  build and cache Tier 0/Tier 1b/Tier 2 peer serving: signed paginated closure
+  graphs, signed `StorePathManifest`s (shared format, namespace external),
+  FastCDC/BLAKE3 chunks, strict NAR validation, delta pulls skipping locally
+  valid paths, bounded parallel paths/chunks, disk-backed bounded-memory
+  planning, persistent staging with reservations/refcounts/TTL resume, GC-root
+  leases/roots, per-root/per-path flock locks, `published.json` serving
+  registry, durable operation journal/idempotency, explicit `[store]` config/
+  `[store.trust]`/peer `store_serve` grants, and typed stable `store.*` errors.
+- Capability descriptor v2 for `store.pull`/`store.serve` (nix/network/Iroh,
+  no cache/artifacts feature gate); `nod store pull --root ... --source
+  <node-id>=<ticket> [--closure-digest] [--idempotency-key] [--approval-id]`
+  and `nod store serve --root ...`; catalog schemas/CLI/MCP regenerated.
+- Protocol/state breaks: `store-path-v1` replaces `cache-peer-v1` and cache
+  manifest/chunk wire messages; `gitops-permit-v2`, `build-graph-v2`, GitOps
+  plan schema v2, permit/rollout/build campaign/builder state v2, shared cache
+  index schema v2; old plan hashes/approvals, cache state/objects and mixed
+  old peers fail typed without migration (see migration notes in the operations
+  guide and `CHANGELOG.md`).
+- Generic artifacts (`[artifacts]`, `iroh-blobs`) reduced to opaque content
+  (build graph documents, non-Nix adapter payloads); `ArtifactManifest` and
+  code contain no Nix closure metadata/imports; old Nix `[artifacts]` fields
+  are rejected by strict config/module.
+- Verification/evidence: domain/application/infrastructure/failure-injection/
+  real-Iroh tests, 100,000-entry bounded-memory closure planner test, VM suite
+  `vm-store-path` (four VMs, cache/artifacts disabled) plus migrated
+  `vm-artifacts`/GitOps VMs, real-Iroh release baseline in
+  `docs/performance/store-path-benchmark.md`, and optional >8 GiB
+  `legacyPackages.<system>.vm-store-path-heavy` (not in default
+  `nix flake check`).
+- Limits: CppNix not live-tested (Lix 2.95.4 tested; JSON shapes handled),
+  source re-exports a NAR per manifest/chunk stream, no public relay/WAN
+  benchmark, no automatic source rebuild on missing path, no cross-node
+  multi-writer state, no Nix daemon remote-store protocol, cache/artifacts
+  disabled by default, optional heavy VM/manual run, fail-closed typed errors
+  for old/mixed peers/config/state/index.
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,
@@ -125,8 +177,10 @@
   configured ∩ preconditions ∩ local policy; open roles/labels/tags, secret
   backend descriptors, format registry, init template lookup and open artifact
   kinds/transports; generic provider optional-operation invocation; open
-  audit operation ids; built-in `build.execute` with artifacts precondition
-  and explicit policy/catalog mappings.
+  audit operation ids; built-in `build.execute` without an artifacts
+  precondition (builders use core store serving) and explicit policy/catalog
+  mappings; `store.pull`/`store.serve` descriptor v2 with no cache/artifacts
+  feature gate.
 
 ### Transport and network
 - Transport-neutral `nod-node/1` protocol with canonical framing, version/
@@ -141,27 +195,33 @@
   local relay and TLS fallback transports.
 
 ### Artifacts and store
-- Canonical signed content-addressed manifests, BLAKE3 chunking,
+- Core store-path distribution (`store-path-v1`, ADR-084): signed closure
+  graphs/manifests, FastCDC/BLAKE3 chunks, NAR validation, path-level delta
+  import/export, trust/revocation/CA policy, GC-root leases/roots, bounded
+  persistent staging, locks, disk preflight, typed errors and `store.*`
+  events/metrics; `store.pull`/`store.serve` (descriptor version 2) and
+  `nod store pull|serve` operate path-by-path over Iroh without cache/artifacts.
+- Generic artifacts: signed opaque canonical manifests, BLAKE3 chunking,
   `iroh-blobs` transfer with bounded parallel pulls, resume after partial
-  failure, `nix-store` export/import adapters, closure/Nix-signature
-  verification, GC roots, disk-space preflight and optional HTTP cache source.
-- `store.pull`, `store.serve`, `cache.serve`, `cache.peer`,
-  `cache.prefetch`, `cache.fetch`, `cache.keys`, `cache.scrub`,
-  `cache.repair` and the full namespace cache catalog/CLI surface.
-- I10 cache (ADRs 072–074) is complete: namespace-scoped FastCDC/BLAKE3 engine
-  with canonical manifests/narinfo, embedded redb index, local and optional
-  S3-compatible object storage, opt-in Nix HTTP read/write frontend, signing/
-  trust/conflict/proof-of-possession and key rotation/retirement/revocation,
-  Tier 0 on-demand local-store serving with GC-root leases, bounded Tier 1
-  staging, optional Tier 1b bounded peer cache, Tier 2 retained cache with
-  pins/closure-aware GC/export/delete/index rebuild, rollout-aware availability
+  failure, disk-space preflight and optional HTTP source; no Nix store
+  export/import or closure semantics.
+- Cache namespace/peer surface (`cache_serve` generic artifact allowlist,
+  `cache.peer`, `cache.prefetch`, `cache.fetch`, `cache.keys`, `cache.scrub`,
+  `cache.repair` and all `cache_*` operations) and I10 cache (ADRs 072–074,
+  amended by ADR-084): namespace-scoped FastCDC/BLAKE3 engine with shared
+  `StorePathManifest`/narinfo, redb index schema v2, local and optional
+  S3-compatible object storage, opt-in Nix HTTP read/write frontend, shared
+  Nix trust/revocation verification, signing/conflict/proof-of-possession and
+  key rotation/retirement/revocation, Tier 0 on-demand local-store serving with
+  GC-root leases over `store-path-v1` cache scope, bounded Tier 1 staging,
+  optional Tier 1b bounded peer cache, Tier 2 retained cache with pins/
+  closure-aware GC/export/delete/index rebuild, rollout-aware availability
   hints/source selection/fetch/prefetch, policy-gated `exec.build`
-  build-through, non-destructive scrub and approval-gated repair, peer/tier
-  protocols over Iroh, failure-injection/property/fuzz tests, `vm-cache*` VM
-  checks and cache benchmarks. Explicit deferrals remain documented (TLS
-  termination at a reverse proxy, no xz/bzip2, no multi-writer S3 coordination,
-  no cargo-fuzz/soak workspace, no public discovery/DHT, no real-cloud S3
-  tests, no fleet-wide replication).
+  build-through, non-destructive scrub and approval-gated repair, failure-
+  injection/property/fuzz tests, `vm-cache*` VM checks and cache benchmarks.
+  Explicit deferrals remain documented (TLS termination at a reverse proxy, no
+  xz/bzip2, no multi-writer S3 coordination, no cargo-fuzz/soak workspace, no
+  public discovery/DHT, no real-cloud S3 tests, no fleet-wide replication).
 
 ### Security, policy, approvals, authority and audit
 - Ed25519 node identity/enrollment/rotation/revocation lifecycle, trust
@@ -209,7 +269,8 @@
 - One catalog of 58 operations exposed through CLI and MCP (57 MCP tools, 29
   read-only, 17 streaming), standard envelopes, deterministic exit codes 0–4
   and committed JSON Schema snapshots (main and protocol suites, including
-  `build_*` operations and `build-graph-v1` protocol messages).
+  `build_*` operations, store-path and `store_pull`/`store_serve` schemas, and
+  `store-path-v1`/`gitops-permit-v2`/`build-graph-v2` protocol messages).
 - Daemon status/metrics/ownership/events/trigger/pause/resume/reload/drain,
   durable event journal, event notify hook, dashboard Daemon pane; snapshots
   expose optional workers/rollout/pull/build state and GitOps permit/rollout
@@ -219,38 +280,48 @@
 
 ### Verification and performance
 - Unit, deterministic property-style invariant tests, integration tests
-  (2–3 nodes + coordinator over Iroh, TLS fallback, artifact
-  resume/disk-full/large transfer, source bundles, distributed build
+  (2–3 nodes + coordinator over Iroh, TLS fallback, generic artifact
+  resume/disk-full/large transfer, core store-path failure-injection/real-Iroh
+  delta/trust/GC/concurrency/resume, source bundles, distributed build
   failure-injection/crash consistency/protocol fuzz/domain properties and a
   second non-Nix adapter proof).
-- Real NixOS VM checks (14 flake checks total: `providers`, `module-eval`,
+- Real NixOS VM checks (15 flake checks total: `providers`, `module-eval`,
   `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`,
-  `vm-gitops-distributed`, `vm-gitops-federation`, `vm-artifacts`,
-  `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build`,
-  `vm-cache-fleet`):
+  `vm-gitops-distributed`, `vm-gitops-federation`, `vm-store-path`,
+  `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+  `vm-cache-build`, `vm-cache-fleet`):
   systemd/state/identity, direct and local-relay Iroh fleet deployment/
-  rollback/lock, GitOps pool fan-out/fallback/source provisioning/artifact
-  distribution, signed pull-permit delivery/policy/offline retry/persisted
+  rollback/lock, GitOps pool fan-out/fallback/source provisioning/store-closure
+  distribution, signed pull-permit v2 delivery/policy/offline retry/persisted
   state, real distributed Nix graph campaigns/RebuildVerify/federation quotas,
-  artifact transfer, TLS fallback, coordinator/gateway desired-state authority,
-  cache HTTP/peer/rollout/build-through/fleet flows, policy/approvals/agent
-  auth/audit and no-SSH package checks. Last recorded full gate at the 5.0.3
-  release commit (2026-12-26): 1468 passed, 0 failed, 13 ignored (`doCheck =
-  false` package; full suite via `cargo test --no-fail-fast --offline`).
+  core store-path transfer/trust/GC/resume/conflict/concurrency/failover,
+  TLS fallback, coordinator/gateway desired-state authority, cache HTTP/peer/
+  rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
+  no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
+  under `legacyPackages.<system>` and excluded from the default gate.
+  Last recorded full gate at the 5.0.3 release commit (2026-12-26): 1468
+  passed, 0 failed, 13 ignored; post-release slice 9 evidence (1600 passed,
+  0 failed, 14 ignored) and the pending final post-doc full gate are in
+  `docs/verification-matrix.md` (`doCheck = false` package; full suite via
+  `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,
   coordinator operations, audit/policy overhead, large `iroh-blobs` transfer,
-  distributed build orchestration/planner/transfer/GC-root/protocol overhead
-  and cache/HTTP-vs-native/Iroh behavior recorded in
+  real-Iroh store-path delta/single-path/parallel/resume/relay/real-Nix
+  transfer, distributed build orchestration/planner/artifact/GC-root/protocol
+  overhead and cache/HTTP-vs-native/Iroh behavior recorded in
   `docs/performance/iroh-baseline.md`,
+  `docs/performance/store-path-benchmark.md`,
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–083, authoritative subsystem specs
-  (including cache engine/tiers/trust specs, four GitOps 2.0 specs, distributed
-  build core, adapter contract, GitOps integration, RebuildVerify and
-  federation specs), `docs/reference/configuration.md`, self-hosted cache
-  operations guide, cache positioning/limits, GitOps 2.0 and distributed build
-  release notes in `CHANGELOG.md`, updated README/architecture/agent guide and
+- Documentation handoff: ADRs 058–084, authoritative subsystem specs
+  (including store-path distribution, cache engine/tiers/trust specs, four
+  GitOps 2.0 specs, distributed build core, adapter contract, GitOps
+  integration, RebuildVerify and federation specs),
+  `docs/reference/configuration.md`, core store-path distribution and
+  self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
+  and distributed build release notes plus Unreleased store-path migration
+  notes in `CHANGELOG.md`, updated README/architecture/agent guide and
   verification matrix.
 
 ## Deferred / future roadmap
@@ -269,11 +340,13 @@
   election and shared rollout authority remain explicitly out of scope; a
   closure's derivation DAG can now
   be distributed across builders via Distributed Build, while one atomic step
-  is not split and no Nix remote-store wire protocol is added. GitOps artifact
-  transfer stays on the artifact data plane (`store.serve`/`store.pull`), not
-  cache Tier-2. A full `nod sync` remote-cycle/canary VM check is an optional
-  follow-up (in-process cycle/gate tests exist; daemon permit/rollout/build
-  counters are rendered in JSON and Prometheus).
+  is not split and no Nix remote-store wire protocol is added. GitOps closure
+  transfer uses core store-path distribution (`store.serve`/`store.pull`),
+  not the legacy artifact data plane or cache Tier-2; pull targets require
+  authority/store trust/capabilities, not artifacts. A full `nod sync`
+  remote-cycle/canary VM check is an optional follow-up (in-process cycle/gate
+  tests exist; daemon permit/rollout/build counters are rendered in JSON and
+  Prometheus, store-distribution counters are JSON-only in the snapshot).
 - **Distributed Build follow-ups (explicit limits)**: CppNix fixtures/
   compatibility for CA/dynamic/impure derivations (Lix rejects them typed),
   periodic/background campaign retention pruning (current pruning runs only
@@ -283,14 +356,23 @@
   adapter as a separate non-core adapter, and federated capacity policy beyond
   local grants/one-slot reservation (no consensus/global fair-share scheduler
   is claimed).
+- **Store-path deferred items**: CppNix not live-tested (Lix 2.95.4 tested;
+  JSON shapes handled), optional >8 GiB heavy VM not in the default gate,
+  no public-relay/WAN benchmark, source serving re-exports a NAR per manifest/
+  chunk stream, no automatic source rebuild on a missing path, no Nix daemon
+  remote-store protocol, no cross-node multi-writer state, no external
+  discovery/availability registry for core (earlier-wave sources are
+  plan/rollout-derived), and persistent import roots under `shared/store/roots/`
+  require manual cleanup when retired.
 - **Cache deferred items** (I10 is implemented; documented limits are tracked
   in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
   `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a
   reverse proxy), xz/bzip2 codecs, multi-writer S3 coordination beyond
-  single-writer-per-namespace with rebuildable index, real-cloud S3
-  integration tests, cargo-fuzz workspace and long soak campaigns, public
-  discovery/DHT/mDNS (deliberately absent), WAN/public-relay benchmarks, and
-  an optional transparency/provenance log beyond signed manifests/audit.
+  single-writer-per-namespace with rebuildable index (schema v2; v1 rejected
+  without migration), real-cloud S3 integration tests, cargo-fuzz workspace and
+  long soak campaigns, public discovery/DHT/mDNS (deliberately absent),
+  WAN/public-relay benchmarks, and an optional transparency/provenance log
+  beyond signed manifests/audit.
 - **Multi-tenant SaaS control plane** (separate service, not this repo):
   API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay service,
   hosted artifact/build service, secret vault, policy-signing service,
@@ -307,6 +389,7 @@
 - **Out-of-band lifecycle**: node runtime installation, enrollment-token
   delivery and rescue of unreachable machines remain external operator
   workflows; nod does not own them.
-- **Documentation links**: distributed build specs/ADRs 080–083, D0 spike and
-  D4 benchmark baseline are listed in [README.md](../../README.md),
+- **Documentation links**: store-path distribution (ADR-084, spec,
+  operations guide, benchmark), distributed build specs/ADRs 080–083, D0 spike
+  and D4 benchmark baseline are listed in [README.md](../../README.md),
   [overview.md](overview.md) and [verification-matrix.md](../verification-matrix.md).

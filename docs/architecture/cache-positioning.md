@@ -5,15 +5,16 @@
 `nod cache` is a self-hosted, namespace-scoped Nix binary cache and peer cache
 built into the single `nod` node runtime (ADRs 072–074). It combines:
 
-- a content-addressed FastCDC/BLAKE3 chunk store, canonical signed manifests
-  and Nix narinfo, an embedded rebuildable `redb` index, local sharded storage
-  and optional S3-compatible object storage;
+- a content-addressed FastCDC/BLAKE3 chunk store, the shared canonical signed
+  `StorePathManifest` (namespace external) and Nix narinfo, an embedded
+  rebuildable `redb` index (schema version 2), local sharded storage and
+  optional S3-compatible object storage;
 - an explicit, opt-in Nix HTTP binary-cache frontend for stock Nix read
   (`substituters`, `nix copy --from`, `nix build`) and write (`nix copy --to`
   PUT staging + atomic narinfo commit) compatibility;
-- an Iroh-native peer path (`nod-node/1` store-path-v1 messages, cache scope)
-  with no inbound port, explicit peer grants, verified streams and fallback
-  source selection;
+- an Iroh-native peer path (`nod-node/1` `store-path-v1` messages, cache scope,
+  shared with core store-path distribution) with no inbound port, explicit peer
+  grants, verified streams and fallback source selection;
 - storage tiers: Tier 0 on-demand local Nix-store serving (zero extra
   persistent bytes, GC-root leases), Tier 1 bounded ephemeral staging, opt-in
   Tier 1b bounded evictable peer cache (no pins) and Tier 2 retained cache
@@ -107,8 +108,11 @@ differentiators are:
   with `cache rebuild-index`.
 - **No background rechunk/repack**, no transparency/provenance log beyond
   signed manifests/audit, no automatic background chunk refetch, and no legacy
-  format compatibility/migration layer (index schema is strict and rebuilt, not
-  migrated).
+  format compatibility/migration layer (index schema is version 2 and old v1
+  index/manifest objects are rejected, not migrated; purge/rebuild or
+  repush/refetch).
 
 See `docs/operations/cache.md` for deployment, firewall, key, backup, scrub,
-quota/GC and troubleshooting operations.
+quota/GC and troubleshooting operations, and
+`docs/operations/store-distribution.md` for core store-path distribution
+(ADR-084) that shares the manifest/chunk/NAR/staging/GC/trust primitives.
