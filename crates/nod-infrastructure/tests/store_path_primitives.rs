@@ -16,6 +16,7 @@ use nod_domain::store_path::{
 use nod_infrastructure::store_path::nix::LocalStorePathNix;
 use nod_infrastructure::store_path::runtime::{StorePathInfrastructure, StorePathRuntimeOptions};
 use nod_infrastructure::store_path::staging::StagingClock;
+use nod_infrastructure::store_path::validate_nar_bytes;
 
 fn nix_available() -> bool {
     Command::new("nix")
@@ -658,6 +659,7 @@ async fn missing_closure_summary_is_not_found_not_gc_root_error() {
             nix_store_root: Some(store),
             temp_dir: None,
             staging_limits: StoreStagingLimits::default(),
+            temp_ttl_secs: 3600,
             stale_lease_ttl_secs: 0,
         },
         clock,
@@ -671,4 +673,51 @@ async fn missing_closure_summary_is_not_found_not_gc_root_error() {
     let error = service.closure_summary(missing).await.unwrap_err();
     assert_eq!(error.code(), "store.not_found");
     assert!(!error.to_string().contains("GC root"));
+}
+
+#[test]
+fn real_nix_non_utf8_entry_and_symlink_target_nar_validates() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let tree = temp.path().join("tree");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&tree).unwrap();
+    let weird_name = std::ffi::OsStr::from_bytes(b"caf\xe9-\xff");
+    fs::write(tree.join(weird_name), b"non-utf8 content").unwrap();
+    let weird_target = std::ffi::OsStr::from_bytes(b"target-\xff");
+    std::os::unix::fs::symlink(weird_target, tree.join("link")).unwrap();
+    let path = run(Command::new("nix")
+        .arg("store")
+        .arg("add-path")
+        .arg("--store")
+        .arg(&store)
+        .arg("--name")
+        .arg("nod-nonutf8-tree")
+        .arg(&tree));
+    let dump = Command::new("nix")
+        .arg("store")
+        .arg("dump-path")
+        .arg("--store")
+        .arg(&store)
+        .arg(&path)
+        .env(
+            "NIX_CONFIG",
+            format!(
+                "build-users-group =\nstore = local?root={}",
+                store.display()
+            ),
+        )
+        .output()
+        .expect("nix store dump-path launches");
+    assert!(
+        dump.status.success(),
+        "dump failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    validate_nar_bytes(&dump.stdout).unwrap();
 }

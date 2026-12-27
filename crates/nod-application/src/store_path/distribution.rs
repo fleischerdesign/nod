@@ -399,4 +399,8 @@ impl StorePathDistributionPort for StoreDistributionService {
             total_nar_bytes: index.summary.total_nar_bytes,
         })
     }
+
+    fn publication_ttl_secs(&self) -> u64 {
+        self.options().cleanup.published_root_ttl_secs
+    }
 }

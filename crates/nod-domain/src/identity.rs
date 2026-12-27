@@ -1551,6 +1551,53 @@ pub struct IdentityState {
     pub trust: TrustState,
 }
 
+impl IdentityState {
+    /// Checks local revocation and key-rotation lifecycle state for a store
+    /// source node without requiring it to be a configured identity anchor.
+    ///
+    /// Store sources are authorized by `[store.trust].trusted_nodes`; this
+    /// additional check ensures local revocations always win and a retired
+    /// previous key is rejected once its rotation overlap has elapsed.
+    pub fn check_store_source_lifecycle(
+        &self,
+        node_id: NodeId,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        if self.trust.is_revoked(&node_id, now) {
+            return Err(IdentityError::KeyRevoked);
+        }
+        if let Some(record) = self.enrollment.node(&node_id) {
+            if record.status != EnrollmentStatus::Active {
+                return Err(IdentityError::KeyRevoked);
+            }
+        }
+        let active = self
+            .trust
+            .nodes
+            .values()
+            .any(|state| state.active == node_id);
+        if !active {
+            let mut previous_seen = false;
+            let mut overlap_valid = false;
+            for state in self.trust.nodes.values() {
+                if state.previous == Some(node_id) {
+                    previous_seen = true;
+                    if state
+                        .previous_valid_until
+                        .is_some_and(|valid_until| now <= valid_until)
+                    {
+                        overlap_valid = true;
+                    }
+                }
+            }
+            if previous_seen && !overlap_valid {
+                return Err(IdentityError::KeyRevoked);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,6 +1913,40 @@ mod tests {
             .unwrap();
         assert!(trust.is_revoked(&node.node_id(), now()));
     }
+    #[test]
+    fn store_source_lifecycle_allows_external_trust_but_enforces_revocation_and_rotation() {
+        let active = key(70).node_id();
+        let previous = key(71).node_id();
+        let revoked = key(72).node_id();
+        let external = key(73).node_id();
+        let mut state = IdentityState::default();
+        state.trust.nodes.insert(
+            "source-host".into(),
+            NodeKeyState {
+                hostname: "source-host".into(),
+                active,
+                previous: Some(previous),
+                previous_valid_until: Some(from_unix_secs(1_700_000_100)),
+                sequence: 2,
+                updated_at: now(),
+            },
+        );
+        // External store sources are authorized by separate store trust ...
+        assert!(state.check_store_source_lifecycle(external, now()).is_ok());
+        assert!(state.check_store_source_lifecycle(active, now()).is_ok());
+        assert!(state
+            .check_store_source_lifecycle(previous, from_unix_secs(1_700_000_050))
+            .is_ok());
+        assert!(state
+            .check_store_source_lifecycle(previous, from_unix_secs(1_700_000_200))
+            .is_err());
+        state
+            .trust
+            .local_revoke(revoked, now(), "revoked source")
+            .unwrap();
+        assert!(state.check_store_source_lifecycle(revoked, now()).is_err());
+    }
+
     #[test]
     fn trust_update_is_monotonic_and_rejects_stale_versions() {
         let first = key(60);

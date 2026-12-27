@@ -1668,6 +1668,32 @@ async fn run_pull_host(
                 &run_id,
                 &host.name,
             );
+            match action {
+                GitOpsPullAction::Rollback => {
+                    if !permit.expected_closure.is_empty()
+                        && !permit.expected_closure_digest.is_empty()
+                    {
+                        let _ = rollout
+                            .recorder
+                            .set_host_closure_provenance(
+                                &host.name,
+                                Some(permit.expected_closure_digest.clone()),
+                                permit.store_sources.clone(),
+                            )
+                            .await;
+                    }
+                }
+                _ => {
+                    let _ = rollout
+                        .recorder
+                        .set_host_closure_provenance(
+                            &host.name,
+                            Some(permit.expected_closure_digest.clone()),
+                            permit.store_sources.clone(),
+                        )
+                        .await;
+                }
+            }
             let mut outcome = HostOutcome::new(host.name, machine.state());
             outcome.health_verified = match health {
                 HealthVerdict::Healthy | HealthVerdict::DegradedPreExisting { .. } => Some(true),
@@ -1942,14 +1968,37 @@ async fn rollback_pull_target(
             "pull rollback requires a GitOps rollout context",
         )
     })?;
+    let host_rollout = rollout
+        .recorder
+        .snapshot()
+        .await
+        .hosts
+        .get(&host.name)
+        .cloned();
+    let expected_closure = host_rollout
+        .as_ref()
+        .and_then(|state| state.current_closure.clone())
+        .unwrap_or_default();
+    let expected_closure_digest = host_rollout
+        .as_ref()
+        .and_then(|state| state.current_closure_digest.clone())
+        .unwrap_or_default();
+    let store_sources = if expected_closure.is_empty() || expected_closure_digest.is_empty() {
+        Vec::new()
+    } else {
+        host_rollout
+            .as_ref()
+            .map(|state| state.current_store_sources.clone())
+            .unwrap_or_default()
+    };
     let sequence = rollout.recorder.next_permit_sequence(&host.name).await?;
     let draft = PullPermitDraft {
         plan_hash: rollout.plan_hash.clone(),
         revision: rollout.revision.clone(),
         action: GitOpsPullAction::Rollback,
-        expected_closure: String::new(),
-        expected_closure_digest: String::new(),
-        store_sources: Vec::new(),
+        expected_closure,
+        expected_closure_digest,
+        store_sources,
         authority_epoch: rollout.authority_epoch,
         sequence,
     };
@@ -3922,6 +3971,8 @@ mod tests {
                     host: "target-a".into(),
                     state: GitOpsHostRolloutState::Pending,
                     current_closure: None,
+                    current_closure_digest: None,
+                    current_store_sources: Vec::new(),
                     target_closure: None,
                     detail: None,
                     health: None,
@@ -4128,6 +4179,17 @@ mod tests {
         #[tokio::test]
         async fn pull_target_activation_failure_sends_rollback_permit() {
             let harness = harness(PullBehavior::ActivationFailureThenRollback);
+            let previous_closure = format!("/nix/store/{}-previous", "1".repeat(32));
+            let previous_digest = "b".repeat(64);
+            let mut state = rollout_state("sha256:rollout-plan");
+            let host = state.hosts.get_mut("target-a").unwrap();
+            host.current_closure = Some(previous_closure.clone());
+            host.current_closure_digest = Some(previous_digest.clone());
+            host.current_store_sources = vec![nod_domain::permit::StoreClosureSource {
+                node_id: harness.builder.node_id(),
+                source_ticket: "nod-iroh:v1:builder".into(),
+            }];
+            *harness.store.state.lock().unwrap() = Some(state);
             let summary = run_pull(&harness, DeploymentAction::Switch, true).await;
             assert_eq!(summary.outcomes[0].state, DeploymentState::RolledBack);
             assert!(summary.outcomes[0].failure.is_some());
@@ -4140,9 +4202,13 @@ mod tests {
             assert_eq!(permits[0].action, GitOpsPullAction::Switch);
             assert_eq!(permits[1].action, GitOpsPullAction::Rollback);
             assert_eq!(permits[1].sequence, 2);
-            assert_eq!(permits[1].expected_closure, "");
-            assert_eq!(permits[1].expected_closure_digest, "");
-            assert!(permits[1].store_sources.is_empty());
+            assert_eq!(permits[1].expected_closure, previous_closure);
+            assert_eq!(permits[1].expected_closure_digest, previous_digest);
+            assert_eq!(permits[1].store_sources.len(), 1);
+            assert_eq!(
+                permits[1].store_sources[0].node_id,
+                harness.builder.node_id()
+            );
             let state = harness.store.state.lock().unwrap().clone().unwrap();
             assert_eq!(
                 state.hosts["target-a"].state,

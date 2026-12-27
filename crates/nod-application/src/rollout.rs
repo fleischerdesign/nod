@@ -206,6 +206,20 @@ impl RolloutRecorder {
         .await
     }
 
+    /// Records verified closure digest and serving sources for a host's
+    /// current closure (used by later rollback permits).
+    pub async fn set_host_closure_provenance(
+        &self,
+        host: &str,
+        closure_digest: Option<String>,
+        store_sources: Vec<StoreClosureSource>,
+    ) -> Result<(), NodError> {
+        self.update(|state| {
+            state.set_host_closure_provenance(host, closure_digest, store_sources, now())
+        })
+        .await
+    }
+
     /// Sets the persisted rollout phase.
     pub async fn set_phase(&self, phase: GitOpsRolloutPhase) -> Result<(), NodError> {
         self.update(|state| state.set_phase(phase, now())).await

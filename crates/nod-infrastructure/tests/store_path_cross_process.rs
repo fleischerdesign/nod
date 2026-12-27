@@ -24,6 +24,7 @@ fn config() -> StagingEngineConfig {
         max_disk_percent: None,
         min_free_bytes: 0,
         ttl_secs: 60,
+        temp_ttl_secs: 60,
         max_concurrent_transfers: 4,
         cleanup_interval_secs: 30,
     }

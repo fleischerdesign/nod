@@ -104,11 +104,13 @@ pub fn validate_idempotency_key(key: &str) -> Result<(), StorePathError> {
         || key.len() > 256
         || key.trim() != key
         || key.chars().any(|character| {
-            character.is_control() || character.is_whitespace() || matches!(character, '/' | '\\')
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | '\\' | '|')
         })
     {
         return Err(StorePathError::Invalid(
-            "idempotency key must be 1..=256 control-free token characters".into(),
+            "idempotency key must be 1..=256 control-free token characters without `|`".into(),
         ));
     }
     Ok(())

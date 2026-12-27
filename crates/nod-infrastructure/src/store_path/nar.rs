@@ -229,11 +229,6 @@ impl<R: Read> NarReader<R> {
                         "NAR symlink target contains NUL".into(),
                     ));
                 }
-                if std::str::from_utf8(&target).is_err() {
-                    return Err(StorePathError::Invalid(
-                        "NAR symlink target is not valid UTF-8".into(),
-                    ));
-                }
                 if self.read_string(16)? != ")" {
                     return Err(StorePathError::Invalid(
                         "NAR symlink missing closing paren".into(),
@@ -260,8 +255,8 @@ impl<R: Read> NarReader<R> {
                         "NAR directory entry missing name".into(),
                     ));
                 }
-                let name = self.read_string(255)?;
-                validate_name(&name)?;
+                let name = self.read_token_bytes(255)?;
+                validate_name_bytes(&name)?;
                 if self.read_string(16)? != "node" {
                     return Err(StorePathError::Invalid(
                         "NAR directory entry missing node".into(),
@@ -284,18 +279,12 @@ impl<R: Read> NarReader<R> {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), StorePathError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name.chars().any(char::is_control)
+fn validate_name_bytes(name: &[u8]) -> Result<(), StorePathError> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
     {
-        return Err(StorePathError::Path(format!(
-            "unsafe NAR entry name `{name}`"
-        )));
+        return Err(StorePathError::Path(
+            "unsafe NAR entry name (empty, dot/traversal, slash or NUL)".into(),
+        ));
     }
     Ok(())
 }
@@ -437,6 +426,56 @@ mod tests {
         regular.extend(token(b")"));
         validate_nar_reader(regular.as_slice()).unwrap();
         validate_nar_reader(symlink_nar(b"target").as_slice()).unwrap();
+    }
+
+    #[test]
+    fn non_utf8_names_and_symlink_targets_are_accepted_as_byte_strings() {
+        let mut nar = Vec::new();
+        nar.extend(token(b"nix-archive-1"));
+        nar.extend(token(b"("));
+        nar.extend(token(b"type"));
+        nar.extend(token(b"directory"));
+        nar.extend(token(b"entry"));
+        nar.extend(token(b"("));
+        nar.extend(token(b"name"));
+        nar.extend(token(b"caf\xe9-\xff"));
+        nar.extend(token(b"node"));
+        nar.extend(token(b"("));
+        nar.extend(token(b"type"));
+        nar.extend(token(b"regular"));
+        nar.extend(token(b"contents"));
+        nar.extend(token(b"x"));
+        nar.extend(token(b")"));
+        nar.extend(token(b")"));
+        nar.extend(token(b")"));
+        validate_nar_reader(nar.as_slice()).unwrap();
+
+        validate_nar_reader(symlink_nar(b"target-\xff").as_slice()).unwrap();
+
+        for bad in [&b"a/b"[..], &b"a\0b"[..], &b".."[..], &b"."[..]] {
+            let mut invalid = Vec::new();
+            invalid.extend(token(b"nix-archive-1"));
+            invalid.extend(token(b"("));
+            invalid.extend(token(b"type"));
+            invalid.extend(token(b"directory"));
+            invalid.extend(token(b"entry"));
+            invalid.extend(token(b"("));
+            invalid.extend(token(b"name"));
+            invalid.extend(token(bad));
+            invalid.extend(token(b"node"));
+            invalid.extend(token(b"("));
+            invalid.extend(token(b"type"));
+            invalid.extend(token(b"regular"));
+            invalid.extend(token(b"contents"));
+            invalid.extend(token(b"x"));
+            invalid.extend(token(b")"));
+            invalid.extend(token(b")"));
+            invalid.extend(token(b")"));
+            assert!(matches!(
+                validate_nar_reader(invalid.as_slice()),
+                Err(StorePathError::Path(_))
+            ));
+        }
     }
 
     #[test]

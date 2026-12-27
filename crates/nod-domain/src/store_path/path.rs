@@ -218,11 +218,6 @@ pub fn validate_nix_store_path(value: &str) -> Result<(), StorePathError> {
             "store path contains control characters".into(),
         ));
     }
-    if value.contains("..") {
-        return Err(StorePathError::Path(format!(
-            "store path `{value}` contains path traversal"
-        )));
-    }
     if value.contains('\\') {
         return Err(StorePathError::Path(format!(
             "store path `{value}` contains a backslash"
@@ -256,7 +251,12 @@ pub fn validate_nix_store_path(value: &str) -> Result<(), StorePathError> {
             "`{value}` has an invalid hash part"
         )));
     }
-    if name.is_empty() || name.len() > MAX_STORE_PATH_NAME_BYTES || name == "." || name == ".." {
+    if name.is_empty()
+        || name.len() > MAX_STORE_PATH_NAME_BYTES
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+    {
         return Err(StorePathError::Path(format!(
             "`{value}` has an invalid name"
         )));
@@ -393,7 +393,10 @@ mod tests {
     fn store_path_validation_accepts_valid_and_rejects_traversal() {
         validate_nix_store_path(PATH).unwrap();
         validate_nix_store_path("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a+b.c_d?=e").unwrap();
+        // Nix permits interior `..` inside a single store-path name component.
+        validate_nix_store_path("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a..b").unwrap();
         for bad in [
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-.hidden",
             "/nix/store/../etc/passwd",
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a/b",
             "/nix/store/short-name",

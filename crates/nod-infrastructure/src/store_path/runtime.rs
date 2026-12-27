@@ -17,15 +17,16 @@ use nod_domain::errors::NodError;
 use nod_domain::identity::NodeKeypair;
 use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::events::EventSink;
+use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::store_path::{
-    StorePathPorts, StorePathServePort, StorePathServiceLimits, StorePathSourcePort,
-    StorePathStagingPort,
+    StorePathPorts, StorePathServePort, StorePathServiceLimits, StorePathSourceIdentityPort,
+    StorePathSourcePort, StorePathStagingPort,
 };
 use nod_domain::store_path::{
     StorePathError, StorePathLimits, StorePathStageStats, StoreStagingLimits, StoreTransferLimits,
 };
 
-use crate::identity_store::FileOperationJournalStore;
+use crate::identity_store::{FileIdentityStateStore, FileOperationJournalStore};
 use crate::state::shared::ensure_state_layout;
 use crate::store_path::iroh_client::StorePathIrohClient;
 use crate::store_path::locks::FileStorePathLocks;
@@ -84,6 +85,8 @@ pub struct StorePathRuntimeOptions {
     pub temp_dir: Option<PathBuf>,
     /// Persistent staging quota/cleanup bounds.
     pub staging_limits: StoreStagingLimits,
+    /// Temporary-file TTL in seconds.
+    pub temp_ttl_secs: u64,
     /// Stale GC-root lease cleanup TTL.
     pub stale_lease_ttl_secs: u64,
 }
@@ -119,6 +122,7 @@ impl StorePathInfrastructure {
                 nix_store_root: store_root,
                 temp_dir: None,
                 staging_limits: staging_limits.clone(),
+                temp_ttl_secs: staging_limits.ttl_secs,
                 stale_lease_ttl_secs,
             },
             clock,
@@ -147,7 +151,8 @@ impl StorePathInfrastructure {
         let staging = Arc::new(
             LocalStorePathStaging::open(
                 layout.staging_dir.clone(),
-                StagingEngineConfig::from_store_limits(&options.staging_limits),
+                StagingEngineConfig::from_store_limits(&options.staging_limits)
+                    .with_temp_ttl_secs(options.temp_ttl_secs),
                 clock,
             )
             .map_err(|error| match error {
@@ -197,6 +202,8 @@ impl StorePathInfrastructure {
 pub struct RuntimeStorePath {
     infrastructure: StorePathInfrastructure,
     service: Arc<StoreDistributionService>,
+    maintenance_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    maintenance_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl RuntimeStorePath {
@@ -225,6 +232,7 @@ impl RuntimeStorePath {
                 nix_store_root: config.store.nix_store_root.clone(),
                 temp_dir: config.store.serve.temp_dir.clone(),
                 staging_limits: config.store.staging.clone(),
+                temp_ttl_secs: config.store.cleanup.temp_ttl_secs,
                 stale_lease_ttl_secs: config.store.cleanup.stale_lease_ttl_secs,
             },
             clock,
@@ -286,15 +294,55 @@ impl RuntimeStorePath {
             )) as Arc<dyn StorePathSourcePort>);
         }
         let journal = Arc::new(FileOperationJournalStore::for_state(&config.state.root));
-        let mut service = StoreDistributionService::new(ports, options).with_journal(journal);
+        let source_identity = Arc::new(FileStoreSourceIdentity {
+            store: FileIdentityStateStore::for_state(&config.state.root),
+        });
+        let background_maintenance = events.is_some();
+        let mut service = StoreDistributionService::new(ports, options)
+            .with_journal(journal)
+            .with_source_identity(source_identity);
         if let Some(events) = events {
             service = service.with_event_sink(events);
         }
         let service = Arc::new(service);
         service.initialize().await.map_err(NodError::from)?;
+        let (maintenance_shutdown, maintenance_task) = if background_maintenance {
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let interval_secs = config.store.staging.cleanup_interval_secs.max(1);
+            let temp_ttl_secs = config.store.cleanup.temp_ttl_secs;
+            let tmp_dir = infrastructure.layout.tmp_dir.clone();
+            let service_for_task = service.clone();
+            let task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if let Err(error) = service_for_task.maintenance().await {
+                                tracing::warn!(%error, "store-path periodic maintenance failed");
+                            }
+                            if let Err(error) = cleanup_store_tmp_dir(&tmp_dir, temp_ttl_secs) {
+                                tracing::warn!(%error, path = %tmp_dir.display(), "store-path tmp cleanup failed");
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(shutdown_tx), Some(task))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             infrastructure,
             service,
+            maintenance_shutdown,
+            maintenance_task: tokio::sync::Mutex::new(maintenance_task),
         })
     }
 
@@ -318,9 +366,72 @@ impl RuntimeStorePath {
         &self.infrastructure.layout.store_dir
     }
 
-    /// Stops runtime-owned work. The core service keeps no background task;
-    /// shutdown is explicit for symmetry with cache/artifact runtimes.
-    pub async fn shutdown(&self) {}
+    /// Stops runtime-owned background maintenance work.
+    pub async fn shutdown(&self) {
+        if let Some(shutdown) = &self.maintenance_shutdown {
+            let _ = shutdown.send(true);
+        }
+        if let Some(task) = self.maintenance_task.lock().await.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+fn cleanup_store_tmp_dir(tmp_dir: &Path, ttl_secs: u64) -> Result<u64, std::io::Error> {
+    if !tmp_dir.exists() {
+        return Ok(0);
+    }
+    let ttl = Duration::from_secs(ttl_secs.max(1));
+    let now = std::time::SystemTime::now();
+    let mut removed = 0u64;
+    for entry in std::fs::read_dir(tmp_dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        if !age.is_some_and(|age| age >= ttl) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = removed.saturating_add(1),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(removed)
+}
+
+struct FileStoreSourceIdentity {
+    store: FileIdentityStateStore,
+}
+
+impl StorePathSourceIdentityPort for FileStoreSourceIdentity {
+    fn verify_source_identity(
+        &self,
+        source: nod_domain::identity::NodeId,
+        now: nod_domain::time::Timestamp,
+    ) -> Result<(), StorePathError> {
+        let state = self.store.load().map_err(|error| {
+            StorePathError::TrustNode(format!(
+                "cannot load local identity revocation/rotation state: {error}"
+            ))
+        })?;
+        state
+            .check_store_source_lifecycle(source, now)
+            .map_err(|error| {
+                StorePathError::TrustNode(format!(
+                    "source node {source} rejected by local identity lifecycle: {error}"
+                ))
+            })
+    }
 }
 
 /// Helper preserving the pure chunk-need conversion for runtime wiring.

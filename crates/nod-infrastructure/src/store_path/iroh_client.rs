@@ -11,6 +11,7 @@ use base64::Engine as _;
 use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeKeypair, TrustAnchors};
 use nod_domain::node_config::NodeConfig;
+use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::store_path::{
     StorePathChunkStream, StorePathManifestStream, StorePathSourcePort,
 };
@@ -140,6 +141,26 @@ impl StorePathIrohClient {
         }
     }
 
+    fn verify_source_identity(
+        &self,
+        source: nod_domain::identity::NodeId,
+    ) -> Result<(), StorePathError> {
+        let store =
+            crate::identity_store::FileIdentityStateStore::for_state(&self.config.state.root);
+        let state = store.load().map_err(|error| {
+            StorePathError::TrustNode(format!(
+                "cannot load local identity revocation/rotation state: {error}"
+            ))
+        })?;
+        state
+            .check_store_source_lifecycle(source, now())
+            .map_err(|error| {
+                StorePathError::TrustNode(format!(
+                    "source node {source} rejected by local identity lifecycle: {error}"
+                ))
+            })
+    }
+
     fn should_retry_reused_handshake(error: &StorePathError) -> bool {
         matches!(
             error,
@@ -165,6 +186,7 @@ impl StorePathIrohClient {
                 "source ticket node id does not match the pinned node id".into(),
             ));
         }
+        self.verify_source_identity(source.node_id)?;
         let encoded = ticket
             .encode()
             .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
@@ -227,6 +249,9 @@ impl StorePathIrohClient {
                     };
                     ack.verify(&hello, &expectation, now())
                         .map_err(handshake_error)?;
+                    // Recheck local revocation/rotation state after the
+                    // handshake so a revocation applied while connecting wins.
+                    self.verify_source_identity(source.node_id)?;
                     let finish =
                         create_finish(&self.keypair, &hello, &ack).map_err(handshake_error)?;
                     send_message(&mut stream, Message::HandshakeFinish(finish), None)

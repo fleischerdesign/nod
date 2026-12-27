@@ -7,6 +7,7 @@
 //! leases/persistent roots, disk preflight and single-path import preserving
 //! Nix signatures/CA metadata.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -166,7 +167,15 @@ impl LocalStorePathNix {
 
     fn classify_nix_error(stderr: &str, fallback: StorePathError) -> StorePathError {
         let lower = stderr.to_ascii_lowercase();
-        if lower.contains("database") || lower.contains("lock") {
+        if lower.contains("no space left")
+            || lower.contains("enospc")
+            || lower.contains("disk full")
+        {
+            StorePathError::DiskSpace {
+                required: 0,
+                available: 0,
+            }
+        } else if lower.contains("database") || lower.contains("lock") {
             StorePathError::StoreDb(stderr.trim().to_string())
         } else if lower.contains("permission denied") || lower.contains("read-only") {
             StorePathError::StorePermissions(stderr.trim().to_string())
@@ -192,14 +201,25 @@ impl LocalStorePathNix {
         root: &str,
         closure: bool,
     ) -> Result<PathBuf, StorePathError> {
-        validate_nix_store_path(root)?;
+        self.path_info_to_file_many(&[root.to_string()], closure)
+            .await
+    }
+
+    async fn path_info_to_file_many(
+        &self,
+        roots: &[String],
+        closure: bool,
+    ) -> Result<PathBuf, StorePathError> {
+        for root in roots {
+            validate_nix_store_path(root)?;
+        }
         let output_path = self.temp_path("path-info")?;
         let mut args = vec!["path-info".to_string(), "--json".into(), "--sigs".into()];
         if closure {
             args.push("--recursive".into());
         }
         args.extend(self.store_global_args());
-        args.push(root.to_string());
+        args.extend(roots.iter().cloned());
         let mut command = Command::new(&self.nix_bin);
         command.args(&args);
         command.kill_on_drop(true);
@@ -260,7 +280,7 @@ impl LocalStorePathNix {
             let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
             return Err(Self::classify_nix_error(
                 &stderr,
-                StorePathError::Nix(format!("nix path-info failed for {root}")),
+                StorePathError::Nix("nix path-info failed".into()),
             ));
         }
         Ok(output_path)
@@ -1401,6 +1421,46 @@ impl StorePathNixPort for LocalStorePathNix {
         }
     }
 
+    async fn classify_paths_batch(
+        &self,
+        entries: &[StoreClosureEntry],
+    ) -> Result<Vec<StorePathValidity>, StorePathError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut paths = Vec::with_capacity(entries.len());
+        for entry in entries {
+            validate_nix_store_path(&entry.path)?;
+            if seen.insert(entry.path.clone()) {
+                paths.push(entry.path.clone());
+            }
+        }
+        let output_path = self.path_info_to_file_many(&paths, false).await?;
+        let mut metadata_by_path: BTreeMap<String, StorePathMetadata> = BTreeMap::new();
+        let parse_result = parse_path_info_file(&output_path, None, |metadata| {
+            metadata_by_path.insert(metadata.store_path.clone(), metadata);
+            Ok(())
+        });
+        let _ = fs::remove_file(&output_path);
+        parse_result?;
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let outcome = match metadata_by_path.get(&entry.path) {
+                Some(metadata)
+                    if metadata.nar_hash == entry.nar_hash
+                        && metadata.nar_size == entry.nar_size =>
+                {
+                    StorePathValidity::Valid
+                }
+                Some(_) => StorePathValidity::Conflict,
+                None => StorePathValidity::Missing,
+            };
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
+    }
+
     async fn verify_closure_complete(
         &self,
         root: &str,
@@ -1514,6 +1574,24 @@ impl StorePathGcLeasePort for LocalStorePathNix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nix_error_classification_maps_enospc_and_database_locks() {
+        assert!(matches!(
+            LocalStorePathNix::classify_nix_error(
+                "error: writing to file: No space left on device",
+                StorePathError::Nix("fallback".into()),
+            ),
+            StorePathError::DiskSpace { .. }
+        ));
+        assert!(matches!(
+            LocalStorePathNix::classify_nix_error(
+                "error: SQLite database is busy",
+                StorePathError::Nix("fallback".into()),
+            ),
+            StorePathError::StoreDb(_)
+        ));
+    }
 
     fn parse_raw(raw: &str) -> Result<Vec<StorePathMetadata>, StorePathError> {
         let temp = tempfile::tempdir().unwrap();

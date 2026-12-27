@@ -7,15 +7,15 @@
 //! small fixed-size edge-sort runs and a bounded frontier are kept in memory.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::fs::{File, OpenOptions};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nod_domain::artifact::ArtifactHash;
-use nod_domain::ports::store_path::{StorePathNixPort, StorePathStagingPort};
+use nod_domain::ports::store_path::{
+    StorePathNixPort, StorePathScratchFile, StorePathScratchPort, StorePathStagingPort,
+};
 use nod_domain::store_path::{
     ClosureDigestAccumulator, StoreClosureEntry, StorePathCancellation, StorePathError,
     StorePathLimits, StorePathValidity,
@@ -31,12 +31,27 @@ const STATE_PENDING: u8 = 1;
 const STATE_IMPORTED: u8 = 2;
 
 /// Best-effort temporary-file tracker; files are removed on drop.
-#[derive(Debug, Default)]
 pub(crate) struct TempFiles {
     paths: Vec<PathBuf>,
+    scratch: Arc<dyn StorePathScratchPort>,
+}
+
+impl std::fmt::Debug for TempFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempFiles")
+            .field("paths", &self.paths)
+            .finish()
+    }
 }
 
 impl TempFiles {
+    pub(crate) fn new(scratch: Arc<dyn StorePathScratchPort>) -> Self {
+        Self {
+            paths: Vec::new(),
+            scratch,
+        }
+    }
+
     pub(crate) fn track(&mut self, path: PathBuf) {
         self.paths.push(path);
     }
@@ -46,7 +61,7 @@ impl TempFiles {
     }
 
     pub(crate) fn remove(&mut self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+        let _ = self.scratch.remove_file(path);
         self.forget(path);
     }
 }
@@ -54,7 +69,7 @@ impl TempFiles {
 impl Drop for TempFiles {
     fn drop(&mut self) {
         for path in self.paths.drain(..) {
-            let _ = std::fs::remove_file(path);
+            let _ = self.scratch.remove_file(&path);
         }
     }
 }
@@ -82,7 +97,7 @@ fn plan_fixed_bytes(count: u64) -> Result<u64, StorePathError> {
 }
 
 fn read_exact_at(
-    file: &File,
+    file: &dyn StorePathScratchFile,
     mut buffer: &mut [u8],
     mut offset: u64,
 ) -> Result<(), StorePathError> {
@@ -99,7 +114,11 @@ fn read_exact_at(
     Ok(())
 }
 
-fn write_all_at(file: &File, mut buffer: &[u8], mut offset: u64) -> Result<(), StorePathError> {
+fn write_all_at(
+    file: &dyn StorePathScratchFile,
+    mut buffer: &[u8],
+    mut offset: u64,
+) -> Result<(), StorePathError> {
     while !buffer.is_empty() {
         let written = file
             .write_at(buffer, offset)
@@ -138,7 +157,7 @@ fn decode_entry(line: &[u8]) -> Result<StoreClosureEntry, StorePathError> {
 
 /// Sequential reader over the spool file.
 pub(crate) struct SpoolEntryReader {
-    reader: BufReader<File>,
+    reader: BufReader<Box<dyn StorePathScratchFile>>,
     line: Vec<u8>,
     position: u64,
     count: u64,
@@ -186,10 +205,11 @@ impl SpoolEntryReader {
 /// Streaming writer that creates a spool + fixed-width offset index.
 pub(crate) struct ClosureSpoolWriter {
     files: TempFiles,
+    scratch: Arc<dyn StorePathScratchPort>,
     spool_path: PathBuf,
     offsets_path: PathBuf,
-    spool: BufWriter<File>,
-    offsets: BufWriter<File>,
+    spool: BufWriter<Box<dyn StorePathScratchFile>>,
+    offsets: BufWriter<Box<dyn StorePathScratchFile>>,
     spool_len: u64,
     count: u64,
     max_bytes: u64,
@@ -202,29 +222,39 @@ impl ClosureSpoolWriter {
         staging: &dyn StorePathStagingPort,
         limits: &StorePathLimits,
     ) -> Result<Self, StorePathError> {
+        let scratch = staging.scratch();
         let spool_path = staging.create_temp_path("closure-spool").await?;
         let offsets_path = staging.create_temp_path("closure-offsets").await?;
-        Self::create_with_paths(spool_path, offsets_path, limits.max_closure_spool_bytes)
+        Self::create_with_paths(
+            scratch,
+            spool_path,
+            offsets_path,
+            limits.max_closure_spool_bytes,
+        )
     }
 
     pub(crate) fn create_with_paths(
+        scratch: Arc<dyn StorePathScratchPort>,
         spool_path: PathBuf,
         offsets_path: PathBuf,
         max_bytes: u64,
     ) -> Result<Self, StorePathError> {
-        let mut files = TempFiles::default();
+        let mut files = TempFiles::new(scratch.clone());
         files.track(spool_path.clone());
         files.track(offsets_path.clone());
         let spool = BufWriter::new(
-            File::create(&spool_path)
+            scratch
+                .create(&spool_path)
                 .map_err(|error| io_error("cannot create closure spool", error))?,
         );
         let offsets = BufWriter::new(
-            File::create(&offsets_path)
+            scratch
+                .create(&offsets_path)
                 .map_err(|error| io_error("cannot create closure offset index", error))?,
         );
         Ok(Self {
             files,
+            scratch,
             spool_path,
             offsets_path,
             spool,
@@ -274,6 +304,16 @@ impl ClosureSpoolWriter {
         Ok(())
     }
 
+    /// Flushes buffered spool writes so quota checks observe current bytes.
+    pub(crate) fn flush(&mut self) -> Result<(), StorePathError> {
+        self.spool
+            .flush()
+            .map_err(|error| io_error("cannot flush closure spool", error))?;
+        self.offsets
+            .flush()
+            .map_err(|error| io_error("cannot flush closure offset index", error))
+    }
+
     /// Flushes files and appends the terminating spool-length sentinel.
     pub(crate) fn finish(mut self) -> Result<ClosureSpool, StorePathError> {
         self.spool
@@ -285,12 +325,17 @@ impl ClosureSpoolWriter {
         self.offsets
             .flush()
             .map_err(|error| io_error("cannot flush closure offset index", error))?;
-        let spool_file = File::open(&self.spool_path)
+        let spool_file = self
+            .scratch
+            .open_read(&self.spool_path)
             .map_err(|error| io_error("cannot reopen closure spool", error))?;
-        let offsets_file = File::open(&self.offsets_path)
+        let offsets_file = self
+            .scratch
+            .open_read(&self.offsets_path)
             .map_err(|error| io_error("cannot reopen closure offset index", error))?;
         Ok(ClosureSpool {
             _files: self.files,
+            scratch: self.scratch,
             spool_path: self.spool_path,
             spool_file,
             offsets_file,
@@ -303,9 +348,10 @@ impl ClosureSpoolWriter {
 /// Disk-backed verified closure spool with O(1)-memory path lookup.
 pub(crate) struct ClosureSpool {
     _files: TempFiles,
+    scratch: Arc<dyn StorePathScratchPort>,
     spool_path: PathBuf,
-    spool_file: File,
-    offsets_file: File,
+    spool_file: Box<dyn StorePathScratchFile>,
+    offsets_file: Box<dyn StorePathScratchFile>,
     count: u64,
     spool_len: u64,
 }
@@ -334,7 +380,8 @@ impl ClosureSpool {
     pub(crate) fn reader(&self) -> Result<SpoolEntryReader, StorePathError> {
         Ok(SpoolEntryReader {
             reader: BufReader::new(
-                File::open(&self.spool_path)
+                self.scratch
+                    .open_read(&self.spool_path)
                     .map_err(|error| io_error("cannot open closure spool", error))?,
             ),
             line: Vec::new(),
@@ -350,7 +397,7 @@ impl ClosureSpool {
             )));
         }
         let mut bytes = [0u8; 8];
-        read_exact_at(&self.offsets_file, &mut bytes, index * 8)?;
+        read_exact_at(&*self.offsets_file, &mut bytes, index * 8)?;
         Ok(u64::from_le_bytes(bytes))
     }
 
@@ -377,7 +424,7 @@ impl ClosureSpool {
             StorePathError::Limit("closure entry line exceeds addressable size".into())
         })?;
         let mut line = vec![0u8; length];
-        read_exact_at(&self.spool_file, &mut line, start)?;
+        read_exact_at(&*self.spool_file, &mut line, start)?;
         if line.last() == Some(&b'\n') {
             line.pop();
         }
@@ -390,7 +437,7 @@ impl ClosureSpool {
             StorePathError::Limit("closure entry line exceeds addressable size".into())
         })?;
         let mut line = vec![0u8; length];
-        read_exact_at(&self.spool_file, &mut line, start)?;
+        read_exact_at(&*self.spool_file, &mut line, start)?;
         line_path(&line)
     }
 
@@ -550,19 +597,25 @@ fn read_edge<R: Read>(reader: &mut R) -> Result<Option<Edge>, StorePathError> {
     Ok(Some(Edge::decode(&bytes)))
 }
 
-fn merge_edge_runs(runs: &[PathBuf], destination: &Path) -> Result<(), StorePathError> {
-    let mut readers: Vec<BufReader<File>> = Vec::with_capacity(runs.len());
+fn merge_edge_runs(
+    runs: &[PathBuf],
+    destination: &Path,
+    scratch: &Arc<dyn StorePathScratchPort>,
+) -> Result<(), StorePathError> {
+    let mut readers: Vec<BufReader<Box<dyn StorePathScratchFile>>> = Vec::with_capacity(runs.len());
     let mut heap: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
     for (index, path) in runs.iter().enumerate() {
-        let file =
-            File::open(path).map_err(|error| io_error("cannot open closure edge run", error))?;
+        let file = scratch
+            .open_read(path)
+            .map_err(|error| io_error("cannot open closure edge run", error))?;
         let mut reader = BufReader::new(file);
         if let Some(edge) = read_edge(&mut reader)? {
             heap.push(Reverse((edge.dep, edge.child, index)));
         }
         readers.push(reader);
     }
-    let file = File::create(destination)
+    let file = scratch
+        .create(destination)
         .map_err(|error| io_error("cannot create sorted closure edge file", error))?;
     let mut writer = BufWriter::new(file);
     while let Some(Reverse((dep, child, index))) = heap.pop() {
@@ -582,6 +635,7 @@ fn merge_edge_runs(runs: &[PathBuf], destination: &Path) -> Result<(), StorePath
 /// Bounded-memory external sort of reverse dependency edges by `(dep, child)`.
 struct EdgeSorter {
     files: TempFiles,
+    scratch: Arc<dyn StorePathScratchPort>,
     base_path: PathBuf,
     final_path: PathBuf,
     buffer: Vec<Edge>,
@@ -593,9 +647,16 @@ struct EdgeSorter {
 }
 
 impl EdgeSorter {
-    fn new(base_path: PathBuf, final_path: PathBuf, fixed_bytes: u64, max_bytes: u64) -> Self {
+    fn new(
+        scratch: Arc<dyn StorePathScratchPort>,
+        base_path: PathBuf,
+        final_path: PathBuf,
+        fixed_bytes: u64,
+        max_bytes: u64,
+    ) -> Self {
         Self {
-            files: TempFiles::default(),
+            files: TempFiles::new(scratch.clone()),
+            scratch,
             base_path,
             final_path,
             buffer: Vec::with_capacity(EDGE_RUN_RECORDS),
@@ -658,7 +719,7 @@ impl EdgeSorter {
         self.buffer
             .sort_unstable_by_key(|edge| (edge.dep, edge.child));
         let path = self.next_run_path();
-        write_edge_file(&path, &mut self.buffer)?;
+        write_edge_file(&self.scratch, &path, &mut self.buffer)?;
         self.runs.push(path);
         Ok(())
     }
@@ -667,7 +728,7 @@ impl EdgeSorter {
         if self.runs.is_empty() {
             self.buffer
                 .sort_unstable_by_key(|edge| (edge.dep, edge.child));
-            write_edge_file(&self.final_path, &mut self.buffer)?;
+            write_edge_file(&self.scratch, &self.final_path, &mut self.buffer)?;
             return Ok(self.count);
         }
         if !self.buffer.is_empty() {
@@ -682,7 +743,7 @@ impl EdgeSorter {
                 .collect();
             for chunk in chunks {
                 let merged = self.next_run_path();
-                merge_edge_runs(&chunk, &merged)?;
+                merge_edge_runs(&chunk, &merged, &self.scratch)?;
                 for path in &chunk {
                     self.files.remove(path);
                 }
@@ -690,7 +751,7 @@ impl EdgeSorter {
             }
             self.runs = next_runs;
         }
-        merge_edge_runs(&self.runs, &self.final_path)?;
+        merge_edge_runs(&self.runs, &self.final_path, &self.scratch)?;
         for path in &self.runs {
             self.files.remove(path);
         }
@@ -698,9 +759,14 @@ impl EdgeSorter {
     }
 }
 
-fn write_edge_file(path: &Path, edges: &mut Vec<Edge>) -> Result<(), StorePathError> {
-    let file =
-        File::create(path).map_err(|error| io_error("cannot create closure edge run", error))?;
+fn write_edge_file(
+    scratch: &Arc<dyn StorePathScratchPort>,
+    path: &Path,
+    edges: &mut Vec<Edge>,
+) -> Result<(), StorePathError> {
+    let file = scratch
+        .create(path)
+        .map_err(|error| io_error("cannot create closure edge run", error))?;
     let mut writer = BufWriter::new(file);
     for edge in edges.iter() {
         writer
@@ -718,16 +784,17 @@ fn write_edge_file(path: &Path, edges: &mut Vec<Edge>) -> Result<(), StorePathEr
 pub(crate) struct ClosurePlan {
     spool: Arc<ClosureSpool>,
     _files: TempFiles,
-    states: File,
-    counts: File,
-    edges: File,
-    ready: File,
+    states: Box<dyn StorePathScratchFile>,
+    counts: Box<dyn StorePathScratchFile>,
+    edges: Box<dyn StorePathScratchFile>,
+    ready: Box<dyn StorePathScratchFile>,
     count: u64,
     remaining: u64,
     ready_bits: u64,
     edge_count: u64,
     fallback: bool,
-    fallback_cursor: u64,
+    fallback_group: Vec<u64>,
+    fallback_cursor: usize,
     stats: DeltaStats,
 }
 
@@ -761,11 +828,13 @@ impl ClosurePlan {
                 });
             }
         }
-        let mut files = TempFiles::default();
+        let scratch = staging.scratch();
+        let mut files = TempFiles::new(scratch.clone());
         let states_path = spool.derive_path("states");
         files.track(states_path.clone());
         let mut states_writer = BufWriter::new(
-            File::create(&states_path)
+            scratch
+                .create(&states_path)
                 .map_err(|error| io_error("cannot create closure state index", error))?,
         );
         let mut present = 0u64;
@@ -774,9 +843,21 @@ impl ClosurePlan {
         let mut largest: Vec<u64> = Vec::with_capacity(max_parallel_paths.max(1));
         let mut reader = spool.reader()?;
         let mut index = 0u64;
-        while let Some(entry) = reader.next_entry()? {
+        const CLASSIFY_BATCH: usize = 256;
+        let mut entries_batch: Vec<StoreClosureEntry> = Vec::with_capacity(CLASSIFY_BATCH);
+        loop {
+            entries_batch.clear();
+            while entries_batch.len() < CLASSIFY_BATCH {
+                match reader.next_entry()? {
+                    Some(entry) => entries_batch.push(entry),
+                    None => break,
+                }
+            }
+            if entries_batch.is_empty() {
+                break;
+            }
             cancellation.check()?;
-            if index.is_multiple_of(1024) && min_free_bytes > 0 {
+            if min_free_bytes > 0 {
                 let available = staging.available_bytes().await?;
                 if available < min_free_bytes {
                     return Err(StorePathError::DiskSpace {
@@ -785,32 +866,41 @@ impl ClosurePlan {
                     });
                 }
             }
-            let state = match nix.path_validity(&entry.path, &entry).await? {
-                StorePathValidity::Valid => {
-                    present = present.saturating_add(1);
-                    STATE_PRESENT
-                }
-                StorePathValidity::Conflict => {
-                    return Err(StorePathError::PathConflict(format!(
-                        "local store path `{}` has a different NAR hash than the verified closure",
-                        entry.path
-                    )))
-                }
-                StorePathValidity::Missing | StorePathValidity::Invalid => {
-                    missing = missing.saturating_add(1);
-                    bytes_missing = bytes_missing.checked_add(entry.nar_size).ok_or_else(|| {
-                        StorePathError::Limit("missing NAR bytes overflow u64".into())
-                    })?;
-                    largest.push(entry.nar_size);
-                    largest.sort_unstable_by(|left, right| right.cmp(left));
-                    largest.truncate(max_parallel_paths.max(1));
-                    STATE_PENDING
-                }
-            };
-            states_writer
-                .write_all(&[state])
-                .map_err(|error| io_error("cannot write closure state index", error))?;
-            index = index.saturating_add(1);
+            let outcomes = nix.classify_paths_batch(&entries_batch).await?;
+            if outcomes.len() != entries_batch.len() {
+                return Err(StorePathError::Io(
+                    "batched path classification returned a mismatched result count".into(),
+                ));
+            }
+            for (entry, validity) in entries_batch.iter().zip(outcomes) {
+                let state = match validity {
+                    StorePathValidity::Valid => {
+                        present = present.saturating_add(1);
+                        STATE_PRESENT
+                    }
+                    StorePathValidity::Conflict => {
+                        return Err(StorePathError::PathConflict(format!(
+                            "local store path `{}` has a different NAR hash than the verified closure",
+                            entry.path
+                        )))
+                    }
+                    StorePathValidity::Missing | StorePathValidity::Invalid => {
+                        missing = missing.saturating_add(1);
+                        bytes_missing =
+                            bytes_missing.checked_add(entry.nar_size).ok_or_else(|| {
+                                StorePathError::Limit("missing NAR bytes overflow u64".into())
+                            })?;
+                        largest.push(entry.nar_size);
+                        largest.sort_unstable_by(|left, right| right.cmp(left));
+                        largest.truncate(max_parallel_paths.max(1));
+                        STATE_PENDING
+                    }
+                };
+                states_writer
+                    .write_all(&[state])
+                    .map_err(|error| io_error("cannot write closure state index", error))?;
+                index = index.saturating_add(1);
+            }
         }
         states_writer
             .flush()
@@ -834,44 +924,51 @@ impl ClosurePlan {
         files.track(edges_path.clone());
         files.track(ready_path.clone());
 
-        let states = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&states_path)
+        let states = scratch
+            .open_read_write(&states_path)
             .map_err(|error| io_error("cannot open closure state index", error))?;
         if missing == 0 {
             for path in [&counts_path, &edges_path, &ready_path] {
-                File::create(path).map_err(|error| io_error("cannot create plan index", error))?;
+                scratch
+                    .create(path)
+                    .map_err(|error| io_error("cannot create plan index", error))?;
             }
             return Ok(Self {
                 spool,
                 _files: files,
                 states,
-                counts: File::open(&counts_path)
+                counts: scratch
+                    .open_read(&counts_path)
                     .map_err(|error| io_error("cannot open closure count index", error))?,
-                edges: File::open(&edges_path)
+                edges: scratch
+                    .open_read(&edges_path)
                     .map_err(|error| io_error("cannot open closure edge file", error))?,
-                ready: File::open(&ready_path)
+                ready: scratch
+                    .open_read(&ready_path)
                     .map_err(|error| io_error("cannot open closure ready index", error))?,
                 count,
                 remaining: 0,
                 ready_bits: 0,
                 edge_count: 0,
                 fallback: false,
+                fallback_group: Vec::new(),
                 fallback_cursor: 0,
                 stats,
             });
         }
 
         let mut counts_writer = BufWriter::new(
-            File::create(&counts_path)
+            scratch
+                .create(&counts_path)
                 .map_err(|error| io_error("cannot create closure count index", error))?,
         );
         let mut state_reader = BufReader::new(
-            File::open(&states_path)
+            scratch
+                .open_read(&states_path)
                 .map_err(|error| io_error("cannot open closure state index", error))?,
         );
         let mut edge_sorter = EdgeSorter::new(
+            scratch.clone(),
             spool.derive_path("edges"),
             edges_path.clone(),
             fixed_bytes,
@@ -919,7 +1016,7 @@ impl ClosurePlan {
                         )));
                     };
                     let mut ref_state = [0u8; 1];
-                    read_exact_at(&states, &mut ref_state, reference_index)?;
+                    read_exact_at(&*states, &mut ref_state, reference_index)?;
                     if ref_state[0] == STATE_PENDING {
                         dependencies = dependencies.checked_add(1).ok_or_else(|| {
                             StorePathError::Limit("closure dependency count overflow".into())
@@ -942,15 +1039,18 @@ impl ClosurePlan {
         let edge_count = edge_sorter.finish()?;
         let ready_len = count.div_ceil(8);
         let mut state_reader = BufReader::new(
-            File::open(&states_path)
+            scratch
+                .open_read(&states_path)
                 .map_err(|error| io_error("cannot open closure state index", error))?,
         );
         let mut counts_reader = BufReader::new(
-            File::open(&counts_path)
+            scratch
+                .open_read(&counts_path)
                 .map_err(|error| io_error("cannot open closure count index", error))?,
         );
         let mut ready_writer = BufWriter::new(
-            File::create(&ready_path)
+            scratch
+                .create(&ready_path)
                 .map_err(|error| io_error("cannot create closure ready index", error))?,
         );
         let mut ready_bits = 0u64;
@@ -981,18 +1081,27 @@ impl ClosurePlan {
         ready_writer
             .flush()
             .map_err(|error| io_error("cannot flush closure ready index", error))?;
+        let staging_stats = staging.stats().await?;
+        if staging_stats.effective_max_bytes > 0 {
+            let used = staging_stats
+                .used_bytes
+                .saturating_add(staging_stats.reserved_bytes);
+            if used > staging_stats.effective_max_bytes {
+                return Err(StorePathError::StagingQuota(format!(
+                    "closure plan staging usage {used} bytes exceeds quota {}",
+                    staging_stats.effective_max_bytes
+                )));
+            }
+        }
 
-        let counts = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&counts_path)
+        let counts = scratch
+            .open_read_write(&counts_path)
             .map_err(|error| io_error("cannot open closure count index", error))?;
-        let edges = File::open(&edges_path)
+        let edges = scratch
+            .open_read(&edges_path)
             .map_err(|error| io_error("cannot open closure edge file", error))?;
-        let ready = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&ready_path)
+        let ready = scratch
+            .open_read_write(&ready_path)
             .map_err(|error| io_error("cannot open closure ready index", error))?;
         Ok(Self {
             spool,
@@ -1006,6 +1115,7 @@ impl ClosurePlan {
             ready_bits,
             edge_count,
             fallback: false,
+            fallback_group: Vec::new(),
             fallback_cursor: 0,
             stats,
         })
@@ -1040,7 +1150,7 @@ impl ClosurePlan {
             )));
         }
         let mut state = [0u8; 1];
-        read_exact_at(&self.states, &mut state, index)?;
+        read_exact_at(&*self.states, &mut state, index)?;
         Ok(state[0])
     }
 
@@ -1050,7 +1160,7 @@ impl ClosurePlan {
                 "closure state index {index} out of bounds"
             )));
         }
-        write_all_at(&self.states, &[state], index)
+        write_all_at(&*self.states, &[state], index)
     }
 
     fn count_at(&self, index: u64) -> Result<u32, StorePathError> {
@@ -1060,7 +1170,7 @@ impl ClosurePlan {
             )));
         }
         let mut bytes = [0u8; 4];
-        read_exact_at(&self.counts, &mut bytes, index * 4)?;
+        read_exact_at(&*self.counts, &mut bytes, index * 4)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
@@ -1070,17 +1180,17 @@ impl ClosurePlan {
                 "closure count index {index} out of bounds"
             )));
         }
-        write_all_at(&self.counts, &count.to_le_bytes(), index * 4)
+        write_all_at(&*self.counts, &count.to_le_bytes(), index * 4)
     }
 
     fn set_ready_bit(&mut self, index: u64) -> Result<(), StorePathError> {
         let byte_index = index / 8;
         let mut byte = [0u8; 1];
-        read_exact_at(&self.ready, &mut byte, byte_index)?;
+        read_exact_at(&*self.ready, &mut byte, byte_index)?;
         let mask = 1u8 << (index % 8);
         if byte[0] & mask == 0 {
             byte[0] |= mask;
-            write_all_at(&self.ready, &byte, byte_index)?;
+            write_all_at(&*self.ready, &byte, byte_index)?;
             self.ready_bits = self.ready_bits.saturating_add(1);
         }
         Ok(())
@@ -1089,11 +1199,11 @@ impl ClosurePlan {
     fn clear_ready_bit(&mut self, index: u64) -> Result<bool, StorePathError> {
         let byte_index = index / 8;
         let mut byte = [0u8; 1];
-        read_exact_at(&self.ready, &mut byte, byte_index)?;
+        read_exact_at(&*self.ready, &mut byte, byte_index)?;
         let mask = 1u8 << (index % 8);
         if byte[0] & mask != 0 {
             byte[0] &= !mask;
-            write_all_at(&self.ready, &byte, byte_index)?;
+            write_all_at(&*self.ready, &byte, byte_index)?;
             self.ready_bits = self.ready_bits.saturating_sub(1);
             Ok(true)
         } else {
@@ -1102,8 +1212,10 @@ impl ClosurePlan {
     }
 
     /// Selects up to `max_paths` ready entries in deterministic path order.
-    /// When no ready path remains (cycles or nodes blocked by cycles), enters
-    /// one deterministic sequential fallback group in path order.
+    /// When no ready path remains (cycles or nodes blocked by cycles), selects
+    /// one bottom strongly connected component (SCC) and returns its pending
+    /// members one at a time in deterministic path order. Once that SCC is
+    /// complete, normal parallel scheduling resumes for unlocked dependents.
     pub(crate) fn take_ready_batch(
         &mut self,
         max_paths: usize,
@@ -1112,22 +1224,38 @@ impl ClosurePlan {
         if self.remaining == 0 {
             return Ok(Vec::new());
         }
-        if !self.fallback && self.ready_bits == 0 {
-            self.fallback = true;
-            self.fallback_cursor = 0;
-        }
-        if self.fallback {
-            let mut index = self.fallback_cursor;
-            while index < self.count {
-                if self.state_at(index)? == STATE_PENDING {
-                    self.fallback_cursor = index;
-                    let entry = self.spool.entry_at(index)?;
-                    return Ok(vec![(index, entry)]);
+        loop {
+            if self.fallback {
+                while self.fallback_cursor < self.fallback_group.len() {
+                    let index = self.fallback_group[self.fallback_cursor];
+                    self.fallback_cursor += 1;
+                    if self.state_at(index)? == STATE_PENDING {
+                        let entry = self.spool.entry_at(index)?;
+                        return Ok(vec![(index, entry)]);
+                    }
                 }
-                index = index.saturating_add(1);
+                self.fallback = false;
+                self.fallback_group.clear();
+                self.fallback_cursor = 0;
             }
-            return Ok(Vec::new());
+            if self.ready_bits > 0 {
+                let selected = self.scan_ready_batch(limit)?;
+                if !selected.is_empty() {
+                    return Ok(selected);
+                }
+                // All remaining ready bits were stale; recompute/fallback.
+                continue;
+            }
+            if !self.begin_cycle_group()? {
+                return Ok(Vec::new());
+            }
         }
+    }
+
+    fn scan_ready_batch(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<(u64, StoreClosureEntry)>, StorePathError> {
         let ready_len = self.count.div_ceil(8);
         let mut selected = Vec::with_capacity(limit.min(16));
         let mut block = vec![0u8; READY_SCAN_BYTES];
@@ -1136,7 +1264,7 @@ impl ClosurePlan {
             let length = usize::try_from((ready_len - offset).min(READY_SCAN_BYTES as u64))
                 .unwrap_or(READY_SCAN_BYTES);
             let slice = &mut block[..length];
-            read_exact_at(&self.ready, slice, offset)?;
+            read_exact_at(&*self.ready, slice, offset)?;
             let mut dirty = false;
             let mut stop = false;
             for (byte_offset, slot) in slice.iter_mut().enumerate() {
@@ -1175,11 +1303,153 @@ impl ClosurePlan {
                 }
             }
             if dirty {
-                write_all_at(&self.ready, slice, offset)?;
+                write_all_at(&*self.ready, slice, offset)?;
             }
             offset = offset.saturating_add(length as u64);
         }
         Ok(selected)
+    }
+
+    /// Computes one bottom SCC of the remaining pending dependency graph.
+    /// Its members become the next sequential cycle fallback group.
+    fn begin_cycle_group(&mut self) -> Result<bool, StorePathError> {
+        let mut pending: Vec<u64> = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let mut offset = 0u64;
+        while offset < self.count {
+            let length = usize::try_from((self.count - offset).min(buffer.len() as u64))
+                .unwrap_or(buffer.len());
+            read_exact_at(&*self.states, &mut buffer[..length], offset)?;
+            for (slot, state) in buffer[..length].iter().enumerate() {
+                if *state == STATE_PENDING {
+                    pending.push(offset + slot as u64);
+                }
+            }
+            offset = offset.saturating_add(length as u64);
+        }
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let local_ids: HashMap<u64, usize> = pending
+            .iter()
+            .enumerate()
+            .map(|(local, global)| (*global, local))
+            .collect();
+        let total = pending.len();
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); total];
+        let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); total];
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        const EDGE_CHUNK: usize = 512;
+        let mut edge_offset = 0u64;
+        let mut raw = [0u8; EDGE_BYTES * EDGE_CHUNK];
+        while edge_offset < self.edge_count {
+            let take = usize::try_from((self.edge_count - edge_offset).min(EDGE_CHUNK as u64))
+                .unwrap_or(EDGE_CHUNK);
+            read_exact_at(
+                &*self.edges,
+                &mut raw[..take * EDGE_BYTES],
+                edge_offset * EDGE_BYTES as u64,
+            )?;
+            for slot in 0..take {
+                let mut bytes = [0u8; EDGE_BYTES];
+                bytes.copy_from_slice(&raw[slot * EDGE_BYTES..(slot + 1) * EDGE_BYTES]);
+                let edge = Edge::decode(&bytes);
+                let Some(&from) = local_ids.get(&edge.dep) else {
+                    continue;
+                };
+                let Some(&to) = local_ids.get(&edge.child) else {
+                    continue;
+                };
+                if from != to {
+                    edges.push((from, to));
+                    adjacency[from].push(to);
+                    reverse[to].push(from);
+                }
+            }
+            edge_offset = edge_offset.saturating_add(take as u64);
+        }
+        for targets in adjacency.iter_mut().chain(reverse.iter_mut()) {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+
+        // Iterative Kosaraju SCC decomposition over pending nodes only.
+        let mut visited = vec![false; total];
+        let mut postorder = Vec::with_capacity(total);
+        for start in 0..total {
+            if visited[start] {
+                continue;
+            }
+            let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+            visited[start] = true;
+            while let Some((node, next)) = stack.last_mut() {
+                if let Some(&child) = adjacency[*node].get(*next) {
+                    *next += 1;
+                    if !visited[child] {
+                        visited[child] = true;
+                        stack.push((child, 0));
+                    }
+                } else {
+                    postorder.push(*node);
+                    stack.pop();
+                }
+            }
+        }
+        let mut component_of = vec![usize::MAX; total];
+        let mut components: Vec<Vec<usize>> = Vec::new();
+        for &start in postorder.iter().rev() {
+            if component_of[start] != usize::MAX {
+                continue;
+            }
+            let component_id = components.len();
+            let mut members = Vec::new();
+            let mut stack = vec![start];
+            component_of[start] = component_id;
+            while let Some(node) = stack.pop() {
+                members.push(node);
+                for &parent in &reverse[node] {
+                    if component_of[parent] == usize::MAX {
+                        component_of[parent] = component_id;
+                        stack.push(parent);
+                    }
+                }
+            }
+            members.sort_unstable();
+            components.push(members);
+        }
+        let mut external_dependencies = vec![0usize; components.len()];
+        let mut seen_component_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for &(dependency, dependent) in &edges {
+            let from = component_of[dependency];
+            let to = component_of[dependent];
+            if from != to && seen_component_edges.insert((from, to)) {
+                external_dependencies[to] = external_dependencies[to].saturating_add(1);
+            }
+        }
+        // A source SCC in dependency order has no pending dependency outside
+        // itself. Pick the deterministic component with the smallest path
+        // index; it must contain a cycle when no ready path remains.
+        let chosen = components
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| external_dependencies[*id] == 0)
+            .min_by_key(|(_, members)| {
+                members
+                    .iter()
+                    .map(|local| pending[*local])
+                    .min()
+                    .unwrap_or(u64::MAX)
+            });
+        let Some((_, members)) = chosen else {
+            return Ok(false);
+        };
+        let mut group: Vec<u64> = members.iter().map(|local| pending[*local]).collect();
+        group.sort_unstable();
+        group.dedup();
+        self.fallback = true;
+        self.fallback_group = group;
+        self.fallback_cursor = 0;
+        Ok(true)
     }
 
     /// Marks one missing path complete and unlocks ready dependents.
@@ -1243,7 +1513,7 @@ impl ClosurePlan {
             )));
         }
         let mut bytes = [0u8; EDGE_BYTES];
-        read_exact_at(&self.edges, &mut bytes, index * EDGE_BYTES as u64)?;
+        read_exact_at(&*self.edges, &mut bytes, index * EDGE_BYTES as u64)?;
         Ok(Edge::decode(&bytes))
     }
 }
@@ -1352,10 +1622,77 @@ mod tests {
         }
     }
 
+    struct TestScratchFile(std::fs::File);
+
+    impl Read for TestScratchFile {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Write for TestScratchFile {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buffer)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl StorePathScratchFile for TestScratchFile {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            use std::os::unix::fs::FileExt;
+            self.0.read_at(buffer, offset)
+        }
+
+        fn write_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
+            use std::os::unix::fs::FileExt;
+            self.0.write_at(buffer, offset)
+        }
+
+        fn sync_all(&self) -> std::io::Result<()> {
+            self.0.sync_all()
+        }
+    }
+
+    struct TestScratch;
+
+    impl StorePathScratchPort for TestScratch {
+        fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+            Ok(Box::new(TestScratchFile(std::fs::File::create(path)?)))
+        }
+
+        fn open_read_write(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+            Ok(Box::new(TestScratchFile(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)?,
+            )))
+        }
+
+        fn open_read(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+            Ok(Box::new(TestScratchFile(std::fs::File::open(path)?)))
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     struct DummyStaging;
 
     #[async_trait::async_trait]
     impl StorePathStagingPort for DummyStaging {
+        fn scratch(&self) -> Arc<dyn StorePathScratchPort> {
+            Arc::new(TestScratch)
+        }
+
         async fn acquire_operation(
             &self,
             _scope: &str,

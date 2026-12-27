@@ -180,15 +180,37 @@ impl StorePathError {
             "store.closure.stale" => StorePathError::ClosureStale(detail),
             "store.manifest.stale" => StorePathError::ManifestStale(detail),
             "store.manifest.mismatch" => StorePathError::ManifestMismatch(detail),
-            "store.hash_mismatch" => StorePathError::HashMismatch {
-                expected: detail,
-                actual: String::new(),
+            "store.hash_mismatch" => match detail
+                .strip_prefix("expected ")
+                .and_then(|rest| rest.split_once(", got "))
+            {
+                Some((expected, actual)) => StorePathError::HashMismatch {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                },
+                None => StorePathError::HashMismatch {
+                    expected: detail,
+                    actual: String::new(),
+                },
             },
             "store.chunk" => StorePathError::Chunk(detail),
             "store.path.conflict" => StorePathError::PathConflict(detail),
-            "store.disk_space" => StorePathError::DiskSpace {
-                required: 0,
-                available: 0,
+            "store.disk_space" => match detail
+                .strip_prefix("need ")
+                .and_then(|rest| rest.split_once(" bytes, "))
+                .and_then(|(required, available)| {
+                    available
+                        .strip_suffix(" available")
+                        .map(|available| (required, available))
+                }) {
+                Some((required, available)) => StorePathError::DiskSpace {
+                    required: required.parse().unwrap_or(0),
+                    available: available.parse().unwrap_or(0),
+                },
+                None => StorePathError::DiskSpace {
+                    required: 0,
+                    available: 0,
+                },
             },
             "store.staging.quota" => StorePathError::StagingQuota(detail),
             "store.cancelled" => StorePathError::Cancelled,

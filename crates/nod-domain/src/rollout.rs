@@ -13,7 +13,7 @@ use crate::control::ScopeSummary;
 use crate::errors::NodError;
 use crate::gitops::{GitOpsBuildGroup, GitOpsPlan, GitOpsTargetStatus};
 use crate::health::HealthVerdict;
-use crate::permit::{GitOpsPermit, GitOpsPermitAck};
+use crate::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
 use crate::store_path::StoreClosureRef;
 use crate::time::Timestamp;
 
@@ -159,6 +159,13 @@ pub struct GitOpsHostRollout {
     /// Live closure when observed, when known.
     #[serde(default)]
     pub current_closure: Option<String>,
+    /// Verified closure digest of the live closure, when known from a prior
+    /// successful deployment.
+    #[serde(default)]
+    pub current_closure_digest: Option<String>,
+    /// Ordered store sources that served the live closure, when known.
+    #[serde(default)]
+    pub current_store_sources: Vec<StoreClosureSource>,
     /// Target closure, when declared.
     #[serde(default)]
     pub target_closure: Option<String>,
@@ -180,6 +187,8 @@ impl GitOpsHostRollout {
             host: host.into(),
             state: GitOpsHostRolloutState::Pending,
             current_closure: None,
+            current_closure_digest: None,
+            current_store_sources: Vec::new(),
             target_closure: None,
             detail: None,
             health: None,
@@ -307,6 +316,12 @@ impl GitOpsRolloutState {
             for (host, old_host) in &previous.hosts {
                 if let Some(current) = state.hosts.get_mut(host) {
                     current.last_permit_sequence = old_host.last_permit_sequence;
+                    if current.current_closure.is_some()
+                        && current.current_closure == old_host.current_closure
+                    {
+                        current.current_closure_digest = old_host.current_closure_digest.clone();
+                        current.current_store_sources = old_host.current_store_sources.clone();
+                    }
                 }
             }
             for (host, pending) in &previous.pending_permits {
@@ -375,6 +390,31 @@ impl GitOpsRolloutState {
                     self.waves.len()
                 ),
             ));
+        }
+        for (host, entry) in &self.hosts {
+            if host != &entry.host {
+                return Err(NodError::gitops(
+                    "gitops.rollout_state_invalid",
+                    format!("host rollout key `{host}` does not match `{}`", entry.host),
+                ));
+            }
+            if let Some(digest) = &entry.current_closure_digest {
+                crate::artifact::ArtifactHash::parse_hex(digest).map_err(|error| {
+                    NodError::gitops(
+                        "gitops.rollout_state_invalid",
+                        format!("host `{host}` current closure digest is invalid: {error}"),
+                    )
+                })?;
+            }
+            if entry.current_store_sources.len() > crate::permit::MAX_PERMIT_STORE_SOURCES {
+                return Err(NodError::gitops(
+                    "gitops.rollout_state_invalid",
+                    format!("host `{host}` current store sources exceed the permit bound"),
+                ));
+            }
+            for source in &entry.current_store_sources {
+                source.validate_fields()?;
+            }
         }
         for (host, result) in &self.build_results {
             if host != &result.target {
@@ -593,6 +633,24 @@ impl GitOpsRolloutState {
         if health.is_some() {
             entry.health = health;
         }
+        self.updated_at = now;
+    }
+
+    /// Records verified digest and serving sources for the host's current
+    /// closure so a later automatic rollback can preflight/pre-fetch it.
+    pub fn set_host_closure_provenance(
+        &mut self,
+        host: &str,
+        closure_digest: Option<String>,
+        store_sources: Vec<StoreClosureSource>,
+        now: Timestamp,
+    ) {
+        let entry = self
+            .hosts
+            .entry(host.to_string())
+            .or_insert_with(|| GitOpsHostRollout::pending(host));
+        entry.current_closure_digest = closure_digest;
+        entry.current_store_sources = store_sources;
         self.updated_at = now;
     }
 

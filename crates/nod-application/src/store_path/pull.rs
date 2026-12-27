@@ -5,7 +5,6 @@
 //! GC-root registration, idempotency journal and reports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +16,8 @@ use nod_domain::artifact::ArtifactHash;
 use nod_domain::idempotency::{JournalError, JournalOutcome, JournalState, OperationJournal};
 use nod_domain::identity::NodeId;
 use nod_domain::ports::store_path::{
-    StorePathChunkStream, StorePathSourcePort, StorePathStagingPort,
+    StorePathChunkStream, StorePathScratchFile, StorePathScratchPort, StorePathSourcePort,
+    StorePathStagingPort,
 };
 use nod_domain::store_path::{
     path_hash_key, validate_nix_store_path, ClosurePageValidator, StoreClosureBinding,
@@ -90,19 +90,25 @@ struct EncodedLease {
 /// until final closure verification/root registration.
 struct ImportLeaseLog {
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    scratch: Arc<dyn StorePathScratchPort>,
+    writer: Option<BufWriter<Box<dyn StorePathScratchFile>>>,
     count: u64,
     bytes: u64,
     max_bytes: u64,
 }
 
 impl ImportLeaseLog {
-    fn create(path: PathBuf, max_bytes: u64) -> Result<Self, StorePathError> {
-        let file = File::create(&path).map_err(|error| {
+    fn create(
+        path: PathBuf,
+        max_bytes: u64,
+        scratch: Arc<dyn StorePathScratchPort>,
+    ) -> Result<Self, StorePathError> {
+        let file = scratch.create(&path).map_err(|error| {
             StorePathError::Io(format!("cannot create import lease log: {error}"))
         })?;
         Ok(Self {
             path,
+            scratch,
             writer: Some(BufWriter::new(file)),
             count: 0,
             bytes: 0,
@@ -159,7 +165,7 @@ impl ImportLeaseLog {
             return;
         }
         self.count = 0;
-        let Ok(file) = File::open(&self.path) else {
+        let Ok(file) = self.scratch.open_read(&self.path) else {
             return;
         };
         let mut reader = BufReader::new(file);
@@ -198,7 +204,7 @@ impl ImportLeaseLog {
 impl Drop for ImportLeaseLog {
     fn drop(&mut self) {
         self.writer.take();
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.scratch.remove_file(&self.path);
     }
 }
 
@@ -219,6 +225,17 @@ fn emit_progress(progress: &Option<StorePathProgressCallback>, event: StorePathP
     if let Some(callback) = progress {
         callback(event);
     }
+}
+
+fn retryable_source_error(error: &StorePathError) -> bool {
+    matches!(
+        error,
+        StorePathError::Timeout(_)
+            | StorePathError::Busy(_)
+            | StorePathError::Unavailable(_)
+            | StorePathError::Protocol(_)
+            | StorePathError::RateLimited(_)
+    )
 }
 
 impl StoreDistributionService {
@@ -265,7 +282,10 @@ impl StoreDistributionService {
         let Some(journal) = &self.journal else {
             return Ok(PullBegin::Proceed(None));
         };
-        let operation_id = format!("store_pull:{key}:{}", digest.to_hex());
+        let operation_id = format!(
+            "store_pull:{}",
+            ArtifactHash::of_bytes(format!("{key}\0{}", digest.to_hex()).as_bytes()).to_hex()
+        );
         let _guard = self.journal_lock.lock().await;
         let mut loaded = journal.load().map_err(journal_io)?;
         let outcome = loaded
@@ -437,7 +457,14 @@ impl StoreDistributionService {
                 ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Plan)
             },
         );
-        let max_parallel_paths = self.options.limits.transfer.max_parallel_paths.max(1);
+        let max_parallel_paths = self
+            .options
+            .limits
+            .transfer
+            .max_parallel_paths
+            .max(1)
+            .min(self.options.staging.max_concurrent_transfers.max(1) as usize)
+            .max(1);
         let mut plan = ClosurePlan::build(
             Arc::clone(&verified.spool),
             &*self.ports.nix,
@@ -464,6 +491,7 @@ impl StoreDistributionService {
         let mut lease_log = ImportLeaseLog::create(
             verified.spool.derive_path("import-leases"),
             self.options.limits.paths.max_plan_metadata_bytes,
+            self.ports.staging.scratch(),
         )
         .map_err(normalize_io)?;
         let result: Result<StorePullReport, StorePathError> = async {
@@ -505,13 +533,18 @@ impl StoreDistributionService {
                         "store-path scheduler stalled with missing paths remaining".into(),
                     ));
                 }
+                let path_timeout = Duration::from_secs(
+                    self.options.limits.transfer.path_timeout_secs.max(1),
+                );
                 let tasks = batch.into_iter().map(|(index, entry)| {
                     let sources = sources.to_vec();
                     let cancellation = cancellation.clone();
                     let progress = progress.clone();
+                    let entry_path = entry.path.clone();
                     async move {
-                        let outcome = self
-                            .process_missing_path(
+                        let outcome = match tokio::time::timeout(
+                            path_timeout,
+                            self.process_missing_path(
                                 root,
                                 verified.digest,
                                 &entry,
@@ -519,8 +552,16 @@ impl StoreDistributionService {
                                 Some(verified.source_node_id),
                                 &cancellation,
                                 &progress,
-                            )
-                            .await;
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(StorePathError::Timeout(format!(
+                                "path `{entry_path}` exceeded {}s",
+                                path_timeout.as_secs()
+                            ))),
+                        };
                         (index, outcome)
                     }
                 });
@@ -651,6 +692,10 @@ impl StoreDistributionService {
         let mut last_error: Option<StorePathError> = None;
         for source in candidates {
             cancellation.check()?;
+            if let Err(error) = self.verify_source_identity(source.node_id, now()) {
+                last_error = Some(error);
+                continue;
+            }
             let request_id = self.next_request_id("closure");
             let validator =
                 match ClosurePageValidator::new(&request_id, root, expected_digest, limits) {
@@ -667,6 +712,7 @@ impl StoreDistributionService {
                 let mut validator = validator;
                 loop {
                     cancellation.check()?;
+                    self.verify_source_identity(source.node_id, now())?;
                     let request = StoreClosurePageRequest {
                         request_id: request_id.clone(),
                         root: root.to_string(),
@@ -674,8 +720,19 @@ impl StoreDistributionService {
                         offset,
                         limit: Some(page_size),
                     };
-                    let page: StoreClosurePage =
-                        source_port.fetch_closure_page(&source, &request).await?;
+                    let retries = self.options.limits.transfer.retry_attempts;
+                    let mut attempt = 0u32;
+                    let page: StoreClosurePage = loop {
+                        match source_port.fetch_closure_page(&source, &request).await {
+                            Ok(page) => break page,
+                            Err(error) if attempt < retries && retryable_source_error(&error) => {
+                                attempt = attempt.saturating_add(1);
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    self.verify_source_identity(source.node_id, now())?;
                     self.options.trust.verify_page(source.node_id, &page)?;
                     let accepted = validator.accept_page(&page)?;
                     pages += 1;
@@ -688,7 +745,9 @@ impl StoreDistributionService {
                     for entry in accepted {
                         writer.push(entry).map_err(normalize_io)?;
                     }
+                    writer.flush().map_err(normalize_io)?;
                     self.check_staging_reserve().await?;
+                    self.check_staging_quota(0).await?;
                     emit_progress(
                         progress,
                         StorePathProgress {
@@ -786,6 +845,11 @@ impl StoreDistributionService {
             let mut made_attempt = false;
             for source in candidates {
                 cancellation.check()?;
+                if let Err(error) = self.verify_source_identity(source.node_id, now()) {
+                    failed_sources.insert(source.node_id);
+                    last_error = Some(error);
+                    continue;
+                }
                 made_attempt = true;
                 let request = StorePathManifestRequest {
                     request_id: self.next_request_id("manifest"),
@@ -798,17 +862,28 @@ impl StoreDistributionService {
                     }),
                     deriver_hint: None,
                 };
-                match fetch_verified_manifest(
-                    &*source_port,
-                    &source,
-                    &request,
-                    entry,
-                    &self.options.limits.paths,
-                    &self.options.trust,
-                    cancellation,
-                )
-                .await
-                {
+                let retries = self.options.limits.transfer.retry_attempts;
+                let mut attempt = 0u32;
+                let manifest_result = loop {
+                    let result = fetch_verified_manifest(
+                        &*source_port,
+                        &source,
+                        &request,
+                        entry,
+                        &self.options.limits.paths,
+                        &self.options.trust,
+                        cancellation,
+                    )
+                    .await;
+                    match result {
+                        Err(error) if attempt < retries && retryable_source_error(&error) => {
+                            attempt = attempt.saturating_add(1);
+                            tokio::task::yield_now().await;
+                        }
+                        other => break other,
+                    }
+                };
+                match manifest_result {
                     Ok(verified) => {
                         return Ok((verified, source.node_id));
                     }
@@ -944,6 +1019,10 @@ impl StoreDistributionService {
                 };
                 let mut made_progress = false;
                 for source in candidates {
+                    if let Err(error) = self.verify_source_identity(source.node_id, now()) {
+                        last_chunk_error = Some(error);
+                        continue;
+                    }
                     if source.node_id != manifest_source {
                         // Manifest signatures bind the serving node, so a
                         // fallback source needs its own signed manifest; the
@@ -981,9 +1060,13 @@ impl StoreDistributionService {
                                     || new_manifest.nar_hash != manifest.nar_hash
                                     || new_manifest.nar_size != manifest.nar_size
                                 {
-                                    return Err(StorePathError::ManifestMismatch(
-                                        "fallback source manifest content differs from verified manifest".into(),
-                                    ));
+                                    let error = StorePathError::ManifestMismatch(
+                                        "fallback source manifest content differs from verified manifest"
+                                            .into(),
+                                    );
+                                    self.record_source_failure(source.node_id, &error);
+                                    last_chunk_error = Some(error);
+                                    continue;
                                 }
                                 manifest_hash = new_manifest.manifest_hash()?;
                                 manifest = new_manifest;
@@ -997,12 +1080,16 @@ impl StoreDistributionService {
                             Err(error) => {
                                 self.record_source_failure(source.node_id, &error);
                                 last_chunk_error = Some(error);
-                                break;
+                                continue;
                             }
                         }
                     }
                     while !remaining.is_empty() {
                         cancellation.check()?;
+                        if let Err(error) = self.verify_source_identity(source.node_id, now()) {
+                            last_chunk_error = Some(error);
+                            break;
+                        }
                         let waves = chunk_batches(
                             &remaining,
                             self.options.limits.paths.max_chunk_request_entries,
@@ -1046,6 +1133,7 @@ impl StoreDistributionService {
                                 lease.clone(),
                                 staging.clone(),
                                 self.options.limits.paths.clone(),
+                                self.options.limits.transfer.retry_attempts,
                                 cancellation.clone(),
                                 batch_progress.clone(),
                             ));
@@ -1225,11 +1313,21 @@ async fn fetch_chunk_batch_task(
     lease: StorePathStageLease,
     staging: std::sync::Arc<dyn StorePathStagingPort>,
     limits: StorePathLimits,
+    retry_attempts: u32,
     cancellation: StorePathCancellation,
     progress: std::sync::Arc<std::sync::Mutex<Vec<(u32, ArtifactHash, u64)>>>,
 ) -> Result<(), StorePathError> {
-    let mut stream: Box<dyn StorePathChunkStream> =
-        source_port.open_chunk_stream(&source, &request).await?;
+    let mut attempt = 0u32;
+    let mut stream: Box<dyn StorePathChunkStream> = loop {
+        match source_port.open_chunk_stream(&source, &request).await {
+            Ok(stream) => break stream,
+            Err(error) if attempt < retry_attempts && retryable_source_error(&error) => {
+                attempt = attempt.saturating_add(1);
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let result: Result<(), StorePathError> = async {
         let manifest_hash = manifest.manifest_hash()?;
         let expected_indices: BTreeSet<u32> = batch.iter().map(|(index, _)| *index).collect();
@@ -1298,6 +1396,9 @@ fn journal_error(error: JournalError) -> StorePathError {
         )),
         JournalError::CapacityExceeded => {
             StorePathError::Busy("operation journal capacity exceeded".into())
+        }
+        JournalError::InvalidInput(detail) => {
+            StorePathError::Invalid(format!("operation journal: {detail}"))
         }
         other => StorePathError::Io(other.to_string()),
     }

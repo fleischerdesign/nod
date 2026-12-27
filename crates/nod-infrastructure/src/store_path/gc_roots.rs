@@ -350,22 +350,16 @@ impl LocalStorePathGcRoots {
                         .and_then(|value| value.parse::<u32>().ok())
                 });
             if let Some(cutoff) = cutoff {
-                let mut aged_out = false;
-                if let Some(pid) = owner_pid {
-                    if !gc_process_is_alive(pid) {
-                        aged_out = true;
-                    }
-                } else {
-                    let modified = entry
-                        .metadata()
-                        .await
-                        .ok()
-                        .and_then(|metadata| metadata.modified().ok());
-                    if let (Some(modified), Some(cutoff)) = (modified, cutoff) {
-                        aged_out = modified <= cutoff;
-                    }
-                }
-                if !aged_out {
+                let modified = entry
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok());
+                let aged_out = modified
+                    .zip(cutoff)
+                    .is_some_and(|(modified, cutoff)| modified <= cutoff);
+                let dead_owner = owner_pid.is_some_and(|pid| !gc_process_is_alive(pid));
+                if !aged_out && !dead_owner {
                     continue;
                 }
             }

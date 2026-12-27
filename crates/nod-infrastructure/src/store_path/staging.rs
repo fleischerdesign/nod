@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use nod_domain::artifact::ArtifactHash;
-use nod_domain::ports::store_path::StorePathStagingPort;
+use nod_domain::ports::store_path::{
+    StorePathScratchFile, StorePathScratchPort, StorePathStagingPort,
+};
 use nod_domain::store_path::path::NixSha256;
 use nod_domain::store_path::{
     StorePathError, StorePathLimits, StorePathManifest, StorePathStageChunkNeed,
@@ -146,6 +148,8 @@ pub struct StagingEngineConfig {
     pub min_free_bytes: u64,
     /// Operation/chunk TTL in seconds.
     pub ttl_secs: u64,
+    /// Temporary-file TTL in seconds.
+    pub temp_ttl_secs: u64,
     /// Maximum concurrent operations.
     pub max_concurrent_transfers: u32,
     /// Periodic cleanup interval in seconds.
@@ -160,9 +164,16 @@ impl StagingEngineConfig {
             max_disk_percent: Some(limits.max_disk_percent),
             min_free_bytes: limits.min_free_bytes,
             ttl_secs: limits.ttl_secs,
+            temp_ttl_secs: limits.ttl_secs,
             max_concurrent_transfers: limits.max_concurrent_transfers,
             cleanup_interval_secs: limits.cleanup_interval_secs,
         }
+    }
+
+    /// Sets the temporary-file TTL independently from the operation/chunk TTL.
+    pub fn with_temp_ttl_secs(mut self, temp_ttl_secs: u64) -> Self {
+        self.temp_ttl_secs = temp_ttl_secs.max(1);
+        self
     }
 
     /// Builds an engine config from legacy cache stage config.
@@ -172,6 +183,7 @@ impl StagingEngineConfig {
             max_disk_percent: config.max_disk_percent,
             min_free_bytes: 0,
             ttl_secs: config.ttl_secs,
+            temp_ttl_secs: config.ttl_secs,
             max_concurrent_transfers: config.max_concurrent_transfers,
             cleanup_interval_secs: config.cleanup_interval_secs,
         }
@@ -191,9 +203,9 @@ impl StagingEngineConfig {
                 ));
             }
         }
-        if self.ttl_secs == 0 || self.cleanup_interval_secs == 0 {
+        if self.ttl_secs == 0 || self.temp_ttl_secs == 0 || self.cleanup_interval_secs == 0 {
             return Err(StagingError::Invalid(
-                "staging TTL and cleanup interval must be greater than zero".into(),
+                "staging/temp TTL and cleanup interval must be greater than zero".into(),
             ));
         }
         if self.max_concurrent_transfers == 0 || self.max_concurrent_transfers > 256 {
@@ -445,6 +457,7 @@ struct StagingInner {
     max_disk_percent: Option<u8>,
     min_free_bytes: u64,
     ttl_secs: u64,
+    temp_ttl_secs: u64,
     max_concurrent_transfers: u32,
     cleanup_interval_secs: u64,
     persist_ops: bool,
@@ -470,10 +483,32 @@ impl StagingInner {
             .fold(0u64, u64::saturating_add)
     }
 
+    fn temp_bytes(&self) -> u64 {
+        let Ok(entries) = fs::read_dir(&self.tmp_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .fold(0u64, u64::saturating_add)
+    }
+
     fn update_peak(&mut self) {
-        let total = self.used_bytes.saturating_add(self.reserved_bytes());
+        let total = self
+            .used_bytes
+            .saturating_add(self.reserved_bytes())
+            .saturating_add(self.temp_bytes());
         if total > self.peak_bytes {
             self.peak_bytes = total;
+        }
+    }
+
+    fn evict_chunk(&mut self, key: &ChunkKey) {
+        if let Some(chunk) = self.chunks.remove(key) {
+            let _ = fs::remove_file(&chunk.path);
+            self.used_bytes = self.used_bytes.saturating_sub(chunk.size);
         }
     }
 
@@ -800,7 +835,7 @@ impl StagingEngine {
             // Persistent crash recovery is non-destructive for live
             // processes: remove only stale/dead-owned temp files and op
             // records, and retain verified chunks until TTL expiry.
-            cleanup_stale_temp_entries(&tmp_dir, config.ttl_secs)?;
+            cleanup_stale_temp_entries(&tmp_dir, config.temp_ttl_secs)?;
             if let Ok(scopes) = fs::read_dir(&chunks_dir) {
                 for scope_entry in scopes.flatten() {
                     let scope_path = scope_entry.path();
@@ -902,6 +937,7 @@ impl StagingEngine {
             max_disk_percent: config.max_disk_percent,
             min_free_bytes: config.min_free_bytes,
             ttl_secs: config.ttl_secs,
+            temp_ttl_secs: config.temp_ttl_secs,
             max_concurrent_transfers: config.max_concurrent_transfers,
             cleanup_interval_secs: config.cleanup_interval_secs,
             persist_ops,
@@ -1065,12 +1101,17 @@ impl StagingEngine {
                 new_bytes = new_bytes.saturating_add(*len);
             }
         }
-        let used_and_reserved = inner.used_bytes.saturating_add(inner.reserved_bytes());
+        let temp_bytes = inner.temp_bytes();
+        let used_and_reserved = inner
+            .used_bytes
+            .saturating_add(inner.reserved_bytes())
+            .saturating_add(temp_bytes);
         if used_and_reserved.saturating_add(new_bytes) > inner.effective_max_bytes {
             return Err(StagingError::Quota(format!(
-                "staging quota exceeded: used {} + reserved {} + new {} > {}",
+                "staging quota exceeded: used {} + reserved {} + temp {} + new {} > {}",
                 inner.used_bytes,
                 inner.reserved_bytes(),
+                temp_bytes,
                 new_bytes,
                 inner.effective_max_bytes
             )));
@@ -1196,7 +1237,13 @@ impl StagingEngine {
             None => true,
         };
         if need_write {
-            if inner.used_bytes.saturating_add(data.len() as u64) > inner.effective_max_bytes {
+            let temp_bytes = inner.temp_bytes();
+            if inner
+                .used_bytes
+                .saturating_add(temp_bytes)
+                .saturating_add(data.len() as u64)
+                > inner.effective_max_bytes
+            {
                 return Err(StagingError::Quota(
                     "staging quota exceeded while writing chunk".into(),
                 ));
@@ -1329,22 +1376,40 @@ impl StagingEngine {
                     )));
                 }
                 let key = StagingInner::key(scope, *content_hash);
-                let staged = inner.chunks.get(&key).ok_or_else(|| {
-                    StagingError::Missing(format!(
+                let Some((staged_path, staged_size)) = inner
+                    .chunks
+                    .get(&key)
+                    .map(|chunk| (chunk.path.clone(), chunk.size))
+                else {
+                    return Err(StagingError::Missing(format!(
                         "chunk {} is missing from staging",
                         content_hash.to_hex()
-                    ))
-                })?;
-                if staged.size != *raw_len {
+                    )));
+                };
+                if staged_size != *raw_len {
+                    inner.evict_chunk(&key);
                     return Err(StagingError::HashMismatch {
                         expected: format!("{raw_len} bytes"),
-                        actual: format!("{} bytes", staged.size),
+                        actual: format!("{staged_size} bytes"),
                     });
                 }
-                let data = fs::read(&staged.path).map_err(|error| {
-                    StagingError::Io(format!("cannot read staged chunk during assembly: {error}"))
-                })?;
+                let data = match fs::read(&staged_path) {
+                    Ok(data) => data,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        inner.evict_chunk(&key);
+                        return Err(StagingError::Missing(format!(
+                            "staged chunk {} disappeared during assembly",
+                            content_hash.to_hex()
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(StagingError::Io(format!(
+                            "cannot read staged chunk during assembly: {error}"
+                        )))
+                    }
+                };
                 if data.len() as u64 != *raw_len {
+                    inner.evict_chunk(&key);
                     return Err(StagingError::HashMismatch {
                         expected: format!("{raw_len} bytes"),
                         actual: format!("{} bytes", data.len()),
@@ -1352,10 +1417,20 @@ impl StagingEngine {
                 }
                 let actual = ArtifactHash::of_bytes(&data);
                 if actual != *content_hash {
+                    inner.evict_chunk(&key);
                     return Err(StagingError::HashMismatch {
                         expected: content_hash.to_hex(),
                         actual: actual.to_hex(),
                     });
+                }
+                let used_with_temp = inner
+                    .used_bytes
+                    .saturating_add(inner.reserved_bytes())
+                    .saturating_add(inner.temp_bytes());
+                if used_with_temp.saturating_add(data.len() as u64) > inner.effective_max_bytes {
+                    return Err(StagingError::Quota(
+                        "staging quota exceeded while assembling NAR".into(),
+                    ));
                 }
                 hasher.update(&data);
                 total = total.saturating_add(data.len() as u64);
@@ -1524,7 +1599,7 @@ impl StagingEngine {
             max_bytes: inner.max_bytes,
             max_disk_percent: inner.max_disk_percent,
             effective_max_bytes: inner.effective_max_bytes,
-            used_bytes: inner.used_bytes,
+            used_bytes: inner.used_bytes.saturating_add(inner.temp_bytes()),
             reserved_bytes: inner.reserved_bytes(),
             chunks: inner.chunks.len() as u64,
             active_operations: inner
@@ -1596,14 +1671,14 @@ impl StagingEngine {
     /// `staging/tmp`; live in-flight artifacts of concurrent processes remain.
     pub fn cleanup_temp(&self) -> Result<u64, StagingError> {
         let _lock = self.engine_lock()?;
-        let (tmp_dir, ttl_secs) = {
+        let (tmp_dir, temp_ttl_secs) = {
             let inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (inner.tmp_dir.clone(), inner.ttl_secs)
+            (inner.tmp_dir.clone(), inner.temp_ttl_secs)
         };
-        cleanup_stale_temp_entries(&tmp_dir, ttl_secs)
+        cleanup_stale_temp_entries(&tmp_dir, temp_ttl_secs)
     }
 }
 
@@ -1634,6 +1709,75 @@ fn validate_scope(scope: &str) -> Result<(), StagingError> {
 
 fn validate_owner(owner: &str) -> Result<(), StagingError> {
     validate_label_token("staging owner", owner)
+}
+
+struct LocalScratchFile {
+    file: File,
+}
+
+impl Read for LocalScratchFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Write for LocalScratchFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl StorePathScratchFile for LocalScratchFile {
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.file.read_at(buffer, offset)
+    }
+
+    fn write_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
+        self.file.write_at(buffer, offset)
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+/// Local filesystem adapter for bounded temporary planning/spool files.
+#[derive(Debug, Default)]
+pub struct LocalStorePathScratch;
+
+impl StorePathScratchPort for LocalStorePathScratch {
+    fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o660)
+            .open(path)?;
+        Ok(Box::new(LocalScratchFile { file }))
+    }
+
+    fn open_read_write(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        Ok(Box::new(LocalScratchFile { file }))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        let file = File::open(path)?;
+        Ok(Box::new(LocalScratchFile { file }))
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Async `StorePathStagingPort` implementation over the shared engine.
@@ -1672,6 +1816,10 @@ impl LocalStorePathStaging {
 
 #[async_trait]
 impl StorePathStagingPort for LocalStorePathStaging {
+    fn scratch(&self) -> Arc<dyn StorePathScratchPort> {
+        Arc::new(LocalStorePathScratch)
+    }
+
     async fn acquire_operation(
         &self,
         scope: &str,
@@ -1812,6 +1960,7 @@ mod tests {
             max_disk_percent: None,
             min_free_bytes: 0,
             ttl_secs: ttl,
+            temp_ttl_secs: ttl,
             max_concurrent_transfers: 4,
             cleanup_interval_secs: 30,
         }
@@ -2033,6 +2182,90 @@ mod tests {
         ));
         assert!(!bad_dest.exists());
         engine.finish_success(&lease, &[hash]).unwrap();
+    }
+
+    #[test]
+    fn assembly_evicts_corrupt_chunk_metadata_and_temp_files_count_against_quota() {
+        let temp = tempfile::tempdir().unwrap();
+        let (clock, _) = clock_at(100);
+        let engine = StagingEngine::open(
+            temp.path().join("stage"),
+            config(16, 60),
+            clock,
+            StagingMode::Ephemeral,
+        )
+        .unwrap();
+        let data = b"0123456789".to_vec();
+        let hash = ArtifactHash::of_bytes(&data);
+        let lease = engine
+            .acquire_operation("core", "op", &[(hash, data.len() as u64)])
+            .unwrap();
+        engine.put_chunk(&lease, &hash, &data, 1024).unwrap();
+        let chunk_path = engine.chunk_file("core", &hash);
+        std::fs::write(&chunk_path, b"corrupt").unwrap();
+        let dest = temp.path().join("out.nar");
+        let error = engine
+            .assemble_nar(
+                "core",
+                NixSha256::of_bytes(&data),
+                data.len() as u64,
+                &[(hash, data.len() as u64)],
+                &dest,
+                1024,
+            )
+            .unwrap_err();
+        assert!(matches!(error, StagingError::HashMismatch { .. }));
+        assert!(!chunk_path.exists());
+        assert_eq!(engine.stats().chunks, 0);
+        assert_eq!(engine.stats().used_bytes, 0);
+        engine.finish_success(&lease, &[hash]).unwrap();
+
+        // A live temporary assembly consumes staging quota even before it is
+        // complete; acquiring another operation must fail closed.
+        let temp_path = engine.create_temp_path("assembly").unwrap();
+        std::fs::write(&temp_path, vec![0u8; 12]).unwrap();
+        let other = b"abcdefgh".to_vec();
+        let other_hash = ArtifactHash::of_bytes(&other);
+        let error = engine
+            .acquire_operation("core", "op-2", &[(other_hash, other.len() as u64)])
+            .unwrap_err();
+        assert!(matches!(error, StagingError::Quota(_)), "{error:?}");
+        assert_eq!(engine.stats().used_bytes, 12);
+        engine.remove_temp_path(&temp_path).unwrap();
+    }
+
+    #[test]
+    fn shared_reservations_are_refcounted_once_across_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let (clock, _) = clock_at(100);
+        let engine = StagingEngine::open(
+            temp.path().join("stage"),
+            config(16, 60),
+            clock,
+            StagingMode::Ephemeral,
+        )
+        .unwrap();
+        let data = b"reserved-chunk".to_vec();
+        let hash = ArtifactHash::of_bytes(&data);
+        let first = engine
+            .acquire_operation("core", "op-1", &[(hash, data.len() as u64)])
+            .unwrap();
+        let second = engine
+            .acquire_operation("core", "op-2", &[(hash, data.len() as u64)])
+            .unwrap();
+        let stats = engine.stats();
+        assert_eq!(stats.reserved_bytes, data.len() as u64);
+        assert_eq!(stats.used_bytes, 0);
+        engine.put_chunk(&first, &hash, &data, 1024).unwrap();
+        engine.put_chunk(&second, &hash, &data, 1024).unwrap();
+        let stats = engine.stats();
+        assert_eq!(stats.used_bytes, data.len() as u64);
+        assert_eq!(stats.chunks, 1);
+        assert_eq!(stats.reserved_bytes, 0);
+        engine.finish_success(&first, &[hash]).unwrap();
+        assert_eq!(engine.stats().used_bytes, data.len() as u64);
+        engine.finish_success(&second, &[hash]).unwrap();
+        assert_eq!(engine.stats().used_bytes, 0);
     }
 
     #[test]

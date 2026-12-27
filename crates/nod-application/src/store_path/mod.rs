@@ -11,8 +11,9 @@ pub mod serve;
 pub mod verify;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::canonical::canonical_json;
@@ -20,13 +21,15 @@ use nod_domain::event::Event;
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::OperationJournalPort;
-use nod_domain::ports::store_path::{StorePathPorts, StorePathServiceLimits};
+use nod_domain::ports::store_path::{
+    StorePathPorts, StorePathServiceLimits, StorePathSourceIdentityPort, StorePathStagingPort,
+};
 use nod_domain::store_path::manifest::validate_label;
 use nod_domain::store_path::path::path_hash_key;
 use nod_domain::store_path::{
     PublishedRoot, StoreCleanupLimits, StoreClosureEntry, StoreClosureRef, StorePathError,
-    StorePathManifest, StorePathMetadata, StorePathStageStats, StoreStagingLimits,
-    StoreTrustPolicy,
+    StorePathGcLease, StorePathManifest, StorePathMetadata, StorePathStageStats,
+    StoreStagingLimits, StoreTrustPolicy,
 };
 use nod_domain::time::{now, to_unix_secs, Timestamp};
 
@@ -283,10 +286,92 @@ pub(crate) struct MembershipCandidate {
     pub(crate) entry: StoreClosureEntry,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PublishedState {
     pub(crate) roots: BTreeMap<String, PublishedRoot>,
     pub(crate) memberships: BTreeMap<String, PublishedMembership>,
+    pub(crate) leases: BTreeMap<String, StorePathGcLease>,
+}
+
+/// Shared exported NAR temp file keyed by `(path, nar_hash, nar_size)`.
+pub(crate) type ExportKey = (String, nod_domain::store_path::NixSha256, u64);
+
+pub(crate) struct SharedExport {
+    pub(crate) path: PathBuf,
+    staging: Arc<dyn StorePathStagingPort>,
+    active: Arc<StdMutex<BTreeMap<ExportKey, Weak<SharedExport>>>>,
+    key: ExportKey,
+    cleaned: AtomicBool,
+}
+
+impl SharedExport {
+    pub(crate) fn new(
+        path: PathBuf,
+        staging: Arc<dyn StorePathStagingPort>,
+        active: Arc<StdMutex<BTreeMap<ExportKey, Weak<SharedExport>>>>,
+        key: ExportKey,
+    ) -> Self {
+        Self {
+            path,
+            staging,
+            active,
+            key,
+            cleaned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) async fn cleanup(&self) {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.get(&self.key).is_some_and(|weak| {
+                weak.strong_count() == 0 || weak.strong_count() == 1 || weak.upgrade().is_none()
+            }) {
+                active.remove(&self.key);
+            }
+        }
+        let _ = self.staging.remove_temp_path(&self.path).await;
+    }
+}
+
+impl std::fmt::Debug for SharedExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedExport")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl Drop for SharedExport {
+    fn drop(&mut self) {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active
+                .get(&self.key)
+                .is_some_and(|weak| weak.strong_count() == 0 || weak.upgrade().is_none())
+            {
+                active.remove(&self.key);
+            }
+        }
+        let staging = self.staging.clone();
+        let path = self.path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = staging.remove_temp_path(&path).await;
+            });
+        }
+    }
 }
 
 /// Core store-path distribution service.
@@ -298,12 +383,16 @@ pub struct StoreDistributionService {
     pub(crate) active_ops: StdMutex<BTreeSet<String>>,
     pub(crate) quarantine: StdMutex<BTreeMap<NodeId, (Timestamp, String)>>,
     pub(crate) published: StdMutex<PublishedState>,
+    pub(crate) publication_lock: tokio::sync::Mutex<()>,
+    pub(crate) export_active: Arc<StdMutex<BTreeMap<ExportKey, Weak<SharedExport>>>>,
+    pub(crate) export_locks: StdMutex<BTreeMap<ExportKey, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) manifest_cache: StdMutex<ManifestCache>,
     pub(crate) serve_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) peers: Arc<StdMutex<BTreeMap<NodeId, PeerServeState>>>,
     global_rate: Arc<StdMutex<GlobalRateState>>,
     pub(crate) request_seq: AtomicU64,
     events: Option<Arc<dyn EventSink>>,
+    source_identity: Option<Arc<dyn StorePathSourceIdentityPort>>,
 }
 
 impl std::fmt::Debug for StoreDistributionService {
@@ -327,12 +416,16 @@ impl StoreDistributionService {
             active_ops: StdMutex::new(BTreeSet::new()),
             quarantine: StdMutex::new(BTreeMap::new()),
             published: StdMutex::new(PublishedState::default()),
+            publication_lock: tokio::sync::Mutex::new(()),
+            export_active: Arc::new(StdMutex::new(BTreeMap::new())),
+            export_locks: StdMutex::new(BTreeMap::new()),
             manifest_cache: StdMutex::new(manifest_cache),
             serve_semaphore: Arc::new(tokio::sync::Semaphore::new(exports)),
             peers: Arc::new(StdMutex::new(BTreeMap::new())),
             global_rate: Arc::new(StdMutex::new(GlobalRateState::default())),
             request_seq: AtomicU64::new(0),
             events: None,
+            source_identity: None,
         }
     }
 
@@ -340,6 +433,24 @@ impl StoreDistributionService {
     pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.events = Some(sink);
         self
+    }
+
+    /// Binds the local identity revocation/rotation lifecycle check applied to
+    /// store source nodes before requests.
+    pub fn with_source_identity(mut self, check: Arc<dyn StorePathSourceIdentityPort>) -> Self {
+        self.source_identity = Some(check);
+        self
+    }
+
+    pub(crate) fn verify_source_identity(
+        &self,
+        source: NodeId,
+        now: Timestamp,
+    ) -> Result<(), StorePathError> {
+        if let Some(check) = &self.source_identity {
+            check.verify_source_identity(source, now)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn emit_event(&self, event: Event) {
@@ -424,6 +535,26 @@ impl StoreDistributionService {
         Ok(())
     }
 
+    /// Enforces the staging hard/percent quota including current temp files
+    /// and an optional additional allocation.
+    pub(crate) async fn check_staging_quota(&self, additional: u64) -> Result<(), StorePathError> {
+        let stats = self.ports.staging.stats().await?;
+        if stats.effective_max_bytes == 0 {
+            return Ok(());
+        }
+        let used = stats
+            .used_bytes
+            .saturating_add(stats.reserved_bytes)
+            .saturating_add(additional);
+        if used > stats.effective_max_bytes {
+            return Err(StorePathError::StagingQuota(format!(
+                "staging quota exceeded: {used} > {} bytes",
+                stats.effective_max_bytes
+            )));
+        }
+        Ok(())
+    }
+
     /// Incremental check that the staging filesystem still preserves the
     /// configured minimum free reserve while metadata is written.
     pub(crate) async fn check_staging_reserve(&self) -> Result<(), StorePathError> {
@@ -447,15 +578,80 @@ impl StoreDistributionService {
         self.ports.staging.cleanup_temp().await?;
         self.ports.staging.cleanup_expired().await?;
         self.ports.gc_leases.cleanup_stale_leases().await?;
+        self.reload_published_roots().await?;
+        self.publish_static_serve_paths().await?;
+        Ok(())
+    }
+
+    /// Periodic maintenance/reload: expires TTL state, reloads external
+    /// publications from `published.json`, and ensures configured static serve
+    /// paths remain registered.
+    pub async fn maintenance(&self) -> Result<(), StorePathError> {
+        self.ports.staging.cleanup_temp().await?;
+        self.ports.staging.cleanup_expired().await?;
+        self.ports.gc_leases.cleanup_stale_leases().await?;
+        self.reload_published_roots().await?;
+        self.publish_static_serve_paths().await?;
+        Ok(())
+    }
+
+    async fn publish_static_serve_paths(&self) -> Result<(), StorePathError> {
+        if !self.options.serve_enabled {
+            return Ok(());
+        }
+        for path in self.options.serve_paths.clone() {
+            let already = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&path);
+            if !already {
+                self.publish_closure(&path, "static", None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reloads and verifies `published.json`, dropping expired/stale entries,
+    /// preserving active GC-root publication anchors and emitting change
+    /// events for newly observed publications.
+    pub async fn reload_published_roots(&self) -> Result<(), StorePathError> {
+        let _publication = self.publication_lock.lock().await;
+        let previous = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut previous_leases = previous.leases.clone();
         let now_ts = now();
         let loaded = self.ports.state.load_published_roots().await?;
         let mut state = PublishedState::default();
+        let mut created_leases: Vec<StorePathGcLease> = Vec::new();
         let mut reloaded = Vec::new();
         let mut dropped_roots = Vec::new();
         for entry in loaded {
             let valid = entry.validate().is_ok() && !entry.is_expired(now_ts);
             if !valid {
                 dropped_roots.push(entry.root.clone());
+                continue;
+            }
+            if previous.roots.get(&entry.root) == Some(&entry)
+                && previous.memberships.contains_key(&entry.root)
+                && previous_leases.contains_key(&entry.root)
+            {
+                let root_key = entry.root.clone();
+                let lease = previous_leases
+                    .remove(&root_key)
+                    .expect("checked previous lease");
+                let membership = previous
+                    .memberships
+                    .get(&root_key)
+                    .cloned()
+                    .expect("checked previous membership");
+                state.roots.insert(root_key.clone(), entry);
+                state.memberships.insert(root_key.clone(), membership);
+                state.leases.insert(root_key, lease);
                 continue;
             }
             match self.local_closure_index(&entry.root).await {
@@ -465,18 +661,35 @@ impl StoreDistributionService {
                         && index.summary.total_nar_bytes == entry.total_nar_bytes =>
                 {
                     let root_key = entry.root.clone();
+                    let lease = if let Some(lease) = previous_leases.remove(&root_key) {
+                        lease
+                    } else {
+                        match self.ports.gc_leases.register_export_lease(&root_key).await {
+                            Ok(lease) => {
+                                created_leases.push(lease.clone());
+                                lease
+                            }
+                            Err(error) => {
+                                for lease in &created_leases {
+                                    let _ = self.ports.gc_leases.release_lease(lease).await;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    };
                     reloaded.push((
                         path_hash_key(&entry.root).unwrap_or_default(),
                         entry.closure_digest,
                     ));
                     state.roots.insert(root_key.clone(), entry);
                     state.memberships.insert(
-                        root_key,
+                        root_key.clone(),
                         PublishedMembership {
                             root_entry: index.root_entry,
                             entries: index.entries,
                         },
                     );
+                    state.leases.insert(root_key, lease);
                 }
                 _ => dropped_roots.push(entry.root.clone()),
             }
@@ -487,12 +700,16 @@ impl StoreDistributionService {
         for root in dropped_roots {
             self.ports.state.remove_published_root(&root).await?;
         }
+        let obsolete_leases: Vec<StorePathGcLease> = previous_leases.into_values().collect();
         {
             let mut published = self
                 .published
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *published = state;
+        }
+        for lease in obsolete_leases {
+            let _ = self.ports.gc_leases.release_lease(&lease).await;
         }
         for (root_hash, digest) in reloaded {
             self.emit_event(Event::StorePathPublicationChanged {
@@ -501,20 +718,6 @@ impl StoreDistributionService {
                 published: true,
                 reason: Some("reloaded".into()),
             });
-        }
-        if self.options.serve_enabled {
-            let static_paths = self.options.serve_paths.clone();
-            for path in static_paths {
-                let already = self
-                    .published
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .roots
-                    .contains_key(&path);
-                if !already {
-                    self.publish_closure(&path, "static", None).await?;
-                }
-            }
         }
         Ok(())
     }
@@ -529,8 +732,12 @@ impl StoreDistributionService {
     ) -> Result<StoreClosureRef, StorePathError> {
         nod_domain::store_path::validate_nix_store_path(root)?;
         validate_label("published root owner", owner)?;
+        let lock_timeout = std::time::Duration::from_secs(
+            self.options.limits.transfer.request_timeout_secs.max(1),
+        );
+        let _root_lock = locks::lock_root(&*self.ports.locks, root, lock_timeout).await?;
         let index = self.local_closure_index(root).await?;
-        let summary = &index.summary;
+        let summary = index.summary.clone();
         let entry = PublishedRoot {
             root: root.to_string(),
             closure_digest: summary.digest,
@@ -542,7 +749,27 @@ impl StoreDistributionService {
             }),
         };
         entry.validate()?;
-        self.ports.state.put_published_root(&entry).await?;
+        let _publication = self.publication_lock.lock().await;
+        let existing_lease = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .leases
+            .get(root)
+            .cloned();
+        let (lease, created) = match existing_lease {
+            Some(lease) => (lease, false),
+            None => (
+                self.ports.gc_leases.register_export_lease(root).await?,
+                true,
+            ),
+        };
+        if let Err(error) = self.ports.state.put_published_root(&entry).await {
+            if created {
+                let _ = self.ports.gc_leases.release_lease(&lease).await;
+            }
+            return Err(error);
+        }
         {
             let mut published = self
                 .published
@@ -556,6 +783,7 @@ impl StoreDistributionService {
                     entries: index.entries,
                 },
             );
+            published.leases.insert(root.to_string(), lease);
         }
         self.emit_event(Event::StorePathPublicationChanged {
             root_hash: path_hash_key(root).unwrap_or_default(),
@@ -573,7 +801,14 @@ impl StoreDistributionService {
 
     /// Removes a published root registration (idempotent).
     pub async fn unpublish_closure(&self, root: &str) -> Result<(), StorePathError> {
-        let digest = {
+        nod_domain::store_path::validate_nix_store_path(root)?;
+        let lock_timeout = std::time::Duration::from_secs(
+            self.options.limits.transfer.request_timeout_secs.max(1),
+        );
+        let _root_lock = locks::lock_root(&*self.ports.locks, root, lock_timeout).await?;
+        let _publication = self.publication_lock.lock().await;
+        self.ports.state.remove_published_root(root).await?;
+        let (digest, lease) = {
             let mut published = self
                 .published
                 .lock()
@@ -583,9 +818,12 @@ impl StoreDistributionService {
                 .remove(root)
                 .map(|entry| entry.closure_digest);
             published.memberships.remove(root);
-            digest
+            let lease = published.leases.remove(root);
+            (digest, lease)
         };
-        self.ports.state.remove_published_root(root).await?;
+        if let Some(lease) = lease {
+            let _ = self.ports.gc_leases.release_lease(&lease).await;
+        }
         if let Some(digest) = digest {
             self.emit_event(Event::StorePathPublicationChanged {
                 root_hash: path_hash_key(root).unwrap_or_default(),
@@ -599,11 +837,13 @@ impl StoreDistributionService {
 
     /// Currently published roots snapshot.
     pub fn published_roots(&self) -> Vec<PublishedRoot> {
+        let now_ts = now();
         self.published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .roots
             .values()
+            .filter(|entry| !entry.is_expired(now_ts))
             .cloned()
             .collect()
     }
@@ -804,6 +1044,40 @@ impl StoreDistributionService {
             .map_err(|_| StorePathError::Busy("store export concurrency limit reached".into()))
     }
 
+    /// Removes expired publication entries from the local registry (and their
+    /// GC-root anchors), with on-disk reconciliation by root id.
+    pub(crate) async fn purge_expired_publications(&self) {
+        let now_ts = now();
+        let expired: Vec<(String, Option<StorePathGcLease>)> = {
+            let _publication = self.publication_lock.lock().await;
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let roots: Vec<String> = published
+                .roots
+                .iter()
+                .filter(|(_, entry)| entry.is_expired(now_ts))
+                .map(|(root, _)| root.clone())
+                .collect();
+            roots
+                .into_iter()
+                .map(|root| {
+                    published.roots.remove(&root);
+                    published.memberships.remove(&root);
+                    let lease = published.leases.remove(&root);
+                    (root, lease)
+                })
+                .collect()
+        };
+        for (root, lease) in expired {
+            let _ = self.ports.state.remove_published_root(&root).await;
+            if let Some(lease) = lease {
+                let _ = self.ports.gc_leases.release_lease(&lease).await;
+            }
+        }
+    }
+
     pub(crate) async fn load_published_entry(
         &self,
         root: &str,
@@ -821,15 +1095,28 @@ impl StoreDistributionService {
             ));
         };
         if entry.is_expired(now()) {
-            {
+            let expired = {
+                let _publication = self.publication_lock.lock().await;
                 let mut published = self
                     .published
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                published.roots.remove(root);
-                published.memberships.remove(root);
-            }
+                if published
+                    .roots
+                    .get(root)
+                    .is_some_and(|current| current.is_expired(now()))
+                {
+                    published.roots.remove(root);
+                    published.memberships.remove(root);
+                    Some(published.leases.remove(root))
+                } else {
+                    None
+                }
+            };
             let _ = self.ports.state.remove_published_root(root).await;
+            if let Some(Some(lease)) = expired {
+                let _ = self.ports.gc_leases.release_lease(&lease).await;
+            }
             return Err(StorePathError::Denied(
                 "requested root publication expired".into(),
             ));
@@ -847,9 +1134,14 @@ impl StoreDistributionService {
             .published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !published.roots.contains_key(root) {
+        let Some(published_root) = published.roots.get(root) else {
             return Err(StorePathError::Denied(
                 "requested root is not published for serving".into(),
+            ));
+        };
+        if published_root.is_expired(now()) {
+            return Err(StorePathError::Denied(
+                "requested root publication expired".into(),
             ));
         }
         let Some(membership) = published.memberships.get(root) else {
@@ -880,6 +1172,11 @@ impl StoreDistributionService {
                 "requested root is not published for serving".into(),
             ));
         };
+        if published_root.is_expired(now()) {
+            return Err(StorePathError::Denied(
+                "requested root publication expired".into(),
+            ));
+        }
         let Some(membership) = published.memberships.get(root) else {
             return Err(StorePathError::ClosureStale(
                 "published root membership index is unavailable; republish or reload".into(),
@@ -907,6 +1204,7 @@ impl StoreDistributionService {
 
     /// Finds published roots whose membership index contains `path`.
     pub(crate) fn membership_candidates(&self, path: &str) -> (Vec<MembershipCandidate>, bool) {
+        let now_ts = now();
         let published = self
             .published
             .lock()
@@ -914,6 +1212,9 @@ impl StoreDistributionService {
         let mut candidates = Vec::new();
         let mut missing_membership = false;
         for (root, entry) in &published.roots {
+            if entry.is_expired(now_ts) {
+                continue;
+            }
             let Some(membership) = published.memberships.get(root) else {
                 missing_membership = true;
                 continue;

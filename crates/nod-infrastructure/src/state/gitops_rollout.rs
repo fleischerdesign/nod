@@ -155,6 +155,8 @@ mod tests {
                     host: "a".into(),
                     state: GitOpsHostRolloutState::Pending,
                     current_closure: None,
+                    current_closure_digest: None,
+                    current_store_sources: Vec::new(),
                     target_closure: Some("/nix/store/new".into()),
                     detail: None,
                     health: None,

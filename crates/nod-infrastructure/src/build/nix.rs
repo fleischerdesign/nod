@@ -1963,7 +1963,11 @@ impl BuildStepExecutorPort for NixBuildExecutor {
             };
             let reference = match self
                 .distribution
-                .publish_closure(&output.path, &publication_owner, Some(86_400))
+                .publish_closure(
+                    &output.path,
+                    &publication_owner,
+                    Some(self.distribution.publication_ttl_secs()),
+                )
                 .await
             {
                 Ok(reference) => reference,

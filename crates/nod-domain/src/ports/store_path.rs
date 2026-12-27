@@ -151,6 +151,20 @@ pub trait StorePathNixPort: Send + Sync {
         expected: &StoreClosureEntry,
     ) -> Result<StorePathValidity, StorePathError>;
 
+    /// Classifies a bounded batch of closure entries in deterministic order.
+    /// Implementations may batch the underlying Nix query; the default keeps
+    /// per-path behavior for small/fake ports.
+    async fn classify_paths_batch(
+        &self,
+        entries: &[StoreClosureEntry],
+    ) -> Result<Vec<StorePathValidity>, StorePathError> {
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            outcomes.push(self.path_validity(&entry.path, entry).await?);
+        }
+        Ok(outcomes)
+    }
+
     /// Verifies that local recursive requisites equal `expected_paths`.
     async fn verify_closure_complete(
         &self,
@@ -258,11 +272,42 @@ pub trait StorePathDistributionPort: Send + Sync {
 
     /// Scans and summarizes the local closure for `root`.
     async fn closure_summary(&self, root: &str) -> Result<StoreClosureSummary, StorePathError>;
+
+    /// Configured default publication lifetime for internal publishers.
+    fn publication_ttl_secs(&self) -> u64 {
+        86_400
+    }
+}
+
+/// Random-access temporary file used by disk-backed closure planners/spools.
+pub trait StorePathScratchFile: std::io::Read + std::io::Write + Send + Sync {
+    /// Positional read at `offset`.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize>;
+    /// Positional write at `offset`.
+    fn write_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<usize>;
+    /// Flushes file data to stable storage.
+    fn sync_all(&self) -> std::io::Result<()>;
+}
+
+/// Filesystem adapter for bounded temporary closure plans/spools/lease logs.
+pub trait StorePathScratchPort: Send + Sync {
+    /// Creates or truncates a read/write scratch file.
+    fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>>;
+    /// Opens an existing read/write scratch file.
+    fn open_read_write(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>>;
+    /// Opens an existing read-only scratch file.
+    fn open_read(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>>;
+    /// Removes a scratch file (missing files succeed idempotently).
+    fn remove_file(&self, path: &Path) -> std::io::Result<()>;
 }
 
 /// Shared bounded staging engine port (core scope or cache namespace scope).
 #[async_trait]
 pub trait StorePathStagingPort: Send + Sync {
+    /// Scratch-file adapter for bounded temporary plan/spool files in this
+    /// staging namespace.
+    fn scratch(&self) -> std::sync::Arc<dyn StorePathScratchPort>;
+
     /// Starts an operation, reserving quota for missing chunks and claiming
     /// already staged chunks present in `needs`.
     async fn acquire_operation(
@@ -355,6 +400,19 @@ pub trait StorePathGcLeasePort: Send + Sync {
 
     /// Removes stale temporary lease links left by a crash/restart.
     async fn cleanup_stale_leases(&self) -> Result<u64, StorePathError>;
+}
+
+/// Optional local identity lifecycle check for store source nodes (local
+/// revocations/rotations applied through the daemon identity state).
+pub trait StorePathSourceIdentityPort: Send + Sync {
+    /// Verifies a source node is not revoked and not past a key rotation
+    /// overlap at `now`. Sources absent from local lifecycle state are allowed
+    /// to be authorized by `[store.trust].trusted_nodes`.
+    fn verify_source_identity(
+        &self,
+        source: NodeId,
+        now: crate::time::Timestamp,
+    ) -> Result<(), StorePathError>;
 }
 
 /// Persistent state port for published root registrations.

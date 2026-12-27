@@ -537,6 +537,7 @@ fn staging_reservations_percent_quota_and_restart_are_fail_closed() {
         max_disk_percent: Some(50),
         min_free_bytes: 0,
         ttl_secs: 60,
+        temp_ttl_secs: 60,
         max_concurrent_transfers: 4,
         cleanup_interval_secs: 30,
     };

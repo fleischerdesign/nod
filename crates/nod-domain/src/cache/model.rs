@@ -467,12 +467,19 @@ fn validate_label(field: &str, value: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// Deterministic valid node-id placeholder used only for unsigned cache
-/// manifests before a serving node signs them. Never trusted as a signer.
+/// Unpredictable valid node-id placeholder used only for unsigned cache
+/// manifests before a serving node signs them. The secret seed is generated
+/// from process-local randomness and discarded, so the placeholder cannot be
+/// used to forge a signed manifest; signing replaces this field atomically.
 pub fn unsigned_manifest_serving_node_id() -> NodeId {
     use std::sync::OnceLock;
     static PLACEHOLDER: OnceLock<NodeId> = OnceLock::new();
-    *PLACEHOLDER.get_or_init(|| NodeKeypair::from_secret_bytes([0x4e; 32]).node_id())
+    *PLACEHOLDER.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        NodeKeypair::from_secret_bytes(seed).node_id()
+    })
 }
 
 /// Maps a shared store-path error into the cache artifact error surface.

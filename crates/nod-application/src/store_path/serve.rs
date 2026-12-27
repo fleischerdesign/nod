@@ -5,7 +5,6 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +14,6 @@ use nod_domain::identity::NodeId;
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::store_path::{
     StorePathChunkStream, StorePathGcLeasePort, StorePathManifestStream, StorePathServePort,
-    StorePathStagingPort,
 };
 use nod_domain::store_path::{
     manifest_metadata_matches, ChunkingSpec, StoreClosureBinding, StoreClosureEntry,
@@ -26,9 +24,15 @@ use nod_domain::store_path::{
 };
 use nod_domain::time::from_unix_secs;
 
-use super::{metadata_cache_key, ServeGuard, StoreDistributionService};
+use super::{metadata_cache_key, ExportKey, ServeGuard, SharedExport, StoreDistributionService};
 
 const DETERMINISTIC_SERVED_MANIFEST_TIMESTAMP_SECS: u64 = 0;
+
+async fn cleanup_shared_export(export: &Arc<SharedExport>) {
+    if Arc::strong_count(export) == 1 {
+        export.cleanup().await;
+    }
+}
 
 impl StoreDistributionService {
     async fn validate_membership_entry(
@@ -70,6 +74,7 @@ impl StoreDistributionService {
         path: &str,
         binding: Option<&StoreClosureBinding>,
     ) -> Result<nod_domain::store_path::PublishedRoot, StorePathError> {
+        self.purge_expired_publications().await;
         if let Some(binding) = binding {
             let published = self.load_published_entry(&binding.root).await?;
             if published.closure_digest != binding.closure_digest {
@@ -224,6 +229,80 @@ impl StoreDistributionService {
         }
         Ok(metadata)
     }
+
+    /// Returns a shared exported NAR temp file for `(path, nar_hash, nar_size)`
+    /// or exports it once while concurrent requests wait on the same key.
+    async fn shared_export(
+        &self,
+        path: &str,
+        metadata: &nod_domain::store_path::StorePathMetadata,
+    ) -> Result<Arc<SharedExport>, StorePathError> {
+        let key: ExportKey = (path.to_string(), metadata.nar_hash, metadata.nar_size);
+        if let Some(existing) = self
+            .export_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return Ok(existing);
+        }
+        let lock = {
+            let mut locks = self
+                .export_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if locks.len() > 1024 {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if let Some(existing) = self
+            .export_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return Ok(existing);
+        }
+        self.preflight_disk(0, metadata.nar_size).await?;
+        let temp = self.ports.staging.create_temp_path("serve-export").await?;
+        let exported = match self
+            .ports
+            .nix
+            .export_nar(path, &temp, &self.options.limits.paths)
+            .await
+        {
+            Ok(exported) => exported,
+            Err(error) => {
+                let _ = self.ports.staging.remove_temp_path(&temp).await;
+                return Err(error);
+            }
+        };
+        if exported.nar_hash != metadata.nar_hash || exported.nar_size != metadata.nar_size {
+            let _ = self.ports.staging.remove_temp_path(&temp).await;
+            return Err(StorePathError::ManifestStale(format!(
+                "exported NAR hash/size {} / {} differs from local metadata {} / {}",
+                exported.nar_hash, exported.nar_size, metadata.nar_hash, metadata.nar_size
+            )));
+        }
+        let shared = Arc::new(SharedExport::new(
+            temp,
+            self.ports.staging.clone(),
+            self.export_active.clone(),
+            key.clone(),
+        ));
+        self.export_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::downgrade(&shared));
+        Ok(shared)
+    }
 }
 
 struct CoreManifestStream {
@@ -235,6 +314,7 @@ struct CoreManifestStream {
     lease: Option<StorePathGcLease>,
     gc_leases: std::sync::Arc<dyn StorePathGcLeasePort>,
     guard: Option<ServeGuard>,
+    export: Option<Arc<SharedExport>>,
     closed: bool,
 }
 
@@ -278,6 +358,11 @@ impl StorePathManifestStream for CoreManifestStream {
             return Ok(());
         }
         self.closed = true;
+        if let Some(export) = self.export.take() {
+            if Arc::strong_count(&export) == 1 {
+                export.cleanup().await;
+            }
+        }
         if let Some(lease) = self.lease.take() {
             let _ = self.gc_leases.release_lease(&lease).await;
         }
@@ -310,8 +395,7 @@ struct CoreChunkStream {
     indices: Vec<u32>,
     position: usize,
     file: Option<File>,
-    temp_path: Option<PathBuf>,
-    staging: std::sync::Arc<dyn StorePathStagingPort>,
+    export: Option<Arc<SharedExport>>,
     lease: Option<StorePathGcLease>,
     gc_leases: std::sync::Arc<dyn StorePathGcLeasePort>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -385,8 +469,10 @@ impl StorePathChunkStream for CoreChunkStream {
         }
         self.closed = true;
         self.file = None;
-        if let Some(path) = self.temp_path.take() {
-            let _ = self.staging.remove_temp_path(&path).await;
+        if let Some(export) = self.export.take() {
+            if Arc::strong_count(&export) == 1 {
+                export.cleanup().await;
+            }
         }
         if let Some(lease) = self.lease.take() {
             let _ = self.gc_leases.release_lease(&lease).await;
@@ -419,9 +505,8 @@ impl StorePathChunkStream for CoreChunkStream {
 
 impl Drop for CoreChunkStream {
     fn drop(&mut self) {
-        if let Some(path) = self.temp_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        // Dropping the last SharedExport handle spawns temp-file cleanup.
+        self.export.take();
         if let Some(lease) = self.lease.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let gc_leases = self.gc_leases.clone();
@@ -540,6 +625,7 @@ impl StorePathServePort for StoreDistributionService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&key);
+            let mut export = None;
             let manifest = match cached {
                 Some(manifest)
                     if manifest.serving_node_id == self.options.node_id
@@ -550,37 +636,22 @@ impl StorePathServePort for StoreDistributionService {
                     manifest
                 }
                 _ => {
-                    self.preflight_disk(0, metadata.nar_size).await?;
                     let permit = self.try_acquire_export_permit()?;
-                    let temp = self
-                        .ports
-                        .staging
-                        .create_temp_path("serve-manifest")
-                        .await?;
-                    let export_result = self
-                        .ports
-                        .nix
-                        .export_nar(&request.store_path, &temp, &self.options.limits.paths)
+                    let shared = self.shared_export(&request.store_path, &metadata).await?;
+                    let manifest_result = self
+                        .resolve_manifest_from_export(&metadata, &shared.path)
                         .await;
-                    let manifest_result = match export_result {
-                        Ok(exported)
-                            if exported.nar_hash == metadata.nar_hash
-                                && exported.nar_size == metadata.nar_size =>
-                        {
-                            self.resolve_manifest_from_export(&metadata, &temp).await
-                        }
-                        Ok(exported) => Err(StorePathError::ManifestStale(format!(
-                            "exported NAR hash/size {} / {} differs from local metadata {} / {}",
-                            exported.nar_hash,
-                            exported.nar_size,
-                            metadata.nar_hash,
-                            metadata.nar_size
-                        ))),
-                        Err(error) => Err(error),
-                    };
-                    let _ = self.ports.staging.remove_temp_path(&temp).await;
                     drop(permit);
-                    manifest_result?
+                    match manifest_result {
+                        Ok(manifest) => {
+                            export = Some(shared);
+                            manifest
+                        }
+                        Err(error) => {
+                            cleanup_shared_export(&shared).await;
+                            return Err(error);
+                        }
+                    }
                 }
             };
             let header =
@@ -595,6 +666,7 @@ impl StorePathServePort for StoreDistributionService {
                 lease: Some(lease.clone()),
                 gc_leases: self.ports.gc_leases.clone(),
                 guard: Some(guard),
+                export,
                 closed: false,
             }) as Box<dyn StorePathManifestStream>)
         }
@@ -632,49 +704,26 @@ impl StorePathServePort for StoreDistributionService {
                 .query_path_metadata(&request.store_path)
                 .await?;
             metadata.validate_with_limits(&self.options.limits.paths)?;
-            self.preflight_disk(0, metadata.nar_size).await?;
-            let temp = self.ports.staging.create_temp_path("serve-chunks").await?;
-            let cleanup = |path: &PathBuf| {
-                let staging = self.ports.staging.clone();
-                let path = path.clone();
-                async move {
-                    let _ = staging.remove_temp_path(&path).await;
-                }
-            };
-            let exported = match self
-                .ports
-                .nix
-                .export_nar(&request.store_path, &temp, &self.options.limits.paths)
+            let shared = self.shared_export(&request.store_path, &metadata).await?;
+            let manifest = match self
+                .resolve_manifest_from_export(&metadata, &shared.path)
                 .await
             {
-                Ok(exported) => exported,
-                Err(error) => {
-                    cleanup(&temp).await;
-                    return Err(error);
-                }
-            };
-            if exported.nar_hash != metadata.nar_hash || exported.nar_size != metadata.nar_size {
-                cleanup(&temp).await;
-                return Err(StorePathError::ManifestStale(
-                    "exported NAR metadata changed during chunk stream setup".into(),
-                ));
-            }
-            let manifest = match self.resolve_manifest_from_export(&metadata, &temp).await {
                 Ok(manifest) => manifest,
                 Err(error) => {
-                    cleanup(&temp).await;
+                    cleanup_shared_export(&shared).await;
                     return Err(error);
                 }
             };
             let manifest_hash = match manifest.manifest_hash() {
                 Ok(hash) => hash,
                 Err(error) => {
-                    cleanup(&temp).await;
+                    cleanup_shared_export(&shared).await;
                     return Err(error);
                 }
             };
             if manifest_hash != request.manifest_hash {
-                cleanup(&temp).await;
+                cleanup_shared_export(&shared).await;
                 // Invalidate stale cache entry for this metadata if present.
                 if let Ok(key) = metadata_cache_key(&metadata) {
                     self.manifest_cache
@@ -693,7 +742,7 @@ impl StorePathServePort for StoreDistributionService {
                 indices.sort_unstable();
                 for index in &indices {
                     if *index as usize >= manifest.chunks.len() {
-                        cleanup(&temp).await;
+                        cleanup_shared_export(&shared).await;
                         return Err(StorePathError::Chunk(
                             "requested chunk index is out of range".into(),
                         ));
@@ -701,10 +750,10 @@ impl StorePathServePort for StoreDistributionService {
                 }
                 indices
             };
-            let file = match File::open(&temp) {
+            let file = match File::open(&shared.path) {
                 Ok(file) => file,
                 Err(error) => {
-                    cleanup(&temp).await;
+                    cleanup_shared_export(&shared).await;
                     return Err(StorePathError::Io(format!(
                         "cannot open served export file: {error}"
                     )));
@@ -721,8 +770,7 @@ impl StorePathServePort for StoreDistributionService {
                 indices,
                 position: 0,
                 file: Some(file),
-                temp_path: Some(temp),
-                staging: self.ports.staging.clone(),
+                export: Some(shared),
                 lease: Some(lease.clone()),
                 gc_leases: self.ports.gc_leases.clone(),
                 permit: Some(permit),

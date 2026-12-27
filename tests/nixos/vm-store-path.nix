@@ -381,7 +381,9 @@ in
     # Source/peer/builder configs: store serving enabled with static published
     # roots; explicit peer grants for every other node. Cache and artifacts are
     # absent (defaults disabled).
-    source_serve = [v1, v2, v4, v5, v6, v7, v8, v9, v10, vLarge]
+    # v5 is deliberately not published on source: published roots are
+    # GC-anchored, so an unpublished path is the one a source GC may collect.
+    source_serve = [v1, v2, v4, v6, v7, v8, v9, v10, vLarge]
     peer_serve = [v1, v2, v4, v5, v9, vLarge]
     builder_serve = [v9]
     source_cfg_text = full_config(
@@ -635,13 +637,16 @@ in
     assert resumed["data"]["paths_imported"] == 1, resumed["data"]
     target.succeed(f"test -e {v7}/data.txt")
 
-    # 5. Real GC on source against a published path: v5 is not GC-rooted on
-    #    source and is collected; target falls back to the trusted earlier-wave
-    #    peer serving the same closure digest. Other fixtures are rooted.
-    for keep in [base, v1, v2, v4, v6, v7, v8, v9, v10, vLarge]:
+    # 5. Real GC on source: v5 is not published/anchored on source and is
+    #    collected; target falls back to the trusted earlier-wave peer serving
+    #    the same closure digest. Published and manually rooted fixtures stay.
+    for keep in [base, v2, v4, v6, v7, v8, v9, v10, vLarge]:
         source.succeed(f"nix-store --add-root /root/keep-{hashlib.sha256(keep.encode()).hexdigest()[:8]} -r {keep} >/dev/null")
     source.succeed("nix-store --gc >/dev/null")
-    assert source.execute(f"test ! -e {v5}")[0] == 0, "source GC should collect unrooted v5"
+    # v1 is a static published root on source and must stay anchored; v5 is
+    # unpublished on source and is collected.
+    assert source.execute(f"test -e {v1}")[0] == 0, "source GC must preserve published v1"
+    assert source.execute(f"test ! -e {v5}")[0] == 0, "source GC should collect unpublished v5"
     _, fallback = run_json(
         target,
         pull_command(

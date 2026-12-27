@@ -39,8 +39,9 @@ use nod_domain::ports::identity::OperationJournalPort;
 use nod_domain::ports::store_path::{
     StoreClosureStream, StorePathChunkStream, StorePathGcLeasePort, StorePathListStream,
     StorePathLockGuard, StorePathLockPort, StorePathManifestStream, StorePathNixPort,
-    StorePathPorts, StorePathServePort, StorePathServiceLimits, StorePathSourcePort,
-    StorePathStagingPort, StorePathStatePort,
+    StorePathPorts, StorePathScratchFile, StorePathScratchPort, StorePathServePort,
+    StorePathServiceLimits, StorePathSourceIdentityPort, StorePathSourcePort, StorePathStagingPort,
+    StorePathStatePort,
 };
 use nod_domain::store_path::path::{path_hash_key, store_path_fingerprint, NixSha256};
 use nod_domain::store_path::{
@@ -875,8 +876,75 @@ impl FakeStaging {
     }
 }
 
+struct FakeScratchFile(std::fs::File);
+
+impl std::io::Read for FakeScratchFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl std::io::Write for FakeScratchFile {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl StorePathScratchFile for FakeScratchFile {
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        self.0.read_at(buffer, offset)
+    }
+
+    fn write_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        self.0.write_at(buffer, offset)
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+struct FakeScratch;
+
+impl StorePathScratchPort for FakeScratch {
+    fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        Ok(Box::new(FakeScratchFile(std::fs::File::create(path)?)))
+    }
+
+    fn open_read_write(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        Ok(Box::new(FakeScratchFile(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?,
+        )))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<Box<dyn StorePathScratchFile>> {
+        Ok(Box::new(FakeScratchFile(std::fs::File::open(path)?)))
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[async_trait]
 impl StorePathStagingPort for FakeStaging {
+    fn scratch(&self) -> Arc<dyn StorePathScratchPort> {
+        Arc::new(FakeScratch)
+    }
+
     async fn acquire_operation(
         &self,
         scope: &str,
@@ -1868,8 +1936,9 @@ async fn cold_pull_imports_dependency_order_and_cleans_temps_and_leases() {
     assert!(!exports.is_empty());
     let export_set: BTreeSet<String> = exports.iter().cloned().collect();
     assert_eq!(export_set, BTreeSet::from([base.clone(), root.clone()]));
-    // GC leases released; persistent root registered on target.
-    assert_eq!(source.gc.active_count(), 0);
+    // Only the publication GC-root anchor remains on the source; temporary
+    // serving leases were released and the persistent root is on the target.
+    assert_eq!(source.gc.active_count(), 1);
     assert_eq!(target.gc.active_count(), 0);
     assert_eq!(target.gc.persistent_roots().len(), 1);
     // The first imported path (base) was pinned by a temporary GC-root lease
@@ -2298,6 +2367,396 @@ async fn manifest_fetch_enforces_huge_headers_and_configured_chunk_bounds() {
         .unwrap();
     assert_eq!(err.code(), "store.limit");
     assert!(target.nix.import_order().is_empty());
+}
+
+struct RevokedIdentity {
+    revoked: BTreeSet<NodeId>,
+}
+
+impl StorePathSourceIdentityPort for RevokedIdentity {
+    fn verify_source_identity(
+        &self,
+        source: NodeId,
+        _now: Timestamp,
+    ) -> Result<(), StorePathError> {
+        if self.revoked.contains(&source) {
+            return Err(StorePathError::TrustNode(format!(
+                "source node {source} is revoked in local identity state"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn idempotency_key_syntax_and_length_are_enforced_consistently() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let ticket = format!("fake-ticket-{}", source.node_id);
+    let long_key = "k".repeat(256);
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, &ticket)],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: Some(long_key),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 2);
+    let target2 = NodeKit::new(3);
+    let target2_service = target2.target_service_for(&source_port);
+    let err = target2_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, &ticket)],
+            root,
+            closure_digest: None,
+            idempotency_key: Some("bad|key".into()),
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.invalid");
+}
+
+#[tokio::test]
+async fn expired_publication_is_denied_for_path_and_binding_requests() {
+    let source = NodeKit::new(1);
+    let peer = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let mut options = server_options(&source, &[], Vec::new());
+    options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    let service = source.service(options, None);
+    let reference = service
+        .publish_closure(&root, "owner", Some(0))
+        .await
+        .unwrap();
+    assert_eq!(source.gc.active_count(), 1);
+    let err = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "expired-m".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: root.clone(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.denied");
+    let err = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "expired-c".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root,
+                manifest_hash: ArtifactHash::of_bytes(b"any"),
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.denied");
+    assert!(service.published_roots().is_empty());
+    assert_eq!(source.gc.active_count(), 0);
+}
+
+#[tokio::test]
+async fn revoked_or_rotated_source_identity_is_rejected_and_falls_back() {
+    let source1 = NodeKit::new(1);
+    let source2 = NodeKit::new(3);
+    let target = NodeKit::new(2);
+    let (base, root) = normal_fixture(&source1);
+    let base2 = source2.nix.add_path(
+        "base",
+        b"base-content-for-store-path-tests",
+        &[],
+        None,
+        None,
+    );
+    let root2 = source2.nix.add_path(
+        "root",
+        b"root-content-for-store-path-tests!",
+        &[&base2],
+        None,
+        None,
+    );
+    assert_eq!((base, root.clone()), (base2, root2));
+    let service1 = publish_source(&source1, target.node_id, &root).await;
+    let service2 = publish_source(&source2, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source1.node_id, service1);
+    source_port.add_server(source2.node_id, service2);
+    let identity = Arc::new(RevokedIdentity {
+        revoked: BTreeSet::from([source1.node_id]),
+    });
+    let options = target_options(&target, &[source1.node_id, source2.node_id]);
+    let fallback = Arc::new(
+        StoreDistributionService::new(
+            target.ports(Some(source_port.clone() as Arc<dyn StorePathSourcePort>)),
+            options,
+        )
+        .with_source_identity(identity),
+    );
+    let report = fallback
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(
+        !source_port
+            .calls()
+            .iter()
+            .any(|call| call == &format!("closure_page:{}", source1.node_id)),
+        "revoked source must not receive a request"
+    );
+    assert!(!fallback.is_source_quarantined(source1.node_id));
+
+    // With only the revoked source the pull fails with typed trust.node
+    // before any transport request or import.
+    let target2 = NodeKit::new(4);
+    let single_port = Arc::new(FakeSourcePort::new(target2.node_id));
+    let service3 = publish_source(&source1, target2.node_id, &root).await;
+    single_port.add_server(source1.node_id, service3);
+    let single = Arc::new(
+        StoreDistributionService::new(
+            target2.ports(Some(single_port.clone() as Arc<dyn StorePathSourcePort>)),
+            target_options(&target2, &[source1.node_id]),
+        )
+        .with_source_identity(Arc::new(RevokedIdentity {
+            revoked: BTreeSet::from([source1.node_id]),
+        })),
+    );
+    let err = single
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source1.node_id, "fake-ticket-1")],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.trust.node");
+    assert!(single_port.calls().is_empty());
+    assert!(target2.nix.import_order().is_empty());
+}
+
+struct DifferentManifestServe {
+    inner: Arc<dyn StorePathServePort>,
+    keypair: Arc<NodeKeypair>,
+}
+
+struct SingleManifestStream {
+    header: StorePathManifestHeader,
+    page: Option<StorePathManifestChunkPage>,
+}
+
+#[async_trait]
+impl StorePathManifestStream for SingleManifestStream {
+    fn header(&self) -> &StorePathManifestHeader {
+        &self.header
+    }
+
+    async fn next_page(&mut self) -> Result<Option<StorePathManifestChunkPage>, StorePathError> {
+        Ok(self.page.take())
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StorePathServePort for DifferentManifestServe {
+    async fn closure_page(
+        &self,
+        peer: NodeId,
+        request: StoreClosurePageRequest,
+    ) -> Result<StoreClosurePage, StorePathError> {
+        self.inner.closure_page(peer, request).await
+    }
+
+    async fn manifest_stream(
+        &self,
+        peer: NodeId,
+        request: StorePathManifestRequest,
+    ) -> Result<Box<dyn StorePathManifestStream>, StorePathError> {
+        let mut stream = self.inner.manifest_stream(peer, request.clone()).await?;
+        let header = stream.header().clone();
+        let mut chunks = Vec::new();
+        while let Some(page) = stream.next_page().await? {
+            chunks.extend(page.chunks);
+            if page.complete {
+                break;
+            }
+        }
+        stream.close().await?;
+        let mut manifest = StorePathManifest {
+            version: header.version,
+            store_path: header.store_path.clone(),
+            nar_hash: header.nar_hash,
+            nar_size: header.nar_size,
+            chunking: header.chunking.clone(),
+            chunks,
+            references: header.references.clone(),
+            deriver: header.deriver.clone(),
+            ca: header.ca.clone(),
+            sigs: header.sigs.clone(),
+            provenance: header.provenance.clone(),
+            serving_node_id: header.serving_node_id,
+            signature: header.signature,
+            created_at: header.created_at,
+        };
+        if manifest.nar_size > 1 {
+            let first = manifest.nar_size / 2;
+            manifest.chunks = vec![
+                NarChunk {
+                    content_hash: ArtifactHash::of_bytes(b"alternate-chunk-1"),
+                    offset: 0,
+                    raw_len: first,
+                },
+                NarChunk {
+                    content_hash: ArtifactHash::of_bytes(b"alternate-chunk-2"),
+                    offset: first,
+                    raw_len: manifest.nar_size - first,
+                },
+            ];
+        } else {
+            manifest.chunks = vec![NarChunk {
+                content_hash: ArtifactHash::of_bytes(b"alternate-only-chunk"),
+                offset: 0,
+                raw_len: manifest.nar_size,
+            }];
+        }
+        manifest.signature = None;
+        manifest.sign(&self.keypair)?;
+        let manifest_hash = manifest.manifest_hash()?;
+        let new_header = StorePathManifestHeader {
+            request_id: request.request_id.clone(),
+            scope: request.scope.clone(),
+            version: manifest.version,
+            store_path: manifest.store_path.clone(),
+            nar_hash: manifest.nar_hash,
+            nar_size: manifest.nar_size,
+            chunking: manifest.chunking.clone(),
+            references: manifest.references.clone(),
+            deriver: manifest.deriver.clone(),
+            ca: manifest.ca.clone(),
+            sigs: manifest.sigs.clone(),
+            provenance: manifest.provenance.clone(),
+            serving_node_id: manifest.serving_node_id,
+            created_at: manifest.created_at,
+            manifest_hash,
+            signature: manifest.signature,
+            chunk_count: manifest.chunks.len() as u64,
+            tier: None,
+        };
+        let page = StorePathManifestChunkPage {
+            request_id: request.request_id,
+            scope: request.scope,
+            store_path: request.store_path,
+            manifest_hash,
+            page_index: 0,
+            chunks: manifest.chunks,
+            complete: true,
+        };
+        Ok(Box::new(SingleManifestStream {
+            header: new_header,
+            page: Some(page),
+        }))
+    }
+
+    async fn chunks(
+        &self,
+        peer: NodeId,
+        request: StorePathChunkRequest,
+    ) -> Result<Box<dyn StorePathChunkStream>, StorePathError> {
+        self.inner.chunks(peer, request).await
+    }
+}
+
+#[tokio::test]
+async fn fallback_manifest_mismatch_quarantines_and_continues_to_third_source() {
+    let source1 = NodeKit::new(1);
+    let source2 = NodeKit::new(3);
+    let source3 = NodeKit::new(5);
+    let target = NodeKit::new(2);
+    let single = source1
+        .nix
+        .add_path("single", b"single-path-content", &[], None, None);
+    let single2 = source2
+        .nix
+        .add_path("single", b"single-path-content", &[], None, None);
+    let single3 = source3
+        .nix
+        .add_path("single", b"single-path-content", &[], None, None);
+    assert_eq!(single, single2);
+    assert_eq!(single, single3);
+    let service1 = publish_source(&source1, target.node_id, &single).await;
+    let service2 = publish_source(&source2, target.node_id, &single).await;
+    let service3 = publish_source(&source3, target.node_id, &single).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source1.node_id, service1);
+    source_port.add_server(
+        source2.node_id,
+        Arc::new(DifferentManifestServe {
+            inner: service2,
+            keypair: source2.keypair.clone(),
+        }),
+    );
+    source_port.add_server(source3.node_id, service3);
+    source_port.set_fault(source1.node_id, Fault::TamperChunkOnce);
+    let target_service = target.service(
+        target_options(
+            &target,
+            &[source1.node_id, source2.node_id, source3.node_id],
+        ),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+                source_option(source3.node_id, "fake-ticket-5"),
+            ],
+            root: single.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 1);
+    assert_eq!(report.source_node_id, Some(source3.node_id));
+    assert!(target_service.is_source_quarantined(source1.node_id));
+    assert!(target_service.is_source_quarantined(source2.node_id));
+    assert!(!target_service.is_source_quarantined(source3.node_id));
+    assert_eq!(target.nix.import_order(), vec![single]);
 }
 
 #[tokio::test]
@@ -2801,6 +3260,8 @@ async fn dropping_serving_streams_releases_leases_concurrency_and_temp_files() {
         .insert(peer.node_id, StorePeerGrant::default());
     let service = source.service(options, None);
     let reference = service.publish_closure(&root, "owner", None).await.unwrap();
+    let publication_anchor = source.gc.active_count();
+    assert_eq!(publication_anchor, 1);
     let binding = nod_domain::store_path::StoreClosureBinding {
         root: root.clone(),
         closure_digest: reference.closure_digest,
@@ -2818,15 +3279,15 @@ async fn dropping_serving_streams_releases_leases_concurrency_and_temp_files() {
             .manifest_stream(peer.node_id, manifest_request)
             .await
             .unwrap();
-        assert_eq!(source.gc.active_count(), 1);
+        assert_eq!(source.gc.active_count(), publication_anchor + 1);
         drop(stream);
         for _ in 0..10 {
-            if source.gc.active_count() == 0 {
+            if source.gc.active_count() == publication_anchor {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(source.gc.active_count(), 0);
+        assert_eq!(source.gc.active_count(), publication_anchor);
     }
     let mut stream = service
         .manifest_stream(
@@ -2861,16 +3322,16 @@ async fn dropping_serving_streams_releases_leases_concurrency_and_temp_files() {
             )
             .await
             .unwrap();
-        assert_eq!(source.gc.active_count(), 1);
+        assert_eq!(source.gc.active_count(), publication_anchor + 1);
         assert!(!source.staging.temp_files().is_empty());
         drop(chunks);
         for _ in 0..10 {
-            if source.gc.active_count() == 0 {
+            if source.gc.active_count() == publication_anchor {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(source.gc.active_count(), 0);
+        assert_eq!(source.gc.active_count(), publication_anchor);
         // Drop removes temp synchronously; permit is released on drop.
         assert!(source.staging.temp_files().is_empty());
     }
@@ -3159,6 +3620,74 @@ async fn serving_membership_index_avoids_repeated_closure_queries_and_fails_clos
 }
 
 #[tokio::test]
+async fn concurrent_chunk_streams_share_one_path_export() {
+    let source = NodeKit::new(1);
+    let peer = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let mut options = server_options(&source, &[], Vec::new());
+    options.max_concurrent_exports = 2;
+    options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    let service = source.service(options, None);
+    let reference = service.publish_closure(&root, "owner", None).await.unwrap();
+    let mut manifest = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "shared-m".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: root.clone(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let manifest_hash = manifest.header().manifest_hash;
+    manifest.close().await.unwrap();
+    assert!(source.staging.temp_files().is_empty());
+    let exports_before = source.nix.exports().len();
+    let request = StorePathChunkRequest {
+        request_id: "shared-c1".into(),
+        scope: nod_domain::store_path::StorePathScope::Core,
+        store_path: root.clone(),
+        manifest_hash,
+        chunks: Vec::new(),
+    };
+    let mut first = service.chunks(peer.node_id, request.clone()).await.unwrap();
+    let mut second = service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "shared-c2".into(),
+                ..request
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        source.nix.exports().len(),
+        exports_before + 1,
+        "parallel chunk streams must share one exported NAR"
+    );
+    assert!(!source.staging.temp_files().is_empty());
+    while first.next_chunk().await.unwrap().is_some() {}
+    first.close().await.unwrap();
+    assert!(
+        !source.staging.temp_files().is_empty(),
+        "export remains while another stream uses it"
+    );
+    while second.next_chunk().await.unwrap().is_some() {}
+    second.close().await.unwrap();
+    assert!(source.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
 async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
     let source = NodeKit::new(1);
     let peer = NodeKit::new(9);
@@ -3210,7 +3739,8 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
     assert!(page2.complete);
     assert_eq!(page2.entries[0].path, root);
     page2.verify_signature().unwrap();
-    assert_eq!(source.gc.active_count(), 0);
+    let publication_anchor = source.gc.active_count();
+    assert_eq!(publication_anchor, 1);
     // Stale digest on closure page request fails.
     let err = service
         .closure_page(
@@ -3248,7 +3778,7 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
         .unwrap();
     // A temporary export GC-root lease is held while the manifest stream is
     // open and released on close (even on cache hit).
-    assert_eq!(source.gc.active_count(), 1);
+    assert_eq!(source.gc.active_count(), publication_anchor + 1);
     let header = stream.header().clone();
     let mut chunks = Vec::new();
     while let Some(page) = stream.next_page().await.unwrap() {
@@ -3265,17 +3795,17 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
         .unwrap();
     manifest.verify_signature().unwrap();
     let manifest_hash = manifest.manifest_hash().unwrap();
-    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(source.gc.active_count(), publication_anchor);
     // Cache hit: second manifestation does not export again.
     let export_count = source.nix.exports().len();
     let mut stream2 = service
         .manifest_stream(peer.node_id, manifest_request.clone())
         .await
         .unwrap();
-    assert_eq!(source.gc.active_count(), 1);
+    assert_eq!(source.gc.active_count(), publication_anchor + 1);
     let header2 = stream2.header().clone();
     stream2.close().await.unwrap();
-    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(source.gc.active_count(), publication_anchor);
     assert_eq!(header2.manifest_hash, manifest_hash);
     assert_eq!(source.nix.exports().len(), export_count);
 
@@ -3291,7 +3821,7 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
         .chunks(peer.node_id, chunk_request.clone())
         .await
         .unwrap();
-    assert_eq!(source.gc.active_count(), 1);
+    assert_eq!(source.gc.active_count(), publication_anchor + 1);
     let mut chunk_count = 0usize;
     while let Some(chunk) = chunk_stream.next_chunk().await.unwrap() {
         assert_eq!(chunk.store_path, root);
@@ -3300,7 +3830,7 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
     }
     chunk_stream.close().await.unwrap();
     assert_eq!(chunk_count, chunk_total);
-    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(source.gc.active_count(), publication_anchor);
     assert!(source.staging.temp_files().is_empty());
     // Invalid chunk index and mismatched manifest hash fail typed.
     let err = service
@@ -4071,7 +4601,7 @@ async fn gc_leases_guard_export_import_windows_and_failures_clean_up() {
     assert_eq!(hook_counts.len(), 2);
     assert_eq!(hook_counts[0], 0, "first import has no prior import pins");
     assert!(hook_counts[1] >= 1, "second import sees first path pinned");
-    assert_eq!(source.gc.active_count(), 0);
+    assert_eq!(source.gc.active_count(), 1);
     assert_eq!(target.gc.active_count(), 0);
     assert_eq!(target.gc.persistent_roots().len(), 1);
 
@@ -4254,7 +4784,8 @@ async fn disk_preflight_covers_store_staging_min_free_and_serving_exports() {
         .unwrap();
     assert_eq!(err.code(), "store.disk_space");
     assert_eq!(serve_source.nix.exports().len(), exports_before);
-    assert_eq!(serve_source.gc.active_count(), 0);
+    let serve_anchor = serve_source.gc.active_count();
+    assert_eq!(serve_anchor, 1);
     assert!(serve_source.staging.temp_files().is_empty());
 
     // Chunk stream export has the same preflight (uses root NAR size).
@@ -4274,7 +4805,7 @@ async fn disk_preflight_covers_store_staging_min_free_and_serving_exports() {
         .unwrap();
     assert_eq!(err.code(), "store.disk_space");
     assert_eq!(serve_source.nix.exports().len(), exports_before);
-    assert_eq!(serve_source.gc.active_count(), 0);
+    assert_eq!(serve_source.gc.active_count(), serve_anchor);
     assert!(serve_source.staging.temp_files().is_empty());
     // Restore plenty of space: manifest stream succeeds and creates a lease.
     serve_source.staging.set_available(u64::MAX);
@@ -4295,9 +4826,9 @@ async fn disk_preflight_covers_store_staging_min_free_and_serving_exports() {
         )
         .await
         .unwrap();
-    assert_eq!(serve_source.gc.active_count(), 1);
+    assert_eq!(serve_source.gc.active_count(), serve_anchor + 1);
     stream.close().await.unwrap();
-    assert_eq!(serve_source.gc.active_count(), 0);
+    assert_eq!(serve_source.gc.active_count(), serve_anchor);
 }
 
 #[tokio::test]
@@ -4697,6 +5228,39 @@ async fn parallel_scheduler_preserves_deep_chain_dependency_order() {
 }
 
 #[tokio::test]
+async fn parallel_paths_are_clamped_to_staging_concurrent_transfer_limit() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_, root) = fanout_fixture(&source, 2);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(20));
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 4;
+    options.staging.max_concurrent_transfers = 1;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 3);
+    let (_, max_active) = source_port.manifest_stats();
+    assert_eq!(
+        max_active, 1,
+        "staging transfer limit must clamp path concurrency"
+    );
+}
+
+#[tokio::test]
 async fn parallel_scheduler_imports_cycles_sequentially_in_deterministic_order() {
     let source = NodeKit::new(1);
     let target = NodeKit::new(2);
@@ -4739,6 +5303,55 @@ async fn parallel_scheduler_imports_cycles_sequentially_in_deterministic_order()
     assert_eq!(target.nix.import_order(), vec![cyc_a, cyc_b, root.clone()]);
     assert_eq!(target.gc.active_count(), 0);
     assert!(target.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn cycle_scc_import_precedes_path_earlier_root_and_stays_sequential() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let cyc_a = path("zzz-a");
+    let cyc_b = path("zzz-b");
+    let root = path("aaa-root");
+    source
+        .nix
+        .add_path("zzz-a", b"cycle-a", &[&cyc_b], None, None);
+    source
+        .nix
+        .add_path("zzz-b", b"cycle-b", &[&cyc_a], None, None);
+    source.nix.add_path_at(
+        &root,
+        b"root-before-cycle-in-path-order",
+        &[&cyc_a],
+        None,
+        None,
+    );
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(15));
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 4;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 3);
+    let (_, max_active) = source_port.manifest_stats();
+    assert_eq!(max_active, 1, "cycle SCC must import sequentially");
+    assert_eq!(
+        target.nix.import_order(),
+        vec![cyc_a, cyc_b, root],
+        "cycle SCC must precede a root that sorts earlier by path"
+    );
 }
 
 #[tokio::test]

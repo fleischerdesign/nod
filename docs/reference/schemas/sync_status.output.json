@@ -1081,6 +1081,22 @@
             "null"
           ]
         },
+        "current_closure_digest": {
+          "default": null,
+          "description": "Verified closure digest of the live closure, when known from a prior\nsuccessful deployment.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_store_sources": {
+          "default": [],
+          "description": "Ordered store sources that served the live closure, when known.",
+          "items": {
+            "$ref": "#/$defs/StoreClosureSource"
+          },
+          "type": "array"
+        },
         "detail": {
           "default": null,
           "description": "Operator-facing detail.",

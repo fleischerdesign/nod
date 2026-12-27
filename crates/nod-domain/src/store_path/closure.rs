@@ -544,9 +544,10 @@ pub fn validate_closure(
 
 /// Returns a deterministic import order where references precede referrers.
 ///
-/// Entries must already be sorted and unique by path. Kahn topological order
-/// is used; remaining cycle components are appended in deterministic sorted
-/// path order (never recursing unboundedly).
+/// Entries must already be sorted and unique by path. Strongly connected
+/// components (dependency cycles) are ordered sequentially as a unit in
+/// deterministic path order; the condensation DAG is then traversed so every
+/// dependency component precedes its dependents.
 pub fn topological_order(entries: &[StoreClosureEntry]) -> Result<Vec<usize>, StorePathError> {
     let by_path: BTreeMap<&str, usize> = entries
         .iter()
@@ -558,52 +559,104 @@ pub fn topological_order(entries: &[StoreClosureEntry]) -> Result<Vec<usize>, St
             "closure entries must have unique paths".into(),
         ));
     }
-    let mut remaining: Vec<usize> = Vec::with_capacity(entries.len());
-    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let count = entries.len();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); count];
     for (index, entry) in entries.iter().enumerate() {
-        let mut count = 0usize;
         for reference in &entry.references {
             if reference == &entry.path {
                 continue;
             }
             if let Some(&reference_index) = by_path.get(reference.as_str()) {
-                count += 1;
-                dependents.entry(reference_index).or_default().push(index);
+                edges.push((reference_index, index));
+                adjacency[reference_index].push(index);
+                reverse[index].push(reference_index);
             }
         }
-        remaining.push(count);
     }
-    let mut ready: BTreeSet<usize> = remaining
-        .iter()
-        .enumerate()
-        .filter_map(|(index, count)| (*count == 0).then_some(index))
-        .collect();
-    let mut ordered = Vec::with_capacity(entries.len());
-    let mut placed = vec![false; entries.len()];
-    while let Some(index) = ready.iter().next().copied() {
-        ready.remove(&index);
-        if placed[index] {
+    for targets in adjacency.iter_mut().chain(reverse.iter_mut()) {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+
+    // Iterative Kosaraju first pass (postorder on the dependency graph).
+    let mut visited = vec![false; count];
+    let mut postorder = Vec::with_capacity(count);
+    for start in 0..count {
+        if visited[start] {
             continue;
         }
-        placed[index] = true;
-        ordered.push(index);
-        if let Some(children) = dependents.get(&index) {
-            for child in children {
-                if placed[*child] {
-                    continue;
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        visited[start] = true;
+        while let Some((node, next)) = stack.last_mut() {
+            if let Some(&child) = adjacency[*node].get(*next) {
+                *next += 1;
+                if !visited[child] {
+                    visited[child] = true;
+                    stack.push((child, 0));
                 }
-                remaining[*child] = remaining[*child].saturating_sub(1);
-                if remaining[*child] == 0 {
-                    ready.insert(*child);
-                }
+            } else {
+                postorder.push(*node);
+                stack.pop();
             }
         }
     }
-    // Cycle fallback: deterministic path order for all remaining entries.
-    for (index, already_placed) in placed.iter().enumerate() {
-        if !already_placed {
-            ordered.push(index);
+
+    let mut component_of = vec![usize::MAX; count];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for &start in postorder.iter().rev() {
+        if component_of[start] != usize::MAX {
+            continue;
         }
+        let component_id = components.len();
+        let mut members = Vec::new();
+        let mut stack = vec![start];
+        component_of[start] = component_id;
+        while let Some(node) = stack.pop() {
+            members.push(node);
+            for &parent in &reverse[node] {
+                if component_of[parent] == usize::MAX {
+                    component_of[parent] = component_id;
+                    stack.push(parent);
+                }
+            }
+        }
+        members.sort_unstable();
+        components.push(members);
+    }
+
+    // Condensation DAG: dependency component -> dependent component.
+    let mut dep_counts = vec![0usize; components.len()];
+    let mut component_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); components.len()];
+    for &(dependency, dependent) in &edges {
+        let from = component_of[dependency];
+        let to = component_of[dependent];
+        if from != to && component_edges[from].insert(to) {
+            dep_counts[to] += 1;
+        }
+    }
+    let mut ready: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (id, members) in components.iter().enumerate() {
+        if dep_counts[id] == 0 {
+            ready.insert((members[0], id));
+        }
+    }
+    let mut ordered = Vec::with_capacity(count);
+    while let Some((_, component_id)) = ready.iter().next().copied() {
+        ready.remove(&(components[component_id][0], component_id));
+        ordered.extend(components[component_id].iter().copied());
+        for &dependent in &component_edges[component_id] {
+            dep_counts[dependent] = dep_counts[dependent].saturating_sub(1);
+            if dep_counts[dependent] == 0 {
+                ready.insert((components[dependent][0], dependent));
+            }
+        }
+    }
+    if ordered.len() != count {
+        return Err(StorePathError::Closure(
+            "closure dependency graph could not be topologically ordered".into(),
+        ));
     }
     Ok(ordered)
 }
@@ -986,6 +1039,25 @@ mod tests {
         ];
         let order = topological_order(&entries).unwrap();
         assert_eq!(order, vec![0, 1, 2]);
+
+        // A root whose path sorts before its cyclic dependencies must still
+        // follow the cycle SCC, and nodes inside the SCC use path order.
+        let entries = vec![
+            entry(a, &[b], b"root"),
+            entry(b, &[c], b"cycle-b"),
+            entry(c, &[b], b"cycle-c"),
+        ];
+        let order = topological_order(&entries).unwrap();
+        let position = |path: &str| {
+            order
+                .iter()
+                .position(|index| entries[*index].path == path)
+                .unwrap()
+        };
+        assert!(position(b) < position(c) || position(c) < position(b));
+        assert!(position(b) < position(a));
+        assert!(position(c) < position(a));
+        assert_eq!(order, vec![1, 2, 0]);
     }
 
     #[test]
