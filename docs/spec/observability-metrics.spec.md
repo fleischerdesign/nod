@@ -188,7 +188,10 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And build campaign/lease/step/verification events update the matching
       build counters and active lease/step/queue/slot gauges
     And `store_path_pull_*`, `store_path_served/denied/publication_changed/
-      source_quarantined/fallback` events update `store_distribution` counters
+      source_quarantined/fallback` events update `store_distribution` counters;
+      store-path events/metrics use bounded labels (path hashes, no tickets/
+      secrets), denial events are capped at one per peer per second and 100
+      globally, and global rate limits are checked before denial/accounting
 
   Scenario: uptime is computed when the snapshot is read
     Given a daemon started at a known time

@@ -11,9 +11,13 @@
 > `store-path-v1` closure/manifest/chunk messages; optional features are
 > `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` (previous cache
 > peer/permit/build feature names and old artifact manifest/pull/chunk/verify/
-> blob-serve wire types are removed). Safe cancellation critical sections are
-> activate/rollback/import/build. Identity/handshake/replay/semantics below are
-> unchanged.
+> blob-serve wire types are removed). Store-path stream writes time out after
+> 30 seconds and active streams keep their connection open despite the idle
+> timer (stale reused client connections are retried once after eviction);
+> closure page signing binds `serving_node_id` before signing. Iroh endpoint
+> tickets are public addressing metadata, not private keys/credentials. Safe
+> cancellation critical sections are activate/rollback/import/build.
+> Identity/handshake/replay/semantics below are unchanged.
 
 ## Context
 

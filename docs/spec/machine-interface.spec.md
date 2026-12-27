@@ -405,6 +405,15 @@ Feature: The catalog is the single source for operations, schemas and annotation
       protocol schemas include `store_path_*`, `gitops_permit` v2 and
       `build_*` v2 messages with removed cache-peer/artifact-closure schemas
       absent
+    And `store_pull`/`store_serve` require `store.pull`/`store.serve`
+      node capabilities and identity/Iroh preconditions; `store_serve`
+      probes a running local daemon and routes publication through capability
+      `store.serve` when present, otherwise uses one-shot publication
+    And CLI `store pull` binds Ctrl-C cooperative cancellation while MCP
+      pulls have no external transport cancel trigger; idempotency keys reject
+      `/`, `\` and `|` and journal ids use `store_pull:<blake3(key\0digest)>`;
+      Iroh endpoint tickets are public addressing metadata, not secret keys,
+      and are omitted from reports/events/audit/metrics
 
   Scenario: schemas are JSON Schema 2020-12 generated from Rust DTOs
     Given the schema for `SyncRunInput` is generated with `schemars`

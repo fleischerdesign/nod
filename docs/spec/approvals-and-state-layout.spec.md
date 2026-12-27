@@ -206,12 +206,17 @@ Feature: The state directory has one enforced private/shared layout
 
   Scenario: shared operational state lives under shared
     Then the layout holds `state.json`, `gitops-rollout.json` (persisted
-      GitOps rollout state, schema v2), `sync.lock` (GitOps writer),
+      GitOps rollout state, schema v2, including host
+      `current_closure_digest`/`current_store_sources` provenance),
+      `sync.lock` (GitOps writer),
       `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `providers/`,
       `coordinator-state.json`, the generic opaque artifact cache (`artifacts/`),
       the core store-path distribution state under `store/` (`staging/` with
-      `chunks/<scope>/<2 hex>/<blake3>`, `ops/` and `tmp/`, short-lived `tmp/`,
-      temporary `leases/`, persistent `roots/`, `locks/` and `published.json`),
+      `chunks/<scope>/<2 hex>/<blake3>`, `ops/` owner/pid/expiry/needs/touched
+      records and `.lock`, `tmp/`, short-lived `tmp/`, pid-labeled temporary
+      `leases/`, persistent `roots/`, `locks/` including `published.lock`,
+      and `published.json`; cleanup is non-destructive by dead pid/TTL per
+      `staging.ttl_secs` and `cleanup.*_ttl_secs`),
       the content-addressed build graph/blob store
       `build-artifacts/{graphs,blobs}`, build campaign documents/locks
       `build-campaigns/<campaign-id>.{json,lock}` (schema v2) and the default

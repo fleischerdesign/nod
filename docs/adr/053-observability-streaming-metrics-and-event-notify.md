@@ -66,7 +66,10 @@ additions bring the current total to 17 (including `store_pull`,
 `store_serve`, cache push/verify/gc/fetch/prefetch and `build_plan`).
 `RuntimeMetrics.store_distribution` adds core store-path pull/serve counters and
 staging/active-export gauges to the JSON snapshot/status; Prometheus rendering
-currently covers daemon/cycle/provider/permit/rollout/build sets.
+currently covers daemon/cycle/provider/permit/rollout/build sets. Store-path
+metrics/events use bounded labels (path hashes, never tickets/secrets),
+denial events are capped at one per peer per second and 100 globally, and
+global rate limits are checked before denial/accounting.
 `--json-stream` writes
 NDJSON event lines and a final result line for these operations.
 `daemon_events` remains `streaming_events: false`; `nod daemon events

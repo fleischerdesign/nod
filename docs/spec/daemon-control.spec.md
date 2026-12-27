@@ -31,8 +31,11 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And it requires the node identity/optional enrollment/revocation config
       to initialize security and transports before serving
     And it starts configured transports, core store-path distribution (when
-      `[store.serve].enabled` or a store capability is enabled), artifacts,
-      cache and node protocol
+      `[store.serve].enabled` or a store capability is enabled; startup
+      reloads `published.json` and periodic maintenance at
+      `[store.staging].cleanup_interval_secs` runs non-destructive dead-pid/
+      TTL cleanup and publication reconciliation), artifacts, cache and node
+      protocol
     And it sets lifecycle `running` and emits `daemon_started`
     And it enters the event loop
     And a runtime-only daemon needs no flake path and skips GitOps lock,
@@ -529,7 +532,11 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     And `S/shared` is `2770` with `0660` files (`state.json`,
       `gitops-rollout.json` schema v2, `sync.lock`, `runtime.lock`,
       `events.jsonl`, `providers/`, `coordinator-state.json`, generic
-      `artifacts/`, core `store/{staging,tmp,leases,roots,locks,published.json}`,
+      `artifacts/`, core `store/{staging,tmp,leases,roots,locks,published.json}`
+      (staging includes `.lock` and owner/pid/expiry/needs/touched operation
+      records; locks include `root-*`/`path-*`/`published.lock`; leases are
+      pid-labeled; cleanup is non-destructive by dead pid/TTL per
+      `staging.ttl_secs`/`cleanup.*_ttl_secs`),
       `build-artifacts/{graphs,blobs}`, `build-campaigns/<campaign-id>.{json,lock}`
       schema v2 and `cache/` schema v2)
     And legacy root-level state/layout files and old cache formats are

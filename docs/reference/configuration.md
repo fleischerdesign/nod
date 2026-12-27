@@ -71,8 +71,9 @@ build`, `switch`/`test`/`boot`, the TUI switch action, `sync` and the daemon:
 input `builder`) > `.nod.toml` `build_host` > flake `buildHost` >
 `[gitops.build].pool` selectors (exact host, `tag:<tag>`, `role:<role>`,
 `local`, `target`; remote pool builders must advertise `exec.build` and
-`store.serve` with `[store.serve].enabled = true`; artifacts/cache are not
-required) > the target's own `exec.build` when advertised (`allow_self_build`,
+`store.serve` with `[store.serve].enabled = true`, node identity and enabled
+Iroh transport; artifacts/cache are not required) > the target's own
+`exec.build` when advertised (`allow_self_build`,
 default true) > local fallback (`allow_local_fallback`, default true). Pool
 targets are balanced deterministically across eligible builders (sorted target
 names, rotating primary); each group carries ordered fallback candidates and a
@@ -112,10 +113,12 @@ serving node id and each server grants the receiver
 
 Each real GitOps rollout persists `<state>/shared/gitops-rollout.json` (plan
 hash, revision, scope, authority epoch, phase/wave, build groups/results,
-per-host state/closures, pending permits, last error, plan snapshot). A
-matching interrupted rollout resumes after restart (completed hosts skipped,
-successful build results reused, authority epoch/permit-sequence watermarks
-carried forward); a changed plan emits `RolloutReset` with
+per-host state/closures including `current_closure_digest` and
+`current_store_sources` provenance exposed in sync status, pending permits,
+last error, plan snapshot). A matching interrupted rollout resumes after
+restart (completed hosts skipped, successful build results reused, authority
+epoch/permit-sequence watermarks carried forward); a changed plan emits
+`RolloutReset` with
 `gitops.plan_changed`, marks state `aborted` and refuses to mix revisions;
 corrupt state emits `gitops.rollout_state_invalid` and resets (previews return
 the error without mutating). A `dependsOn` host outside the selected GitOps
@@ -134,9 +137,12 @@ records results/events/audit. Target trust uses `[store.trust]`, not
 coordinator polls target `exec.status` (`gitops_pull` and, for `switch`,
 `current_closure`) and `exec.health`; pre-activation failures never roll back,
 activation/health failures send a rollback permit when auto-rollback is
-enabled (optional rollback preflight can verify/delta-pull a previous closure
-when digest and sources are present), and offline targets fail explicitly and
-retry on a later cycle with the next epoch/sequence. Target policy example
+enabled. Rollback permits are populated from stored host provenance
+(`current_closure_digest`/`current_store_sources`); when both are present the
+target verifies/delta-pulls the previous closure before `exec.rollback`, while
+older rollout state without provenance leaves them empty and skips the
+optional preflight until the next successful deployment. Offline targets fail
+explicitly and retry on a later cycle with the next epoch/sequence. Target policy example
 (default deny; the permit signer actor is `node:<control-node-id>`):
 
 ```toml
@@ -176,7 +182,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[identity]` | optional absolute `key_path` (otherwise `<state.root>/private/node.key`, `0600`), optional pinned 64-hex `node_id` |
 | `[enrollment]` | optional absolute `token_file` (token read out of band, never inline), `coordinator_node_id` (64-hex), `coordinator_addresses` (non-empty strings), `trust_anchor` (64-hex coordinator pin) |
 | `[trust]` | optional `tenant`, `trust_domain`, unique 64-hex `trust_anchors`, optional absolute `revocation_file` |
-| `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids), `namespaces` (explicit cache namespace grants; empty = default deny; cache-only), `store_serve` (bool, default false; explicit core store-path serving grant), optional `max_concurrent_requests` (1..=256; store/cache peer cap), optional `max_bytes_per_sec` (>0; cache bandwidth cap) |
+| `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids), `namespaces` (explicit cache namespace grants; empty = default deny; cache-only), `store_serve` (bool, default false; explicit core store-path serving grant), optional `max_concurrent_requests` (1..=256; store/cache peer cap), optional `max_bytes_per_sec` (>0; store/cache bandwidth cap) |
 | `[capabilities]` | `enabled` (unique capability ids; empty = none), optional `descriptors` (validated `CapabilityDescriptor`s, no duplicates) |
 | `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs`/`keepalive_interval_secs` (>0), `alpn` (default `nod-node/1`) |
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
@@ -190,9 +196,9 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
 | `[artifacts]` | generic opaque content only: `enabled` (default false), `cache_dir`, `max_blob_bytes` (8 GiB), `max_chunk_bytes` (<=1 MiB), `max_chunks` (100000), `max_parallel_pulls` (1..=64, default 4), `max_manifest_bytes` (64 MiB), `require_manifest_signature` (true), `trusted_nodes` (64-hex), optional `http_cache {base_url, timeout_secs}`. Removed Nix closure fields (`nix_store_root`, `max_closure_paths`, `require_nix_signatures`, `trusted_nix_public_keys`, `serve_store_paths`) are rejected by strict config. |
 | `[cache]` | `enabled` (false), `namespace` (`default`), `cache_dir`, `chunk_pool` (`isolated`\|`shared`), `compression` (`zstd`\|`none`), `compression_level` (1..=22), `default_compression` (`zstd`\|`none`), `upload_txn_ttl_secs`, `gc_grace_secs`, `stage {max_bytes (256 MiB),max_disk_percent (1..=90),ttl_secs (3600),max_concurrent_transfers (1..=64),cleanup_interval_secs}`, `fetch {max_parallel_chunks (1..=64),max_parallel_sources (1..=16),availability_ttl_secs,availability_max_entries (1..=100000),request_timeout_secs,quarantine_secs}`, `signing_key_paths` (0600 key files), `signing {primary_key,overlap_keys}` (rotation lifecycle selection), `build_through` (see below; off by default), `upstream_http_caches` (explicit read-through fallback URLs), `storage {backend (local\|s3), s3 {endpoint,bucket,prefix,region,path_style,access_key_id_file,secret_access_key_file,access_key_id_env,secret_access_key_env,timeout_secs,connect_timeout_secs,max_retries,retry_backoff_ms,multipart_threshold_bytes,multipart_part_size_bytes,read_your_writes}}` (S3-compatible optional object backend; local default; credentials are file paths or env variable names only), `scrub {enabled=false,interval_secs (1..=2592000, default 86400),verify_variants=true,auto_repair=false}`, `chunking {min,avg,max}` (`fastcdc-v1`), `quota {max_bytes,max_manifests,max_chunks,max_pins}`, `limits {max_nar_bytes,max_chunk_bytes,max_chunks,max_manifest_bytes,max_narinfo_bytes,max_closure_paths}`, `trust {trusted_nix_keys,trusted_builders,require_manifest_signature,require_nix_signatures,allow_unsigned,conflict_policy,proof_of_possession,require_closure_complete}`, `http {enabled=false,listen=IP:port,read_policy (`public`\|`authenticated`),auth_file,allow_agent_tokens,max_body_bytes,rate_limit_per_sec,max_concurrent_requests,staging_ttl_secs,priority}` |
-| `[build]` | distributed builder/coordinator config (strict): `adapters` (open validated ids such as `nix`; <=64 unique; empty disables distributed build; unknown runtime adapters fail closed), `slots` (1..=1024, default 1), `lease_ttl_secs` (1..=604800/default 7 days, default 60; distinct from top-level `[lease]`), `lease_renew_interval_secs` (default 20, >0 and < TTL), `max_parallel` (1..=1024, default 4), `max_retries` (0..=64, default 2), `step_timeout_secs` (1..=604800, default 1800), `min_free_bytes` (default 256 MiB, <=2^60), `campaign_retention_secs` (1..=31536000, default 604800; on new campaign creation, terminal campaigns whose `updated_at.or(started_at)` is strictly older than this window are pruned fail-closed under per-campaign locks; active/recent/boundary/missing/future/locked campaigns and the campaign id being created are retained; no pruning on resume/load, status reads or every tick, and no periodic background pruner), `pull_mode` (false; outbound claim mode), `default_verification` (`trusted-builder`\|`content-addressed`\|`rebuild-verify`, default `trusted-builder`), `batching {enabled=false,max_steps_per_batch=16 (1..=1024),max_total_slots=8 (1..=1024)}`, `coordinator_quotas` (explicit `node:<hex>`/`authority:<id>`/id keys -> 1..=1024 slot grants; <=1024 entries; keys trimmed <=256 without whitespace/control), `platforms` (<=16 unique open labels; remote distributed candidates require explicit declaration), `features` (<=64 unique open labels), `adapter_settings` (bounded open metadata <=64 entries; secret-like keys rejected; Nix uses `rebuild_verify_names`). Builder nodes must also have `build.execute` (or `pull_mode`) in capabilities, non-empty `adapters`, `store.serve` capability and `[store.serve].enabled = true` (role-aware validation, fail closed); `[artifacts]` is not required for closures (only for cross-node graph documents/opaque adapter content); coordinator-only nodes need no builder capability. |
-| `[store]` | core store-path distribution (`store-path-v1`, ADR-084; strict, independent of cache/artifacts): `nix_store_root` (optional absolute `--store` root), `state_dir` (optional absolute shared state root; default `<state.root>/shared/store`), `[store.serve]` (below), `[store.trust]` `trusted_nodes` (empty denies all pulls), `trusted_nix_keys` (`name:base64`, unique names), `revoked_nix_keys` (`name` or `name:base64` pinned; wins over trust), `require_manifest_signature` (true), `require_nix_signatures` (true), `content_addressed_exempt` (true), `[store.limits]` `max_chunk_bytes` (<=1 MiB, default 1 MiB), `max_chunks` (16,000,000), `max_manifest_bytes` (256 MiB), `max_nar_bytes` (0 = unlimited per-path guardrail; never a closure total cap), `max_closure_paths` (1,000,000), `max_references_per_path` (100,000), `max_closure_page_entries` (1024), `max_chunk_request_entries` (64), `[store.transfer]` `max_parallel_paths` (1..=16, default 2), `max_parallel_chunks` (1..=64, default 8), `max_sources` (1..=8, default 8), `request_timeout_secs` (30), `path_timeout_secs` (3600), `quarantine_secs` (60), `retry_attempts` (0..=16, default 2), `[store.staging]` `max_bytes` (0 = disk-percent budget only), `max_disk_percent` (1..=90, default 50), `min_free_bytes` (1 GiB), `ttl_secs` (3600), `max_concurrent_transfers` (1..=256, default 4), `cleanup_interval_secs` (30), `[store.cleanup]` `temp_ttl_secs` (3600), `stale_lease_ttl_secs` (86400), `published_root_ttl_secs` (86400) |
-| `[store.serve]` | core on-demand path serving: `enabled` (false), `serve_paths` (validated unique Nix store roots published at startup with no expiry), `max_concurrent_exports` (1..=64, default 4), `max_requests_per_sec` (0 = unlimited), `max_bandwidth_bytes_per_sec` (0 = unlimited), `manifest_cache_entries` (1..=4096, default 256), optional absolute `temp_dir`; `enabled` requires the `store.serve` capability. Removed fields `namespaces` and `allow_store_paths` are rejected; cache Tier 0 grants use `[peers.<name>].namespaces` and `[cache.peer].allow_store_paths`. |
+| `[build]` | distributed builder/coordinator config (strict): `adapters` (open validated ids such as `nix`; <=64 unique; empty disables distributed build; unknown runtime adapters fail closed), `slots` (1..=1024, default 1), `lease_ttl_secs` (1..=604800/default 7 days, default 60; distinct from top-level `[lease]`), `lease_renew_interval_secs` (default 20, >0 and < TTL), `max_parallel` (1..=1024, default 4), `max_retries` (0..=64, default 2), `step_timeout_secs` (1..=604800, default 1800), `min_free_bytes` (default 256 MiB, <=2^60), `campaign_retention_secs` (1..=31536000, default 604800; on new campaign creation, terminal campaigns whose `updated_at.or(started_at)` is strictly older than this window are pruned fail-closed under per-campaign locks; active/recent/boundary/missing/future/locked campaigns and the campaign id being created are retained; no pruning on resume/load, status reads or every tick, and no periodic background pruner), `pull_mode` (false; outbound claim mode), `default_verification` (`trusted-builder`\|`content-addressed`\|`rebuild-verify`, default `trusted-builder`), `batching {enabled=false,max_steps_per_batch=16 (1..=1024),max_total_slots=8 (1..=1024)}`, `coordinator_quotas` (explicit `node:<hex>`/`authority:<id>`/id keys -> 1..=1024 slot grants; <=1024 entries; keys trimmed <=256 without whitespace/control), `platforms` (<=16 unique open labels; remote distributed candidates require explicit declaration), `features` (<=64 unique open labels), `adapter_settings` (bounded open metadata <=64 entries; secret-like keys rejected; Nix uses `rebuild_verify_names`). Builder nodes must also have `build.execute` (or `pull_mode`) in capabilities, node identity + enabled Iroh transport, non-empty `adapters`, `store.serve` capability and `[store.serve].enabled = true` (role-aware validation, fail closed); `[artifacts]` is not required for closures (only for cross-node graph documents/opaque adapter content, failing typed `artifact.unavailable` during remote dispatch/graph transfer before lease when disabled; local-only dispatch remains possible); coordinator-only nodes need no builder capability. |
+| `[store]` | core store-path distribution (`store-path-v1`, ADR-084; strict, independent of cache/artifacts): `nix_store_root` (optional absolute `--store` root), `state_dir` (optional absolute shared state root; default `<state.root>/shared/store`), `[store.serve]` (below), `[store.trust]` `trusted_nodes` (empty denies all pulls), `trusted_nix_keys` (`name:base64`, unique names), `revoked_nix_keys` (`name` or `name:base64` pinned; wins over trust), `require_manifest_signature` (true), `require_nix_signatures` (true), `content_addressed_exempt` (true), `[store.limits]` `max_chunk_bytes` (<=1 MiB, default 1 MiB), `max_chunks` (2,532,409; effective bound min(max_chunks, max_manifest_bytes / 106)), `max_manifest_bytes` (256 MiB), `max_nar_bytes` (0 = unlimited per-path guardrail; never a closure total cap), `max_closure_paths` (1,000,000), `max_references_per_path` (100,000), `max_closure_page_entries` (1024), `max_chunk_request_entries` (64), `max_closure_spool_bytes` (268,435,456 = 256 MiB cumulative closure spool + offset index), `max_plan_metadata_bytes` (536,870,912 = 512 MiB cumulative closure plan metadata), `[store.transfer]` `max_parallel_paths` (1..=16, default 2), `max_parallel_chunks` (1..=64, default 8), `max_sources` (1..=8, default 8), `request_timeout_secs` (30), `path_timeout_secs` (3600), `quarantine_secs` (60), `retry_attempts` (0..=16, default 2), `[store.staging]` `max_bytes` (0 = disk-percent budget only), `max_disk_percent` (1..=90, default 50), `min_free_bytes` (1 GiB), `ttl_secs` (3600), `max_concurrent_transfers` (1..=256, default 4), `cleanup_interval_secs` (30), `[store.cleanup]` `temp_ttl_secs` (3600), `stale_lease_ttl_secs` (86400), `published_root_ttl_secs` (86400) |
+| `[store.serve]` | core on-demand path serving: `enabled` (false), `serve_paths` (validated unique Nix store roots published at startup with no expiry), `max_concurrent_exports` (1..=64, default 4), `max_requests_per_sec` (0 = unlimited, global request-rate cap), `max_bandwidth_bytes_per_sec` (0 = unlimited, global bandwidth cap), `manifest_cache_entries` (1..=4096, default 256), optional absolute `temp_dir`; `enabled` requires the `store.serve` capability. Removed fields `namespaces` and `allow_store_paths` are rejected; cache Tier 0 grants use `[peers.<name>].namespaces` and `[cache.peer].allow_store_paths`. |
 | `[audit.forward]` | optional `peer` (configured `[peers.<name>]` with an endpoint; unset disables), `interval_secs` (default 5), `max_records` (default 64, 1..=1024), `retry_backoff_secs` (default 5), `max_backoff_secs` (default 300, >= initial) |
 
 Node config caveats verified against the current runtime:
@@ -203,6 +209,37 @@ Node config caveats verified against the current runtime:
   `.nod.toml [defaults].policy`, and `node.policy.trust_anchors` verifies
   signed platform policy layers. Node configuration carries only
   `policy.trust_anchors`.
+- Enabling `store.pull` requires node identity (`[identity]` with `key_path`
+  or `node_id`) and `[transport.iroh] enabled = true`; builder roles
+  (`node.build` or `build.execute`), `build.execute` capability nodes and
+  GitOps pull targets require the same identity/Iroh preconditions. The
+  NixOS module asserts these for `store.pull`, target pulls, builders and
+  `build.execute` nodes.
+- Per-peer `max_concurrent_requests` and `max_bytes_per_sec` cap core store
+  and cache serving. `StorePeerGrant` itself carries only concurrency and
+  bandwidth; global rate limits and bounded denial accounting apply in
+  serving. Iroh endpoint tickets are public addressing metadata (node id plus
+  addresses/relay URL), not secret keys or credentials; reports, events,
+  audit, metrics and logs still omit tickets, and explicit serve/closure
+  outputs carry `source_ticket` only where needed.
+- Store-path stream writes time out after 30 seconds. The Iroh connection
+  accept loop keeps connections with active streams (an idle connection may
+  be reaped after the 10-second timer), and a client that hits a handshake
+  failure on a stale cached connection evicts it and retries once on a fresh
+  connection.
+- Strict CA validation requires canonical `text:sha256:`,
+  `fixed:sha256:` or `fixed:r:sha256:` fields bound to the store-path
+  derivation; `fixed:r` must equal the NAR hash and flat/text paths require a
+  verified raw root-file content digest before exemption/import (cache trust
+  shares this strict binding and revocation-aware verification).
+- `nod store serve`/MCP `store_serve` probe for a running local daemon and
+  route publication through capability `store.serve` when present, otherwise
+  falling back to one-shot publication. A running daemon reloads
+  `published.json` at startup and periodic maintenance
+  (`store.staging.cleanup_interval_secs`); a one-shot CLI context mounts the
+  node-protocol server while running only when built through Governance with
+  node config/artifacts and `[store.serve].enabled`. Direct `nod store serve`
+  publishes and returns after reporting.
 
 ### GitOps, build pool and pull configuration details
 
@@ -271,11 +308,26 @@ configuration table above. Additional validation and behavior:
   a configured/unknown adapter id not present in the runtime adapter registry
   fails closed at plan/apply/daemon runtime.
 - Builder role validation triggers when `pull_mode = true` or `build.execute`
-  is in `capabilities.enabled`: it requires `build.execute`, non-empty
+  is in `capabilities.enabled`: it requires `build.execute`, valid
+  `[identity]` plus `[transport.iroh] enabled = true`, non-empty
   `[build].adapters`, `store.serve` in `capabilities.enabled` and
   `[store.serve].enabled = true`; `[artifacts]` is not required for native
   closure transfer. Coordinator-only nodes with adapters but no builder
   capability need none of those builder prerequisites.
+- Cross-node distributed graph builds with remote builders require
+  `[artifacts] enabled = true` for graph documents/opaque adapter content and
+  fail typed `artifact.unavailable` during remote dispatch/graph transfer
+  before lease when disabled; local-only graph dispatch remains possible.
+  `BuildStepResultAck`
+  carries `retain_outputs`: accepted outputs keep builder GC-root leases and
+  serving references through retained `RebuildVerify` acknowledgements until
+  the final ack, while rejected/unservable outputs release publication.
+  Publication TTL comes from `[store.cleanup].published_root_ttl_secs`.
+- Cached output reuse verifies signed `BuildOutputEvidence` against plan trust
+  and local identity and rebuilds legacy unsigned cached records. Local/self
+  target closure verification requires a bound store-distribution service;
+  unbound runtimes fail `capability.precondition`, and remote self-built
+  targets are verified on the target before adoption.
 - `[build.batching]` defaults to disabled with `max_steps_per_batch = 16` and
   `max_total_slots = 8`; both bounds are 1..=1024. `min_free_bytes` is the
   builder disk preflight floor (typed `build.disk_full`). `lease_ttl_secs` /
@@ -377,7 +429,8 @@ allowlists use `nod.node.cache.peer.allowStorePaths`. Assertions cover
 scope → `node.gitops.flakePath` or `daemon.flakePath`, `node.gitops` → scope
 or enabled pull, pull → `node.authority`, `node.build` → non-empty adapters +
 `store.serve.enabled` (not artifacts), store serving → `store.serve`
-capability, pull → `store.pull`/identity/Iroh, GitOps distributed →
+capability, `store.pull`/target pulls/builders/`build.execute` nodes →
+identity + Iroh (and `store.pull` where applicable), GitOps distributed →
 `node.build`/configured adapter and verification → distributed non-off,
 provider loop → `daemon.flakePath` or `daemon.configFile`, and the cache/S3/
 namespace invariants. It installs:
@@ -412,14 +465,22 @@ namespace invariants. It installs:
   GC-root leases under `<cache>/tier0-gc-root-leases` and retain no
   persistent chunk copies; Tier 1 staging is ephemeral under `<cache>/stage`
   with a hard quota, TTL/startup cleanup and purge after successful import.
+  Per-peer `max_concurrent_requests`/`max_bytes_per_sec` and bounded denial
+  accounting apply to core and cache serving; expired publications deny
+  chunks as well as manifests/pages. Store-path stream writes time out after
+  30 seconds; active streams keep their Iroh connection open despite the idle
+  timer, and stale reused client connections are evicted and retried once.
   Upstream HTTP caches configured in `[cache.upstream_http_caches]` are used
   only as explicit read-through fallback sources.
 - Iroh (`[transport.iroh]`): UDP-only QUIC endpoint; one per runtime; NodeId
   equals Iroh `EndpointId`; tickets `nod-iroh:v1:<base64url>`; relay modes as
-  above; public relays only with `relay_mode = "default"`. Firewall: outbound
-  UDP/QUIC to relays/peers, optional inbound UDP for direct paths. The
-  transport opens no inbound TCP listener (the opt-in HTTP cache frontend is
-  separate).
+  above; public relays only with `relay_mode = "default"`. Iroh endpoint
+  tickets are public addressing metadata (node id plus addresses/relay URL),
+  never private key material or credentials; reports/events/audit/metrics/
+  logs still omit them, while explicit serve/closure outputs and `store pull
+  --source` carry them as addressing inputs. Firewall: outbound UDP/QUIC to
+  relays/peers, optional inbound UDP for direct paths. The transport opens no
+  inbound TCP listener (the opt-in HTTP cache frontend is separate).
 - TLS fallback (`[transport.tls_fallback]`): outbound mTLS/HTTP2 gateway on
   HTTPS, same node protocol, off by default, client certificate derived from
   node key, trust root CA file or compiled Mozilla roots; never SSH and opens
@@ -445,10 +506,16 @@ store `build-artifacts/{graphs,blobs}`, campaign documents/locks
 `build-campaigns/<campaign-id>.{json,lock}`, core store-path state
 `store/{staging,tmp,leases,roots,locks,published.json}` and default namespace
 cache under `cache/`). Core store-path state uses
-`staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/`, `staging/tmp/`,
-`tmp/`, temporary `leases/`, persistent `roots/<sha256(root)>.root`,
-`locks/root-*.lock`/`locks/path-*.lock` and `published.json`, independent of
-cache/artifacts. The cache root (`[cache].cache_dir`, default
+`staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/` (owner/pid/expiry/
+needs/touched records), `staging/.lock`, `staging/tmp/`, `tmp/`, temporary
+pid-labeled `leases/`, persistent `roots/<sha256(root)>.root`,
+`locks/root-*.lock`, `locks/path-*.lock`, `locks/published.lock` and
+`published.json`, independent of cache/artifacts. Cleanup is non-destructive
+by dead pid/TTL: `staging.ttl_secs` expires operations/chunks,
+`cleanup.temp_ttl_secs` expires staging/daemon temp files,
+`cleanup.stale_lease_ttl_secs` expires GC-root leases and
+`cleanup.published_root_ttl_secs` expires explicit/build/cache publications
+(static `serve_paths` do not expire). The cache root (`[cache].cache_dir`, default
 `<state.shared>/cache`) holds content-addressed `chunks/`,
 `manifests/ns-<namespace>/.../manifest_hash.json`, `variants/`,
 `metadata.redb` (index schema version 2; old index/manifest objects are
@@ -511,7 +578,10 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
   local Nix store, returning `StorePullReport`) and `store_serve` (publish
   explicit store closure roots and return closure digests/ticket); CLI `nod
   store pull|serve` map to them, while `nod store push|optimize` stay CLI-only
-  under `cli_store`. Cache operations are
+  under `cli_store`. `store_serve` probes for a running local daemon and
+  routes publication through capability `store.serve` when present, otherwise
+  uses one-shot publication; CLI pull binds Ctrl-C cancellation while MCP
+  pulls have no external transport cancel trigger. Cache operations are
   `cache_serve` (generic artifact allowlist, not store closures),
   `cache_status`, `cache_push`, `cache_verify`, `cache_gc`, `cache_pin`,
   `cache_unpin`, `cache_export`, `cache_delete`, `cache_rebuild_index`,
@@ -552,7 +622,8 @@ storage. Detailed fields:
   64 KiB/256 KiB/1 MiB; FastCDC v1 rules), `[cache.quota] max_bytes` (10 GiB),
   `max_manifests` (100000), `max_chunks` (1000000), `max_pins` (10000),
   `[cache.limits] max_nar_bytes` (8 GiB), `max_chunk_bytes` (1 MiB; the NixOS
-  module constrains it to <=1 MiB), `max_chunks` (1000000),
+  module constrains it to <=1 MiB), `max_chunks` (633102, aligned with
+  `max_manifest_bytes` / minimum canonical chunk descriptor size),
   `max_manifest_bytes` (64 MiB), `max_narinfo_bytes` (1 MiB),
   `max_closure_paths` (100000).
 - **HTTP listener** (`[cache.http]`, off by default): `enabled`, explicit
@@ -567,7 +638,10 @@ storage. Detailed fields:
   `require_manifest_signature` (true), `require_nix_signatures` (true),
   `allow_unsigned` (false), `conflict_policy` (`reject`|`quarantine`|
   `allow_content_addressed`), `proof_of_possession` (`disabled`|
-  `require_on_duplicate`), `require_closure_complete` (true).
+  `require_on_duplicate`), `require_closure_complete` (true). Cache trust uses
+  the same strict CA binding and revocation-aware Nix signature verification
+  as core; flat/text CA paths without verified content-digest proof fail
+  closed.
 - **Upstream HTTP fallback**: `upstream_http_caches` list of `{base_url,
   timeout_secs}` (explicit read-through only; unique base URLs).
 - **Peer tiers/staging/fetch/rollout/prefetch**:

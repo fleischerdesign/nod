@@ -36,7 +36,14 @@ disabled (the default).
   operations (`store_pull`, `store_serve`, CLI `nod store pull|serve`), with
   path-level semantics and capability descriptor version `2`. They require
   Nix, network and the Iroh transport; neither artifacts nor cache is a
-  precondition (`crates/nod-domain/src/capability.rs`).
+  precondition (`crates/nod-domain/src/capability.rs`). Enabling the
+  `store.pull` capability requires node identity configuration (`[identity]`
+  with `key_path` or `node_id`) and `[transport.iroh] enabled = true`; builder
+  roles (`build.execute`, `pull_mode`, `node.build`), GitOps pull targets
+  (which also require `store.pull`) and `build.execute` capability nodes
+  require the same identity/Iroh preconditions. The NixOS module asserts the
+  matching preconditions for `store.pull`, target pulls, builders and
+  `build.execute` nodes.
 - **Protocol feature:** the optional `nod-node/1` feature `store-path-v1`
   replaces `cache-peer-v1`. Store paths never use `iroh-blobs` or the artifact
   data plane. The shared `nod-node/1` signed handshake, NodeId identity,
@@ -76,25 +83,45 @@ disabled (the default).
   chunking/provenance and Nix signature rotation (Nix signatures are verified
   separately for trust/revocation). Content, references, NAR hash/size or CA
   changes change the digest.
-- Dependency traversal uses a visited set and deterministic topological order
-  (`Kahn` with SCC fallback for cycles); references are bounded, sorted and
-  unique; final completeness is rechecked against the local Nix store.
+- Dependency traversal uses a visited set and deterministic topological order:
+  iterative Kosaraju strongly connected components (dependency cycles) are
+  ordered as sequential SCC units over the condensation DAG in deterministic
+  path order, so every dependency component precedes its dependents. The pull
+  scheduler computes deterministic SCC condensation for cycles: only cycle
+  groups fall back to sequential execution in sorted path order, and normal
+  parallel scheduling resumes for unlocked dependents. References are bounded,
+  sorted and unique; final completeness is rechecked against the local Nix
+  store.
 - `StoreTrustPolicy`: `trusted_nodes` (empty denies all pulls),
   `trusted_nix_keys`, `revoked_nix_keys` (name or pinned name:key; revocation
   always wins over trust), `require_manifest_signature`,
   `require_nix_signatures` and `content_addressed_exempt`. Pages and manifests
   must be signed by the pinned source node; non-CA paths require a trusted,
   non-revoked Nix signature; CA paths are exempt only by policy; metadata must
-  match the verified closure entry; chunk maps are valid and bounded.
-- `StorePathLimits` (max chunk <=1 MiB, default 1 MiB; max chunks 16,000,000;
-  max manifest 256 MiB; `max_nar_bytes` per-path guardrail default 0/unlimited;
-  max closure paths 1,000,000; max references per path 100,000; page entries
-  1024; chunk request entries 64), `StoreTransferLimits` (parallel paths 2,
-  parallel chunks 8, sources 8, timeouts, quarantine 60 s, retry attempts 2),
-  `StoreStagingLimits` (hard bytes and/or disk percent 50, min free 1 GiB, TTL,
-  concurrent transfers) and `StoreCleanupLimits` (temp/lease/root TTLs).
+  match the verified closure entry; chunk maps are valid and bounded. Strict
+  CA validation (section 6) requires a canonical `text:sha256:`,
+  `fixed:sha256:` or `fixed:r:sha256:` CA field, matching store-path
+  derivation, `fixed:r` NAR-hash binding and a verified raw-content digest for
+  flat/text CA paths before any exemption.
+- `StorePathLimits`: `max_chunk_bytes` <=1 MiB (default 1 MiB), `max_chunks`
+  default 2,532,409 (aligned with `max_manifest_bytes` / minimum canonical
+  chunk descriptor size 106 bytes; effective bound is
+  `min(max_chunks, max_manifest_bytes / 106)`), `max_manifest_bytes` 256 MiB,
+  `max_nar_bytes` per-path guardrail default 0/unlimited,
+  `max_closure_paths` 1,000,000, `max_references_per_path` 100,000,
+  `max_closure_page_entries` 1024, `max_chunk_request_entries` 64,
+  `max_closure_spool_bytes` 268435456 (256 MiB cumulative closure spool plus
+  offset index) and `max_plan_metadata_bytes` 536870912 (512 MiB cumulative
+  closure plan metadata). `StoreTransferLimits` has parallel paths 2, parallel
+  chunks 8, sources 8, request/path timeouts, quarantine 60 s, retry attempts 2.
+  `StoreStagingLimits` has hard bytes and/or disk percent 50, `min_free_bytes`
+  1 GiB, TTL, concurrent transfers; `StoreCleanupLimits` has
+  `temp_ttl_secs` 3600, `stale_lease_ttl_secs` 86400 and
+  `published_root_ttl_secs` 86400.
 - `StorePathError` maps every failure to a stable `store.*` code in
   `NodError::StorePath { code, detail }`; details are bounded and secret-free.
+  Storage exhaustion (`ENOSPC`) maps to `store.disk_space`; metadata/spool
+  bound violations map to `store.limit`.
 
 ### 3. Protocol `store-path-v1`
 
@@ -121,53 +148,94 @@ data <=1 MiB raw):
 
 Negotiation and rejection: the client handshake requires `capabilities-v1`
 and `store-path-v1` plus a trust anchor matching the source NodeId; the ticket
-NodeId must equal the pinned source NodeId (`store.trust.node`). The server
-routes core and cache scopes through one composite handler; messages on a
-session without `store-path-v1` fail typed (`store.unavailable.feature`),
-unconfigured handlers fail `capability.unavailable`, and cache scope disabled
-fails `store.denied`. Old `cache-peer-v1` and cache-specific wire messages are
-removed; there is no fallback to whole-closure artifacts or legacy cache peer
-messages. Mixed-version peers fail closed with a typed capability/feature
-error before transfer.
+NodeId must equal the pinned source NodeId (`store.trust.node`). Iroh endpoint
+tickets are public addressing metadata (public node id plus direct/relay
+addressing metadata and relay URL), never private key material or credentials.
+The server uses one `StorePathServeRouter` that dispatches core scope to
+`StoreDistributionService` and cache scope to `CachePeerService`; messages on
+a session without `store-path-v1` fail typed
+(`store.unavailable.feature`), unconfigured handlers fail
+`capability.unavailable`, and cache scope disabled fails `store.denied`. Old
+`cache-peer-v1` and cache-specific wire messages are removed; there is no
+fallback to whole-closure artifacts or legacy cache peer messages.
+Mixed-version peers fail closed with a typed capability/feature error before
+transfer. Store-path stream writes are bounded by 30-second protocol and
+transport timeouts; closure page signing sets `serving_node_id = signer`
+before computing signature bytes, so a page whose signer field is altered
+fails verification.
+
+Transport recovery: the Iroh connection accept loop does not close an active
+connection merely because it was idle for 10 seconds (a completely idle
+connection with no active streams may be reaped); when a client reuses a
+stale cached connection, its handshake fails and the client evicts that
+connection and retries once on a fresh connection.
 
 ### 4. Pull algorithm and serving algorithm
 
 **Pull** (`StoreDistributionService::pull_closure`):
 
 1. Validate request (`sources` 1..=max_sources ordered, deduplicated by first
-   entry; valid root; optional closure digest; bounded idempotency key;
-   approval/policy enforced by the catalog wrapper). An idempotency journal
-   key `store_pull:<key>:<request-digest>` replays a completed report
-   (`idempotent_replay=true`), rejects a different request with `store.conflict`,
-   returns `store.busy` for a live duplicate, resumes a stale in-progress
-   record, and replays recorded failure/cancellation outcomes.
-2. Acquire a cross-process root `flock` (bounded wait; `store.busy`).
+   entry; valid root; optional closure digest; bounded 1..=256-character
+   control/whitespace-free idempotency key that also rejects `/`, `\` and `|`;
+   approval/policy enforced by the catalog wrapper). A hashed compact
+   operation id `store_pull:<blake3(key\0request-digest)>` (no user key or
+   separators in the journal id) replays a completed report
+   (`idempotent_replay=true`), rejects a different request with
+   `store.conflict`, returns `store.busy` for a live duplicate, resumes a
+   stale in-progress record, and replays recorded failure/cancellation
+   outcomes. CLI pull binds a Ctrl-C cancellation token into the operations
+   context; MCP has no external transport cancel trigger, so its pull uses a
+   fresh token that is never externally cancelled. Retries (`retry_attempts`)
+   are immediate yields with no backoff; `path_timeout_secs` bounds each path
+   operation and `request_timeout_secs` bounds lock waits/requests.
+2. Acquire a cross-process root `flock` (bounded wait; `store.busy`), then run
+   disk preflight on both the Nix store filesystem and the staging/state/temp
+   filesystem with configured `[store.staging].min_free_bytes` before spooling
+   or downloading.
 3. Select ordered sources deterministically against `trusted_nodes` and the
-   bounded quarantine map; fetch and verify signed closure pages to a disk
-   spool, validating sorted unique entries, offsets/counts, references and the
-   streaming closure digest against the header and optional expected digest.
-   A failed/corrupt/stale source is quarantined and the next trusted source is
-   tried; no path is imported before the closure graph is verified.
+   bounded quarantine map; check local identity lifecycle state (revocation
+   and expired key-rotation previous keys reject the source), then fetch and
+   verify signed closure pages to a disk spool, validating sorted unique
+   entries, offsets/counts, references and the streaming closure digest
+   against the header and optional expected digest. A failed/corrupt/stale
+   source is quarantined and the next trusted source is tried; no path is
+   imported before the closure graph is verified. The spool writer enforces
+   cumulative `max_closure_spool_bytes` (spool + fixed-width offset index)
+   before writing and rechecks the staging reserve/quota while pages stream.
 4. Build a disk-backed dependency/delta plan: locally valid paths with matching
-   NAR metadata are skipped; a local valid path with a different NAR hash fails
-   `store.path.conflict` before transfer; invalid/missing paths are scheduled
-   in deterministic dependency-ready order, independent ready paths run up to
-   `max_parallel_paths`, and reference cycles use a sequential fallback group.
-   Planning uses a JSONL entry spool + fixed-width index, disk-backed ready/
-   dependency/edge state and external edge sorting, keeping memory bounded.
+   NAR metadata are skipped (batched Nix path-info classification); a local
+   valid path with a different NAR hash fails `store.path.conflict` before
+   transfer; invalid/missing paths are scheduled in deterministic
+   dependency-ready order, independent ready paths run up to
+   `max_parallel_paths` clamped to `max_concurrent_transfers`, and reference
+   cycles use deterministic SCC condensation with only cycle groups falling
+   back sequentially before parallel scheduling resumes. Planning uses a
+   JSONL entry spool + fixed-width index, disk-backed ready/dependency/edge
+   state and external edge sorting; cumulative plan metadata
+   (state/count/edge/ready) is bounded by `max_plan_metadata_bytes`
+   (including a conservative 2x edge-byte peak), while SCC adjacency/reverse
+   vectors remain in memory for the closure (see residual limits). Both
+   spool and plan bounds are checked before downloads.
 5. Disk/staging preflight checks `bytes_missing + staging_overhead` against
-   available bytes and the staging quota before any download.
+   both filesystems plus `min_free_bytes` and the staging quota before any
+   download; staging temp bytes count toward quota/stats and reservations are
+   refcounted across operations.
 6. Per missing path, under a per-path lock and recheck: fetch the manifest
    stream with core closure binding and expected NAR hash from the active
    source (fallback source must present an identically signed deterministic
    content map, else `store.manifest.mismatch`); reconstruct/verify the
-   manifest signature/source trust/metadata/Nix signatures; reuse staged
-   chunks and request missing chunk indices in bounded parallel batches
+   manifest signature/source trust/metadata/Nix signatures using incremental
+   descriptor-page budget validation; flat/text CA paths require verified raw
+   root-file content digest before trust/import; reuse staged chunks and
+   request missing chunk indices in bounded parallel batches
    (`max_parallel_chunks`, `max_chunk_request_entries`); verify chunk
-   hash/length; stage atomically with reservations/refcounts; reassemble the
-   raw NAR, verify SHA-256/size and strict NAR syntax; import the single path
-   with full manifest metadata through Nix under the path lock; hold a
-   temporary import GC-root pin; release staging refs and temp files.
+   hash/length; stage atomically with reservations/refcounts; corrupt,
+   truncated or missing staged chunks are evicted during assembly; reassemble
+   the raw NAR, verify SHA-256/size and strict NAR syntax (byte-oriented
+   directory names/symlink targets); import the single path with full
+   manifest metadata through Nix under the path lock; hold a temporary import
+   GC-root pin; release staging refs and temp files. `ENOSPC` maps to
+   `store.disk_space` and leaves verified staged chunks for resume.
 7. Verify final local closure completeness/metadata against the spool; register
    a persistent GC root (`roots/<sha256(root)>.root`), release temporary pins,
    and return `StorePullReport` (root, closure digest, last source node,
@@ -175,42 +243,65 @@ error before transfer.
    chunks downloaded/reused, gc root, idempotent replay). Cancellation is
    cooperative between pages/chunks/paths and never interrupts an import;
    failures leave only complete valid store paths and retain verified staged
-   chunks for TTL resume. Reports never include tickets or secrets.
+   chunks for TTL resume. Reports/events/audit/metrics omit source tickets,
+   credentials and secrets; tickets are public addressing metadata carried
+   only in explicit closure/evidence references.
 
 **Serving** (`StoreDistributionService::serve_*` / `StorePathServePort`):
 
 - Publication: `publish_closure(root, owner, ttl)` scans the local closure
   under a temporary root GC lease, computes the deterministic digest and
   registers `PublishedRoot { root, closure_digest, path_count,
-  total_nar_bytes, owner, expires_at? }` atomically in `published.json` with a
-  bounded membership index. `initialize()` cleans staging/temp/stale leases,
-  drops invalid/expired/stale publications, and publishes static
-  `[store.serve].serve_paths` (no expiry). Requests require a published root
-  whose current local closure digest/count still match (`store.closure.stale`
-  otherwise).
+  total_nar_bytes, owner, expires_at? }` in `published.json` with a bounded
+  membership index. Load/merge/save is serialized under
+  `locks/published.lock` (`flock`) so concurrent processes do not overwrite
+  each other's registrations; dropped-root reconciliation removes stale
+  entries without replacing unrelated publications. Expiry comes from
+  `[store.cleanup].published_root_ttl_secs` for explicit `store serve` and
+  internal build/cache publication, while static
+  `[store.serve].serve_paths` never expire. Accepted build outputs stay
+  published until their TTL; rejected/unservable outputs release their
+  publication. `initialize()` cleans staging/temp/stale leases and dropped/
+  invalid/expired/stale publications. Requests require a published root whose
+  current local closure digest/count still match (`store.closure.stale`
+  otherwise); expired roots are denied for chunks as well as manifests/pages.
+  Precomputed sorted membership pages keep page serving cheap.
 - Authorization: core scope requires `[store.serve].enabled`, the `store.serve`
   capability, an authenticated peer with `[peers.<name>].store_serve = true`,
   and a path inside a published closure binding (or membership index). No
-  arbitrary path lookup or hash-only oracle. Per-peer concurrency/rate/
-  bandwidth caps and global export semaphore/timeouts apply
-  (`store.denied`/`store.busy`/`store.rate_limited`).
-- Closure pages are signed by the local node key and re-validate the published
-  digest/counts. Manifest streams acquire a temporary export GC-root lease,
-  check `expected_nar_hash` (`store.manifest.stale`), build/reuse a bounded
-  signed manifest cache entry, and stream header + descriptor pages; cached
-  entries are invalidated when local metadata changes. Chunk streams export
-  the NAR once to a temporary file, verify hash/size, serve requested indices
-  in order with per-chunk hash/length verification and bandwidth throttling,
-  and release temp files/leases/permits on close/error. Serving never stores
-  durable chunks for core scope.
+  arbitrary path lookup or hash-only oracle. `StorePeerGrant` carries only
+  concurrency and bandwidth limits; per-peer denial events and global rate
+  limits are applied before denial/accounting (at most 1 denial event per
+  peer per second and 100 globally), and stream writes time out after 30
+  seconds. Per-peer concurrency/bandwidth caps and global export
+  semaphore/timeouts apply (`store.denied`/`store.busy`/`store.rate_limited`).
+- Closure pages are signed by the local node key (`serving_node_id` is set
+  before signing) and re-validate the published digest/counts. Manifest
+  streams acquire a temporary export GC-root lease, check `expected_nar_hash`
+  (`store.manifest.stale`), build/reuse a bounded signed manifest cache entry,
+  and stream header + descriptor pages; cached entries are invalidated when
+  local metadata changes. Chunk streams share a per-path export cache keyed
+  `(path, nar_hash, nar_size)` that keeps one verified full temporary NAR
+  while any manifest/chunk stream for that path is open and removes it when
+  the last user closes; requested indices are served in order with per-chunk
+  hash/length verification and bandwidth throttling, and close/drop/error
+  releases export leases, permits and temp files. Serving never stores durable
+  chunks for core scope.
 - `store_serve` catalog/CLI publishes explicit roots and returns
   `StoreServeOutput { roots: [ServedStoreClosure { root, closure_digest,
-  path_count, total_nar_bytes, signer_node_id }], source_ticket? }`. The
-  one-shot CLI `nod store serve --root ...` registers the publication in
-  shared state and prints the source ticket when its Iroh endpoint starts; a
-  running daemon reloads `published.json` at startup and serves it. The
-  `store.serve` capability operation is the way to publish into a running
-  daemon through capability routing.
+  path_count, total_nar_bytes, signer_node_id }], source_ticket? }`. CLI
+  `nod store serve` and MCP `store_serve` first probe for a running local
+  daemon and route publication through the `store.serve` capability when one
+  is present, falling back to a one-shot publication otherwise. A direct
+  one-shot `store serve` publishes in shared state and prints the source
+  ticket when its Iroh endpoint starts, then exits; only a one-shot CLI
+  context built through `Governance::production_with_node_config_and_artifacts`
+  mounts the node-protocol store-path server while running, so a process that
+  merely wrote `published.json` can disappear after returning its report. A
+  running daemon reloads `published.json` at startup, serves the registrations
+  over its mounted node-protocol server, and runs periodic maintenance at
+  `[store.staging].cleanup_interval_secs` to pick up publications written by
+  other processes and clean expired/dropped state.
 
 ### 5. State layout, GC, locks, staging, cleanup and configuration
 
@@ -220,23 +311,34 @@ State root defaults to `<state.root>/shared/store` (optional absolute
 ```
 staging/chunks/<scope>/<2 hex>/<blake3>   verified raw chunks (content-addressed, refcounted)
 staging/ops/<op-id>.json                 persistent operation reservations/refs
+staging/.lock                            staging state serialization
 staging/tmp/                             NAR assembly/export/closure spool temp
 tmp/                                     short-lived request temp (export/assembly)
-leases/                                  temporary export/import GC-root links
+leases/                                  temporary export/import GC-root links (pid-labeled)
 roots/                                   persistent import GC-root links
 locks/root-<sha256(root)>.lock            same-root pull serialization
 locks/path-<sha256(path)>.lock            per-path check/import serialization
+locks/published.lock                     publication load/merge/save serialization
 published.json                           published root registrations
 ```
 
 - Core staging is persistent across restart: verified chunks are retained for
-  TTL resume, temp files and orphan operation records are cleaned, corrupt
+  `[store.staging].ttl_secs` for resume, corrupt/truncated/missing staged
   chunks are discarded on verification/read, hard quota/percent/min-free
-  bounds fail closed and reservations/refcounts prevent quota bypass.
+  bounds fail closed on both Nix-store and staging filesystems, staging temp
+  bytes count toward quota/stats, and refcounted reservations prevent quota
+  bypass. Persisted operation records carry owner, pid, expiry and
+  needs/touched metadata; live chunk/ref usage is rebuilt from disk.
 - Cross-process `flock` locks retry to a bounded timeout (`store.busy`) and
-  release on crash; no nested path locks. Startup removes temp files and stale
-  temporary GC-root leases without active operations while keeping persistent
-  `roots/`; serving also purges expired/stale publications.
+  release on crash; path/root locks have no nesting. Cleanup is
+  non-destructive: staging temp files, daemon request temp files and GC-root
+  leases are removed only when their pid is dead or their TTL
+  (`cleanup.temp_ttl_secs`, `cleanup.stale_lease_ttl_secs`) expired, while
+  persistent `roots/` stay anchored unless explicitly released. Daemon periodic
+  maintenance and startup run this cleanup; serving also reconciles
+  `published.json` and purges expired/stale publications. Explicit `store
+  serve` and build/cache publication TTLs use
+  `cleanup.published_root_ttl_secs`; static `serve_paths` do not expire.
 - `[store]` strict config: `nix_store_root`, `state_dir`; `[store.serve]`
   `enabled`, `serve_paths`, `max_concurrent_exports` (1..=64, default 4),
   `max_requests_per_sec`, `max_bandwidth_bytes_per_sec`,
@@ -261,34 +363,68 @@ published.json                           published root registrations
 
 - Source identity is pinned twice: the ticket's NodeId must match the
   expected `StorePathSource.node_id`/`StoreClosureRef.source_node_id`, and the
-  signed handshake authenticates that NodeId. Tenant/trust-domain and node
-  revocation remain enforced by the node protocol.
+  signed handshake authenticates that NodeId. Local identity lifecycle state
+  is checked before use: a revoked source node, non-active enrollment or
+  expired key-rotation previous key rejects the source. Tenant/trust-domain
+  and node revocation remain enforced by the node protocol. Iroh endpoint tickets are public
+  addressing metadata (node id, addresses/relay URL), not secret or private
+  key material; reports, pull events, audit, metrics and logs still omit
+  tickets, and explicit serve/closure outputs carry the `source_ticket` only
+  where a caller needs the address.
 - Pull trust is explicit (`[store.trust].trusted_nodes`; empty denies all);
   pages and manifests are node-signed and bound to the source node; Nix
   signatures are verified against trusted keys with revocation winning;
   content-addressed paths are exempt only when `content_addressed_exempt` is
-  true; unsigned build outputs require an explicit operator
+  true. Strict CA validation accepts only canonical `text:sha256:`,
+  `fixed:sha256:` or `fixed:r:sha256:` fields whose store-path derivation
+  binds the digest; `fixed:r` must equal the NAR hash, and flat/text CA paths
+  require a verified raw root-file content digest before exemption/import
+  (including cache trust, which also uses revocation-aware Nix signature
+  verification). Unsigned build outputs require an explicit operator
   `require_nix_signatures = false` while manifest signatures, signed build
   evidence and closure digests still apply.
 - No hash-only oracle: core manifest/chunk requests require an authorized peer
   grant plus a published root/closure binding containing the path; cache
   scope requires namespace/tier policy and manifest binding. Denials do not
-  distinguish absence and emit denied events/metrics/audit.
+  distinguish absence and emit bounded denied events/metrics/audit.
 - Strict path/NAR validation rejects traversal, malformed store paths,
   duplicate/overlapping/gap chunks, duplicate/unsorted pages, non-monotonic
   cursors, oversized pages/manifests/frames and secret-like metadata keys.
-  Every chunk, NAR hash/size, signature, closure digest and final local
-  closure is verified before success; source changes yield
-  `store.manifest.stale`/`store.closure.stale`; source GC/TOCTOU is caught by
-  temporary export/import GC-root leases and bounded retry/fallback.
-- Disk exhaustion, quotas, concurrency, stream sizes, timeouts and exports are
-  bounded fail-closed; staging/state cleanup is deterministic; no secrets or
-  source tickets appear in reports, manifests, events, audit, metrics or logs.
-- Residual limits: local root/admin can alter the Nix store/state; Iroh
-  relay/metadata trust follows the existing transport model; there is no
-  transparency log beyond signed manifests/evidence/audit; cross-node source
-  rebuild on a missing path is not automatic; benchmark coverage is
-  loopback/direct and local relay, not WAN/public relay.
+  NAR parser checks are byte-oriented (non-UTF-8 names/targets are accepted
+  after structural validation) and reject empty, `.`, `..`, slash-containing
+  or NUL entry names/targets; store-path names reject leading `.`, `.`/`..`
+  whole names, slashes and NUL while allowing interior `..` inside a single
+  store-path name component. Every chunk, NAR hash/size, signature,
+  closure digest and final local closure is verified before success; source
+  changes yield `store.manifest.stale`/`store.closure.stale`; source
+  GC/TOCTOU is caught by temporary export/import GC-root leases and bounded
+  retry/fallback. Metadata, spool and plan limits fail with `store.limit`;
+  `ENOSPC` maps to `store.disk_space`.
+- Disk preflight checks both the Nix-store filesystem and the staging/state/
+  temp filesystem against configured `min_free_bytes` before spooling,
+  downloading, assembly, remote verification or export serving; incremental
+  staging reserve checks apply while pages/chunks stream. Quotas,
+  concurrency, stream sizes, timeouts and exports are bounded fail-closed;
+  staging/state cleanup is deterministic and non-destructive; no secrets
+  appear in reports, manifests, events, audit, metrics or logs, and tickets
+  are omitted from those outputs (only explicit serve/closure outputs include
+  them).
+- Residual limits: per-root published membership entries and manifest chunk
+  materialization remain in memory (bounded by closure/manifest/chunk limits);
+  SCC adjacency/reverse vectors are in memory; publication ownership is
+  root-keyed with no per-consumer refcount, so releasing one consumer's claim
+  can expire a root still wanted elsewhere until it is republished; local
+  root/admin can alter the Nix store/state; Iroh relay/metadata trust follows
+  the existing transport model; there is no transparency log beyond signed
+  manifests/evidence/audit; cross-node source rebuild on a missing path is not
+  automatic; unbound store routers fail closed (`capability.precondition`);
+  MCP pulls have no external cancel trigger; retries yield immediately with
+  no backoff; some application modules still perform direct filesystem I/O
+  rather than through storage ports; existing rollout state has no stored
+  provenance until the next successful deployment; unacked retained build
+  results remain until final acknowledgement, restart validation or state
+  bounds; benchmark coverage is loopback/direct and local relay, not
+  WAN/public relay.
 
 ### 7. GitOps integration
 
@@ -309,22 +445,24 @@ published.json                           published root registrations
   id and closure digest. Distribution order is direct trusted builder store,
   executor pull-from-builder + serve fallback, or executor serve for local
   builds; optional earlier-wave store peers are appended deterministically
-  when inventory knows they serve and the target trusts them. No artifact,
-  ticket or manifest hash is used for closures; cache/artifacts stay
-  optional.
+  when inventory knows they serve and the target trusts them. No artifact or
+  manifest hash is used for closures; `StoreClosureRef.source_ticket` is only
+  optional addressing metadata in explicit closure/evidence references, and
+  cache/artifacts stay optional.
 - Pull permits move to `gitops-permit-v2`: `StoreClosureSource { node_id,
   source_ticket }`, `store_sources` (max 8, non-empty for activation),
   `expected_closure_digest` (64-hex BLAKE3; required for activation, optional
   for rollback), and persisted target state schema version 2. The worker
   checks `[store.trust].trusted_nodes`, invokes `store.pull` with
   root/digest/sources, verifies returned root/digest, and never activates
-  without the verified closure. Rollback permits may carry closure digest and
-  sources to pre-fetch the previous closure before `exec.rollback`; if both
-  are present the worker delta-ensures/verifies them (failure is
-  `gitops.pull_closure_unavailable` without touching the current generation),
-  and if they are absent/empty the preflight is skipped (optional in the
-  current protocol). Target trust requirements use `[store.trust]`, not
-  `[artifacts]`.
+  without the verified closure. `GitOpsHostRollout` persists/carries
+  `current_closure_digest` and `current_store_sources` (also exposed in sync
+  status) so rollback permits are populated from stored provenance; if the
+  old state has no provenance the rollback fields are empty and the preflight
+  is skipped. If both are present the worker delta-ensures/verifies them
+  before `exec.rollback` (failure is `gitops.pull_closure_unavailable`
+  without touching the current generation). Target trust requirements use
+  `[store.trust]`, not `[artifacts]`.
 
 ### 8. Distributed build integration
 
@@ -336,15 +474,25 @@ published.json                           published root registrations
   `StoreClosure`, while graph documents and non-Nix opaque adapter content use
   generic artifacts (`iroh-blobs`).
 - The Nix executor publishes each declared output closure via
-  `StoreDistributionService::publish_closure` (serving publication TTL 86,400
-  s), builds signed evidence with the closure reference and canonical NAR
-  digest, and retains explicit GC-root leases returned in the result. Builder
-  `publish_output` re-verifies/republishes the closure and persists verified
-  output metadata; restart recovery revalidates unacked outputs and replaces
-  unservable results with signed failures. The coordinator verifies closure
-  digest/signature/NAR without trusting a same-path local copy, materializes
-  only missing paths delta-style, and acquires campaign GC roots; release on
-  completion/failure/cancel remains best-effort.
+  `StoreDistributionService::publish_closure` (publication TTL from
+  `[store.cleanup].published_root_ttl_secs`, default 86,400 s), builds signed
+  evidence with the closure reference and canonical NAR digest, and retains
+  explicit GC-root leases returned in the result. `BuildStepResultAck` carries
+  `retain_outputs`; accepted outputs keep builder GC-root leases and serving
+  references active across retained `RebuildVerify` acknowledgements until the
+  final ack, while rejected/unservable outputs release their publication.
+  Builder `publish_output` re-verifies/republishes the closure and persists
+  verified output metadata; restart recovery revalidates unacked outputs and
+  replaces unservable results with signed failures. Cached build-output reuse
+  verifies the signed `BuildOutputEvidence` (validation/signature/output/step/
+  action/canonical/ref) against plan trust and local identity; legacy unsigned
+  cached records are rebuilt rather than trusted. The coordinator verifies
+  closure digest/signature/NAR without trusting a same-path local copy,
+  materializes only missing paths delta-style, and acquires campaign GC roots;
+  release on completion/failure/cancel remains best-effort.
+- Local/self target closure verification requires a bound store distribution
+  service; an unbound runtime fails closed (`capability.precondition`) while
+  a remote self-built target is verified on the target before adoption.
 - `BuildGraph`/`BuildPlan`/`BuildLease`/`BuildStepResult`/message schema
   versions bump to 2 and the optional protocol feature becomes
   `build-graph-v2` (`build-graph-v1` is removed; mixed peers fail typed).
@@ -354,7 +502,10 @@ published.json                           published root registrations
   `[store.serve].enabled`; artifacts are not required for closures. Cross-node
   distributed graph builds still require `[artifacts] enabled = true` for the
   graph document (and non-Nix opaque outputs/content) because graph
-  documents are generic artifacts; failure is typed `artifact.unavailable`.
+  documents are generic artifacts; when artifacts are disabled, dispatching a
+  remote graph build or transferring the graph document fails typed
+  `artifact.unavailable` before lease/transfer instead of silently falling
+  back (local-only graph dispatch remains possible).
 - `TrustedBuilder` builder ids come from `[store.trust].trusted_nodes` (plan
   trust policy still applies); `RebuildVerify` verifies the remote closure
   digest/NAR stream without importing it into the coordinator store and
@@ -449,17 +600,25 @@ No compatibility shims are provided:
   [store-path-benchmark.md](../performance/store-path-benchmark.md): 1000-path
   cold vs 999-seeded delta (0.1% payload bytes), 100 MiB single path, chunk/
   path parallelism, resume after mid-chunk drop, direct vs local relay and
-  real Nix export/import cost. The D4 distributed-build baseline remains a
-  historical mock-orchestration/local-transfer baseline.
+  real Nix export/import cost. Those historical figures measured per-stream
+  NAR export; the shared per-path export cache was added afterwards and was
+  not re-benchmarked. The D4 distributed-build baseline remains a historical
+  mock-orchestration/local-transfer baseline.
 - Explicit limits: CppNix has not been live-tested (Lix 2.95.4 was tested,
   with JSON shape/format tests for newer Nix); no WAN/public relay
-  measurements; source serving re-exports a NAR per manifest/chunk stream
-  (optimization target); no automatic source rebuild on missing path; no
+  measurements; the shared per-path export cache avoids repeated re-export
+  only while streams for the same path overlap and is not re-measured in the
+  historical benchmark; no automatic source rebuild on missing path; no
   cross-node multi-writer state; no Nix daemon remote-store protocol; heavy
   >8 GiB path VM is optional; cache/artifacts stay disabled by default; old
-  nodes/state/index/config are incompatible. No independent security
-  certification is claimed: this ADR records implemented fail-closed behavior
-  and tested limits, not a review attestation.
+  nodes/state/index/config are incompatible. Test coverage includes
+  `tests/store_path_cli.rs` for daemon publication reload, daemon-routed
+  `store.serve`/`store.pull` over real Iroh, replay/leak checks and the
+  one-shot CLI protocol mount; live CLI Ctrl-C cancellation and MCP
+  live-daemon routing remain covered only by unit/service paths, not an
+  end-to-end live test. No independent security certification is claimed:
+  this ADR records implemented fail-closed behavior and tested limits, not a
+  review attestation.
 
 ## Consequences
 
@@ -502,13 +661,15 @@ No compatibility shims are provided:
 Domain: `crates/nod-domain/src/store_path/*`, `ports/store_path.rs`;
 application: `crates/nod-application/src/store_path/{mod,pull,serve,plan,verify,distribution,fetch_plan,locks}.rs`,
 `operations/store.rs`, `execution.rs`, `pull.rs`, `gitops_plan.rs`,
-`gitops_build.rs`, `build_campaign.rs`, `build_worker.rs`;
+`gitops_build.rs`, `build_campaign.rs`, `build_worker.rs`; wiring:
+`crates/nod-engine/src/wiring.rs`;
 infrastructure: `crates/nod-infrastructure/src/store_path/{runtime,state,nix,nar,chunking,gc_roots,staging,locks,spool,iroh_client,server}.rs`,
-`build/{transfer,remote_transfer,nix}.rs`, `cache/*`, `node_protocol.rs`;
-protocol: `crates/nod-protocol/src/{lib,messages,schemas}.rs`; cache shared use:
-`crates/nod-domain/src/cache/*`, `crates/nod-application/src/cache_peer/*`,
-`crates/nod-infrastructure/src/cache/*`; state/protocol schemas under
-`docs/reference/schemas/`; CLI/MCP `src/{commands/artifacts,config/options,main}.rs`;
+`build/{transfer,remote_transfer,nix}.rs`, `transport/iroh.rs`, `cache/*`,
+`node_protocol.rs`; protocol: `crates/nod-protocol/src/{lib,messages,schemas}.rs`;
+cache shared use: `crates/nod-domain/src/cache/*`,
+`crates/nod-application/src/cache_peer/*`, `crates/nod-infrastructure/src/cache/*`;
+state/protocol schemas under `docs/reference/schemas/`; CLI/MCP
+`src/{commands/artifacts,config/options,main}.rs`, `tests/store_path_cli.rs`;
 module `modules/nixos/default.nix`. See
 [store-path-distribution.spec.md](../spec/store-path-distribution.spec.md),
 [store-distribution.md](../operations/store-distribution.md),

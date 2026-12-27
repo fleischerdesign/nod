@@ -167,6 +167,14 @@ Feature: Optional store-path-v1 messages move closures path-by-path
       content_hash/raw_len/chunk_index and is followed by StorePathChunkEnd
       {request_id, chunks_sent, bytes_sent} or OperationError
     And chunk base64/hash/length/bounds and manifest/page bindings are validated
+    And closure page signing sets `serving_node_id` before computing signature
+      bytes
+    And store-path stream writes time out after 30 seconds at protocol and
+      Iroh transport layers; active streams keep their connection open despite
+      the idle timer, and stale reused client connections are evicted and
+      retried once after handshake failure
+    And Iroh endpoint tickets are public addressing metadata (node id plus
+      addresses/relay URL), not secret/private key material
     And JSON Schemas exist for all store-path messages and obsolete artifact
       closure/cache-peer schemas are removed
 ```
@@ -195,7 +203,8 @@ Feature: Optional signed pull-permit messages are negotiated and target-verified
   Scenario: GitOpsPermit and GitOpsPermitAck round-trip and validate
     Then GitOpsPermit carries permit_id, plan_hash, revision, target_host,
       action, expected_closure, expected_closure_digest, store_sources
-      (node_id, source_ticket), authority_epoch, sequence, tenant/trust_domain,
+      (node_id, source_ticket; tickets are public addressing metadata, not
+      private keys/credentials), authority_epoch, sequence, tenant/trust_domain,
       issued_at/expires_at, nonce, signer and signature
     And activation permits require expected_closure_digest (64-hex BLAKE3) and
       non-empty ordered store_sources (max 8); rollback permits allow empty or

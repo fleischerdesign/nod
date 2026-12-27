@@ -108,8 +108,11 @@ Feature: Effective capabilities are configured ∩ runtime preconditions ∩ loc
     And `build.execute` has no artifacts feature precondition; builders need
       their adapter registry/config and core store serving
     And `store.pull`/`store.serve` require nix, network and Iroh transport
-      readiness (not artifacts/cache); `store.push` and cache/artifact
-      capabilities keep their feature preconditions
+      readiness (not artifacts/cache); enabling `store.pull`, builder roles,
+      `build.execute` nodes and GitOps pull targets additionally requires node
+      identity plus enabled Iroh (validated and module-asserted);
+      `store.push` and cache/artifact capabilities keep their feature
+      preconditions
     And transport capabilities require the corresponding enabled transport
 ```
 

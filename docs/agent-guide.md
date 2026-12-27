@@ -94,8 +94,8 @@ rejected:
   optional `revocation_file`); `[[peers]]` entries under `[peers.<name>]`
   (`node_id`, optional `endpoint` ticket, `expected_capabilities`, explicit
   `namespaces` cache grants, `store_serve` core store-path serving grant and
-  optional `max_concurrent_requests`/`max_bytes_per_sec` caps; empty grants
-  are default-deny);
+  optional `max_concurrent_requests`/`max_bytes_per_sec` caps applying to
+  core and cache serving; empty grants are default-deny);
   `[capabilities]` (`enabled`, optional `descriptors`); `[transport.iroh]`;
   optional `[transport.tls_fallback]`; `[state]` (`root`, optional
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
@@ -145,12 +145,14 @@ rejected:
   prefetch), while the other cache capabilities advertise/route catalog
   operations and CLI cache commands require `[cache] enabled = true` plus
   policy authorization. Core `[store.serve].enabled` requires the
-  `store.serve` capability; cache Tier 0 additionally requires
-  `[cache] enabled = true`, peer `[peers.<name>].namespaces` grants and
-  `[cache.peer].allow_store_paths`. Removed legacy fields
-  (`[artifacts].nix_store_root`/`max_closure_paths`/`require_nix_signatures`/
-  `trusted_nix_public_keys`/`serve_store_paths`, `[store.serve].namespaces`/
-  `allow_store_paths`) fail strict config load.
+  `store.serve` capability; enabling `store.pull`, builder roles
+  (`node.build`/`build.execute`), `build.execute` nodes and GitOps pull
+  targets require node `[identity]` and `[transport.iroh] enabled = true`;
+  cache Tier 0 additionally requires `[cache] enabled = true`, peer
+  `[peers.<name>].namespaces` grants and `[cache.peer].allow_store_paths`.
+  Removed legacy fields (`[artifacts].nix_store_root`/`max_closure_paths`/
+  `require_nix_signatures`/`trusted_nix_public_keys`/`serve_store_paths`,
+  `[store.serve].namespaces`/`allow_store_paths`) fail strict config load.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
@@ -176,7 +178,9 @@ rejected:
   `node.cache.peer.allowStorePaths` is the cache-only Tier 0 allowlist.
   Runtime-only hosts need no flake path or GitOps scope; assertions cover
   package, state-dir match, GitOps/provider paths, pull authority, builder
-  adapter/store-serving requirements (not artifacts) and cache/S3 invariants.
+  adapter/store-serving plus identity/Iroh requirements (not artifacts),
+  `store.pull`/target-pull/`build.execute` identity/Iroh preconditions and
+  cache/S3 invariants.
 
 ### Transport, network and out-of-band boundaries
 
@@ -243,6 +247,16 @@ rejected:
   1b, `cache.serve` Tier 2). Serving resolution is Tier 2 then local Tier 0
   (dropping duplicate Tier 1b copies) then Tier 1b, and is bounded by
   export/rate/bandwidth/concurrency limits plus bounded manifest metadata.
+  Store-path streams share one verified temporary NAR per `(path, nar_hash,
+  nar_size)` across overlapping streams and remove it when the last closes;
+  writes time out after 30 seconds, active streams keep the Iroh connection
+  open despite the idle timer, and stale reused client connections are
+  evicted and retried once. Iroh endpoint tickets are public addressing
+  metadata (node id plus addresses/relay URL), never private keys or
+  credentials; reports/events/audit/metrics/logs still omit them while
+  explicit serve/closure outputs and `store pull --source` carry them as
+  addressing inputs. Denial events are bounded (1 per peer per second, 100
+  global) and global rate limits are checked before denial/accounting.
   Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch
   under `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
   successful import; it is not a retention tier. Optional Tier 1b
@@ -293,14 +307,14 @@ root are rejected.
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (internal memory) |
-| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v2; revision, plan hash, phase/wave, hosts/builds/permits) |
+| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v2; revision, plan hash, phase/wave, hosts/builds including `current_closure_digest`/`current_store_sources` provenance, permits) |
 | `shared/runtime.lock` | `0660` | single daemon runtime PID lock (any `nod daemon`) |
 | `shared/sync.lock` | `0660` | GitOps writer PID lock (GitOps daemons and one-shot apply/sync) |
 | `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default generic content-addressed artifact cache (`iroh-blobs` opaque content only) |
-| `shared/store/` | `2770` dirs / `0660` files | core store-path distribution state: `staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/`, `staging/tmp/`, `tmp/`, temporary `leases/`, persistent `roots/<sha256(root)>.root`, `locks/root-*.lock`/`locks/path-*.lock` and `published.json`; independent of cache/artifacts (optional `[store].state_dir`) |
+| `shared/store/` | `2770` dirs / `0660` files | core store-path distribution state: `staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/` (owner/pid/expiry/needs/touched records), `staging/.lock`, `staging/tmp/`, `tmp/`, pid-labeled temporary `leases/`, persistent `roots/<sha256(root)>.root`, `locks/root-*.lock`/`locks/path-*.lock`/`locks/published.lock` and `published.json`; cleanup is non-destructive by dead pid/TTL (`staging.ttl_secs`, `cleanup.temp_ttl_secs`, `cleanup.stale_lease_ttl_secs`, `cleanup.published_root_ttl_secs`); independent of cache/artifacts (optional `[store].state_dir`) |
 | `shared/build-artifacts/{graphs,blobs}` | shared | content-addressed build graph documents and build artifact blobs (generic artifacts) |
 | `shared/build-campaigns/` | `2770` dirs / `0660` files | distributed build campaign documents `<campaign-id>.json` (schema version 2) and per-campaign `<campaign-id>.lock` |
 | `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded `chunks/`, shared `StorePathManifest` objects `manifests/ns-<namespace>/<2 hex>/<manifest_hash>.json`, lazy `variants/`, `metadata.redb` (schema version 2), ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/<namespace>.json` public key lifecycle/revocation state (0660), `gc-roots/` persistent import GC roots, scratch `tmp/`/`staging/` (cleaned on startup) and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
@@ -712,8 +726,8 @@ switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
 `build_host` > flake `config.nod.build.buildHost` > `[gitops.build].pool`
 selectors (exact host, `tag:<tag>`, `role:<role>`, `local`, `target`;
 eligible pool builders advertise `exec.build` and `store.serve` with
-`[store.serve].enabled = true`; artifacts/cache are not required) > the
-target's own `exec.build` when
+`[store.serve].enabled = true`, node identity and enabled Iroh transport;
+artifacts/cache are not required) > the target's own `exec.build` when
 advertised (`allow_self_build`, default true) > local fallback
 (`allow_local_fallback`, default true). Pool assignment is deterministic
 balanced round-robin over sorted targets; each group carries ordered
@@ -757,8 +771,9 @@ on any pre-deployment failure.
 
 Each GitOps rollout persists `<state-dir>/shared/gitops-rollout.json`
 (schema version 2, revision, plan hash, scope, authority epoch, phase/wave,
-build groups/results, per-host state/closures, pending pull permits and last
-error). An interrupted rollout resumes after a daemon restart only when the
+build groups/results, per-host state/closures including
+`current_closure_digest`/`current_store_sources` provenance exposed in sync
+status, pending pull permits and last error). An interrupted rollout resumes after a daemon restart only when the
 recomputed plan matches the saved plan snapshot semantically: completed hosts
 are skipped, successful build results are reused and the authority epoch and
 per-target permit sequence watermarks carry forward. A changed source/plan
@@ -796,11 +811,14 @@ immediately; other source failures fall through ordered sources), activates
 under `/run/nod/deploy.lock`
 (skipping activation when the current closure already matches for
 switch/boot), verifies health and records results/events/audit; rollback
-permits execute local rollback; when a rollback permit carries closure, digest
-and store sources the worker delta-pulls/verifies the previous closure before
-`exec.rollback` (`gitops.pull_closure_unavailable` on failure without touching
-the current generation; empty/absent digest or sources skip this optional
-preflight). Recorded terminal stages are `authorization`, `policy`, `pull`,
+permits execute local rollback and are populated from stored host provenance
+(`current_closure_digest`/`current_store_sources`). When a rollback permit
+carries closure, digest and store sources the worker delta-pulls/verifies the
+previous closure before `exec.rollback`
+(`gitops.pull_closure_unavailable` on failure without touching the current
+generation); old rollout state without provenance leaves them empty and skips
+this optional preflight until the next successful deployment. Recorded
+terminal stages are `authorization`, `policy`, `pull`,
 `activation`, `health`, `rollback` and `completed` (successful
 activation/verification completes as `completed`, successful rollback records
 `rollback`).
@@ -885,15 +903,26 @@ module): `nix_store_root`, optional absolute `state_dir` (default
 `manifest_cache_entries`, optional absolute `temp_dir`), `[store.trust]`
 (`trusted_nodes` default empty denies all pulls, `trusted_nix_keys`,
 `revoked_nix_keys`, `require_manifest_signature`, `require_nix_signatures`,
-`content_addressed_exempt`), `[store.limits]` (per-path/chunk/page bounds;
-`max_nar_bytes` is a per-path guardrail, never a closure total cap),
-`[store.transfer]`, `[store.staging]` and `[store.cleanup]`. Serving
-authorization is default-deny: the source config must grant the target
-`[peers.<name>].store_serve = true`. Old `[artifacts]` Nix fields
+`content_addressed_exempt`), `[store.limits]` (`max_chunks` default
+2,532,409 with effective bound min(max_chunks, max_manifest_bytes / 106),
+`max_closure_spool_bytes` 256 MiB, `max_plan_metadata_bytes` 512 MiB and
+per-path/chunk/page bounds; `max_nar_bytes` is a per-path guardrail, never a
+closure total cap), `[store.transfer]`, `[store.staging]` and
+`[store.cleanup]`. Enabling `store.pull`, builder roles
+(`node.build`/`build.execute`), `build.execute` nodes and GitOps pull
+targets requires node identity and enabled Iroh transport (module-asserted).
+Serving authorization is default-deny: the source config must grant the
+target `[peers.<name>].store_serve = true`; per-peer concurrency/bandwidth
+caps apply to core and cache serving. Old `[artifacts]` Nix fields
 (`nix_store_root`, `max_closure_paths`, `require_nix_signatures`,
 `trusted_nix_public_keys`, `serve_store_paths`) and old `[store.serve]`
 `namespaces`/`allow_store_paths` fields are rejected; cache Tier 0 uses peer
-`namespaces` grants and `[cache.peer].allow_store_paths`.
+`namespaces` grants and `[cache.peer].allow_store_paths`. Cleanup TTLs are
+distinct: `staging.ttl_secs` expires operations/chunks, `cleanup.temp_ttl_secs`
+expires staging/daemon temp, `cleanup.stale_lease_ttl_secs` expires GC-root
+leases and `cleanup.published_root_ttl_secs` drives explicit `store serve` and
+internal build/cache publications (static `serve_paths` never expire; accepted
+build outputs stay until TTL while rejected/unservable outputs release).
 
 ```toml
 # serving node (also enable the store.serve capability)
@@ -923,18 +952,47 @@ nod store serve --root /nix/store/...-closure [--root ...] \
 ```
 
 `--source` is repeatable, ordered `<node-id>=<ticket>` (max 8; duplicate nodes
-removed keeping first); sources must be listed in `[store.trust].trusted_nodes`
-and match the ticket/handshake NodeId. `nod store serve` publishes explicit
-roots (or configured `serve_paths` when `--root` is omitted) for
-`[store.cleanup].published_root_ttl_secs` and returns closure digests plus the
-local source ticket when an Iroh endpoint starts; a running daemon serves
-publications after restart/state load. Pulls enumerate the closure, skip
-locally valid matching paths, fetch only missing paths, verify every
-signature/chunk/NAR/digest and register a persistent GC root under
-`shared/store/roots/`. Errors use stable `store.*` codes (for example
-`store.trust.node`, `store.trust.signature`, `store.trust.nix`,
-`store.trust.nix.revoked`, `store.denied`, `store.path.conflict`,
-`store.disk_space`, `store.staging.quota`, `store.closure.mismatch`,
+removed keeping first); sources must be listed in `[store.trust].trusted_nodes`,
+pass local identity lifecycle checks (revoked/non-active enrollment/expired
+rotation key rejects source) and match the ticket/handshake NodeId. Tickets
+are public addressing metadata (node id plus addresses/relay URL), not private
+keys; reports/events/audit/metrics/logs omit them, and explicit serve/closure
+outputs or `--source` carry them only as addressing inputs.
+`--idempotency-key` is a bounded 1..=256-character control/whitespace-free
+token rejecting `/`, `\` and `|`; journal ids use
+`store_pull:<blake3(key\0digest)>`. CLI pull binds Ctrl-C cancellation
+between pages/chunks/paths (never mid-import); MCP pulls have no external
+cancel trigger; retries yield immediately with no backoff.
+
+`nod store serve` and MCP `store_serve` probe for a running local daemon and
+route publication through capability `store.serve` when present, otherwise
+falling back to one-shot publication; a one-shot CLI context mounts the
+node-protocol server while running only when built through Governance with
+node config/artifacts and `[store.serve].enabled`, while a direct one-shot
+invocation publishes and returns after reporting. Running daemons reload
+`published.json` at startup and periodic maintenance, serialize publication
+updates under `locks/published.lock` and serve precomputed sorted membership
+pages. Pulls acquire a cross-process root lock, preflight `min_free_bytes` on
+both the Nix-store and staging/state/temp filesystems, verify the signed
+closure into a bounded spool (`max_closure_spool_bytes`), build the disk-backed
+delta plan within `max_plan_metadata_bytes` (batched path-info classification;
+deterministic Kosaraju SCC cycle groups run sequentially before parallel
+scheduling resumes), skip locally valid matching paths, fetch only missing
+paths, verify every signature/strict-CA/chunk/NAR/digest and register a
+persistent GC root under `shared/store/roots/`. CA fields must be canonical
+`text:sha256:`, `fixed:sha256:` or `fixed:r:sha256:` bound to the store-path
+derivation; `fixed:r` must equal the NAR hash and flat/text CA paths require a
+verified raw root-file content digest. NAR validation is byte-oriented
+(valid non-UTF-8 names/targets accepted; empty/`.`/`..`/slash/NUL entries
+rejected; store-path names reject leading `.` and whole `.`/`..` but allow
+interior `..`). State cleanup is non-destructive by dead pid/TTL; disk
+exhaustion/ENOSPC maps to `store.disk_space`, metadata/spool/plan bounds to
+`store.limit`.
+
+Errors use stable `store.*` codes (for example `store.trust.node`,
+`store.trust.signature`, `store.trust.nix`, `store.trust.nix.revoked`,
+`store.denied`, `store.path.conflict`, `store.disk_space`,
+`store.staging.quota`, `store.limit`, `store.closure.mismatch`,
 `store.closure.stale`, `store.unavailable.feature`). State layout and
 migration are in `docs/operations/store-distribution.md`; peers on mixed
 versions fail typed (no whole-closure artifact or legacy cache-peer fallback).
@@ -942,10 +1000,22 @@ Limits: CppNix is not live-tested (Lix 2.95.4 is tested; JSON shapes for newer
 Nix formats are handled), the >8 GiB `vm-store-path-heavy` check is
 optional/tagged under `legacyPackages` and not in the default flake gate,
 `[cache]`/`[artifacts]` stay disabled by default, cross-node distributed graph
-documents/opaque adapter content still require `[artifacts]`, rollback
-permit previous-closure pre-population is optional, and no independent security
-certification is claimed (this documents implemented behavior; follow-up
-fixes may adjust details).
+documents/opaque adapter content still require `[artifacts]` and fail typed
+`artifact.unavailable` during remote dispatch/graph transfer before lease when
+disabled (local-only dispatch remains possible). Serving uses the shared
+per-path export cache; historical benchmark figures measured per-stream export
+before it existed and were not re-benchmarked. Residual limits: membership
+entries, manifest materialization, SCC adjacency/reverse vectors remain in
+memory within configured bounds; publication ownership is root-keyed without
+per-consumer refcount; some application modules still do direct filesystem
+I/O; rollout state without stored provenance skips optional rollback preflight
+until the next successful deployment; unacked retained build results persist
+until final ack/restart validation/state bounds; `tests/store_path_cli.rs`
+covers daemon reload, daemon-routed serve/pull over real Iroh, replay/leak
+checks and the one-shot CLI mount, but live CLI Ctrl-C and MCP live-daemon
+routing lack live end-to-end tests; no independent security certification is
+claimed (this documents implemented behavior; follow-up fixes may adjust
+details).
 
 ## Cache operations
 
@@ -1135,11 +1205,14 @@ authority; builders enforce local slots/quotas.
   rejected; Nix uses `rebuild_verify_names` for explicit RebuildVerify opt-in).
 
 A builder node (`build.execute` in `capabilities.enabled` or `pull_mode`) must
-also configure `build.execute`, a non-empty `adapters`, `store.serve`
-capability and `[store.serve].enabled = true`; validation fails closed
-otherwise. `[artifacts]` is not required for closure transfer (cross-node
-graph documents/opaque adapter content still require it). Coordinator-only
-nodes need no builder capability.
+also configure `build.execute`, node identity + enabled Iroh transport, a
+non-empty `adapters`, `store.serve` capability and
+`[store.serve].enabled = true`; validation fails closed otherwise.
+`[artifacts]` is not required for closure transfer; cross-node graph
+documents/opaque adapter content still require it and fail typed
+`artifact.unavailable` during remote dispatch/graph transfer before lease when
+disabled (local-only dispatch remains possible). Coordinator-only nodes need
+no builder capability.
 `[gitops.build]` adds `distributed = "off"` (`off|auto|required`) and
 `verification = "trusted-builder"` (`trusted-builder|content-addressed|
 rebuild-verify`); non-default verification with `distributed = "off"` is
@@ -1161,6 +1234,15 @@ with rollback on save failure. Content-addressed build graphs/blobs live in
 state fails typed (`build.state_inconsistent`); changed plan/source/
 verification on resume fails `build.resume_mismatch`. Campaign GC-root leases
 are released on completion/failure/cancel, best-effort with logged failures.
+`BuildStepResultAck.retain_outputs` keeps accepted outputs' builder GC-root
+leases and serving references active across retained `RebuildVerify`
+acknowledgements until the final ack; rejected/unservable outputs release
+publication (TTL from `[store.cleanup].published_root_ttl_secs`). Cached output
+reuse verifies signed `BuildOutputEvidence` against plan trust and local
+identity and rebuilds legacy unsigned records. Local/self target closure
+verification requires a bound store-distribution service; unbound runtimes
+fail `capability.precondition`, and remote self-built targets are verified on
+the target.
 When a new campaign is created (`start_campaign`, not resume/load, status read
 or tick), the coordinator prunes persisted terminal campaigns
 (`completed`/`failed`/`cancelled`) whose `updated_at.or(started_at)` is
@@ -1230,7 +1312,10 @@ Builder workers advertise `build.execute`, admit leases under local
 slots/quotas/policy, persist write-ahead state, execute one step (or a bounded
 batch) through the adapter executor, publish signed per-output store closures/
 `BuildContentRef` evidence (generic artifacts only for opaque content) and
-idempotently resend unacknowledged signed results after restart.
+idempotently resend unacknowledged signed results after restart while retaining
+outputs until the final `retain_outputs=false` acknowledgement. Cached output
+reuse verifies signed evidence against plan trust/local identity rather than
+trusting unsigned legacy records.
 Coordinator campaigns deterministically select ready candidates by adapter/
 platform/feature/isolation/network/slot support and trust, batch small ready
 steps by requirement group within `[build.batching]` and `max_parallel`,
@@ -1342,11 +1427,12 @@ Limits: no per-step splitting across machines, no Nix remote-store wire
 protocol, no speculative duplicate execution, no consensus/leader election or
 shared rollout authority, Lix CA/dynamic/impure derivations unsupported
 (CppNix remains a CI constraint), campaign GC-root release best-effort,
-campaign retention pruning only on new campaign creation (terminal campaigns
-older than `campaign_retention_secs` pruned under per-campaign locks;
-active/recent/boundary/missing/future/locked retained fail-closed; no
-periodic background pruner), and `rebuild-verify` requires an
-explicit adapter marker plus two independent eligible builders. Verification
+unacked retained results persist until final ack/restart validation/state
+bounds, campaign retention pruning only on new campaign creation (terminal
+campaigns older than `campaign_retention_secs` pruned under per-campaign
+locks; active/recent/boundary/missing/future/locked retained fail-closed; no
+periodic background pruner), and `rebuild-verify` requires an explicit
+adapter marker plus two independent eligible builders. Verification
 evidence and numbers: D4 tests (`build_hardening`, `build_adapter_agnosticism`,
 `build_protocol_hardening`, domain properties), VM checks
 `vm-gitops-distributed`/`vm-gitops-federation` in `nix flake check`, and

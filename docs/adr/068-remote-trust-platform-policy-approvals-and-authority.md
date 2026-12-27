@@ -11,8 +11,14 @@
 > explicit local trust policy (`[store.trust]`: trusted source nodes, Nix keys,
 > revoked keys, manifest/Nix signature requirements) and serving grants
 > (`[peers.<name>].store_serve`), enforced per request on signed pages/
-> manifests/chunks without a hash-only oracle; node identity/handshake/tenant/
-> revocation/replay/audit rules below remain the transport/identity substrate.
+> manifests/chunks without a hash-only oracle. Strict CA validation binds
+> canonical CA fields to the store-path derivation/NAR hash and requires raw
+> content-digest proof for flat/text CA paths; local identity lifecycle state
+> rejects revoked/non-active/expired-rotation source nodes; denied requests
+> use bounded denial events/global rate accounting. Iroh endpoint tickets are
+> public addressing metadata, not private credentials. Node identity/handshake/
+> tenant/revocation/replay/audit rules below remain the transport/identity
+> substrate.
 
 ## Context
 

@@ -18,14 +18,31 @@ compatibility shims; no new release version or date is assigned here.
 
 - **Core store-path distribution**: signed paginated closure graphs, signed
   per-path `StorePathManifest`s (shared with cache), FastCDC/BLAKE3 NAR
-  chunks, delta pulls that skip locally valid paths, bounded parallel
-  paths/chunks and disk-backed bounded-memory closure planning, strict NAR
-  validation, trust/Nix-signature/revocation/CA checks, persistent staging
-  with quotas/refcounts/TTL resume, GC-root leases/roots, locks, disk
-  preflight, idempotency journal and typed `store.*` errors. `store.pull` and
-  `store.serve` keep their capability ids with descriptor version `2`
-  (`nix`/`network`/Iroh requirements, no artifacts/cache feature gate). No
-  whole-closure artifact and no closure-wide byte cap.
+  chunks, delta pulls that skip locally valid paths, deterministic Kosaraju
+  SCC cycle ordering with parallel scheduling for unlocked dependents,
+  batched path classification, bounded parallel paths/chunks, disk-backed
+  closure planning bounded by `max_closure_spool_bytes` (256 MiB) and
+  `max_plan_metadata_bytes` (512 MiB), strict byte-oriented NAR validation,
+  strict CA syntax/derivation/NAR-hash/content-proof validation, trust/Nix-
+  signature/revocation checks and source identity-lifecycle checks, persistent
+  staging with quotas/refcounts/TTL resume and non-destructive dead-pid/TTL
+  cleanup, GC-root leases/roots, cross-process locks including
+  `published.lock`/staging `.lock`, disk preflight on both store and staging
+  filesystems, hashed idempotency journal ids, CLI Ctrl-C cancellation and
+  typed `store.*` errors (`ENOSPC` → `store.disk_space`; metadata/spool/plan
+  caps → `store.limit`). `max_chunks` defaults to 2,532,409 (effective
+  `min(max_chunks, max_manifest_bytes / 106)`). `store.pull` and `store.serve`
+  keep their capability ids with descriptor version `2`
+  (`nix`/`network`/Iroh requirements, no artifacts/cache feature gate);
+  enabling `store.pull`, builder roles, `build.execute` nodes and GitOps pull
+  targets requires identity + enabled Iroh. No whole-closure artifact and no
+  closure-wide byte cap. `nod store serve`/MCP `store_serve` route to a
+  running local daemon through capability `store.serve` with one-shot
+  fallback; a running daemon reloads `published.json` at startup and periodic
+  maintenance (`staging.cleanup_interval_secs`). Serving uses a shared
+  per-path export cache keyed `(path, nar_hash, nar_size)` and 30-second stream
+  write timeouts; Iroh tickets are public addressing metadata omitted from
+  reports/events/audit/metrics.
 - **Generic artifact plane**: `[artifacts]`/`iroh-blobs` now carries only
   opaque content (build graph documents, non-Nix adapter payloads,
   metadata/evidence blobs). `ArtifactManifest` and the artifact service no
@@ -38,30 +55,57 @@ compatibility shims; no new release version or date is assigned here.
   `store_sources`, `expected_closure_digest`); `build-graph-v2` replaces
   `build-graph-v1` with schema version 2 messages/leases/results/evidence.
   `capabilities-v1` remains required; mixed-version peers fail typed before
-  transfer with no fallback.
+  transfer with no fallback. Store-path stream writes time out after 30
+  seconds; the Iroh accept loop keeps connections with active streams, and a
+  client hitting handshake failure on a stale reused connection evicts and
+  retries once. Iroh endpoint tickets are documented as public addressing
+  metadata (node id + addresses/relay), not secret keys.
 - **GitOps and build**: `GitOpsPlan` schema version `2` distribution source
   kinds (`builder_store`, `executor_pull_from_builder`, `executor_serve`,
   `earlier_wave_store`) use store closures/`[store.trust]` instead of
   artifacts; pinned source provisioning, builder results and pull permits use
-  `StoreClosureRef`/closure digests. `BuildContentRef` carries
-  `StoreClosure(StoreClosureRef)` for native Nix inputs/outputs/external inputs
-  and `Artifact(ArtifactRef)` for opaque adapter payloads; builders require
-  `store.serve` + `[store.serve].enabled` instead of `[artifacts]`. Cross-node
-  distributed graph builds still require `[artifacts] enabled = true` for
-  graph documents/opaque adapter content.
+  `StoreClosureRef`/closure digests. `GitOpsHostRollout` persists/carries
+  `current_closure_digest`/`current_store_sources` provenance (also in sync
+  status) so rollback permits are populated from stored provenance; old state
+  without provenance leaves them empty and skips the optional preflight.
+  `BuildContentRef` carries `StoreClosure(StoreClosureRef)` for native Nix
+  inputs/outputs/external inputs and `Artifact(ArtifactRef)` for opaque
+  adapter payloads; builders require `store.serve` + `[store.serve].enabled` +
+  identity/Iroh instead of `[artifacts]`. `BuildStepResultAck.retain_outputs`
+  keeps accepted outputs leased/served through retained `RebuildVerify`
+  acknowledgements until final ack; rejected/unservable outputs release
+  publication. Cached output reuse verifies signed `BuildOutputEvidence`
+  against plan trust/local identity and rebuilds legacy unsigned records;
+  local/self closure verification requires a bound store-distribution service
+  (`capability.precondition` otherwise). Cross-node distributed graph builds
+  still require `[artifacts] enabled = true` for graph documents/opaque
+  adapter content and fail typed `artifact.unavailable` during remote
+  dispatch/graph transfer before lease when disabled (local-only dispatch
+  remains possible).
 - **Configuration and module**: new strict core `[store]` section
   (`nix_store_root`, `state_dir`, `[store.serve]`, `[store.trust]`,
   `[store.limits]`, `[store.transfer]`, `[store.staging]`, `[store.cleanup]`),
   peer grants `[peers.<name>].store_serve = true`, cache-only Tier 0
   allowlist `[cache.peer].allow_store_paths`, and NixOS module mirrors
   `nod.node.store.*`, `nod.node.peers.<name>.storeServe`, and
-  `nod.node.cache.peer.allowStorePaths`. Cache Tier 0 uses `[store.serve]`,
-  peer `namespaces` grants and `cache.peer.allow_store_paths`; `[store.serve]`
-  no longer accepts `namespaces`/`allow_store_paths`.
+  `nod.node.cache.peer.allowStorePaths`. `[store.limits]` adds
+  `max_closure_spool_bytes` (268,435,456) and `max_plan_metadata_bytes`
+  (536,870,912) and lowers default `max_chunks` to 2,532,409 (with
+  `max_manifest_bytes / 106` effective clamping); cache limits default
+  `max_chunks` to 633,102 (cache quota `max_chunks` remains 1,000,000).
+  Cleanup TTLs distinguish `staging.ttl_secs`, `cleanup.temp_ttl_secs`,
+  `cleanup.stale_lease_ttl_secs` and `cleanup.published_root_ttl_secs`
+  (static `serve_paths` never expire; accepted build outputs stay until TTL).
+  Peer `max_bytes_per_sec` applies to core and cache serving. The NixOS module
+  asserts identity/Iroh for `store.pull`, target pulls, builders and
+  `build.execute` nodes. Cache Tier 0 uses `[store.serve]`, peer `namespaces`
+  grants and `cache.peer.allow_store_paths`; `[store.serve]` no longer accepts
+  `namespaces`/`allow_store_paths`.
 - **Cache**: shared `StorePathManifest` (namespace external), shared FastCDC/
-  NAR/staging/GC and Nix signature/revocation verification, `store-path-v1`
-  cache scope, cache index schema version 2; cache-only storage/HTTP/S3/Tier 2
-  retention/build-through/key lifecycle/scrub features stay cache-only.
+  NAR/staging/GC and strict CA/revocation-aware Nix signature verification,
+  `store-path-v1` cache scope, cache index schema version 2; cache-only
+  storage/HTTP/S3/Tier 2 retention/build-through/key lifecycle/scrub features
+  stay cache-only.
 
 ### Breaking changes and migration
 
@@ -77,22 +121,32 @@ compatibility shims; no new release version or date is assigned here.
   `[peers.*].store_serve`, and cache Tier 0 allowlisting to
   `[cache.peer].allow_store_paths`; NixOS module options are renamed
   accordingly and old options fail evaluation. Pull targets and builders no
-  longer require `[artifacts]`.
+  longer require `[artifacts]`, but `store.pull`, builder roles,
+  `build.execute` nodes and GitOps pull targets now require node identity and
+  enabled Iroh (module-asserted). Publication/cleanup TTLs and limits change as
+  described above.
 - **CLI/catalog/MCP/schemas**: regenerate/commit schema snapshots. `nod store
   pull --root <store-path> --source <node-id>=<ticket> [--closure-digest HEX]
   [--idempotency-key KEY] [--approval-id ID]` and `nod store serve --root
   <store-path> [--root ...] [--approval-id ID]` replace the closure-artifact
   `store` inputs/outputs (old `manifest_hash`/closure artifact flags and
-  `--artifact-id`/manifest flags on store commands are removed). Operation
+  `--artifact-id`/manifest flags on store commands are removed). `nod store
+  serve` and MCP `store_serve` now probe/route through a running local daemon
+  (`capability.execute` `store.serve`) with one-shot fallback; direct one-shot
+  `store serve` publishes then returns. Idempotency keys reject `/`, `\`, `|`
+  and journal ids use `store_pull:<blake3(key\0digest)>`; CLI pull binds Ctrl-C
+  cancellation while MCP pulls have no external cancel trigger. Operation
   counts remain 58 catalog operations, 57 MCP tools, 29 read-only, 17
   streaming.
 - **GitOps approvals**: `GitOpsPlan` schema v2 changes every plan hash; old
   hashes/approvals fail `plan.mismatch` until re-planned/re-approved. Pull
   permits use `gitops-permit-v2` with `expected_closure_digest` (required for
   activation, optional for rollback) and ordered `store_sources` (max 8);
-  rollback closure preflight is optional and skipped when closure/digest/
-  sources are empty/absent (coordinator auto-rollback currently sends empty
-  values).
+  rollback permits are now populated from stored
+  `GitOpsHostRollout.current_closure_digest`/`current_store_sources`
+  provenance and preflight that closure when present. Older rollout state
+  without provenance leaves them empty and skips the optional preflight until
+  the next successful deployment records provenance.
 - **State**: cache index schema v2 rejects v1 `metadata.redb` and old v1
   manifest objects (`cache.index_version`/strict parse) — purge/clear old
   cache state and repush/refetch (no migration). Target pull-permit state
@@ -101,7 +155,10 @@ compatibility shims; no new release version or date is assigned here.
   (finish/abort old in-flight campaigns before upgrade; old state is refused/
   resume impossible). Old artifact closure operation-journal entries are
   invalid/rejected; old whole-closure artifact cache blobs and allowlist
-  entries may be deleted. Clean old lease/staging/temp state on startup.
+  entries may be deleted. Cleanup is non-destructive on startup by dead pid/
+  TTL, retaining verified staged chunks until `staging.ttl_secs` and
+  persistent GC roots until explicitly removed; unacked retained build results
+  persist until final ack/restart validation/state bounds.
 - **Rollout order**: deploy the upgraded binary/config/module to all nodes
   together (or in a maintenance window), configure `[store.trust]`,
   `[store.serve].serve_paths` and peer `store_serve`/cache `namespaces` grants, verify
@@ -111,10 +168,14 @@ compatibility shims; no new release version or date is assigned here.
 
 ### Verification and limits
 
-- Store-path evidence (slice 9) is recorded in
-  [docs/verification-matrix.md](docs/verification-matrix.md): latest full
-  workspace run 1600 passed / 0 failed / 14 ignored, release store-path
-  benchmark in [docs/performance/store-path-benchmark.md](docs/performance/store-path-benchmark.md),
+- Store-path evidence is recorded in
+  [docs/verification-matrix.md](docs/verification-matrix.md): slice 9 and
+  security/review follow-up runs — 1622-test workspace run, 13 targeted VMs,
+  module-eval and schema snapshots at `50391d6`; full 15-check gate with all
+  13 VMs, full workspace tests and schema snapshots at `c1cbcf8`;
+  fmt/clippy/module-eval/node-config/schema checks at `b42675c` — plus release
+  store-path benchmark in
+  [docs/performance/store-path-benchmark.md](docs/performance/store-path-benchmark.md),
   migrated/added VM checks, and optional manual 9 GiB
   `legacyPackages.<system>.vm-store-path-heavy` pass. The final post-doc full
   gate is pending; see the verification matrix.
@@ -122,10 +183,23 @@ compatibility shims; no new release version or date is assigned here.
   formats handled). The >8 GiB heavy VM check is optional/tagged and not part
   of the default `nix flake check`. `[cache]` and `[artifacts]` remain
   disabled by default and are not required for closures; distributed graph
-  documents/opaque adapter content still require `[artifacts]`. Source serving
-  re-exports a NAR per manifest/chunk stream; there is no WAN/public-relay
-  benchmark, no automatic source rebuild on missing path, no Nix daemon
-  remote-store protocol and no cross-node multi-writer state.
+  documents/opaque adapter content still require `[artifacts]` and fail
+  typed `artifact.unavailable` during remote dispatch/graph transfer before
+  lease when disabled (local-only dispatch remains possible). Serving shares
+  a per-path export cache; the historical benchmark measured per-stream NAR
+  export before that cache existed and was not re-run. Residual limits:
+  published membership/manifest materialization/SCC adjacency remain in memory
+  within configured bounds; publication ownership is root-keyed without
+  per-consumer refcount; some application modules still perform direct
+  filesystem I/O; MCP pulls have no external cancel trigger; retries have no
+  backoff; existing rollout state without provenance skips optional rollback
+  preflight until the next successful deployment; unacked retained results
+  persist until final ack/restart validation/state bounds;
+  `tests/store_path_cli.rs` covers daemon reload/daemon-routed serve/pull/
+  replay/leaks/one-shot CLI mount but live CLI Ctrl-C and MCP live-daemon
+  routing lack live end-to-end tests. There is no WAN/public-relay benchmark,
+  no automatic source rebuild on missing path, no Nix daemon remote-store
+  protocol and no cross-node multi-writer state.
 
 ## 5.0.3 — 2026-12-26
 

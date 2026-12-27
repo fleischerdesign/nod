@@ -20,7 +20,8 @@ Feature: One Iroh endpoint per runtime uses the node key as its NodeId
     When the Iroh endpoint is bound
     Then its endpoint id equals the node id
     And the endpoint ticket starts with `nod-iroh:v1:`
-    And the ticket carries the endpoint address/relay URL and never private key
+    And the ticket is public addressing metadata carrying the endpoint
+      address/relay URL and never private key material or credentials
     And the ticket parses back to the same node id
 
   Scenario: a connection per peer multiplexes streams
@@ -30,6 +31,10 @@ Feature: One Iroh endpoint per runtime uses the node key as its NodeId
     And independent bidirectional streams carry independent request/response
       frames with bounded per-stream queues/backpressure
     And after connection close the next request reconnects
+    And the accept loop keeps a connection open while any stream is active
+      (only a completely idle connection is reaped by the idle timer)
+    And when a client reuses a stale cached connection and handshake fails,
+      it evicts that connection and retries once on a fresh connection
 
   Scenario: transport limits and errors
     Then configured max_connections and max_streams are enforced

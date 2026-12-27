@@ -34,9 +34,13 @@ transport-neutral `TransportPort`/`ConnectionPort`/`StreamPort` ports:
   bidirectional streams carry length-prefixed frames with bounded per-stream
   queues (backpressure). Connections/streams are bounded by configured limits
   (defaults: 64 connections, 128 streams per connection, 60 s idle timeout,
-  10 s connect timeout). Connection loss/network change tears down streams and
-  the next operation reconnects; relay outage events degrade to direct
-  connectivity where reachable and fall back/back off with typed errors.
+  10 s connect timeout). The accept loop keeps a connection while any stream
+  is active and only reaps completely idle connections; a client that reuses a
+  stale cached connection and hits handshake failure evicts it and retries
+  once on a fresh connection. Connection loss/network change tears down
+  streams and the next operation reconnects; relay outage events degrade to
+  direct connectivity where reachable and fall back/back off with typed
+  errors.
 - Config (`node.toml` `[transport.iroh]` and NixOS `nod.node.transport.iroh`):
   `enabled` (off by default), `relay_mode` (`disabled`, `direct_only` default,
   `configured`, `default`), `relay_urls` (required HTTPS list for
