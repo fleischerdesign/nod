@@ -11,6 +11,14 @@ cross-link to this baseline. The measured numbers below are preserved from
 the release benchmark run; the batched case used larger slot/max_parallel
 capacity than unbatched, so only the lease-count comparison isolates batching.
 
+> **Historical baseline (pre-ADR-084):** the numbers below measure mock
+> orchestration, local artifact/graph storage, trivial Nix fixtures and
+> `iroh-blobs`/build-artifact plumbing from the D4 baseline. They are **not**
+> a store-closure transfer benchmark. Native Nix inputs/outputs now use core
+> store-path distribution (`store-path-v1`, ADR-084); real-Iroh delta/path
+> measurements are in [store-path-benchmark.md](store-path-benchmark.md).
+> Keep these figures attributed to their stated methodology and date.
+
 ## Environment
 
 | Item | Value |

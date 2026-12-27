@@ -1,7 +1,11 @@
 # Core store-path distribution Iroh benchmark baseline
 
 Measured on **2026-12-27** on `hom-wrk-01` (`develop` tree including slice 9 follow-up,
-optimized `--release` profile, Nix dev shell).
+optimized `--release` profile, Nix dev shell). Related: [ADR-084](../adr/084-store-path-distribution.md),
+[store-path-distribution spec](../spec/store-path-distribution.spec.md),
+[store-distribution operations guide](../operations/store-distribution.md),
+[verification matrix](../verification-matrix.md) and the historical
+[D4 benchmark](distributed-build-benchmark.md).
 
 ## Environment
 

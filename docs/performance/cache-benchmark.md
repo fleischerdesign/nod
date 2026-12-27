@@ -2,6 +2,11 @@
 
 Measured on **2026-12-24** on the I10c-2 working tree based on `112dabc`
 (`nod` workspace, Rust `1.97.1`, optimized `--release` profile, Nix dev shell).
+Historical baseline: cache manifests/index now use the shared
+`StorePathManifest` and redb index schema v2 (ADR-084) and `store-path-v1`
+cache scope; the measurement methodology/fixtures below remain attributed to
+this date. Core store-path transport is benchmarked in
+[store-path-benchmark.md](store-path-benchmark.md).
 
 ## Environment
 

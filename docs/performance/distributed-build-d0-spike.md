@@ -9,7 +9,12 @@ This is the D0 evidence behind
 the D4 release benchmark baseline, measured numbers, methodology and limits
 are in
 [distributed-build-benchmark.md](distributed-build-benchmark.md)
-(implemented result recorded for ADR-082/ADR-083 as well).
+(implemented result recorded for ADR-082/ADR-083 as well). This spike is a
+historical record from before ADR-084: the old closure-artifact flags and
+`cache-peer-v1`/`gitops-permit-v1` references below are not current
+configuration/interface; core store-path distribution and its real-Iroh
+benchmark are in [store-path-benchmark.md](store-path-benchmark.md) and
+[ADR-084](../adr/084-store-path-distribution.md).
 No product code was changed; fixtures, scripts and raw JSON results stayed
 under `/tmp/opencode/d0-spike/` and temporary stores/processes were cleaned
 up. This spike preserves the D0 measurements and historical observations
