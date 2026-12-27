@@ -173,8 +173,12 @@ against `nixpkgs-unstable` rev
 `docs/verification-matrix.md` (full workspace run 1622 tests passed at
 `50391d6` with all 13 targeted VMs/module-eval/schema snapshots; full
 15-check gate with all 13 VMs plus full workspace/schema checks at `c1cbcf8`;
-fmt/clippy/module-eval/node-config/schema checks at `b42675c`; final post-doc
-full gate pending).
+fmt/clippy/module-eval/node-config/schema checks at `b42675c`; final
+post-doc full gate on `bc721a0`: 1640 passed / 0 failed / 14 ignored across
+74 test-result sections, schema snapshots 2 passed, `nix build` output
+`/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and all 15
+`nix flake check` checks passed in 10m42s; final evidence commit is
+docs-only).
 `nix flake check` runs
 the 15 checks: `providers`, `module-eval` and the deterministic offline `vm-daemon`,
 `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,

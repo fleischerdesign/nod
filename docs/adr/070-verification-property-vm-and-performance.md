@@ -16,8 +16,12 @@
 > per-stream-export measurements predate the shared per-path export cache).
 > The prior VM/gate note below (14 checks, 1462 tests at 796e195) is
 > historical; see `verification-matrix.md` for slice-9, security/review
-> follow-up (`50391d6`/`c1cbcf8`/`b42675c`) evidence and the pending final
-> post-doc gate.
+> follow-up (`50391d6`/`c1cbcf8`/`b42675c`) evidence and the final post-doc
+> gate on `bc721a0` (1640 workspace tests passed / 0 failed / 14 ignored,
+> schema snapshots 2 passed, `nix build` produced
+> `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and all 15
+> `nix flake check` checks passed in 10m42s). The final evidence commit after
+> that gate is docs-only.
 >
 > **Amended 2026-12-25 (ADRs 072–083):** the current gate uses
 > `cargo clippy --all-targets --offline -- -D warnings`,

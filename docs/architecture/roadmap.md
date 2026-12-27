@@ -9,8 +9,9 @@
 > ADRs/specs are annotated as superseded.
 >
 > **Next:** `nod` 5.0.3 is released (2026-12-26). The store-path distribution
-> work is on `develop` awaiting its release/final full post-doc gate (see
-> `docs/verification-matrix.md`); Nixfiles migration to the current
+> work is on `develop` and passed its final full post-doc gate on code commit
+> `bc721a0` (see `docs/verification-matrix.md`); it awaits release. Nixfiles
+> migration to the current
 > `nod.node.gitops`/runtime-only/worker module options is in progress as a
 > consumer follow-up outside this repository; next features (F5→F9) remain
 > planned and not started. Nothing beyond the completed capabilities below is
@@ -319,7 +320,9 @@
   under `legacyPackages.<system>` and excluded from the default gate.
   Last recorded full gate at the 5.0.3 release commit (2026-12-26): 1468
   passed, 0 failed, 13 ignored; post-release slice 9 evidence (1600 passed,
-  0 failed, 14 ignored) and the pending final post-doc full gate are in
+  0 failed, 14 ignored) and the final post-doc full gate on `bc721a0`
+  (1640 passed, 0 failed, 14 ignored; 15 `nix flake check` checks passed in
+  10m42s; `nix build` output `...-nod-5.0.3`) are in
   `docs/verification-matrix.md` (`doCheck = false` package; full suite via
   `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,

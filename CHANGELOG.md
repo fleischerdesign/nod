@@ -178,7 +178,14 @@ compatibility shims; no new release version or date is assigned here.
   [docs/performance/store-path-benchmark.md](docs/performance/store-path-benchmark.md),
   migrated/added VM checks, and optional manual 9 GiB
   `legacyPackages.<system>.vm-store-path-heavy` pass. The final post-doc full
-  gate is pending; see the verification matrix.
+  gate ran on exact code commit `bc721a0` (`hom-wrk-01`): fmt/clippy passed,
+  isolated full workspace tests passed **1640 / 0 failed / 14 ignored**
+  across 74 test-result sections, schema snapshots passed with no diff,
+  `nix build --offline --no-link .#default` produced
+  `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and
+  `nix flake check --offline -L` passed all 15 checks in 10m42s with no
+  retries/flakes. The final evidence commit is docs-only after that gate; see
+  the verification matrix for per-VM timings and logs.
 - CppNix is not live-tested (Lix 2.95.4 tested; JSON shapes for newer Nix
   formats handled). The >8 GiB heavy VM check is optional/tagged and not part
   of the default `nix flake check`. `[cache]` and `[artifacts]` remain

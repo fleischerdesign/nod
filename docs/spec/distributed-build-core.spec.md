@@ -275,6 +275,11 @@ Catalog operations (single source in `nod-application/src/catalog.rs`):
   age/boundary/active/missing/future/locked retention, idempotent re-run,
   automatic new-campaign-only pruning, exclusion of resume/load and the
   current campaign id, and cleanup failure logged without blocking creation.
-- Recorded gate evidence and pending final post-documentation gate are in
+- Recorded gate evidence, including the final post-documentation full gate on
+  `bc721a0` (1640 workspace tests passed / 0 failed / 14 ignored, schema
+  snapshots 2 passed, `nix build` output
+  `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, all 15
+  `nix flake check` checks passed), is in
   [verification-matrix.md](../verification-matrix.md); acceptance gate
-  commands and the `doCheck = false` package nuance are recorded there.
+  commands and the `doCheck = false` package nuance are recorded there. The
+  final evidence commit after that gate is docs-only.
