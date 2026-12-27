@@ -338,6 +338,9 @@ in
     [store.serve]
     enabled = true
 
+    [store.staging]
+    min_free_bytes = 0
+
     [peers.target]
     node_id = "{target_id}"
     store_serve = true
@@ -377,6 +380,9 @@ in
     [store.trust]
     trusted_nodes = ["{control_id}"]
     require_nix_signatures = false
+
+    [store.staging]
+    min_free_bytes = 0
     """
     control.succeed(f"cat > /root/control-node.toml <<'EOF'\n{control_config}\nEOF")
     target.succeed(f"cat > /root/target-node.toml <<'EOF'\n{target_config}\nEOF")
@@ -577,6 +583,9 @@ in
     [store.trust]
     trusted_nodes = ["{control_id}"]
     require_nix_signatures = false
+
+    [store.staging]
+    min_free_bytes = 0
     """
     relay_ticket, _ = start_target_daemon(target_relay_config, "relay target daemon running")
     control_relay_config = f"""
@@ -613,6 +622,9 @@ in
 
     [store.serve]
     enabled = true
+
+    [store.staging]
+    min_free_bytes = 0
 
     [peers.target]
     node_id = "{target_id}"
@@ -674,6 +686,9 @@ in
     [store.trust]
     trusted_nodes = ["{control_id}"]
     require_nix_signatures = false
+
+    [store.staging]
+    min_free_bytes = 0
     """
     stop_target_daemon()
     # The coordinator phase adds a gateway trust anchor; persisted identity
