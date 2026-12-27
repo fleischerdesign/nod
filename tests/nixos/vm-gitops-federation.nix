@@ -191,6 +191,8 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+    [store.staging]
+    min_free_bytes = 0
     [build]
     adapters = ["nix"]
     slots = 2
@@ -242,6 +244,8 @@ in
     [store.trust]
     trusted_nodes = [{trusted_toml}]
     require_nix_signatures = false
+    [store.staging]
+    min_free_bytes = 0
     """
 
     def target_policy(control_ids):
@@ -302,6 +306,8 @@ in
     require_nix_signatures = false
     [store.serve]
     enabled = true
+    [store.staging]
+    min_free_bytes = 0
     [build]
     adapters = ["nix"]
     slots = 1
