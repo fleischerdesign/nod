@@ -204,7 +204,11 @@ Feature: The fleet use case bounds in-flight hosts and applies a rollout strateg
       candidate
     And the closure digest must be valid (64-hex BLAKE3)
     And a missing store closure reference or source ticket fails that target
-      before activation
+      before activation (source_ticket is public addressing metadata, not a
+      secret)
+    And a local/self closure is verified through a bound store-distribution
+      service (unbound runtime fails capability.precondition); a remote
+      self-built target is verified on the target
 
   Scenario: distribution chooses the trusted source path before activation
     Given a realized closure with builder provenance
@@ -243,7 +247,11 @@ Feature: Pull targets execute signed permits locally and report through polling
   Scenario: activation or health failure rolls back through a rollback permit
     Given auto-rollback is enabled for a pull target
     When the target reports activation or health failure after activation
-    Then the coordinator sends a rollback permit with the next sequence
+    Then the coordinator sends a rollback permit with the next sequence,
+      populated from stored host current_closure/current_closure_digest/
+      current_store_sources provenance
+    And older rollout state without provenance leaves closure/digest/sources
+      empty and the target skips the optional preflight
     And the target executes local rollback and health verification
 
   Scenario: pre-activation failure and offline target never roll back or fake success

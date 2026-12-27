@@ -49,9 +49,9 @@ the configured adapter and declared platforms/features/slots:
   runtime platform; local requires `is_build_builder` and `store.serve`
   enabled (artifacts are not required for native closures);
 - remote candidates require the host's node config to advertise
-  `build.execute` (or expected capability), `store.serve`, the adapter and
-  explicit non-empty `platforms` (remote candidates without explicit
-  platforms are skipped);
+  `build.execute` (or expected capability), `store.serve`, the adapter,
+  node identity + enabled Iroh transport and explicit non-empty `platforms`
+  (remote candidates without explicit platforms are skipped);
 - `exact`, `tag:`, `role:`, `local` and `target` pool selectors expand
   deterministically, duplicates removed by candidate id; an empty pool with
   `allow_self_build` allows an eligible target only;
@@ -92,9 +92,19 @@ rather than dispatching an unverifiable plan.
    placement path;
 4. convert the completed campaign's verified target output into a
    `RealizedClosure` with builder node id, `StoreClosureRef` (root, closure
-   digest, source node id/source ticket) and source provenance, then feed the
-   existing G2/G3 target store-closure distribution, pull-permit, trust
-   verification and rollout paths unchanged.
+   digest, source node id/source ticket; tickets are public addressing
+   metadata, not secrets) and source provenance, then feed the existing
+   G2/G3 target store-closure distribution, pull-permit, trust verification
+   and rollout paths unchanged.
+
+Cross-node graph builds with remote builders require `[artifacts] enabled =
+true` for graph documents/opaque adapter content and fail typed
+`artifact.unavailable` during dispatch/remote transfer (before lease/transfer)
+when disabled; native closure transfer never requires artifacts/cache.
+Accepted build outputs remain published until
+`[store.cleanup].published_root_ttl_secs` while rejected/unservable outputs
+release serving references; cached output reuse verifies signed evidence
+against plan trust/local identity and rebuilds legacy unsigned records.
 
 Build/distribution failures are pre-activation failures: the target fails and
 no activation/rollback occurs on untouched targets. Final closures are served
@@ -119,7 +129,8 @@ service, using `RemoteBuildArtifactTransfer` to move native store closures
 through core store-path distribution and graph documents/opaque external
 content through generic artifacts over Iroh. Cross-node distributed graph
 builds still require `[artifacts]` enabled for graph-document/opaque adapter
-content; closures do not.
+content and fail typed `artifact.unavailable` during remote dispatch/transfer
+when disabled; closures do not require artifacts/cache.
 
 Daemon snapshot build status includes active campaign/lease/step/queue/slot
 counters, worker view (slots/active slots/active leases/unacked results) and
@@ -154,8 +165,10 @@ operations are added.
 - `crates/nod-infrastructure/tests/build_store_closure.rs`: store-closure
   build flows with artifacts disabled (multi-output/external/upstream inputs,
   delta materialization, remote RebuildVerify digest comparison without
-  import, cached-output verification rules, signed input-unavailable evidence,
-  builder restart republishing unacked closures).
+  import, cached-output verification rules/signed-evidence rebuild, signed
+  input-unavailable evidence, builder restart republishing unacked closures,
+  retained rebuild acknowledgement keeping builder GC roots/serving
+  publications until final ack).
 - `crates/nod-infrastructure/tests/build_hardening.rs`,
   `crates/nod-domain/tests/build_hardening_properties.rs` and
   `crates/nod-protocol/tests/build_protocol_hardening.rs`: D4 hardening/

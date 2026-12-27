@@ -13,12 +13,17 @@
 > generic artifacts (`iroh-blobs`) carry graph documents and non-Nix opaque
 > adapter content. Graph/plan/lease/result/message schema versions are 2,
 > the protocol feature is `build-graph-v2`, and builder role validation uses
-> `store.serve` rather than `[artifacts]`. Cross-node distributed graph builds
-> still require `[artifacts]` for graph documents/opaque content. Rebuild
-> comparison verifies remote closure digests/NAR streams without import using
-> canonical content/NAR digests, never timestamped manifest hashes. The D4
-> orchestration benchmark is historical; real store-path transport is measured
-> in [store-path-benchmark.md](../performance/store-path-benchmark.md).
+> `store.serve`, node identity and enabled Iroh rather than `[artifacts]`.
+> Cross-node distributed graph builds still require `[artifacts]` for graph
+> documents/opaque content and fail typed `artifact.unavailable` during
+> dispatch/remote transfer when disabled. Rebuild comparison verifies remote
+> closure digests/NAR streams without import using canonical content/NAR
+> digests, never timestamped manifest hashes; `retain_outputs` keeps retained
+> outputs leased/served until final ack, cached evidence is verified against
+> plan trust/local identity with legacy unsigned records rebuilt, and
+> local/self closure verification requires a bound store-distribution service.
+> The D4 orchestration benchmark is historical; real store-path transport is
+> measured in [store-path-benchmark.md](../performance/store-path-benchmark.md).
 
 ## Context
 
@@ -238,8 +243,10 @@ are in ADR-082 and
   adapter/runtime supports them), and the coordinator verifies the published
   store closure NAR/closure digest and path/identity before accepting it.
   Content-addressed Nix paths are exempt from Nix signatures only under
-  `[store.trust].content_addressed_exempt` while content hashes, manifest
-  signatures and closure digest still apply.
+  `[store.trust].content_addressed_exempt` plus strict CA validation
+  (canonical store-path derivation/NAR-hash binding and flat/text raw-content
+  proof), while content hashes, manifest signatures and closure digest still
+  apply.
   Ordinary non-CA/non-FOD derivations have no pre-build content digest on
   Lix; requesting this mode for them is a typed unsupported combination
   rather than a silent downgrade.

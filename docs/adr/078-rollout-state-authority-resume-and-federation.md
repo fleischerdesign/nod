@@ -27,7 +27,7 @@ instead of failing plan creation.
 
 ### 1. Shared rollout state document
 
-Each real GitOps apply/rollout persists a strict schema-version-1 document at
+Each real GitOps apply/rollout persists a strict schema-version-2 document at
 `<state-dir>/shared/gitops-rollout.json` (atomic shared write, mode `0660`):
 
 - `schema_version`, `revision`, `plan_hash`, normalized `scope`,
@@ -35,10 +35,11 @@ Each real GitOps apply/rollout persists a strict schema-version-1 document at
   (`planned`|`building`|`activating`|`rolling_back`|`completed`|`failed`|
   `aborted`), `wave_index`, `build_groups`, `build_results` keyed by host
   (`state` `pending`|`succeeded`|`failed`|`skipped`, closure path, builder/
-  artifact provenance, failure), and `hosts` keyed by host (`state`
+  store-closure provenance, failure), and `hosts` keyed by host (`state`
   `pending`|`building`|`prepared`|`activating`|`permit_pending`|`deployed`|
   `unchanged`|`rolled_back`|`failed`|`skipped`|`unreachable`, current/target
-  closures, detail, last health verdict, `last_permit_sequence`).
+  closures, `current_closure_digest`, `current_store_sources`, detail, last
+  health verdict, `last_permit_sequence`).
 - `pending_permits` keyed by host (`host`, signed `GitOpsPermit`, optional
   `GitOpsPermitAck`), `waves`, a full persisted `plan` snapshot for semantic
   resume matching, `last_error`, `started_at` and `updated_at`.
@@ -47,8 +48,14 @@ Each real GitOps apply/rollout persists a strict schema-version-1 document at
 `gitops.rollout_state_invalid` on schema version mismatch, missing revision/
 plan hash, zero epoch, invalid plan snapshot/hash, wave index beyond persisted
 waves, build-result key/target mismatch, pending permit host binding mismatch,
-invalid permit fields/ack, pending sequence exceeding the host watermark, or
-duplicate/empty executed permit ids in target state. Saves normalize scope
+invalid permit fields/ack, invalid host closure digest/store sources, pending
+sequence exceeding the host watermark, or duplicate/empty executed permit ids
+in target state. `current_closure_digest`/`current_store_sources` record the
+verified closure provenance of the live deployment (carried forward only when
+the observed current closure is unchanged) and feed sync status and rollback
+permit pre-population; older state without provenance remains valid with
+empty values and skips the optional rollback preflight until the next
+successful deployment records it. Saves normalize scope
 targets and validate before atomic replacement. State is written before the
 first build/activation and updated as phases/waves/build results/hosts change;
 a completed rollout records `completed`; failed rollouts record `failed` with

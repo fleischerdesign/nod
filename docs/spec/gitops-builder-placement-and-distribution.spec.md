@@ -39,8 +39,9 @@ Feature: Build placement expands one validated pool policy deterministically
     When pool selectors expand
     Then a remote host is eligible only when it is not self, admits
       `exec.build`, advertises `store.serve` and has `[store.serve].enabled =
-      true`
-    And a host without `exec.build` or core store serving is excluded
+      true`, and has node identity plus enabled Iroh transport
+    And a host without `exec.build`, identity/Iroh or core store serving is
+      excluded
     And `[artifacts]` and `[cache]` are not required
     And `tag:`/`role:` selectors expand over matching eligible hosts sorted by
       host name
@@ -151,8 +152,9 @@ Feature: Builders build from one pinned source and return verified store closure
       serving (`store.serve`) with an Iroh source ticket and closure digest
     And the builder pulls it with core `store.pull` over Iroh (`store-path-v1`)
       using an idempotency key scoped to builder/source/closure digest
-    And the builder must trust the executor node id in
-      `[store.trust].trusted_nodes` and hold `store.pull`
+    And the builder must have identity/Iroh, trust the executor node id in
+      `[store.trust].trusted_nodes` and hold `store.pull`; the source ticket
+      is public addressing metadata, not a secret
     And the executor grants the builder `[peers.<builder>].store_serve = true`
     And the imported closure/root/digest is verified equal to the pinned source
     And missing store serving/ticket/trust fails typed before building
@@ -175,6 +177,9 @@ Feature: Builders build from one pinned source and return verified store closure
       closure_digest, source_node_id, source_ticket) and source_ticket (plus
       top-level builder_node_id)
     And publication failure marks that target failed
+    And publication TTL uses `[store.cleanup].published_root_ttl_secs`;
+      rejected/unservable outputs release publication while accepted outputs
+      remain published until TTL
     And the closure is signed/served by the builder node key
 
   Scenario: executor verification of remote results
@@ -209,7 +214,12 @@ Feature: Closures are delivered to targets through ordered trusted sources
 
   Scenario: self build or local build target
     Given the target built its own closure or is the local executor
-    Then the closure is already present (`target_existing`) and no transfer runs
+    Then local/self closure verification requires a bound store-distribution
+      service; an unbound runtime fails capability.precondition instead of
+      trusting the local closure path
+    And a remote self-built target is verified on the target before adoption
+    And the verified closure is already present (`target_existing`) and no
+      transfer runs
 
   Scenario: direct builder store-closure pull
     Given a remote builder realized/published the closure and the target's

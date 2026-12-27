@@ -73,12 +73,15 @@ in `crates/nod-protocol/tests/build_protocol_hardening.rs` and
 
 Builder nodes advertise open node capability `build.execute` with no
 artifacts runtime precondition. Role-aware config validation requires
-`build.execute`, at least one `[build].adapters` id, `store.serve` capability
-and `[store.serve].enabled` for builders; `[artifacts]` is not required for
-closure transfer (cross-node graph-document/opaque adapter content still
-requires it). Coordinator-only nodes need no builder capability. The NixOS
-module appends `build.execute`/`store.serve`/`store.pull` when
-`nod.node.build` is rendered.
+`build.execute`, node identity + enabled Iroh transport, at least one
+`[build].adapters` id, `store.serve` capability and
+`[store.serve].enabled` for builders; `[artifacts]` is not required for
+closure transfer, while cross-node graph-document/opaque adapter content
+still requires it and fails typed `artifact.unavailable` during remote
+dispatch/graph transfer before lease when disabled (local-only dispatch
+remains possible). Coordinator-only nodes need no builder capability. The NixOS module
+appends `build.execute`/`store.serve`/`store.pull` when `nod.node.build` is
+rendered and asserts builder identity/Iroh.
 
 The builder worker:
 
@@ -95,9 +98,15 @@ The builder worker:
 - executes steps through `BuildStepExecutorPort`, publishes/signs per-output
   store closures (`BuildContentRef::StoreClosure`/`StoreClosureRef` for Nix;
   generic artifact refs for opaque adapters) with evidence, and retains
-  unacknowledged signed results for idempotent resend after restart; stale
-  epochs/sequences, fencing mismatches, duplicate/conflicting results and
-  cancelled leases are rejected;
+  unacknowledged signed results for idempotent resend after restart; output
+  publication TTL comes from `[store.cleanup].published_root_ttl_secs`,
+  accepted outputs remain published until TTL, and rejected/unservable results
+  release their serving references; stale epochs/sequences, fencing
+  mismatches, duplicate/conflicting results and cancelled leases are rejected;
+- `BuildStepResultAck.retain_outputs = true` keeps the result unacknowledged
+  and preserves builder GC-root leases/serving references until a later
+  terminal acknowledgement; restart recovery revalidates unacked outputs and
+  replaces unservable results with signed failures;
 - marks interrupted active steps failed with signed results during restart
   recovery and expires out-of-date leases;
 - supports outbound pull/claim mode (`[build].pull_mode` plus configured
@@ -135,14 +144,19 @@ The coordinator:
   epoch/sequence and per-campaign/per-step fencing tokens; acknowledgements
   confirm queueing only;
 - skips verified cached outputs (or rebuilds untrusted/missing outputs) via
-  content-ref/store-closure presence and cache checks with provenance;
+  content-ref/store-closure presence and cache checks with provenance; cached
+  output reuse verifies the signed `BuildOutputEvidence` (validation/
+  signature/output/step/action/canonical/ref) against plan trust and local
+  identity, rebuilding legacy unsigned cached records;
 - accepts signed step results only from the active lease/fence and verifies
   signed provenance, expected identities/digests, reference presence, remote
   store-closure digest/NAR streaming verification without import (or generic
   artifact verification for opaque content) and the campaign verification mode
   (`TrustedBuilder`, `ContentAddressed` or `RebuildVerify` independent
   second-builder comparison); mismatches quarantine/fail the step without
-  activation;
+  activation. Retained `RebuildVerify` first results are acknowledged with
+  `retain_outputs = true`; the final acknowledgement releases retained builder
+  GC-root leases while accepted outputs stay published until TTL;
 - records and releases campaign GC-root leases on completion, failure and
   cancellation (release is best-effort with logged failures);
 - prunes expired terminal campaign state on new campaign creation in
@@ -169,8 +183,9 @@ and Nix 2.34 format 4 (`derivations` wrapper with relative store-path
 keys/outputs). `RemoteBuildArtifactTransfer` composes core store-path
 distribution (path-level closure delta publish/pull/verify, artifacts/iroh-blobs
 not involved) with optional generic artifact transfer for graph documents and
-opaque adapter payloads; cross-node graph transfer errors typed
-`artifact.unavailable` when `[artifacts]` is disabled.
+opaque adapter payloads; cross-node graph dispatch/transfer with remote
+builders fails typed `artifact.unavailable` before lease when `[artifacts]` is
+disabled (local-only dispatch remains possible).
 
 ## Policy, events, audit, usage and metrics
 

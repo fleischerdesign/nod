@@ -45,11 +45,13 @@ Admission is authoritative and local to the builder:
 Multiple coordinators therefore share one builder without double booking,
 oversubscription or consensus. Deployment scopes/dependencies remain disjoint
 per G3; builder pool membership is independent of scope but trust and grants
-are explicit: builders require `store.serve` + `[store.serve].enabled`
-(not `[artifacts]`) and publish native Nix outputs as store closures
-(`StoreClosureRef`/`BuildContentRef`), with coordinator trust via
-`[store.trust].trusted_nodes` and peer `store_serve` grants. Cross-node graph
-documents remain generic artifact content and still require `[artifacts]`.
+are explicit: builders require node identity + enabled Iroh, `store.serve` +
+`[store.serve].enabled` (not `[artifacts]`) and publish native Nix outputs as
+store closures (`StoreClosureRef`/`BuildContentRef`), with coordinator trust
+via `[store.trust].trusted_nodes` and peer `store_serve` grants. Cross-node
+graph documents remain generic artifact content, still require `[artifacts]`
+and fail typed `artifact.unavailable` during remote dispatch/transfer when
+disabled.
 Cancellation/crash recovery accounts slots per coordinator from persisted lease
 state. Each campaign has one coordinator authority/epoch/sequence; takeover
 invalidates outstanding leases/fencing tokens.

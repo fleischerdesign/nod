@@ -15,14 +15,21 @@
 > coordinator store (RebuildVerify); rebuild comparison remains canonical
 > content/NAR digests, never timestamped transfer/manifest hashes. Generic
 > artifact manifests keep their transport timestamp/hash for opaque content
-> only, not output identity.
+> only, not output identity. `BuildStepResultAck.retain_outputs` keeps first/
+> retained RebuildVerify builder results, GC-root leases and serving
+> references active until the final acknowledgement; accepted outputs stay
+> published until `[store.cleanup].published_root_ttl_secs` while rejected/
+> unservable results release serving references. Cached output reuse verifies
+> signed `BuildOutputEvidence` against plan trust and local identity and
+> rebuilds legacy unsigned cached records.
 
 ## Context
 
 A builder that produces a step output is not automatically a trusted source,
 and not every build shape carries a content identity that can be checked
 without rebuilding. Before distributed build, single-builder builds trusted
-the executor/builder chosen by placement plus artifact/Nix signatures. A
+the executor/builder chosen by placement plus store-closure manifest/Nix
+signatures (or generic artifact signatures for opaque adapters). A
 distributed campaign moves individual steps to builders that may be untrusted
 volunteers, federated partners or different hardware, so output trust has to
 be an explicit policy decision per campaign/step and never silently downgraded.
@@ -142,7 +149,9 @@ Coordinator algorithm (`BuildCampaignCoordinator`):
    `RebuildVerifyRecord` (`phase = awaiting_second`, first builder/lease/fence,
    first outputs/digests) and transitions via `StepRebuildPending` from
    `OutputAvailable` to `Ready` (the first closure is not imported on the
-   coordinator during verification).
+   coordinator during verification). The acknowledgement sets
+   `retain_outputs = true`, so the builder retains its GC-root leases and
+   serving references and resends the result instead of marking it terminal.
 2. The scheduler dispatches a second attempt that explicitly excludes the
    first builder and every earlier tried builder, alone rather than batched.
    Missing eligible second builder fails typed; no lease/activation occurs.
@@ -155,14 +164,21 @@ Coordinator algorithm (`BuildCampaignCoordinator`):
 4. On match, the first verified outputs are retained, the chosen closure is
    materialized delta-style, the second builder is recorded,
    `StepRebuildVerified` moves the step to `Verified`, and the record phase
-   becomes `matched`. On mismatch/tamper/failure the step fails, the record
-   phase becomes `failed`, evidence is quarantined and the campaign never
-   activates. No silent skip or downgrade to another mode.
+   becomes `matched`; the final acknowledgement has
+   `retain_outputs = false`, releasing retained builder GC-root leases while
+   accepted outputs stay published until the publication TTL. On mismatch/
+   tamper/failure the step fails, the record phase becomes `failed`, evidence
+   is quarantined and the campaign never activates; rejected/unservable
+   results release serving references. No silent skip or downgrade to another
+   mode.
 5. Duplicate first/second results are acknowledged idempotently without
-   mutating state. Failed or timed-out second attempts consume the normal
+   mutating state (a duplicate retained first result continues to request
+   `retain_outputs`). Failed or timed-out second attempts consume the normal
    retry budget while continuing to exclude tried builders. Persisted
    `RebuildVerifyRecord` is part of campaign state and resume validation;
    changed plan/verification policy is refused (`build.resume_mismatch`).
+   Cached build-output reuse verifies signed `BuildOutputEvidence` against
+   plan trust and local identity and rebuilds legacy unsigned cached records.
 
 Explicit limit: rebuild verification intentionally runs a step twice on
 independent builders; this is the only duplicate execution. Speculative

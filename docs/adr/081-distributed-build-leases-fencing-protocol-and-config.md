@@ -13,10 +13,18 @@
 > for opaque generic content). Schema versions for lease/messages/graph/plan/
 > step result and builder/campaign state are 2; the optional protocol feature
 > is `build-graph-v2`. Builder role validation requires `store.serve`
-> capability + `[store.serve].enabled` (not artifacts); Nix outputs are
-> published store closures with signed closure refs/evidence, GC-root leases and remote
-> closure-digest verification. Cross-node graph builds still need
-> `[artifacts]` enabled for the graph document/opaque adapter content.
+> capability + `[store.serve].enabled`, node identity and enabled Iroh
+> transport (not artifacts); Nix outputs are published store closures with
+> signed closure refs/evidence, GC-root leases and remote closure-digest
+> verification. Cross-node graph builds with remote builders still need
+> `[artifacts]` enabled for the graph document/opaque adapter content and fail
+> typed `artifact.unavailable` during dispatch/remote transfer when disabled.
+> `BuildStepResultAck.retain_outputs` keeps retained RebuildVerify outputs
+> leased/served until the final ack; output publication TTL is
+> `[store.cleanup].published_root_ttl_secs`; accepted outputs stay published
+> until TTL while rejected/unservable outputs release references. Cached output
+> reuse verifies signed `BuildOutputEvidence` against plan trust/local identity
+> and rebuilds legacy unsigned records.
 
 ## Context
 
@@ -161,11 +169,13 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
 - `build.execute` is a builtin open capability id
   (`nod-domain/src/capability.rs`, advertised via `NodeDescriptor`; no
   artifacts feature precondition). Builders require `build.execute`, an
-  adapter, `store.serve` capability and `[store.serve].enabled = true`; the
-  NixOS builder helper and module append build/store capabilities when builder
-  config is rendered. `[artifacts]` remains required only for cross-node
-  graph-document/opaque content transport. Open adapter/
-  feature/platform metadata stays in descriptors, never closed enums.
+  adapter, node identity + enabled Iroh transport, `store.serve` capability
+  and `[store.serve].enabled = true`; the NixOS builder helper and module
+  append build/store capabilities when builder config is rendered and assert
+  identity/Iroh. `[artifacts]` remains required only for cross-node
+  graph-document/opaque content transport and fails typed
+  `artifact.unavailable` during remote dispatch/transfer when disabled. Open
+  adapter/feature/platform metadata stays in descriptors, never closed enums.
 - **Policy mapping is explicit.** `policy_capability_for_node` and governance
   mappings include build capability/operation names (`build.execute`,
   `build.plan`, `build.status`, `build.cancel`) instead of falling through to
@@ -222,9 +232,11 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
     `[lease]` desired-state authority lease config. Strict cross-field
     validation fails closed with typed config errors. Role-aware validation
     requires a builder (`build.execute` capability or `pull_mode`) to have
-    `build.execute`, a non-empty adapter list, `store.serve` capability and
-    `[store.serve].enabled = true`; coordinator-only nodes need no builder
-    capability. Artifacts are not required for closure transfer.
+    `build.execute`, node identity + enabled Iroh transport, a non-empty
+    adapter list, `store.serve` capability and `[store.serve].enabled = true`;
+    coordinator-only nodes need no builder capability. Artifacts are not
+    required for closure transfer; remote graph transport requires
+    `[artifacts]` and fails typed `artifact.unavailable` otherwise.
   - `[gitops.build]` extends with `distributed = off|auto|required` (default
     `off`; `auto` falls back deterministically to the existing single-builder
     closure build before build when the graph is not distributable or
@@ -245,9 +257,10 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
     `features`, `adapterSettings`) and `node.gitops.build.distributed`/
     `verification`. `nodeCapabilitiesEnabled` appends `build.execute`,
     `store.serve` and `store.pull` when `node.build` is set; assertions
-    require non-empty adapters and store serving (not artifacts), distributed
-    modes require `node.build`, and non-default verification requires
-    `distributed`.
+    require non-empty adapters, store serving (not artifacts) and identity/Iroh
+    for builders, `store.pull`/target pulls and `build.execute` nodes;
+    distributed modes require `node.build`, and non-default verification
+    requires `distributed`.
     `nod.node.build` is distinct from the flake per-host `options.nod.build`
     (`buildHost`/substituters/etc.). `nod.daemon` remains the single runtime
     service/process; module-eval fixtures cover builder node, distributed
@@ -282,6 +295,13 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   distribution with the generic artifact service for graph documents and
   opaque content. GC roots are acquired for materialized campaign inputs/
   outputs and released on completion, failure and cancellation.
+  `BuildStepResultAck.retain_outputs` preserves retained builder results,
+  GC-root leases and serving references until the final acknowledgement (a
+  duplicate retained first result continues to request retention); accepted
+  outputs stay published until `[store.cleanup].published_root_ttl_secs` while
+  rejected/unservable results release their serving references. Cached output
+  reuse verifies signed `BuildOutputEvidence` against plan trust and local
+  identity, rebuilding legacy unsigned cached records.
 - **Best-effort GC-root cleanup limit.** `cleanup_gc_roots` clears the
   campaign's recorded root leases and logs release failures; if release fails
   (for example the builder/store is unavailable), root links may remain and

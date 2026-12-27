@@ -430,11 +430,14 @@ Feature: Builds reuse core store closures and generic artifacts with explicit GC
       closures and opaque locators into generic artifact refs or `None`
     And `put_graph`/`fetch_graph` store/fetch the content-addressed graph
       document via generic artifacts
-    And `cached_outputs` returns verified cache presence for a step's outputs
-      under the required verification mode
+    And `cached_outputs`/`cached_outputs_with_trust` return verified cache
+      presence for a step's outputs under the required verification mode,
+      verifying signed `BuildOutputEvidence` against plan trust/local identity
+      and rebuilding legacy unsigned cached records
     And `acquire_gc_roots`/`release_gc_roots`/`has_gc_roots` manage explicit
       `GcRootLease` records (bounded entries, validated store paths,
-      idempotent release)
+      idempotent release); builder retained results keep leases and serving
+      references active while `BuildStepResultAck.retain_outputs = true`
     And large graphs/evidence/logs are referenced by digest, not embedded in
       signed protocol frames
 
@@ -446,9 +449,13 @@ Feature: Builds reuse core store closures and generic artifacts with explicit GC
     And production wiring composes `RemoteBuildArtifactTransfer` with core
       `StoreDistributionService` for native closures and the generic artifact
       service for graph documents/opaque adapter content
-    And cross-node graph-document/opaque transfer fails typed
-      `artifact.unavailable` when `[artifacts]` is disabled; native closures
-      require neither `[artifacts]` nor `[cache]`
+    And cross-node graph-document/opaque transfer with remote builders fails
+      typed `artifact.unavailable` during dispatch/transfer when `[artifacts]`
+      is disabled; native closures require neither `[artifacts]` nor `[cache]`
+    And output publication TTL comes from
+      `[store.cleanup].published_root_ttl_secs`; accepted outputs stay
+      published until TTL while rejected/unservable results release serving
+      references
     And GC-root lease release is attempted on completion/failure/cancel;
       failure is logged best-effort and may leave roots requiring manual
       cleanup

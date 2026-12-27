@@ -8,14 +8,17 @@
 
 
 > **Amended 2026-12-27 (ADR-084):** federated builders require explicit
-> store serving (`store.serve` capability + `[store.serve].enabled`) and
-> explicit store trust/peer grants (`[store.trust].trusted_nodes`,
-> `[peers.<coordinator>].store_serve`/peer grants) rather than artifacts;
-> native Nix outputs are published/verified as store closures
-> (`StoreClosureRef`/`BuildContentRef`) with schema-v2 build state/messages
-> (`build-graph-v2`). Quotas, local admission order, fairness reservation and
-> no shared rollout authority are unchanged. Cross-node graph documents remain
-> generic artifact content.
+> node identity/enabled Iroh, store serving (`store.serve` capability +
+> `[store.serve].enabled`) and explicit store trust/peer grants
+> (`[store.trust].trusted_nodes`, `[peers.<coordinator>].store_serve`/peer
+> grants) rather than artifacts; native Nix outputs are published/verified as
+> store closures (`StoreClosureRef`/`BuildContentRef`) with schema-v2 build
+> state/messages (`build-graph-v2`), retained output acknowledgements and
+> publication TTL `[store.cleanup].published_root_ttl_secs`. Quotas, local
+> admission order, fairness reservation and no shared rollout authority are
+> unchanged. Cross-node graph documents remain generic artifact content and
+> fail typed `artifact.unavailable` during remote dispatch/transfer when
+> `[artifacts]` is disabled.
 
 ## Context
 

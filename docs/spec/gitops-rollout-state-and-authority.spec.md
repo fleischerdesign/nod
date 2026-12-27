@@ -21,7 +21,7 @@ Feature: Rollouts persist durable state in the shared state directory
     When a real GitOps rollout starts
     Then `<state-dir>/shared/gitops-rollout.json` is written atomically with
       mode 0660
-    And it carries schema_version 1, revision, plan_hash, normalized scope,
+    And it carries schema_version 2, revision, plan_hash, normalized scope,
       authority_epoch (> 0), phase, wave_index, build_groups, build_results,
       hosts, pending_permits, waves, optional plan snapshot, last_error,
       started_at and updated_at
@@ -31,11 +31,15 @@ Feature: Rollouts persist durable state in the shared state directory
       failed and aborted (only planned/building/activating/rolling_back are
       resumable)
     And build result states are pending, succeeded, failed and skipped with
-      closure path, builder/artifact provenance and failure
+      closure path, builder/store-closure provenance and failure
     And host states are pending, building, prepared, activating, permit_pending,
       deployed, unchanged, rolled_back, failed, skipped and unreachable with
-      current/target closures, detail, last health verdict and
-      last_permit_sequence
+      current/target closures, current_closure_digest, current_store_sources,
+      detail, last health verdict and last_permit_sequence
+    And current_closure_digest/current_store_sources are carried forward only
+      for same current closure across rollouts (bounded/validated like permit
+      store sources) and exposed in sync status for rollback permit
+      pre-population
     And pending_permits are keyed by host with host, signed permit and optional
       ack
 
@@ -43,8 +47,8 @@ Feature: Rollouts persist durable state in the shared state directory
     Given a state document with unsupported schema version, empty
       revision/plan_hash, zero epoch, invalid plan snapshot/hash, out-of-range
       wave_index, build-result key/target mismatch, pending permit binding
-      mismatch, invalid permit/ack, sequence above the host watermark or
-      invalid target permit history
+      mismatch, invalid permit/ack, invalid host closure digest/store sources,
+      sequence above the host watermark or invalid target permit history
     When state is loaded or saved
     Then it fails closed with `gitops.rollout_state_invalid`
     And saves normalize scope target ordering/all normalization before write

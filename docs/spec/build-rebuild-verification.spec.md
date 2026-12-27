@@ -47,7 +47,11 @@ is not an `auto` fallback path: `auto` fallback is limited to
    Evidence digests must match the recomputed digests. The step moves
    `OutputAvailable -> Ready` via `StepRebuildPending`, retaining the first
    evidence/digests and acquiring/reconciling GC roots (first result accepted
-   provisionally without importing its closure on the coordinator).
+   provisionally without importing its closure on the coordinator). The
+   acknowledgement sets `retain_outputs = true`, so the builder keeps its
+   GC-root leases and serving references active and resends the result instead
+   of marking it terminal; the first builder's closure publication remains
+   available for the retained output.
 3. The scheduler dispatches a second attempt explicitly excluding the first
    builder (and all earlier tried builders), alone rather than batched. If no
    independent second builder is eligible, the step fails typed with
@@ -62,9 +66,13 @@ is not an `auto` fallback path: `auto` fallback is limited to
    The final step keeps the first outputs, materializes the chosen closure
    delta on match, records the matching second builder, and transitions to
    `Verified` through `StepRebuildVerified`; mismatch fails/quarantines the
-   step and campaign before activation.
+   step and campaign before activation. The final acknowledgement has
+   `retain_outputs = false`, releasing the builder's retained GC-root leases;
+   accepted outputs stay published until the configured publication TTL while
+   rejected/unservable results release their serving references.
 5. Duplicate first/second results are acknowledged idempotently without
-   mutating state; failed/timed-out second attempts follow the normal retry
+   mutating state (a duplicate first retained result continues to request
+   `retain_outputs`); failed/timed-out second attempts follow the normal retry
    budget and exclude tried builders.
 
 Persisted `RebuildVerifyRecord` (`first_builder_node_id`, first lease/fence,
@@ -125,7 +133,11 @@ and resume validation; changed plan/verification policy is refused as
 - `crates/nod-infrastructure/tests/build_store_closure.rs`:
   `rebuild_verify_store_closure_digest_mismatch_quarantines_without_import`
   covers remote store-closure digest verification and mismatch quarantine with
-  artifacts disabled.
+  artifacts disabled; `retained_rebuild_result_ack_keeps_builder_gc_root_until_final_ack`
+  covers `retain_outputs` retention/final acknowledgement and accepted-output
+  publication retention. `build_distributed.rs` cached-output tests cover
+  signed-evidence verification against plan trust/local identity and rebuilding
+  forged/unsigned cached records.
 - `crates/nod-infrastructure/tests/build_distributed.rs`: Nix verifier
   content-addressed/rebuild/metadata-driven eligibility tests.
 - `crates/nod-infrastructure/tests/build_hardening.rs`: D4 input/output

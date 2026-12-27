@@ -130,9 +130,12 @@ Feature: The engine routes operations to local or remote node capability executo
 
   Scenario: builder selection
     Given an explicit remote builder host
-    Then the router uses the builder's `exec.build`
+    Then the router uses the builder's `exec.build` (remote builder roles
+      require identity and enabled Iroh)
     Given a remote target advertising `exec.build`
-    Then the target builds its own closure
+    Then the target builds its own closure and verifies it on the target; a
+      local/self closure is verified through a bound store-distribution service
+      (`capability.precondition` otherwise)
     Otherwise the local build provider builds and deployment transfers the
       closure through core store-path distribution (`store-path-v1`, ADR-084)
 

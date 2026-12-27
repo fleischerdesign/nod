@@ -60,7 +60,8 @@ Feature: Pull permits are optional signed protocol messages
   Scenario: message shapes and canonical signing
     Then `GitOpsPermit` carries permit_id, plan_hash, revision, target_host,
       action, expected_closure, expected_closure_digest, ordered
-      store_sources (max 8, each StoreClosureSource {node_id, source_ticket}),
+      store_sources (max 8, each StoreClosureSource {node_id, source_ticket};
+      tickets are public addressing metadata, not private keys/credentials),
       authority_epoch (> 0), sequence (> 0), optional tenant/trust_domain,
       issued_at, expires_at, nonce, signer and signature
     And fields are trimmed/bounded/control-free; expected_closure is a valid
@@ -178,8 +179,9 @@ Feature: Accepted permits execute locally in sequence under policy and trust
       summary digest before `exec.rollback`
     And failure fails the permit `gitops.pull_closure_unavailable` at stage
       `pull` without touching the current generation
-    And an empty/absent digest or closure skips the optional preflight and
-      executes local rollback
+    And an empty/absent digest or closure (for example older rollout state
+      without stored provenance) skips the optional preflight and executes
+      local rollback
 
   Scenario: activation, idempotency and health
     Given the closure is verified
@@ -273,8 +275,11 @@ Feature: The coordinator sends permits and observes target execution
     Given a permit result fails at pull, policy or authorization
     Then the host fails without a rollback permit
     Given activation or health fails and auto-rollback is enabled
-    Then the coordinator sends a signed rollback permit with the next sequence,
-      empty closure and sources, same plan hash/revision/epoch
+    Then the coordinator sends a signed rollback permit with the next sequence
+      and same plan hash/revision/epoch, populated from stored host
+      current_closure/current_closure_digest/current_store_sources provenance
+    And older rollout state without provenance yields empty closure/sources and
+      the target skips the optional preflight
     And it polls rollback execution/health
     And pre-activation failures never send rollback
     Given a pull target is offline/unreachable

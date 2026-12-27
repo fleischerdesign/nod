@@ -12,11 +12,14 @@
 > `expected_closure_digest` and persisted state schema version 2. Targets pull
 > store closures with core `store.pull` and check `[store.trust].trusted_nodes`;
 > `[artifacts]`/artifacts enablement is no longer required. Rollback permits
-> may carry a previous-closure digest and store sources for target preflight
-> (the worker delta-ensures/verifies them before `exec.rollback`; empty digest
-> and sources skip the optional preflight, and the coordinator's auto-rollback
-> currently sends empty values). The previous permit feature/v1 fields and
-> `PullArtifactSource` are removed; old permit state is rejected.
+> are populated from stored `GitOpsHostRollout` provenance
+> (`current_closure`/`current_closure_digest`/`current_store_sources`) for
+> target preflight; the worker delta-ensures/verifies the previous closure
+> before `exec.rollback`, while empty digest/closure skips the optional
+> preflight when older rollout state has no provenance. The previous permit
+> feature/v1 fields and `PullArtifactSource` are removed; old permit state is
+> rejected. Store source tickets are public addressing metadata, not secret
+> keys; permits/reports/events/audit still omit secret material.
 
 ## Context
 
@@ -199,10 +202,13 @@ chain, plan hash, capability `gitops.pull` and stage detail.
   with **no** rollback, and activation/health stages to the activation-failure
   path. Timeout fails the host (no silent success).
 - Auto-rollback for a pull target sends a signed rollback permit (next
-  sequence, empty closure/digest/sources, same plan hash/revision/epoch) when
-  enabled, persists it as pending, and polls to completion/health; a rollback
-  permit may optionally carry a previous closure/digest/sources for target
-  preflight. Pre-activation failures never send rollback.
+  sequence, same plan hash/revision/epoch) populated from the host's stored
+  `current_closure`/`current_closure_digest`/`current_store_sources`
+  provenance so the target can preflight the previous closure before
+  `exec.rollback`; old rollout state without provenance yields empty closure/
+  digest/sources and skips the optional preflight. The permit is persisted as
+  pending and polled to completion/health. Pre-activation failures never send
+  rollback.
 - Offline/unreachable targets fail permit delivery without silent success;
   pending is cleared and a later cycle retries with a new epoch/sequence
   (rollout state advancement). Push-configured targets continue to use the
@@ -277,7 +283,8 @@ chain, plan hash, capability `gitops.pull` and stage detail.
   `[store.trust].trusted_nodes` is authoritative; untrusted sources fail
   closed without transfer/activation.
 - **Carry secrets/credentials in permits** — store closures use signed
-  manifests/tickets and node identity; permits stay secret-free.
+  manifests, node identity and public addressing tickets (not private keys);
+  permits stay free of credentials/secrets.
 - **Require `gitops-permit-v2` for all peers** — would make permit negotiation
   mandatory; negotiated optional feature keeps non-permit peers functional,
   while permit exchange requires both sides on v2 and fails typed otherwise.

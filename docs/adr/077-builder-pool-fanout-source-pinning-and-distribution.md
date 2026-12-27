@@ -25,8 +25,12 @@
 > (`StoreClosureRef`/closure digest) over core `store.serve`/`store.pull`
 > (`store-path-v1`). Distribution source kinds are `builder_store`,
 > `executor_pull_from_builder`, `executor_serve` and optional deterministic
-> `earlier_wave_store` candidates; no whole-closure artifact, manifest hash or
-> artifact ticket is used for closures. Cache and artifacts are optional.
+> `earlier_wave_store` candidates; no whole-closure artifact or manifest hash
+> is used for closures. `source_ticket` is public addressing metadata, not a
+> secret. Remote builders and GitOps pull targets require identity/Iroh;
+> local/self closure verification requires a bound store-distribution service
+> (`capability.precondition` otherwise) and remote self-built targets are
+> verified on the target. Cache and artifacts are optional.
 > Quotas/pool placement/fan-out and pre-activation failure semantics are
 > unchanged; the G2 closure path below is superseded accordingly (see the
 > Distributed Build amendment for graph builds).
@@ -68,10 +72,10 @@ A pool expands deterministically over discovered inventory:
   exact-host selectors keep their declared order; duplicates are removed by
   candidate key.
 - A pool-eligible remote host is not self, admits `exec.build` (target build
-  requirement plus advertised/config `exec.build`), and for remote export has
-  `store.serve` capability and `[store.serve].enabled`. Remote builders
-  without core store serving are excluded from the pool; artifacts/cache are
-  not required.
+  requirement plus advertised/config `exec.build`), has node identity plus
+  enabled Iroh transport, and for remote export has `store.serve` capability
+  and `[store.serve].enabled`. Remote builders without identity/Iroh or core
+  store serving are excluded from the pool; artifacts/cache are not required.
 - `target` adds the target (local when self, else its remote build candidate
   only when `exec.build` is advertised/available).
 - Pool host primaries are balanced across sorted target names: target rank
@@ -131,16 +135,21 @@ semaphore; Nix parallelizes within one group/closure.
   `store_closure` is the signed `StoreClosureRef` (root, closure_digest,
   source_node_id, source_ticket).
 - Builders with core store serving publish each realized closure through
-  `StoreDistributionService::publish_closure` and attach the signed closure
-  reference/ticket; local executor builds publish only for distribution through
-  `store.serve`.
+  `StoreDistributionService::publish_closure` (TTL from
+  `[store.cleanup].published_root_ttl_secs`, default 86,400 s) and attach the
+  signed closure reference/public addressing ticket; accepted outputs remain
+  published until TTL while rejected/unservable outputs release publication;
+  local executor builds publish only for distribution through `store.serve`.
 - The executor verifies every remote result before distribution: target
   closure must equal the plan's declared output path, reported builder node id
   must equal the intended candidate, closure root must equal the realized
   path and the closure signer node id must equal the builder node id, and the
   closure digest must be valid. A remote target needs a store closure
-  reference and source ticket; missing/malformed/untrusted output fails that
-  target without activation.
+  reference and source ticket (public addressing metadata, not a secret);
+  missing/malformed/untrusted output fails that target without activation. A
+  local/self closure requires a bound store-distribution service
+  (`capability.precondition` otherwise); a remote self-built target is verified
+  on the target before adoption.
 - Build failures retry only the failed targets on the next ordered candidate
   (recording warnings/events and skipping already realized closures). A
   drift-free target is not built. Build/distribution failures are
@@ -152,7 +161,9 @@ semaphore; Nix parallelizes within one group/closure.
 before activation, in the order recorded by `GitOpsDistribution`:
 
 1. target == builder (target self-build) or local build on a self target:
-   already present (`target_existing`);
+   the closure is verified locally using the bound store-distribution service
+   (unbound runtimes fail `capability.precondition`; remote self-built targets
+   are verified on the target) and then already present (`target_existing`);
 2. local executor build for a remote target: executor publishes/serves its
    local closure and target pulls via `store.pull` (`executor_serve`); both
    executor serving and target `[store.trust]` checks apply;
@@ -198,12 +209,12 @@ Unit/mock tests cover pool expansion/eligibility, deterministic round-robin
 grouping, explicit builder precedence and failure isolation, per-group batch
 realization, max-parallel bound, retry of only failed targets on the next
 candidate, builder output/provenance/store-closure verification (wrong path,
-malformed closure reference, wrong builder node), distribution trust paths and
-typed refusals. The real five-VM check `vm-gitops-build` verifies pool plan
-output,
-pinned source provisioning, real batched `exec.build` fan-out across two
-builders, direct `store.pull` distribution/activation, fallback to the next
-builder when the primary stops, and pre-activation refusal when no artifact
+malformed closure reference, wrong builder node), local/self closure
+verification with bound/unbound services, distribution trust paths and typed
+refusals. The real five-VM check `vm-gitops-build` verifies pool plan
+output, pinned source provisioning, real batched `exec.build` fan-out across
+two builders, direct `store.pull` distribution/activation, fallback to the
+next builder when the primary stops, and pre-activation refusal when no store
 trust path exists.
 
 ## Consequences
