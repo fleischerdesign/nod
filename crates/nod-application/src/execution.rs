@@ -371,8 +371,10 @@ impl ExecutionRouter {
                     }
                     None => None,
                 };
-                self.verify_local_closure_complete(&closure_str, expected_digest.as_deref())
-                    .await?;
+                if host.is_self {
+                    self.verify_local_closure_complete(&closure_str, expected_digest.as_deref())
+                        .await?;
+                }
                 return Ok(());
             }
             let reference = provenance.store_closure.as_ref().ok_or_else(|| {
@@ -3040,6 +3042,14 @@ mod tests {
             matches!(error, NodError::StorePath { ref code, .. } if code == "store.closure.mismatch"),
             "{error:?}"
         );
+
+        // A remote target that built its own closure is verified on that
+        // target, not against this router's local store.
+        let remote_self_build = HostEntity::new("self", "nod-iroh:v1:ticket", false);
+        incomplete
+            .distribute_closure(&remote_self_build, &closure)
+            .await
+            .unwrap();
     }
 
     #[test]
