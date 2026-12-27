@@ -161,6 +161,115 @@ pub fn validate_verified_closure(
     Ok(digest)
 }
 
+/// Streaming final local closure verification over the disk-backed spool.
+///
+/// Memory stays bounded to a constant stream batch plus one decoded spool
+/// entry; the full closure is never materialized in memory.
+pub(crate) async fn verify_local_closure_spool(
+    nix: &dyn StorePathNixPort,
+    root: &str,
+    spool: &super::plan::ClosureSpool,
+    limits: &StorePathLimits,
+) -> Result<(), StorePathError> {
+    // 1) Exact requisites path set: merge the sorted stream with the spool.
+    let mut requisites = nix.query_requisites(root, limits).await?;
+    let mut reader = spool.reader()?;
+    let mut expected = reader.next_entry()?;
+    let mut missing = 0u64;
+    let mut extra = 0u64;
+    loop {
+        let Some(batch) = requisites.next_batch(1024).await? else {
+            break;
+        };
+        for path in batch {
+            let mut matched = false;
+            while let Some(entry) = expected.as_ref() {
+                match entry.path.as_str().cmp(path.as_str()) {
+                    std::cmp::Ordering::Equal => {
+                        expected = reader.next_entry()?;
+                        matched = true;
+                        break;
+                    }
+                    std::cmp::Ordering::Less => {
+                        missing = missing.saturating_add(1);
+                        expected = reader.next_entry()?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        extra = extra.saturating_add(1);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                extra = extra.saturating_add(1);
+            }
+        }
+    }
+    let _ = requisites.close().await;
+    while expected.is_some() {
+        missing = missing.saturating_add(1);
+        expected = reader.next_entry()?;
+    }
+    if missing > 0 || extra > 0 {
+        return Err(StorePathError::Closure(format!(
+            "local requisites closure for {root} does not match expected closure (missing {missing}, extra {extra})"
+        )));
+    }
+
+    // 2) Local store DB metadata must match each closure entry.
+    let mut closure = nix.query_closure(root, limits).await?;
+    let mut reader = spool.reader()?;
+    let mut expected = reader.next_entry()?;
+    let result: Result<(), StorePathError> = async {
+        while let Some(batch) = closure.next_batch(1024).await? {
+            for actual in batch {
+                let Some(entry) = expected.take() else {
+                    return Err(StorePathError::Closure(format!(
+                        "local closure contains extra path `{}`",
+                        actual.path
+                    )));
+                };
+                if actual.path != entry.path {
+                    return Err(StorePathError::Closure(format!(
+                        "local closure path `{}` does not match expected `{}`",
+                        actual.path, entry.path
+                    )));
+                }
+                if actual.nar_hash != entry.nar_hash || actual.nar_size != entry.nar_size {
+                    return Err(StorePathError::PathConflict(format!(
+                        "local store path `{}` NAR hash/size differs from verified closure entry",
+                        actual.path
+                    )));
+                }
+                if actual.references != entry.references
+                    || actual.deriver != entry.deriver
+                    || actual.ca != entry.ca
+                {
+                    return Err(StorePathError::PathConflict(format!(
+                        "local store path `{}` metadata differs from verified closure entry",
+                        actual.path
+                    )));
+                }
+                expected = reader.next_entry()?;
+            }
+        }
+        if expected.take().is_some() {
+            let mut count = 1u64;
+            while reader.next_entry()?.is_some() {
+                count = count.saturating_add(1);
+            }
+            return Err(StorePathError::Closure(format!(
+                "local closure for {root} is missing {count} paths"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    let _ = closure.close().await;
+    result
+}
+
 /// Final local closure verification: exact requisites path set via
 /// `nix-store --query --requisites`, and metadata (NAR hash/size, references,
 /// deriver, CA) via the local store DB stream.

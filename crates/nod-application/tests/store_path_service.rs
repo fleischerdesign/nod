@@ -1167,6 +1167,9 @@ struct FakeSourceInner {
     active_chunk_streams: usize,
     max_active_chunk_streams: usize,
     chunk_streams_opened: usize,
+    active_manifests: usize,
+    max_active_manifests: usize,
+    manifest_delay: Option<Duration>,
 }
 
 impl FakeSourcePort {
@@ -1182,6 +1185,9 @@ impl FakeSourcePort {
                 active_chunk_streams: 0,
                 max_active_chunk_streams: 0,
                 chunk_streams_opened: 0,
+                active_manifests: 0,
+                max_active_manifests: 0,
+                manifest_delay: None,
             })),
         }
     }
@@ -1207,6 +1213,15 @@ impl FakeSourcePort {
     fn chunk_stream_stats(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();
         (inner.chunk_streams_opened, inner.max_active_chunk_streams)
+    }
+
+    fn set_manifest_delay(&self, delay: Duration) {
+        self.inner.lock().unwrap().manifest_delay = Some(delay);
+    }
+
+    fn manifest_stats(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.active_manifests, inner.max_active_manifests)
     }
 }
 
@@ -1285,6 +1300,17 @@ impl StorePathManifestStream for TamperedManifestStream {
     }
 }
 
+struct ManifestActiveGuard {
+    inner: Arc<Mutex<FakeSourceInner>>,
+}
+
+impl Drop for ManifestActiveGuard {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.active_manifests = inner.active_manifests.saturating_sub(1);
+    }
+}
+
 #[async_trait]
 impl StorePathSourcePort for FakeSourcePort {
     async fn fetch_closure_page(
@@ -1333,12 +1359,16 @@ impl StorePathSourcePort for FakeSourcePort {
         request: &StorePathManifestRequest,
         _limits: &StorePathLimits,
     ) -> Result<Box<dyn StorePathManifestStream>, StorePathError> {
-        let (server, fault, client_peer) = {
+        let (server, fault, client_peer, delay) = {
             let mut inner = self.inner.lock().unwrap();
             inner.calls.push(format!(
                 "manifest:{}:{}",
                 source.node_id, request.store_path
             ));
+            inner.active_manifests = inner.active_manifests.saturating_add(1);
+            if inner.active_manifests > inner.max_active_manifests {
+                inner.max_active_manifests = inner.active_manifests;
+            }
             (
                 inner.servers.get(&source.node_id).cloned(),
                 inner
@@ -1347,8 +1377,15 @@ impl StorePathSourcePort for FakeSourcePort {
                     .cloned()
                     .unwrap_or(Fault::None),
                 inner.client_peer,
+                inner.manifest_delay,
             )
         };
+        let _manifest_guard = ManifestActiveGuard {
+            inner: self.inner.clone(),
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         match fault {
             Fault::Unavailable => return Err(StorePathError::Unavailable("source offline".into())),
             Fault::FeatureUnavailable => {
@@ -1551,6 +1588,29 @@ fn normal_fixture(source: &NodeKit) -> (String, String) {
         None,
     );
     (base, root)
+}
+
+fn fanout_fixture(source: &NodeKit, leaf_count: usize) -> (Vec<String>, String) {
+    let mut leaves = Vec::with_capacity(leaf_count);
+    for index in 0..leaf_count {
+        let name = format!("leaf-{index:02}");
+        leaves.push(source.nix.add_path(
+            &name,
+            format!("leaf-{index}-content").as_bytes(),
+            &[],
+            None,
+            None,
+        ));
+    }
+    let references: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let root = source.nix.add_path(
+        "fanout-root",
+        b"fanout-root-content",
+        &references,
+        None,
+        None,
+    );
+    (leaves, root)
 }
 
 async fn publish_source(
@@ -3717,4 +3777,316 @@ async fn stale_source_closure_fails_over_to_consistent_source() {
     assert_eq!(report.source_node_id, Some(source2.node_id));
     assert!(target_service.is_source_quarantined(source1.node_id));
     assert!(!target_service.is_source_quarantined(source2.node_id));
+}
+
+#[tokio::test]
+async fn parallel_path_pulls_bound_concurrency_deterministically_and_match_sequential_report() {
+    let source = NodeKit::new(1);
+    let target_seq = NodeKit::new(2);
+    let target_par = NodeKit::new(3);
+    let (leaves, root) = fanout_fixture(&source, 6);
+    let mut source_opts = server_options(
+        &source,
+        &[target_seq.node_id, target_par.node_id],
+        Vec::new(),
+    );
+    source_opts
+        .peer_grants
+        .insert(target_seq.node_id, StorePeerGrant::default());
+    source_opts
+        .peer_grants
+        .insert(target_par.node_id, StorePeerGrant::default());
+    let source_service = source.service(source_opts, None);
+    source_service
+        .publish_closure(&root, "test", None)
+        .await
+        .unwrap();
+
+    let ticket = format!("fake-ticket-{}", source.node_id);
+    let run = |target: &NodeKit, max_paths: usize| {
+        let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+        source_port.add_server(source.node_id, source_service.clone());
+        source_port.set_manifest_delay(Duration::from_millis(40));
+        let mut options = target_options(target, &[source.node_id]);
+        options.limits.transfer.max_parallel_paths = max_paths;
+        let service = target.service(
+            options,
+            Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+        );
+        let request = StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, &ticket)],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        };
+        async move {
+            let report = service.pull_closure(request).await.unwrap();
+            (report, source_port)
+        }
+    };
+
+    let (sequential, sequential_port) = run(&target_seq, 1).await;
+    let (_, sequential_max) = sequential_port.manifest_stats();
+    assert_eq!(sequential_max, 1, "max_parallel_paths=1 must serialize");
+    let (parallel, parallel_port) = run(&target_par, 3).await;
+    let (_, parallel_max) = parallel_port.manifest_stats();
+    assert!(
+        parallel_max > 1 && parallel_max <= 3,
+        "in-flight manifest work must be bounded by max_parallel_paths: {parallel_max}"
+    );
+    assert_eq!(parallel_max, 3);
+
+    // Sequential import order is strictly dependency order; parallel imports
+    // keep the referrer after every independent reference.
+    let sequential_order = target_seq.nix.import_order();
+    let mut expected_leaves = leaves.clone();
+    expected_leaves.sort();
+    let mut expected_order = expected_leaves.clone();
+    expected_order.push(root.clone());
+    assert_eq!(sequential_order, expected_order);
+    let parallel_order = target_par.nix.import_order();
+    assert_eq!(parallel_order.len(), 7);
+    assert_eq!(parallel_order.last(), Some(&root));
+    let imported_leaves: BTreeSet<String> = parallel_order
+        .iter()
+        .filter(|path| *path != &root)
+        .cloned()
+        .collect();
+    assert_eq!(imported_leaves, expected_leaves.into_iter().collect());
+    // Reports are identical regardless of schedule (counts, bytes, source,
+    // root and GC root), and both pull the same delta.
+    assert_eq!(sequential.paths_total, parallel.paths_total);
+    assert_eq!(sequential.paths_missing, parallel.paths_missing);
+    assert_eq!(sequential.paths_imported, parallel.paths_imported);
+    assert_eq!(
+        sequential.paths_already_present,
+        parallel.paths_already_present
+    );
+    assert_eq!(sequential.bytes_missing, parallel.bytes_missing);
+    assert_eq!(sequential.bytes_downloaded, parallel.bytes_downloaded);
+    assert_eq!(sequential.chunks_downloaded, parallel.chunks_downloaded);
+    assert_eq!(sequential.chunks_reused, parallel.chunks_reused);
+    assert_eq!(sequential.source_node_id, parallel.source_node_id);
+    assert_eq!(sequential.gc_root, parallel.gc_root);
+    assert_eq!(target_seq.gc.active_count(), 0);
+    assert_eq!(target_par.gc.active_count(), 0);
+    assert!(target_seq.staging.temp_files().is_empty());
+    assert!(target_par.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn parallel_scheduler_preserves_deep_chain_dependency_order() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let mut chain = Vec::new();
+    for index in 0..24usize {
+        let name = format!("chain-{index:02}");
+        let references: Vec<&str> = chain
+            .last()
+            .map(|previous: &String| vec![previous.as_str()])
+            .unwrap_or_default();
+        chain.push(source.nix.add_path(
+            &name,
+            format!("chain-content-{index}").as_bytes(),
+            &references,
+            None,
+            None,
+        ));
+    }
+    let root = chain.last().cloned().unwrap();
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(15));
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 8;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 24);
+    assert_eq!(report.paths_imported, 24);
+    let (_, max_active) = source_port.manifest_stats();
+    assert_eq!(max_active, 1, "a chain has no independent ready paths");
+    assert_eq!(target.nix.import_order(), chain);
+}
+
+#[tokio::test]
+async fn parallel_scheduler_imports_cycles_sequentially_in_deterministic_order() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let cyc_a = path("cyc-a");
+    let cyc_b = path("cyc-b");
+    source
+        .nix
+        .add_path("cyc-a", b"cycle-a-content", &[&cyc_b], None, None);
+    source
+        .nix
+        .add_path("cyc-b", b"cycle-b-content", &[&cyc_a], None, None);
+    let root = source
+        .nix
+        .add_path("cycle-root", b"cycle-root-content", &[&cyc_a], None, None);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(20));
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 4;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 3);
+    let (_, max_active) = source_port.manifest_stats();
+    assert_eq!(
+        max_active, 1,
+        "cycle fallback group must import sequentially"
+    );
+    assert_eq!(target.nix.import_order(), vec![cyc_a, cyc_b, root.clone()]);
+    assert_eq!(target.gc.active_count(), 0);
+    assert!(target.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn parallel_path_failures_fallback_and_quarantine_are_isolated() {
+    let source1 = NodeKit::new(1);
+    let source2 = NodeKit::new(3);
+    let target = NodeKit::new(2);
+    let (_, root) = fanout_fixture(&source1, 2);
+    let (_, root2) = fanout_fixture(&source2, 2);
+    assert_eq!(root, root2);
+    let service1 = publish_source(&source1, target.node_id, &root).await;
+    let service2 = publish_source(&source2, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source1.node_id, service1);
+    source_port.add_server(source2.node_id, service2);
+    source_port.set_manifest_delay(Duration::from_millis(10));
+    source_port.set_fault(source1.node_id, Fault::TamperChunkOnce);
+    let mut options = target_options(&target, &[source1.node_id, source2.node_id]);
+    options.limits.transfer.max_parallel_paths = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![
+                source_option(source1.node_id, "fake-ticket-1"),
+                source_option(source2.node_id, "fake-ticket-3"),
+            ],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 3);
+    assert_eq!(report.source_node_id, Some(source2.node_id));
+    assert!(target_service.is_source_quarantined(source1.node_id));
+    assert!(!target_service.is_source_quarantined(source2.node_id));
+    assert_eq!(target.nix.import_order().len(), 3);
+    assert_eq!(target.nix.import_order().last(), Some(&root));
+    assert_eq!(target.gc.active_count(), 0);
+    assert!(target.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn parallel_path_failure_keeps_completed_paths_without_partial_imports() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (leaves, root) = fanout_fixture(&source, 2);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(10));
+    target.nix.fail_import_for(&leaves[1]);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let error = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "store.import");
+    assert!(target.nix.metadata(&leaves[0]).is_some());
+    assert!(target.nix.metadata(&leaves[1]).is_none());
+    assert!(target.nix.metadata(&root).is_none());
+    assert_eq!(target.gc.active_count(), 0);
+    assert!(target.gc.persistent_roots().is_empty());
+    assert!(target.staging.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn parallel_cancellation_stops_scheduling_and_finishes_inflight_imports_safely() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (leaves, root) = fanout_fixture(&source, 4);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_manifest_delay(Duration::from_millis(15));
+    let cancel = StorePathCancellation::new();
+    let cancel_hook = cancel.clone();
+    let seen_imports = Arc::new(AtomicU64::new(0));
+    let seen_hook = seen_imports.clone();
+    target.nix.set_import_hook(Arc::new(move |_| {
+        seen_hook.fetch_add(1, Ordering::SeqCst);
+        cancel_hook.cancel();
+    }));
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let error = target_service
+        .pull_closure_controlled(
+            StoreClosurePullRequest {
+                sources: vec![source_option(source.node_id, "fake-ticket-1")],
+                root: root.clone(),
+                closure_digest: None,
+                idempotency_key: None,
+            },
+            cancel,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "store.cancelled");
+    let imported = seen_imports.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&imported), "in-flight imports: {imported}");
+    assert!(target.nix.metadata(&leaves[2]).is_none());
+    assert!(target.nix.metadata(&leaves[3]).is_none());
+    assert!(target.nix.metadata(&root).is_none());
+    assert!(target.gc.persistent_roots().is_empty());
+    assert_eq!(target.gc.active_count(), 0);
+    assert!(target.staging.temp_files().is_empty());
 }

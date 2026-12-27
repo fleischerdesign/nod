@@ -5,6 +5,7 @@
 pub mod distribution;
 pub mod fetch_plan;
 pub mod locks;
+pub mod plan;
 pub mod pull;
 pub mod serve;
 pub mod verify;

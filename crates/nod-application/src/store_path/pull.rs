@@ -5,9 +5,13 @@
 //! GC-root registration, idempotency journal and reports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use futures_util::future::join_all;
 
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::idempotency::{JournalError, JournalOutcome, JournalState, OperationJournal};
@@ -16,17 +20,18 @@ use nod_domain::ports::store_path::{
     StorePathChunkStream, StorePathSourcePort, StorePathStagingPort,
 };
 use nod_domain::store_path::{
-    path_hash_key, topological_order, validate_nix_store_path, ClosurePageValidator,
-    StoreClosureBinding, StoreClosureEntry, StoreClosurePage, StoreClosurePageRequest,
-    StoreClosurePullRequest, StorePathCancellation, StorePathChunkRequest, StorePathError,
-    StorePathGcLease, StorePathLimits, StorePathManifest, StorePathManifestRequest,
-    StorePathProgress, StorePathProgressCallback, StorePathScope, StorePathSource,
-    StorePathStageLease, StorePathValidity, StorePullReport, StoreTrustPolicy,
+    path_hash_key, validate_nix_store_path, ClosurePageValidator, StoreClosureBinding,
+    StoreClosureEntry, StoreClosurePage, StoreClosurePageRequest, StoreClosurePullRequest,
+    StorePathCancellation, StorePathChunkRequest, StorePathError, StorePathGcLease,
+    StorePathGcLeaseEntry, StorePathLeaseKind, StorePathLimits, StorePathManifest,
+    StorePathManifestRequest, StorePathProgress, StorePathProgressCallback, StorePathScope,
+    StorePathSource, StorePathStageLease, StorePathValidity, StorePullReport, StoreTrustPolicy,
 };
 use nod_domain::time::now;
 
-use super::fetch_plan::{chunk_batches, ordered_sources, staging_overhead, sum_missing_bytes};
-use super::verify::{fetch_verified_manifest, validate_verified_closure, verify_local_closure};
+use super::fetch_plan::{chunk_batches, ordered_sources, staging_overhead};
+use super::plan::{ClosurePlan, ClosureSpool, ClosureSpoolWriter};
+use super::verify::{fetch_verified_manifest, verify_local_closure_spool};
 use super::StoreDistributionService;
 
 struct PullJournalKey {
@@ -39,7 +44,7 @@ enum PullBegin {
 }
 
 pub(crate) struct VerifiedClosure {
-    pub(crate) entries: Vec<StoreClosureEntry>,
+    pub(crate) spool: Arc<ClosureSpool>,
     pub(crate) digest: ArtifactHash,
     pub(crate) source_node_id: NodeId,
 }
@@ -55,7 +60,6 @@ struct PullCounters {
     chunks_reused: u64,
     source_node_id: Option<NodeId>,
     gc_root: Option<String>,
-    import_leases: Vec<StorePathGcLease>,
 }
 
 struct PathOutcome {
@@ -66,6 +70,120 @@ struct PathOutcome {
     chunks_reused: u64,
     source_node_id: NodeId,
     import_lease: Option<StorePathGcLease>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EncodedLeaseEntry {
+    store_path: String,
+    root_link: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EncodedLease {
+    lease_id: String,
+    export: bool,
+    entries: Vec<EncodedLeaseEntry>,
+}
+
+/// Disk-backed log of temporary per-path import GC-root leases. Keeping the
+/// log on disk bounds pull memory while every imported path stays pinned
+/// until final closure verification/root registration.
+struct ImportLeaseLog {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    count: u64,
+}
+
+impl ImportLeaseLog {
+    fn create(path: PathBuf) -> Result<Self, StorePathError> {
+        let file = File::create(&path).map_err(|error| {
+            StorePathError::Io(format!("cannot create import lease log: {error}"))
+        })?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::new(file)),
+            count: 0,
+        })
+    }
+
+    fn append(&mut self, lease: &StorePathGcLease) -> Result<(), StorePathError> {
+        let encoded = EncodedLease {
+            lease_id: lease.lease_id.clone(),
+            export: matches!(lease.kind, StorePathLeaseKind::Export),
+            entries: lease
+                .entries
+                .iter()
+                .map(|entry| EncodedLeaseEntry {
+                    store_path: entry.store_path.clone(),
+                    root_link: entry.root_link.clone(),
+                })
+                .collect(),
+        };
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| StorePathError::Io("import lease log is already closed".into()))?;
+        let line = serde_json::to_vec(&encoded)
+            .map_err(|error| StorePathError::Invalid(error.to_string()))?;
+        writer
+            .write_all(&line)
+            .and_then(|_| writer.write_all(b"\n"))
+            .map_err(|error| {
+                StorePathError::Io(format!("cannot write import lease log: {error}"))
+            })?;
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    async fn release_all(&mut self, gc: &dyn nod_domain::ports::store_path::StorePathGcLeasePort) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+        }
+        if self.count == 0 {
+            return;
+        }
+        self.count = 0;
+        let Ok(file) = File::open(&self.path) else {
+            return;
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let Ok(encoded) = serde_json::from_str::<EncodedLease>(&line) else {
+                        continue;
+                    };
+                    let lease = StorePathGcLease {
+                        lease_id: encoded.lease_id,
+                        kind: if encoded.export {
+                            StorePathLeaseKind::Export
+                        } else {
+                            StorePathLeaseKind::Import
+                        },
+                        entries: encoded
+                            .entries
+                            .into_iter()
+                            .map(|entry| StorePathGcLeaseEntry {
+                                store_path: entry.store_path,
+                                root_link: entry.root_link,
+                            })
+                            .collect(),
+                    };
+                    let _ = gc.release_lease(&lease).await;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ImportLeaseLog {
+    fn drop(&mut self) {
+        self.writer.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn normalize_io(error: StorePathError) -> StorePathError {
@@ -278,7 +396,7 @@ impl StoreDistributionService {
         let root_lock = super::locks::lock_root(&*self.ports.locks, root, lock_timeout).await?;
         cancellation.check()?;
 
-        // 1) Fetch and verify the signed closure graph.
+        // 1) Fetch and verify the signed closure graph into the disk spool.
         let verified = self
             .fetch_verified_closure(
                 root,
@@ -289,112 +407,145 @@ impl StoreDistributionService {
             )
             .await?;
         cancellation.check()?;
+        let total_paths = verified.spool.count();
 
-        // 2) Compute the local delta in dependency order.
+        // 2) Build the disk-backed local delta and dependency plan.
         emit_progress(
             progress,
             StorePathProgress {
                 phase: nod_domain::store_path::StorePathPhase::Plan,
-                paths_total: verified.entries.len() as u64,
+                paths_total: total_paths,
                 ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Plan)
             },
         );
-        let order = topological_order(&verified.entries)?;
-        let mut present_count = 0u64;
-        let mut missing: Vec<StoreClosureEntry> = Vec::new();
-        for index in order {
-            cancellation.check()?;
-            let entry = &verified.entries[index];
-            match self.ports.nix.path_validity(&entry.path, entry).await? {
-                StorePathValidity::Valid => present_count += 1,
-                StorePathValidity::Conflict => {
-                    return Err(StorePathError::PathConflict(format!(
-                        "local store path `{}` has a different NAR hash than the verified closure",
-                        entry.path
-                    )))
-                }
-                StorePathValidity::Missing | StorePathValidity::Invalid => {
-                    missing.push(entry.clone());
-                }
-            }
-        }
-        let missing_bytes = sum_missing_bytes(&missing)?;
+        let max_parallel_paths = self.options.limits.transfer.max_parallel_paths.max(1);
+        let mut plan = ClosurePlan::build(
+            Arc::clone(&verified.spool),
+            &*self.ports.nix,
+            max_parallel_paths,
+            cancellation,
+        )
+        .await?;
+        let stats = plan.stats().clone();
         let mut counters = PullCounters {
-            paths_total: verified.entries.len() as u64,
-            paths_missing: missing.len() as u64,
+            paths_total: total_paths,
+            paths_missing: stats.missing,
             paths_imported: 0,
-            paths_already_present: present_count,
-            bytes_missing: missing_bytes,
+            paths_already_present: stats.present,
+            bytes_missing: stats.bytes_missing,
             bytes_downloaded: 0,
             chunks_downloaded: 0,
             chunks_reused: 0,
             source_node_id: Some(verified.source_node_id),
             gc_root: None,
-            import_leases: Vec::new(),
         };
+        let mut lease_log = ImportLeaseLog::create(verified.spool.derive_path("import-leases"))
+            .map_err(normalize_io)?;
         let result: Result<StorePullReport, StorePathError> = async {
-
             // 3) Disk/staging preflight before any download.
-            if !missing.is_empty() {
-                let sizes: Vec<u64> = missing.iter().map(|entry| entry.nar_size).collect();
+            if stats.missing > 0 {
                 let overhead = staging_overhead(
-                    &sizes,
-                    self.options.limits.transfer.max_parallel_paths,
+                    &stats.largest_missing_sizes,
+                    max_parallel_paths,
                 );
-                let required = missing_bytes.saturating_add(overhead);
+                let required = stats.bytes_missing.saturating_add(overhead);
                 let available = self.ports.nix.available_bytes().await?;
                 if available < required {
                     return Err(StorePathError::DiskSpace { required, available });
                 }
-                let stats = self.ports.staging.stats().await?;
-                if stats.effective_max_bytes > 0 {
-                    let used = stats
+                let staging = self.ports.staging.stats().await?;
+                if staging.effective_max_bytes > 0 {
+                    let used = staging
                         .used_bytes
-                        .saturating_add(stats.reserved_bytes)
-                        .saturating_add(missing_bytes);
-                    if used > stats.effective_max_bytes {
+                        .saturating_add(staging.reserved_bytes)
+                        .saturating_add(stats.bytes_missing);
+                    if used > staging.effective_max_bytes {
                         return Err(StorePathError::StagingQuota(format!(
                             "staging quota would be exceeded: used {} + reserved {} + missing {} > {}",
-                            stats.used_bytes, stats.reserved_bytes, missing_bytes, stats.effective_max_bytes
+                            staging.used_bytes,
+                            staging.reserved_bytes,
+                            stats.bytes_missing,
+                            staging.effective_max_bytes
                         )));
                     }
                 }
             }
 
-            // 4) Per missing path: manifest/chunks/assembly/import in dependency order.
-            let mut preferred_source = Some(verified.source_node_id);
-            for entry in &missing {
+            // 4) Schedule independent ready paths concurrently in
+            // deterministic path order, bounded by max_parallel_paths.
+            while plan.remaining() > 0 {
                 cancellation.check()?;
-                let outcome = self
-                    .process_missing_path(
-                        root,
-                        verified.digest,
-                        entry,
-                        sources,
-                        &mut preferred_source,
-                        cancellation,
-                        progress,
-                    )
-                    .await?;
-                counters.source_node_id = Some(outcome.source_node_id);
-                counters.bytes_downloaded = counters
-                    .bytes_downloaded
-                    .saturating_add(outcome.bytes_downloaded);
-                counters.chunks_downloaded = counters
-                    .chunks_downloaded
-                    .saturating_add(outcome.chunks_downloaded);
-                counters.chunks_reused = counters.chunks_reused.saturating_add(outcome.chunks_reused);
-                if outcome.imported {
-                    counters.paths_imported += 1;
+                let batch = plan.take_ready_batch(max_parallel_paths)?;
+                if batch.is_empty() {
+                    return Err(StorePathError::Closure(
+                        "store-path scheduler stalled with missing paths remaining".into(),
+                    ));
                 }
-                if outcome.already_present {
-                    counters.paths_already_present += 1;
+                let tasks = batch.into_iter().map(|(index, entry)| {
+                    let sources = sources.to_vec();
+                    let cancellation = cancellation.clone();
+                    let progress = progress.clone();
+                    async move {
+                        let outcome = self
+                            .process_missing_path(
+                                root,
+                                verified.digest,
+                                &entry,
+                                &sources,
+                                Some(verified.source_node_id),
+                                &cancellation,
+                                &progress,
+                            )
+                            .await;
+                        (index, outcome)
+                    }
+                });
+                let outcomes = join_all(tasks).await;
+                let mut first_error: Option<StorePathError> = None;
+                let mut cancelled = false;
+                for (_, outcome) in &outcomes {
+                    match outcome {
+                        Ok(path_outcome) => {
+                            if let Some(lease) = &path_outcome.import_lease {
+                                lease_log.append(lease)?;
+                            }
+                        }
+                        Err(StorePathError::Cancelled) => {
+                            cancelled = true;
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error.clone());
+                            }
+                        }
+                    }
                 }
-                if let Some(lease) = outcome.import_lease {
-                    counters.import_leases.push(lease);
+                if cancelled || cancellation.is_cancelled() {
+                    return Err(StorePathError::Cancelled);
+                }
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+                for (index, outcome) in outcomes {
+                    let outcome = outcome?;
+                    counters.source_node_id = Some(outcome.source_node_id);
+                    counters.bytes_downloaded = counters
+                        .bytes_downloaded
+                        .saturating_add(outcome.bytes_downloaded);
+                    counters.chunks_downloaded = counters
+                        .chunks_downloaded
+                        .saturating_add(outcome.chunks_downloaded);
+                    counters.chunks_reused =
+                        counters.chunks_reused.saturating_add(outcome.chunks_reused);
+                    if outcome.imported {
+                        counters.paths_imported += 1;
+                    }
+                    if outcome.already_present {
+                        counters.paths_already_present += 1;
+                    }
+                    plan.complete(index)?;
                 }
                 if cancellation.is_cancelled() {
-                    self.release_import_leases(&counters.import_leases).await;
                     return Err(StorePathError::Cancelled);
                 }
             }
@@ -408,27 +559,17 @@ impl StoreDistributionService {
                 paths_done: counters.paths_total,
                 ..StorePathProgress::new(nod_domain::store_path::StorePathPhase::Verify)
             });
-            if let Err(error) = verify_local_closure(
+            verify_local_closure_spool(
                 &*self.ports.nix,
                 root,
-                &verified.entries,
+                &verified.spool,
                 &self.options.limits.paths,
             )
-            .await
-            {
-                self.release_import_leases(&counters.import_leases).await;
-                return Err(error);
-            }
+            .await?;
 
             // 6) Register the persistent GC root, then release temporary pins.
-            let gc_root = match self.ports.gc_leases.register_persistent_root(root).await {
-                Ok(link) => link,
-                Err(error) => {
-                    self.release_import_leases(&counters.import_leases).await;
-                    return Err(error);
-                }
-            };
-            self.release_import_leases(&counters.import_leases).await;
+            let gc_root = self.ports.gc_leases.register_persistent_root(root).await?;
+            lease_log.release_all(&*self.ports.gc_leases).await;
             counters.gc_root = Some(gc_root.clone());
             drop(root_lock);
 
@@ -450,15 +591,9 @@ impl StoreDistributionService {
         }
         .await;
         if result.is_err() {
-            self.release_import_leases(&counters.import_leases).await;
+            lease_log.release_all(&*self.ports.gc_leases).await;
         }
         result
-    }
-
-    async fn release_import_leases(&self, leases: &[StorePathGcLease]) {
-        for lease in leases {
-            let _ = self.ports.gc_leases.release_lease(lease).await;
-        }
     }
 
     pub(crate) async fn fetch_verified_closure(
@@ -497,15 +632,11 @@ impl StoreDistributionService {
                     Ok(validator) => validator,
                     Err(error) => return Err(error),
                 };
-            let spool_path = match self.ports.staging.create_temp_path("closure-spool").await {
-                Ok(path) => path,
+            let mut writer = match ClosureSpoolWriter::create(&*self.ports.staging).await {
+                Ok(writer) => writer,
                 Err(error) => return Err(normalize_io(error)),
             };
             let spool_result: Result<VerifiedClosure, StorePathError> = async {
-                let mut file = std::fs::File::create(&spool_path).map_err(|error| {
-                    StorePathError::Io(format!("cannot create closure spool: {error}"))
-                })?;
-                let mut entries: Vec<StoreClosureEntry> = Vec::new();
                 let mut offset = 0u64;
                 let mut pages = 0u64;
                 let mut validator = validator;
@@ -529,14 +660,7 @@ impl StoreDistributionService {
                         ));
                     }
                     for entry in accepted {
-                        let line = serde_json::to_vec(entry)
-                            .map_err(|error| StorePathError::Invalid(error.to_string()))?;
-                        file.write_all(&line)
-                            .and_then(|_| file.write_all(b"\n"))
-                            .map_err(|error| {
-                                StorePathError::Io(format!("cannot write closure spool: {error}"))
-                            })?;
-                        entries.push(entry.clone());
+                        writer.push(entry)?;
                     }
                     emit_progress(
                         progress,
@@ -558,25 +682,16 @@ impl StoreDistributionService {
                         )
                     })?;
                 }
-                file.flush().map_err(|error| {
-                    StorePathError::Io(format!("cannot flush closure spool: {error}"))
-                })?;
                 let page_digest = validator.finish()?;
-                let digest = validate_verified_closure(
-                    root,
-                    &entries,
-                    limits,
-                    expected_digest,
-                    page_digest,
-                )?;
+                let spool = writer.finish()?;
+                let digest = spool.validate_verified(root, limits, expected_digest, page_digest)?;
                 Ok(VerifiedClosure {
-                    entries,
+                    spool: Arc::new(spool),
                     digest,
                     source_node_id: source.node_id,
                 })
             }
             .await;
-            let _ = self.ports.staging.remove_temp_path(&spool_path).await;
             match spool_result {
                 Ok(verified) => return Ok(verified),
                 Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
@@ -604,7 +719,7 @@ impl StoreDistributionService {
         closure_digest: ArtifactHash,
         entry: &StoreClosureEntry,
         sources: &[StorePathSource],
-        preferred_source: &mut Option<NodeId>,
+        preferred_source: Option<NodeId>,
         cancellation: &StorePathCancellation,
     ) -> Result<(StorePathManifest, NodeId), StorePathError> {
         let Some(source_port) = self.ports.source.clone() else {
@@ -614,7 +729,7 @@ impl StoreDistributionService {
         };
         let mut last_error: Option<StorePathError> = None;
         let now_ts = now();
-        let mut preferred = *preferred_source;
+        let mut preferred = preferred_source;
         let mut failed_sources: BTreeSet<NodeId> = BTreeSet::new();
         loop {
             cancellation.check()?;
@@ -668,7 +783,6 @@ impl StoreDistributionService {
                 .await
                 {
                     Ok((manifest, _header)) => {
-                        *preferred_source = Some(source.node_id);
                         return Ok((manifest, source.node_id));
                     }
                     Err(StorePathError::Cancelled) => return Err(StorePathError::Cancelled),
@@ -699,7 +813,7 @@ impl StoreDistributionService {
         closure_digest: ArtifactHash,
         entry: &StoreClosureEntry,
         sources: &[StorePathSource],
-        preferred_source: &mut Option<NodeId>,
+        preferred_source: Option<NodeId>,
         cancellation: &StorePathCancellation,
         progress: &Option<StorePathProgressCallback>,
     ) -> Result<PathOutcome, StorePathError> {

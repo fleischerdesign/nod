@@ -52,30 +52,31 @@ impl StoreDistributionService {
             )
             .await?;
         let root_entry = verified
-            .entries
-            .iter()
-            .find(|entry| entry.path == reference.root)
+            .spool
+            .entry_for_path(&reference.root)?
             .ok_or_else(|| {
                 StorePathError::Closure("verified closure does not contain its root".into())
-            })?
-            .clone();
+            })?;
         // Verify every path manifest and chunk stream without importing.
         let source_port = self.ports.source.clone().ok_or_else(|| {
             StorePathError::Unavailable("no store-path source transport is configured".into())
         })?;
         let mut preferred_source = Some(verified.source_node_id);
-        for entry in &verified.entries {
+        let entry_count = verified.spool.count();
+        for index in 0..entry_count {
             cancellation.check()?;
-            let (manifest, _source_node) = self
+            let entry = verified.spool.entry_at(index)?;
+            let (manifest, source_node) = self
                 .fetch_manifest_with_fallback(
                     &reference.root,
                     reference.closure_digest,
-                    entry,
+                    &entry,
                     &sources,
-                    &mut preferred_source,
+                    preferred_source,
                     &cancellation,
                 )
                 .await?;
+            preferred_source = Some(source_node);
             let manifest_hash = manifest.manifest_hash()?;
             let request = StorePathChunkRequest {
                 request_id: self.next_request_id("verify-chunk"),
