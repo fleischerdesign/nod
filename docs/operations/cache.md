@@ -73,10 +73,13 @@ without migration.
   default-deny. `expected_capabilities` determine the tiers offered by that
   peer (`store.serve` Tier 0, `cache.peer` Tier 1b, `cache.serve` Tier 2).
   Optional per-peer `max_concurrent_requests` (1..=256) and
-  `max_bytes_per_sec` cap load; enabled peer tiers are bounded further by
-  `[store.serve] max_concurrent_exports`/rate/bandwidth and `[cache.fetch]`
-  limits. `[peers.<name>].store_serve = true` grants core store-path serving
-  (independent of cache namespaces).
+  `max_bytes_per_sec` cap core and cache serving load; enabled peer tiers are
+  bounded further by `[store.serve] max_concurrent_exports`/rate/bandwidth,
+  `[cache.peer]` request-rate/bandwidth caps and `[cache.fetch]` limits.
+  `[peers.<name>].store_serve = true` grants core store-path serving
+  (independent of cache namespaces). Iroh endpoint tickets are public
+  addressing metadata (node id plus addresses/relay), not private keys or
+  credentials.
 - Tier 1b (optional peer cache) is opt-in on nodes with spare capacity:
   `[cache.peer] enabled = true`, non-empty `namespaces`, hard
   `max_bytes`/`max_disk_percent`, `ttl_secs`, `max_manifests`,
@@ -363,7 +366,7 @@ Revocation (compromise/emergency):
   provider-native bucket backup, auth file if HTTP is enabled (hashed secrets),
   S3 credential files/environment configuration, policy files and audit state
   per node. Never paste private keys, plaintext tokens or S3 secrets into
-  tickets/logs.
+  logs; Iroh tickets are public addressing metadata, not secret credentials.
 
 ## Scrub, repair and schedule
 
@@ -400,8 +403,10 @@ Revocation (compromise/emergency):
 
 - **Quotas:** `[cache.quota]` (`max_bytes`, `max_manifests`, `max_chunks`,
   `max_pins`) and `[cache.limits]` are hard fail-closed bounds checked before
-  writes. Staging (`[cache.stage]`) and Tier 1b (`[cache.peer]`) have their own
-  quotas/eviction. S3 object storage still enforces namespace quotas in
+  writes. `[cache.limits].max_chunks` defaults to 633,102 (aligned with
+  `max_manifest_bytes` / minimum canonical chunk descriptor size); the quota
+  `max_chunks` remains 1,000,000. Staging (`[cache.stage]`) and Tier 1b
+  (`[cache.peer]`) have their own quotas/eviction. S3 object storage still enforces namespace quotas in
   metadata; `available_bytes` preflight checks the local filesystem (staging/
   temp/state), not bucket capacity. `nod cache status --json` reports
   `used_bytes`, `quota`, `available_bytes`, counts and `metrics`.

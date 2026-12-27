@@ -36,7 +36,14 @@ Feature: Cache content is only accepted and served under namespace trust policy
       provenance.builder_node_id
     And non-CA Nix paths require a valid Nix store-path fingerprint signature
       by a trusted Nix public key verified through the shared store-path trust
-      verifier; CA paths are exempt
+      verifier
+    And CA paths are exempt only under strict CA validation: canonical
+      `text:sha256:`, `fixed:sha256:` or `fixed:r:sha256:` bound to the
+      store-path derivation, `fixed:r` equal to the NAR hash, and flat/text
+      paths requiring a verified raw-content digest before exemption; the
+      content-proof API exists, while cache paths calling the no-content
+      verifier fail flat/text CA paths closed when Nix signature verification
+      is active
     And unsigned content is accepted only with explicit allow_unsigned
     And revoked key names/trusted keys from namespace key state are excluded
       through shared verification and fail closed (`cache.trust.nix`) when

@@ -53,7 +53,10 @@ Feature: Cache content is addressed by verified chunks and canonical manifests
     And chunk lengths sum to nar_size and each chunk respects the chunking
       max and configured limits
     And canonical bytes are deterministic and strict parsing rejects unknown
-      fields and malformed paths/CA/Nix signatures
+      fields and malformed paths/CA/Nix signatures; CA fields accept only
+      canonical `text:sha256:`, `fixed:sha256:` or `fixed:r:sha256:` bound to
+      the store-path derivation, with `fixed:r` NAR-hash equality and
+      flat/text raw-content proof required before CA exemption
     And signing covers canonical JSON excluding only signature, and verification
       checks the signature against serving_node_id
     And manifest_hash is BLAKE3-256 of canonical manifest bytes including the
@@ -107,7 +110,8 @@ Feature: Every cache object and operation is namespace-scoped and bounded
     Then quotas bound bytes, active manifests, distinct chunks and pins
       (defaults 10 GiB, 100000 manifests, 1000000 chunks, 10000 pins)
     And limits bound max_nar_bytes (8 GiB), max_chunk_bytes (1 MiB default),
-      max_chunks (1000000 default), max_manifest_bytes (64 MiB),
+      max_chunks (633102 default, aligned with max_manifest_bytes / minimum
+      canonical chunk descriptor size), max_manifest_bytes (64 MiB),
       max_narinfo_bytes (1 MiB) and max_closure_paths (100000)
     And quota/limit violations are rejected before commit or write
     And chunking max must not exceed max_chunk_bytes

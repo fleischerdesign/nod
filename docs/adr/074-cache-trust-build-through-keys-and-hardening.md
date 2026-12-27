@@ -14,7 +14,13 @@
 > cache namespace external in index/auth scope. Core `[store.trust]` carries
 > explicit revoked Nix keys; cache key lifecycle/revocation state,
 > conflict/PoP/trusted_builders/allow_unsigned policy, signing re-sign-on-read,
-> S3, scrub/repair and build-through remain cache policy/features.
+> S3, scrub/repair and build-through remain cache policy/features. Cache trust
+> shares strict CA validation: canonical `text:sha256:`/`fixed:sha256:`/
+> `fixed:r:sha256:` bound to the store-path derivation, `fixed:r` NAR-hash
+> binding, and verified raw-content digest proof for flat/text CA paths
+> (`verify_nix_signatures_with_revoked_and_content`); when Nix signature
+> verification is active, cache paths calling the no-content verifier fail
+> flat/text CA paths closed.
 
 ## Context
 
@@ -47,9 +53,13 @@ not become a hosted SaaS or depend on a cloud provider for tests.
   `trusted_builders` when that list is non-empty. Provenance
   `builder_node_id` is also checked against trusted builders. Nix signatures
   cover the canonical Nix store-path fingerprint and are verified against
-  configured trusted Nix public keys; CA paths (`ca` present) are exempt from
-  the Nix signature requirement. Malformed/unknown store paths, invalid
-  references/CA fields, path traversal and incomplete closures are rejected.
+  configured trusted Nix public keys; CA paths are exempt from the Nix
+  signature requirement only under strict CA validation (canonical
+  `text:sha256:`/`fixed:sha256:`/`fixed:r:sha256:` bound to the path
+  derivation, `fixed:r` matching the NAR hash, and verified raw-content digest
+  proof for flat/text paths; no-content verification fails flat/text closed).
+  Malformed/unknown store paths, invalid references/CA fields, path traversal
+  and incomplete closures are rejected.
 - Unsigned content is accepted only under explicit `allow_unsigned` (development
   mode); `require_closure_complete = false` is the explicit escape hatch for
   serving partial closures. No untrusted path is silently served or imported.

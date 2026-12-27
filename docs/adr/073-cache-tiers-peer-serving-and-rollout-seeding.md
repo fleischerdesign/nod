@@ -68,8 +68,10 @@ deterministic fetch/source-selection pipeline.
   content-addressed raw chunks and manifest metadata under
   `<cache>/peer-cache`, hard `max_bytes`/`max_disk_percent` quota checked
   before writes, bounded `max_manifests`, deterministic manifest-level
-  `lru`/`fifo` eviction, entry TTL, per-peer concurrency/rate/bandwidth caps
-  and **no pins**. Content is admitted only through manifest-authorized
+  `lru`/`fifo` eviction, entry TTL, configured concurrency/request-rate/
+  bandwidth caps (peer grants carry concurrency and bandwidth, while
+  `[cache.peer]`/`[store.serve]` request-rate caps also apply) and **no
+  pins**. Content is admitted only through manifest-authorized
   prefetch/admission (hash/length verified on write and read); reads hold
   active-read counts so eviction never unlinks a chunk under a reader;
   corrupt files are quarantined and counted; startup/crash/temp recovery

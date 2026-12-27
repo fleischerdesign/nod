@@ -89,17 +89,19 @@ Feature: Authorized peers can serve local Nix store paths without duplicate stor
       the node key
     And it caches bounded manifest metadata in memory (`manifest_cache_entries`)
       and retains no persistent chunks
-    And chunk serving re-exports/scans the NAR using the manifest's versioned
-      chunking and verifies chunk-map parity (`cache.tier0.parity`) and every
-      chunk hash/length
+    And cache Tier 0 chunk serving re-exports/scans the NAR using the
+      manifest's versioned chunking and verifies chunk-map parity
+      (`cache.tier0.parity`) and every chunk hash/length (core store-path
+      serving uses the shared per-path export cache described in ADR-084)
     And cached metadata is dropped/refused if the local path NAR hash changed
     And the GC-root lease and temporary file are released on completion,
       cancel, error and startup cleanup
 
   Scenario: Tier 0 bounds and observability
-    Then `max_concurrent_exports` (1..=64), per-peer `max_requests_per_sec`,
-      `max_bandwidth_bytes_per_sec` and `manifest_cache_entries` (1..=4096)
-      bound serving
+    Then `max_concurrent_exports` (1..=64), configured request-rate caps
+      (`[store.serve].max_requests_per_sec` combined with
+      `[cache.peer].max_requests_per_sec`), `max_bandwidth_bytes_per_sec` and
+      `manifest_cache_entries` (1..=4096) bound serving
     And temporary export files go under optional absolute `temp_dir` or
       storage tmp
     And serving records tier0 metrics (`tier0_exports`, served bytes/chunks,
@@ -209,8 +211,10 @@ Feature: Peer serving uses the Iroh node protocol with explicit grants
       ticket and rejects mismatches
     And chunk requests require the active manifest hash for the resolved
       entry; knowing a raw hash is insufficient
-    And per-peer concurrency/rate caps, export semaphore, bandwidth throttle
-      and timeouts apply and failures return typed errors
+    And per-peer concurrency/bandwidth caps (StorePeerGrant carries only
+      concurrency and bandwidth), configured request-rate caps, export
+      semaphore, stream timeouts and bandwidth throttle apply and failures
+      return typed errors
 ```
 
 ---
