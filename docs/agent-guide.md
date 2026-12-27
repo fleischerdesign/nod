@@ -2,7 +2,7 @@
 
 `nod` is a Universal Nix Orchestration & Deployment Engine. It discovers hosts
 from a Nix flake, plans and applies deployments, reconciles providers, runs a
-node runtime with optional GitOps/pull workers, verifies store artifacts and
+node runtime with optional GitOps/pull workers, verifies store closures and
 provides a coordinator worker library. This guide is the operating contract
 for AI agents using the CLI or the MCP server (`nod mcp`). It is
 self-contained; the machine contract is schema version 1.
@@ -61,9 +61,10 @@ Open taxonomies are data or validated ids, not closed lists:
   `$XDG_CONFIG_HOME/nod/templates` or `~/.config/nod/templates`. Scaffold
   output uses the current schema (open `config.nod.roles` lists, `[defaults]`
   /`[fleet]` `.nod.toml`, no legacy `[nod]`/`role = "server"`/SSH).
-- **Artifact kinds and transports** are open validated ids. Core artifact
-  kinds are `generic` and `nix_store_closure`; source transports `iroh` and
-  `http` resolve through registered source adapters.
+- **Artifact kinds and transports** are open validated ids. The core artifact
+  default/understood kind is `generic`; no closure artifact kind exists in
+  core (Nix closures use core store-path distribution). Source transports
+  `iroh` and `http` resolve through registered source adapters.
 - **Provider optional operations** are a generic advertised list invoked as
   `{op: <operation>, config, ...arguments}`; `adopt` requires the provider to
   advertise `adopt`.
@@ -92,8 +93,9 @@ rejected:
   `trust_anchor`); `[trust]` (`tenant`, `trust_domain`, `trust_anchors`,
   optional `revocation_file`); `[[peers]]` entries under `[peers.<name>]`
   (`node_id`, optional `endpoint` ticket, `expected_capabilities`, explicit
-  `namespaces` grants and optional `max_concurrent_requests`/`max_bytes_per_sec`
-  caps; empty namespace grants are default-deny);
+  `namespaces` cache grants, `store_serve` core store-path serving grant and
+  optional `max_concurrent_requests`/`max_bytes_per_sec` caps; empty grants
+  are default-deny);
   `[capabilities]` (`enabled`, optional `descriptors`); `[transport.iroh]`;
   optional `[transport.tls_fallback]`; `[state]` (`root`, optional
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
@@ -105,7 +107,13 @@ rejected:
   `[coordinator]`, `[authority]`, `[lease]`; optional `[build]` (distributed
   builder/coordinator config; see the Distributed build section below);
   `[exec.command]` (`enabled`
-  default false, `timeout_secs`); `[artifacts]`; `[cache]` (namespace-scoped cache engine,
+  default false, `timeout_secs`); `[store]` (core store-path distribution:
+  `nix_store_root`, `state_dir`, `[store.serve]` `enabled`/`serve_paths`/
+  export/rate/bandwidth/manifest-cache/temp caps, `[store.trust]` trusted/
+  revoked nodes and Nix keys/signature policy, `[store.limits]`,
+  `[store.transfer]`, `[store.staging]`, `[store.cleanup]`; independent of
+  cache/artifacts); `[artifacts]` (generic opaque content only; removed Nix
+  closure fields are rejected); `[cache]` (namespace-scoped cache engine,
   disabled by default; `namespace` default `default`, `cache_dir`,
   `chunk_pool` isolated|shared, `compression` zstd|none and level 1..=22,
   `default_compression`, upload TTL/GC grace, `[cache.chunking]`
@@ -122,20 +130,27 @@ rejected:
   trusted builder `exec.build` policy, `[cache.storage]` optional
   S3-compatible object backend (`[cache.storage.s3]` strict endpoint/bucket/
   prefix/region/path-style/credential file-or-env refs/timeouts/retries/
-  multipart/read-your-writes bounds, local default), `[cache.scrub]` opt-in
-  periodic scrub schedule/verify-variants/auto-repair, `[cache.http]` opt-in
-  HTTP listener/auth/limits, optional server signing key paths and explicit
-  upstream HTTP cache URLs for read-through fallback); `[store.serve]` Tier 0
-  on-demand local-store serving (`enabled`, namespaces, optional store-path
-  allowlist, export/rate/bandwidth/manifest-cache caps, temp dir);
-  `[audit.forward]`.
+  multipart/read-your-writes bounds, local default), `[cache.peer]` Tier 1b
+  bounded peer cache plus cache-only `allow_store_paths` Tier 0 allowlist,
+  `[cache.seeding]`, `[cache.prefetch]`, `[cache.scrub]` opt-in periodic scrub
+  schedule/verify-variants/auto-repair, `[cache.http]` opt-in HTTP
+  listener/auth/limits, optional server signing key paths and explicit
+  upstream HTTP cache URLs for read-through fallback; cache manifests are the
+  shared `StorePathManifest`, namespace stays external, and the redb index
+  schema is version 2); `[audit.forward]`.
   The source of truth for every field and bound is
   `docs/reference/schemas/node-config.schema.json`; daemon peer serving
-  requires the matching enabled capabilities (`store.serve` Tier 0,
-  `cache.serve` Tier 2, `cache.peer` Tier 1b, `cache.prefetch` prefetch),
-  while the other cache capabilities advertise/route catalog operations and
-  CLI cache commands require `[cache] enabled = true` plus policy
-  authorization.
+  requires the matching enabled capabilities (`store.serve` Tier 0/core
+  serving, `cache.serve` Tier 2, `cache.peer` Tier 1b, `cache.prefetch`
+  prefetch), while the other cache capabilities advertise/route catalog
+  operations and CLI cache commands require `[cache] enabled = true` plus
+  policy authorization. Core `[store.serve].enabled` requires the
+  `store.serve` capability; cache Tier 0 additionally requires
+  `[cache] enabled = true`, peer `[peers.<name>].namespaces` grants and
+  `[cache.peer].allow_store_paths`. Removed legacy fields
+  (`[artifacts].nix_store_root`/`max_closure_paths`/`require_nix_signatures`/
+  `trusted_nix_public_keys`/`serve_store_paths`, `[store.serve].namespaces`/
+  `allow_store_paths`) fail strict config load.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
@@ -155,10 +170,13 @@ rejected:
   `--event-notify`, private/shared state permissions, `UMask 0007`, a PATH
   containing bash/coreutils/gawk/git/nix (no SSH packages), installs the node
   config (0644) and system policy (0644 when configured), and creates the
-  `nod` service account by default. Runtime-only hosts need no flake path or
-  GitOps scope; assertions cover package, state-dir match, GitOps/provider
-  paths, pull authority, builder adapter/artifacts/store requirements and
-  cache/S3 invariants.
+  `nod` service account by default. `node.store.*` carries core store-path
+  configuration (`serve`, `trust`, `limits`, `transfer`, `staging`,
+  `cleanup`), `node.peers.<name>.storeServe` grants core serving, and
+  `node.cache.peer.allowStorePaths` is the cache-only Tier 0 allowlist.
+  Runtime-only hosts need no flake path or GitOps scope; assertions cover
+  package, state-dir match, GitOps/provider paths, pull authority, builder
+  adapter/store-serving requirements (not artifacts) and cache/S3 invariants.
 
 ### Transport, network and out-of-band boundaries
 
@@ -192,8 +210,9 @@ rejected:
   `?compression=zstd|none`), `GET/HEAD/Range` on `nar/<file>` (206/416,
   immutable headers) and the Nix PUT staging (`nar/<file>`) + narinfo atomic
   commit write flow (re-verifies hashes/trust/closure/conflict/PoP, signs,
-  idempotent retry). Tier 0 peer serving (`[store.serve]`) keeps this stock
-  HTTP frontend unchanged. Authentication supports netrc/basic, bearer tokens
+  idempotent retry). Core/cache store-path serving (`[store.serve]` plus
+  namespace/peer grants for cache scope) keeps this stock HTTP frontend
+  unchanged. Authentication supports netrc/basic, bearer tokens
   from a mode-0600 hashed auth file (`{"version":1,"credentials":[...]}` with
   `name`, `kind` basic|bearer, `secret_hash` sha256:<hex>, `namespaces`,
   `permissions` read|write) and daemon agent tokens (`allow_agent_tokens`
@@ -204,17 +223,27 @@ rejected:
   paths return 404 and secrets are never logged or included in responses.
   Listener state is the local sharded chunk store + redb metadata index under
   `<state.shared>/cache` (rebuildable from manifest/chunk objects).
-- **Cache peer transport and tiers** (`[store.serve]`, `[peers.<name>].namespaces`):
-  Tier 0 serves authorized paths already present in the node's local Nix
-  store on demand over Iroh (`nod-node/1` `store-path-v1` messages with cache
-  scope), exporting/chunking deterministically under a
-  temporary GC-root lease and retaining zero persistent chunk copies. Requests
-  are authorized per namespace by explicit peer grants (default-deny); peer
-  tiers derive from configured `expected_capabilities` (`store.serve` Tier 0,
-  `cache.peer` Tier 1b, `cache.serve` Tier 2). Serving resolution is Tier 2
-  then local Tier 0 (dropping duplicate Tier 1b copies) then Tier 1b, and is
-  bounded by export/rate/bandwidth/concurrency limits plus bounded manifest
-  metadata. Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch
+- **Store-path transport and cache peer tiers** (`[store]`, `[store.serve]`,
+  `[peers.<name>].store_serve`/`namespaces`, `[cache.peer].allow_store_paths`):
+  core store-path distribution moves closures path-by-path over Iroh
+  (`nod-node/1` `store-path-v1` messages with core scope) using signed closure
+  pages, signed `StorePathManifest`s, FastCDC/BLAKE3 chunks and shared
+  Nix/staging/GC primitives; `[store.serve].enabled` publishes static
+  `serve_paths` and explicit roots, and serving requires a peer grant
+  `store_serve = true`, a published closure binding and the `store.serve`
+  capability. `nod store pull|serve` and GitOps/build use this core path with
+  no `[cache]`/`[artifacts]` dependency. Cache Tier 0 uses the same
+  `store-path-v1` protocol with cache scope and requires `[cache] enabled`,
+  `[store.serve].enabled`, peer namespace grants and cache-only
+  `allow_store_paths`; it serves authorized local paths on demand,
+  exporting/chunking deterministically under a temporary GC-root lease and
+  retaining zero persistent chunk copies. Requests are authorized per
+  namespace/scope by explicit grants (default-deny); peer tiers derive from
+  configured `expected_capabilities` (`store.serve` Tier 0, `cache.peer` Tier
+  1b, `cache.serve` Tier 2). Serving resolution is Tier 2 then local Tier 0
+  (dropping duplicate Tier 1b copies) then Tier 1b, and is bounded by
+  export/rate/bandwidth/concurrency limits plus bounded manifest metadata.
+  Tier 1 staging (`[cache.stage]`) is ephemeral bounded scratch
   under `<cache>/stage` with a hard quota, TTL/startup cleanup and purge after
   successful import; it is not a retention tier. Optional Tier 1b
   (`[cache.peer]`, `cache.peer`) is a default-off, hard-quota, namespace-scoped
@@ -259,21 +288,22 @@ root are rejected.
 | `private/audit.jsonl`, `audit.key`, `audit.head`, `audit.lock` | `0600` | signed audit chain, key, head anchor, lock |
 | `private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
 | `private/platform-policy.json` | `0600` | signed platform policy layer |
-| `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v1) |
-| `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v1, bounded histories) |
+| `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v2) |
+| `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v2, bounded histories) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (internal memory) |
-| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v1; revision, plan hash, phase/wave, hosts/builds/permits) |
+| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v2; revision, plan hash, phase/wave, hosts/builds/permits) |
 | `shared/runtime.lock` | `0660` | single daemon runtime PID lock (any `nod daemon`) |
 | `shared/sync.lock` | `0660` | GitOps writer PID lock (GitOps daemons and one-shot apply/sync) |
 | `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
 | `shared/providers/` | `2770` | provider state/ownership/lock files |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
-| `shared/artifacts/` | shared | default content-addressed artifact cache |
-| `shared/build-artifacts/{graphs,blobs}` | shared | content-addressed build graph documents and build artifact blobs |
-| `shared/build-campaigns/` | `2770` dirs / `0660` files | distributed build campaign documents `<campaign-id>.json` (schema v1) and per-campaign `<campaign-id>.lock` |
-| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded `chunks/`, `manifests/`, lazy `variants/`, `metadata.redb`, ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/<namespace>.json` public key lifecycle/revocation state (0660), `gc-roots/` persistent import GC roots, scratch `tmp/`/`staging/` (cleaned on startup) and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
+| `shared/artifacts/` | shared | default generic content-addressed artifact cache (`iroh-blobs` opaque content only) |
+| `shared/store/` | `2770` dirs / `0660` files | core store-path distribution state: `staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/`, `staging/tmp/`, `tmp/`, temporary `leases/`, persistent `roots/<sha256(root)>.root`, `locks/root-*.lock`/`locks/path-*.lock` and `published.json`; independent of cache/artifacts (optional `[store].state_dir`) |
+| `shared/build-artifacts/{graphs,blobs}` | shared | content-addressed build graph documents and build artifact blobs (generic artifacts) |
+| `shared/build-campaigns/` | `2770` dirs / `0660` files | distributed build campaign documents `<campaign-id>.json` (schema version 2) and per-campaign `<campaign-id>.lock` |
+| `shared/cache/` | `2770` dirs / `0660` files | default namespace cache: sharded `chunks/`, shared `StorePathManifest` objects `manifests/ns-<namespace>/<2 hex>/<manifest_hash>.json`, lazy `variants/`, `metadata.redb` (schema version 2), ephemeral `stage/` Tier 1 scratch, optional bounded `peer-cache/` Tier 1b (no pins), `keys/<namespace>.json` public key lifecycle/revocation state (0660), `gc-roots/` persistent import GC roots, scratch `tmp/`/`staging/` (cleaned on startup) and `tier0-gc-root-leases/` temporary export roots; with `[cache.storage] backend = "s3"`, immutable chunk/manifest/variant objects live in the configured bucket and local state keeps the rebuildable index, staging/temp and keys |
 
 ## Discovery
 
@@ -377,6 +407,21 @@ Distributed build failures use stable `build.*` codes
 `build.cancelled`, `build.timeout`, `build.builder_untrusted`,
 `build.builder_offline`, `build.state_inconsistent`, `build.resume_mismatch`,
 `build.authority_lost`, `build.policy_denied`, `build.approval_required`).
+Store-path distribution failures use stable `store.*` codes:
+`store.invalid`, `store.path`, `store.limit`, `store.trust.node`,
+`store.trust.signature`, `store.trust.nix`, `store.trust.nix.revoked`,
+`store.denied`, `store.not_found`, `store.closure`, `store.closure.mismatch`,
+`store.closure.stale`, `store.manifest.stale`, `store.manifest.mismatch`,
+`store.hash_mismatch`, `store.chunk`, `store.path.conflict`,
+`store.disk_space`, `store.staging.quota`, `store.cancelled`, `store.timeout`,
+`store.busy`, `store.unavailable`, `store.unavailable.feature`,
+`store.protocol`, `store.rate_limited`, `store.conflict`, `store.nix`,
+`store.import`, `store.store_db`, `store.store_permissions`, `store.gc_root`
+and `store.io` (`store.invalid`/`store.path` invalid input; `store.trust.*`/
+`store.denied` auth; `store.unavailable.feature` and `store.staging.quota`
+non-retryable unavailable; `store.unavailable`/`timeout`/`busy`/
+`rate_limited` retryable; `store.conflict` conflict; `store.cancelled`
+deployment; other `store.*` deployment).
 
 `daemon.subscription_lagged` is the error form of a lagged follow-stream
 close, not a unary operation error. Invalid input failures use kind
@@ -666,8 +711,9 @@ Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
 switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
 `build_host` > flake `config.nod.build.buildHost` > `[gitops.build].pool`
 selectors (exact host, `tag:<tag>`, `role:<role>`, `local`, `target`;
-eligible pool builders advertise `exec.build`, and remote builders export
-through artifacts plus `store.serve`) > the target's own `exec.build` when
+eligible pool builders advertise `exec.build` and `store.serve` with
+`[store.serve].enabled = true`; artifacts/cache are not required) > the
+target's own `exec.build` when
 advertised (`allow_self_build`, default true) > local fallback
 (`allow_local_fallback`, default true). Pool assignment is deterministic
 balanced round-robin over sorted targets; each group carries ordered
@@ -688,25 +734,29 @@ requirements, rollout waves, authority and canonical `sha256:` `plan_hash`;
 human output prints build groups/candidates, distribution and waves, and
 `--json` emits the full plan. Approval `plan_hash` binds to this plan and is
 verified before any build or activation. A rollout pins one source snapshot;
-remote builders receive the pinned source path through the artifact plane
-(builder must trust the executor via `[artifacts] trusted_nodes` and enable
-`store.pull`), and results are verified against builder identity, declared
-output path and signed artifact metadata. Distribution happens before
-activation: a target trusting the builder node id pulls directly via
-`store.pull` from the builder artifact ticket/manifest; otherwise an executor
-trusting the builder pulls it and serves it to a target trusting the
-executor; with no trust path the target fails typed without activation.
-Artifact import/export policy on the executor/target must grant the catalog
-capabilities `store_pull`/`store_serve` (alongside node capabilities
-`store.pull`/`store.serve`), and `[artifacts].trusted_nodes` must include the
-builder/executor node ids that sign the served manifests.
+remote builders receive the pinned source closure through core store serving
+and `store.pull` (builder trusts the executor via
+`[store.trust].trusted_nodes`, executor grants
+`[peers.<builder>].store_serve = true`), and results return a signed
+`StoreClosureRef` verified against builder identity, declared output path,
+closure signer and closure digest. Distribution happens before activation: a
+target trusting the builder node id pulls the builder store closure directly
+via `store.pull` (closure digest pinned); otherwise an executor trusting the
+builder pulls it and serves it to a target trusting the executor; optional
+trusted earlier-wave store sources may be tried as deterministic fallback; with
+no trust path the target fails typed without activation. Store policy on the
+executor/target must grant the catalog capabilities
+`store_pull`/`store_serve` (alongside node capabilities
+`store.pull`/`store.serve`), `[store.trust].trusted_nodes` must include the
+serving node ids, and each server grants `[peers.<receiver>].store_serve =
+true`; cache/artifacts stay disabled for closure transfer.
 Deployment realizes only the drifted set (one batch per builder group) before
 the first activation. Resolution/build/placement/distribution failures end
 `Failed` without rollback; `--fail-fast` aborts before the first activation
 on any pre-deployment failure.
 
 Each GitOps rollout persists `<state-dir>/shared/gitops-rollout.json`
-(schema version, revision, plan hash, scope, authority epoch, phase/wave,
+(schema version 2, revision, plan hash, scope, authority epoch, phase/wave,
 build groups/results, per-host state/closures, pending pull permits and last
 error). An interrupted rollout resumes after a daemon restart only when the
 recomputed plan matches the saved plan snapshot semantically: completed hosts
@@ -721,32 +771,39 @@ their scopes are disjoint; a scope of `[self]` is the pull-based
 self-reconciler.
 
 Pull-executed targets (`[gitops.pull] enabled = true`, `[authority]`
-configured, `desired.gitops`, `store.pull`, `exec.activate` when any
-non-rollback action is allowed, `exec.rollback` when rollback is allowed,
-`exec.health`, `exec.status` and artifacts enabled) receive signed
-`GitOpsPermit` messages over the optional `gitops-permit-v2` protocol feature
-rather than pushed activation requests. A permit binds permit id, plan hash,
-revision, target host, action, expected closure store path, ordered artifact
-sources (max 8; node id, source ticket, manifest hash), authority epoch (> 0),
-per-target sequence (> 0), tenant/trust-domain, validity window (coordinator
-default TTL 300 s), nonce, signer and signature; `GitOpsPermitAck` confirms
-queueing or rejection, not execution. Sessions that did not negotiate
-`gitops-permit-v2` reject permits with `capability.version_mismatch`. The
-target verifies signature, tenant/trust-domain, authority signer, authenticated
-peer, target binding, action subset, duplicate id, epoch/sequence monotonicity,
-expiry and nonce replay, persists the private queue at
-`<state-dir>/private/pull-permits.json` (schema v1, 0600; bounded executed ids
-512/results 256) and runs accepted permits in sequence through the local
-capability handler with actor `node:<signer>`, plan hash and authority epoch.
-The worker checks source trust (`[artifacts].trusted_nodes`), pulls and
-verifies the expected closure (policy denial fails immediately; other source
-failures fall through ordered sources), activates under `/run/nod/deploy.lock`
+configured, `desired.gitops`, Iroh/identity, `store.pull`, `exec.activate`
+when any non-rollback action is allowed, `exec.rollback` when rollback is
+allowed, `exec.health`, `exec.status`; artifacts are not required) receive
+signed `GitOpsPermit` messages over the optional `gitops-permit-v2` protocol
+feature rather than pushed activation requests. A permit binds permit id, plan
+hash, revision, target host, action, expected closure store path,
+`expected_closure_digest` (required for activation, optional for rollback),
+ordered `store_sources` (max 8; `StoreClosureSource {node_id, source_ticket}`,
+required for activation), authority epoch (> 0), per-target sequence (> 0),
+tenant/trust-domain, validity window (coordinator default TTL 300 s), nonce,
+signer and signature; `GitOpsPermitAck` confirms queueing or rejection, not
+execution. Sessions that did not negotiate `gitops-permit-v2` reject permits
+with `capability.version_mismatch`. The target verifies signature,
+tenant/trust-domain, authority signer, authenticated peer, target binding,
+action subset, duplicate id, epoch/sequence monotonicity, expiry and nonce
+replay, persists the private queue at
+`<state-dir>/private/pull-permits.json` (schema version 2, 0600; bounded
+executed ids 512/results 256) and runs accepted permits in sequence through the
+local capability handler with actor `node:<signer>`, plan hash and authority
+epoch. The worker checks source trust (`[store.trust].trusted_nodes`), pulls
+and verifies the expected closure through `store.pull` (policy denial fails
+immediately; other source failures fall through ordered sources), activates
+under `/run/nod/deploy.lock`
 (skipping activation when the current closure already matches for
 switch/boot), verifies health and records results/events/audit; rollback
-permits execute local rollback. Recorded terminal stages are `authorization`,
-`policy`, `pull`, `activation`, `health`, `rollback` and `completed`
-(successful activation/verification completes as `completed`, successful
-rollback records `rollback`).
+permits execute local rollback; when a rollback permit carries closure, digest
+and store sources the worker delta-pulls/verifies the previous closure before
+`exec.rollback` (`gitops.pull_closure_unavailable` on failure without touching
+the current generation; empty/absent digest or sources skip this optional
+preflight). Recorded terminal stages are `authorization`, `policy`, `pull`,
+`activation`, `health`, `rollback` and `completed` (successful
+activation/verification completes as `completed`, successful rollback records
+`rollback`).
 The coordinator sends a permit and polls target `exec.status`
 (`gitops_pull` and, for `switch`, `current_closure`) plus `exec.health`
 (default 500 ms interval, 120 s timeout) until healthy or timeout/failure;
@@ -785,7 +842,9 @@ Remote execution is capability-routed, not SSH: local node capabilities
 `cache.pin`, `cache.unpin`, `cache.fetch`, `cache.peers`, `cache.peer`, `cache.prefetch`, `cache.keys`, `cache.scrub`, `cache.repair`, optional
 `exec.command`) execute on the node over the signed
 node protocol; missing capabilities/versions/transports fail with typed
-capability/transport errors and never fall back to a weaker executor.
+capability/transport errors and never fall back to a weaker executor. Core
+store operations (`store.pull`/`store.serve`) require nix, network and Iroh
+readiness and never depend on `[artifacts]`/`[cache]`.
 
 Canary rollouts (`--strategy canary`) support `--canary-hold-secs SECS` and
 `--require-canary-healthy` on `switch`, `test`, `boot`, `sync` and `daemon`
@@ -809,13 +868,95 @@ when absent.
 argv-only (no shell/PTY), disabled unless `[exec.command] enabled = true`,
 policy/approval gated and audited; it is CLI-only and never an MCP tool.
 
+## Store-path distribution
+
+Core store-path distribution (`store-path-v1`, ADR-084) moves Nix store
+closures path-by-path over the existing Iroh endpoint with signed closure
+pages, signed per-path `StorePathManifest`s and verified FastCDC/BLAKE3 NAR
+chunks. It is the only closure transfer mechanism for deployments, GitOps,
+pull permits and distributed build; `[cache]` and `[artifacts]` are not
+required (and are off by default). Generic artifacts are only for opaque
+content (distributed build graph documents, non-Nix adapter payloads).
+
+Configuration is strict under `[store]` (or `nod.node.store.*` in the NixOS
+module): `nix_store_root`, optional absolute `state_dir` (default
+`<state.root>/shared/store`), `[store.serve]` (`enabled`, static
+`serve_paths`, `max_concurrent_exports`, request rate/bandwidth caps,
+`manifest_cache_entries`, optional absolute `temp_dir`), `[store.trust]`
+(`trusted_nodes` default empty denies all pulls, `trusted_nix_keys`,
+`revoked_nix_keys`, `require_manifest_signature`, `require_nix_signatures`,
+`content_addressed_exempt`), `[store.limits]` (per-path/chunk/page bounds;
+`max_nar_bytes` is a per-path guardrail, never a closure total cap),
+`[store.transfer]`, `[store.staging]` and `[store.cleanup]`. Serving
+authorization is default-deny: the source config must grant the target
+`[peers.<name>].store_serve = true`. Old `[artifacts]` Nix fields
+(`nix_store_root`, `max_closure_paths`, `require_nix_signatures`,
+`trusted_nix_public_keys`, `serve_store_paths`) and old `[store.serve]`
+`namespaces`/`allow_store_paths` fields are rejected; cache Tier 0 uses peer
+`namespaces` grants and `[cache.peer].allow_store_paths`.
+
+```toml
+# serving node (also enable the store.serve capability)
+[store.serve]
+enabled = true
+serve_paths = []               # static roots published at startup
+[peers.target]
+node_id = "<target-node-id>"
+store_serve = true             # grant this target permission to pull
+
+# target/pulling node
+[store.trust]
+trusted_nodes = ["<source-node-id>"]
+```
+
+Catalog operations are `store_pull` and `store_serve` (policy/approval/audited
+as operation `store`, streaming, idempotent, open-world):
+
+```text
+nod store pull --root /nix/store/...-closure \
+  --source <source-node-id>=<ticket> [--source <fallback-node-id>=<ticket>] \
+  [--closure-digest <64-hex-blake3>] [--idempotency-key KEY] \
+  [--approval-id ID] [--node-config PATH] [--flake PATH]
+
+nod store serve --root /nix/store/...-closure [--root ...] \
+  [--approval-id ID] [--node-config PATH] [--flake PATH]
+```
+
+`--source` is repeatable, ordered `<node-id>=<ticket>` (max 8; duplicate nodes
+removed keeping first); sources must be listed in `[store.trust].trusted_nodes`
+and match the ticket/handshake NodeId. `nod store serve` publishes explicit
+roots (or configured `serve_paths` when `--root` is omitted) for
+`[store.cleanup].published_root_ttl_secs` and returns closure digests plus the
+local source ticket when an Iroh endpoint starts; a running daemon serves
+publications after restart/state load. Pulls enumerate the closure, skip
+locally valid matching paths, fetch only missing paths, verify every
+signature/chunk/NAR/digest and register a persistent GC root under
+`shared/store/roots/`. Errors use stable `store.*` codes (for example
+`store.trust.node`, `store.trust.signature`, `store.trust.nix`,
+`store.trust.nix.revoked`, `store.denied`, `store.path.conflict`,
+`store.disk_space`, `store.staging.quota`, `store.closure.mismatch`,
+`store.closure.stale`, `store.unavailable.feature`). State layout and
+migration are in `docs/operations/store-distribution.md`; peers on mixed
+versions fail typed (no whole-closure artifact or legacy cache-peer fallback).
+Limits: CppNix is not live-tested (Lix 2.95.4 is tested; JSON shapes for newer
+Nix formats are handled), the >8 GiB `vm-store-path-heavy` check is
+optional/tagged under `legacyPackages` and not in the default flake gate,
+`[cache]`/`[artifacts]` stay disabled by default, cross-node distributed graph
+documents/opaque adapter content still require `[artifacts]`, rollback
+permit previous-closure pre-population is optional, and no independent security
+certification is claimed (this documents implemented behavior; follow-up
+fixes may adjust details).
+
 ## Cache operations
 
 The namespace cache is a capability/role preset on the same node runtime
-(ADRs 072–074), not a separate service. Cache CLI leaves require a node config
-with `[cache] enabled = true` (`--node-config` > `NOD_NODE_CONFIG` >
-`/etc/nod/node.toml`); `nod cache serve` remains the artifact-cache allowlist
-leaf (ADR-066), not the namespace peer server. Catalog operations are the
+(ADRs 072–074, amended by ADR-084), not a separate service. Cache CLI leaves
+require a node config with `[cache] enabled = true` (`--node-config` >
+`NOD_NODE_CONFIG` > `/etc/nod/node.toml`); `nod cache serve` remains the
+generic artifact-cache allowlist leaf (ADR-066), not the namespace peer
+server. Cache manifests are the shared `StorePathManifest` (namespace
+external); the redb index schema is version 2 and old index/manifest objects
+are rejected without migration. Catalog operations are the
 single contract (schemas in `docs/reference/schemas/`; policy-governed and
 audited as operation `cache`; mutating operations enforce approvals where
 policy requires):
@@ -872,10 +1013,14 @@ exists.
   `chunk_pool=isolated|shared`, `compression=zstd|none`,
   `compression_level` 1..=22, `default_compression`, `upload_txn_ttl_secs`,
   `gc_grace_secs`, `[cache.chunking]` (FastCDC v1), `[cache.quota]`,
-  `[cache.limits]`, `[cache.trust]`, `[cache.http]`, `upstream_http_caches`.
-- Tiers/peers: `[store.serve]`, `[cache.stage]`, `[cache.fetch]`,
-  `[cache.peer]`, `[cache.seeding]`, `[cache.prefetch]`,
-  `[peers.<name>].namespaces/max_concurrent_requests/max_bytes_per_sec`.
+  `[cache.limits]`, `[cache.trust]`, `[cache.http]`, `upstream_http_caches`;
+  manifests use shared `StorePathManifest` (namespace external) and index
+  schema version 2.
+- Tiers/peers: core `[store.serve]` under `[store]` (enabled/serve_paths/caps;
+  no namespaces/allow_store_paths), `[cache.stage]`, `[cache.fetch]`,
+  `[cache.peer]` (including cache-only `allow_store_paths`),
+  `[cache.seeding]`, `[cache.prefetch]`,
+  `[peers.<name>].namespaces/store_serve/max_concurrent_requests/max_bytes_per_sec`.
 - Lifecycle/build-through/storage/scrub: `signing_key_paths`,
   `[cache.signing]` (`primary_key`/`overlap_keys`), `[cache.build_through]`
   (enabled default false; explicit `namespaces`, `[[cache.build_through.builders]]`
@@ -925,8 +1070,9 @@ journal and may be observed with `nod daemon events` or `--json-stream`.
 Common failures: disabled cache (`config` error — set `[cache] enabled`);
 `cache.namespace` (unconfigured namespace); `cache.conflict` (same path
 different NAR under reject policy); `cache.proof_of_possession` (missing proof
-on duplicate metadata-only push); `artifact.trust`/`artifact.trust.nix`
-(signature/trust/revocation failure); `artifact.limit`/`artifact.disk_space`
+on duplicate metadata-only push); `artifact.trust`/`cache.trust.nix`/
+`cache.closure` (manifest/Nix signature/trust/revocation/closure failure);
+`artifact.limit`/`artifact.disk_space`
 (quota/limit/disk preflight); `cache.verify_failed`/`cache.scrub_failed`/
 `cache.repair_failed` (findings remain); `cache.stage.quota`/
 `cache.peer_cache.quota` (hard tier quota; evict or raise quota);
@@ -938,8 +1084,11 @@ disk); `cache.keys.*` (unknown/retired/revoked/primary key conflicts);
 `cache.s3.*` (conditional/ETag/read-your-writes/auth/unavailable storage
 errors). Operators should run `cache verify`/`cache scrub`, inspect
 `cache status`/`cache peers`, check policy/approval/audit entries and read
-`docs/operations/cache.md`; never log or paste private key or credential
-values. Explicit limits: zstd/none only (no xz/bzip2), plain opt-in HTTP
+`docs/operations/cache.md` and `docs/operations/store-distribution.md`;
+never log or paste private key or credential values. Cache index schema v2
+rejects old `metadata.redb`/v1 manifest objects (purge/rebuild or
+repush/refetch; no migration). Explicit limits: zstd/none only (no xz/bzip2),
+plain opt-in HTTP
 listener with TLS at a reverse proxy, no built-in multi-writer S3, offline S3
 test server only (no real cloud tests), no public discovery/relays required,
 no SSH, no fleet-wide replication, no cargo-fuzz/soak workspace and no
@@ -949,9 +1098,10 @@ automatic background rechunk/refetch.
 
 Distributed build evaluates one pinned source into a deterministic,
 build-system-agnostic `BuildGraph` and spreads its independent steps across a
-configured builder pool using signed leases/fencing, verified artifact
-transfer, policy/trust/verification and crash-safe campaign state. The Nix
-adapter is first; the SPI also has a non-Nix test adapter proving the boundary.
+configured builder pool using signed leases/fencing, core store-path closure
+transfer (plus generic artifacts for graph documents/opaque adapter content),
+policy/trust/verification and crash-safe campaign state. The Nix adapter is
+first; the SPI also has a non-Nix test adapter proving the boundary.
 One atomic step is built by one builder at a time (no per-step splitting across
 machines), there is no Nix remote-store wire protocol, no straggler
 speculation, and no consensus/leader election. A campaign has one coordinator
@@ -985,9 +1135,11 @@ authority; builders enforce local slots/quotas.
   rejected; Nix uses `rebuild_verify_names` for explicit RebuildVerify opt-in).
 
 A builder node (`build.execute` in `capabilities.enabled` or `pull_mode`) must
-also configure `build.execute`, a non-empty `adapters`, `[artifacts] enabled =
-true`, `store.serve` capability and `[store.serve].enabled = true`; validation
-fails closed otherwise. Coordinator-only nodes need no builder capability.
+also configure `build.execute`, a non-empty `adapters`, `store.serve`
+capability and `[store.serve].enabled = true`; validation fails closed
+otherwise. `[artifacts]` is not required for closure transfer (cross-node
+graph documents/opaque adapter content still require it). Coordinator-only
+nodes need no builder capability.
 `[gitops.build]` adds `distributed = "off"` (`off|auto|required`) and
 `verification = "trusted-builder"` (`trusted-builder|content-addressed|
 rebuild-verify`); non-default verification with `distributed = "off"` is
@@ -997,12 +1149,12 @@ verification (never silently downgraded). The NixOS module renders
 `options.nod.node.build` (camelCase mirror; distinct from the per-host flake
 `options.nod.build`) and `nod.node.gitops.build.distributed`/`verification`;
 setting `node.build` appends `build.execute`, `store.serve` and `store.pull`
-and asserts non-empty adapters, artifacts and store serving.
+and asserts non-empty adapters and store serving (not artifacts).
 
 **State.** Coordinator campaigns and locks live in
 `<state>/shared/build-campaigns/<campaign-id>.json` and `<id>.lock` (0660,
-schema v1, atomic, per-campaign exclusive lock). Builder lease/fencing/nonce/
-result state lives in `<state>/private/build/state.json` (0600, schema v1,
+schema version 2, atomic, per-campaign exclusive lock). Builder lease/fencing/nonce/
+result state lives in `<state>/private/build/state.json` (0600, schema version 2,
 bounded lease/nonce/result history), persisted write-ahead before ack/build
 with rollback on save failure. Content-addressed build graphs/blobs live in
 `<state>/shared/build-artifacts/{graphs,blobs}`. Corrupt/unknown/wrong-schema
@@ -1047,7 +1199,8 @@ global flags):
   read-only tools). `build_cancel` is destructive/open approval. Catalog is 58
   operations, 57 MCP tools, 29 read-only tools, 17 streaming operations
   (`build_plan`). `--node-config` binds the configured `state.root` for
-  build/artifact CLI paths rather than relying on the ambient default state.
+  build/store/artifact CLI paths rather than relying on the ambient default
+  state.
 
 Plan `plan_hash` is canonical `sha256:<hex>` over deterministic fields only
 (source pin, adapter/version/descriptor schema, graph digest, target refs,
@@ -1067,14 +1220,17 @@ distinct from legacy `build_request`/`build_result`: `build_lease`
 and lease renewal), `build_cancel`, `build_step_result` and
 `build_step_result_ack`. Peers that did not negotiate `build-graph-v2` are
 refused with typed `capability.version_mismatch` and no silent downgrade.
-Large graphs/evidence/logs are referenced by digest through the artifact
-plane. Remote transport is Iroh only (optional outbound TLS fallback), no SSH
-or new inbound listener; `pull_mode` builders claim work outbound.
+Large graphs/evidence/logs are referenced by digest: graph documents and
+opaque adapter content through generic artifacts, native Nix closures through
+`StoreClosureRef`. Remote transport is Iroh only (optional outbound TLS
+fallback), no SSH or new inbound listener; `pull_mode` builders claim work
+outbound.
 
 Builder workers advertise `build.execute`, admit leases under local
 slots/quotas/policy, persist write-ahead state, execute one step (or a bounded
-batch) through the adapter executor, publish signed per-output artifacts/
-evidence and idempotently resend unacknowledged signed results after restart.
+batch) through the adapter executor, publish signed per-output store closures/
+`BuildContentRef` evidence (generic artifacts only for opaque content) and
+idempotently resend unacknowledged signed results after restart.
 Coordinator campaigns deterministically select ready candidates by adapter/
 platform/feature/isolation/network/slot support and trust, batch small ready
 steps by requirement group within `[build.batching]` and `max_parallel`,
@@ -1089,26 +1245,28 @@ unsupported adapter/step/mode combinations fail typed
 (`build.verification_unsupported`/`build.verification_failed`):
 
 1. `trusted-builder`: builder node ids must be explicitly trusted
-   (`[artifacts].trusted_nodes` / plan trust policy; local executor when
-   `trust_local`), with verified lease/fencing/provenance/evidence/artifact
+   (`[store.trust].trusted_nodes` / plan trust policy; local executor when
+   `trust_local`), with verified lease/fencing/provenance/evidence/closure
    signatures and declared output paths/identities. Untrusted builders are
    rejected before dispatch.
 2. `content-addressed`: the adapter supplies an expected content identity per
    output (FOD content hashes on Lix; CA derivations are unsupported on
-   Lix 2.95.x and rejected typed) and the coordinator verifies exported
-   artifact content/NAR identity; allowed untrusted verified builders only
-   under this mode/rebuild mode with explicit trust-policy opt-in.
+   Lix 2.95.x and rejected typed) and the coordinator verifies the published
+   store closure NAR/closure identity (or generic artifact content identity for
+   opaque adapters); allowed untrusted verified builders only under this
+   mode/rebuild mode with explicit trust-policy opt-in.
 3. `rebuild-verify`: explicit adapter/step metadata only (Nix fixed outputs
    are `ContentAddressed`; normal derivations only when named in
    `[build.adapter_settings].rebuild_verify_names`; never inferred from
    derivation JSON). The coordinator needs at least two distinct eligible
    builders per step, runs the second attempt alone excluding the first/earlier
-   builders, fetches/verifies the second remote artifact (never reusing a
-   same-path local store entry), and compares canonical NAR/content digests
-   (`sha256:<hex>`, never timestamped artifact `manifest_hash`) for exact
-   output-set and digest equality. Mismatch/tamper/missing metadata/missing
-   second builder fails typed, quarantines outputs and never activates; the
-   only intentional duplicate execution is this second rebuild.
+   builders, streams/verifies the second remote closure digest/NAR without
+   importing it (never reusing a same-path local store entry), and compares
+   canonical NAR/content digests (`sha256:<hex>`, never timestamped generic
+   transfer/manifest hashes) for exact output-set and digest equality.
+   Mismatch/tamper/missing metadata/missing second builder fails typed,
+   quarantines outputs and never activates; the only intentional duplicate
+   execution is this second rebuild.
 
 **Federation and shared builders.** Deployment scopes/rollout authority stay
 disjoint (G3 rules unchanged); a builder pool may be shared across independent
@@ -1155,13 +1313,19 @@ secrets):
 [capabilities]
 enabled = ["build.execute", "store.serve", "store.pull", "transport.iroh"]
 
-[artifacts]
-enabled = true
-trusted_nodes = ["<coordinator-node-id>"]
-
+[store]
+# core store-path distribution; caveat: cross-node graph-document/opaque
+# adapter transport still needs a separate [artifacts] enabled = true block
 [store.serve]
 enabled = true
-namespaces = ["default"]
+serve_paths = []
+[store.trust]
+trusted_nodes = ["<coordinator-node-id>"]  # builder trusts coordinator pulls
+require_nix_signatures = false  # only for unsigned local build outputs
+# the builder serves outputs to the coordinator: grant it on this node
+[peers.coordinator]
+node_id = "<64-lowercase-hex-coordinator-node-id>"
+store_serve = true
 
 [build]
 adapters = ["nix"]
@@ -1229,9 +1393,10 @@ the same token is never logged or stored in plaintext.
 ## Daemon observation and control
 
 `nod daemon` always starts the node runtime (control socket, events/audit,
-approvals, agent credentials, transports, artifacts, cache, node protocol and
-provider runners). Optional workers come from node configuration or explicit
-CLI scope: a GitOps scope (`[gitops]` targets/all/tag/role or CLI sync scope)
+approvals, agent credentials, transports, core store-path distribution when
+enabled, artifacts, cache, node protocol and provider runners). Optional
+workers come from node configuration or explicit CLI scope: a GitOps scope
+(`[gitops]` targets/all/tag/role or CLI sync scope)
 enables the GitOps worker; `[providers].reconcile = true` (or
 `--reconcile-providers`) enables the provider loop; `[gitops.pull].enabled`
 configures the pull worker; `[build].adapters` binds the build coordinator
@@ -1272,11 +1437,12 @@ falls back before build only for trusted-builder verification, and
 registry. `[gitops.pull]`: `enabled = false`, `actions = ["switch"]` (non-empty
 unique subset of `switch`/`test`/`boot`/`rollback`). A scope or enabled pull
 requires `desired.gitops` in `[capabilities].enabled`; enabled pull also
-requires `[authority]`, `[artifacts] enabled = true`, `store.pull`,
+requires `[authority]`, node identity/Iroh transport, `store.pull`,
 `exec.health`, `exec.status`, `exec.activate` for any non-rollback action and
-`exec.rollback` when rollback is allowed. A `[gitops]` section with neither a
-scope nor enabled pull is invalid; manual node config must include
-`desired.gitops` (the module appends it when `node.gitops` is set).
+`exec.rollback` when rollback is allowed; artifacts are not required. A
+`[gitops]` section with neither a scope nor enabled pull is invalid; manual
+node config must include `desired.gitops` (the module appends it when
+`node.gitops` is set).
 
 **Module split.** `nod.daemon.enable = true` renders the runtime unit and
 strict node config only; it does not declare a GitOps scope. Configure a
@@ -1288,18 +1454,20 @@ the per-host flake `options.nod.build`) and the provider loop via
 loop (from `node.gitops.flakePath` or `daemon.flakePath`), a scope or enabled
 pull for `node.gitops`, and `node.authority` for enabled pull. Builders are
 runtime-only nodes configured with `nod.node.build` (or manual
-`build.execute` + `[build]` + artifacts + `store.serve`); the module appends
-`build.execute`/`store.serve`/`store.pull` when `node.build` is set and
-asserts non-empty adapters, artifacts and store serving; pull targets use the
-pull config; runtime-only nodes need neither flake nor scope.
+`build.execute` + `[build]` + `store.serve` + `[store.serve].enabled`); the
+module appends `build.execute`/`store.serve`/`store.pull` when `node.build` is
+set and asserts non-empty adapters and store serving (not artifacts); pull
+targets use the pull config; runtime-only nodes need neither flake nor scope.
 
 Startup order: validate options, acquire `shared/runtime.lock` (every daemon)
 and `shared/sync.lock` only when a GitOps worker is enabled, run
 enrollment/identity/revocation setup and security service wiring, bind and
 serve the control socket with lifecycle `starting`, then for a GitOps worker
 run ownership preflight and self-check, load provider entries when the
-provider loop is enabled, start configured transports, artifact/cache services
-and node protocol server, set lifecycle `running` and emit `daemon_started`.
+provider loop is enabled, start configured transports, core store-path
+distribution (when enabled or a store capability is enabled), artifact/cache
+services and node protocol server, set lifecycle `running` and emit
+`daemon_started`.
 Ownership derives from each discovered host's `host.nod_config.node.gitops`
 scope; runtime-only hosts are ignored. The preflight refuses startup with
 `ownership.scope_mismatch` when self has no matching declared GitOps scope or
@@ -1327,22 +1495,23 @@ state dir is refused.
   cycle, host, provider, gate and event counters plus
   `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
   (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
-  `permits_failed`, `rollout_resumes`, `rollout_resets`). Prometheus text
-  renders every `RuntimeMetrics` counter as a `nod_<field>_total` counter
-  with `# HELP`/`# TYPE ... counter` (including `nod_permits_sent_total`,
-  `nod_permits_accepted_total`, `nod_permits_rejected_total`,
-  `nod_permits_executed_total`, `nod_permits_failed_total`,
-  `nod_rollout_resumes_total` and `nod_rollout_resets_total`) plus gauges
-  `nod_last_cycle_duration_ms` and `nod_uptime_seconds`; the JSON snapshot and
-  `--format json`/`--json` envelope carry the same values. Build counters and
-  gauges are included: `nod_build_campaigns_{planned,started,resumed,completed,
-  failed,cancelled}_total`, `nod_build_leases_{issued,accepted,rejected,
-  expired,cancelled}_total`, `nod_build_steps_{completed,failed,cached,
-  verified}_total`, `nod_build_{retries,fallbacks,verification_failures,
-  bytes_in,bytes_out}_total` and gauges `nod_build_active_leases`,
-  `nod_build_active_steps`, `nod_build_queue_depth`, `nod_build_active_slots`
-  and `nod_build_total_slots`. `--format json` or global `--json` emits the
-  envelope.
+  `permits_failed`, `rollout_resumes`, `rollout_resets`), plus
+  `store_distribution` JSON counters/gauges (pull completion/failure,
+  paths/bytes/chunks, served requests/bytes, denied, publications,
+  quarantines, fallbacks, staging bytes, active exports). Prometheus text
+  renders the daemon/cycle/provider/permit/rollout/build counter sets
+  (`nod_*_total` with `# HELP`/`# TYPE ... counter`, including
+  `nod_permits_*_total`, `nod_rollout_{resumes,resets}_total`,
+  `nod_build_campaigns_{planned,started,resumed,completed,failed,cancelled}_total`,
+  `nod_build_leases_{issued,accepted,rejected,expired,cancelled}_total`,
+  `nod_build_steps_{completed,failed,cached,verified}_total`,
+  `nod_build_{retries,fallbacks,verification_failures,bytes_in,bytes_out}_total`)
+  and gauges (`nod_last_cycle_duration_ms`, `nod_uptime_seconds`,
+  `nod_build_active_leases`, `nod_build_active_steps`,
+  `nod_build_queue_depth`, `nod_build_active_slots`, `nod_build_total_slots`);
+  the `store_distribution` object is exposed in the JSON snapshot/metrics
+  envelope, not currently Prometheus-rendered. `--format json` or global
+  `--json` emits the envelope.
 - **Ownership**: `nod daemon ownership [--flake PATH]` reports every host
   runtime endpoint (host, enable, socket, optional GitOps scope, is_self) in
   sorted host order and pairwise conservative overlap conflicts among enabled
@@ -1362,7 +1531,10 @@ state dir is refused.
   `build_lease_{issued,accepted,rejected,expired,cancelled}`,
   `build_step_{queued,ready,assigned,running,cached,verified,failed,retried,
   completed}`, `build_verification_failed`, `build_policy_denied`,
-  `build_revoked`, `operation_started`, `operation_progress` and
+  `build_revoked`, `store_path_pull_progress`, `store_path_pull_completed`,
+  `store_path_pull_failed`, `store_path_served`, `store_path_denied`,
+  `store_path_publication_changed`, `store_path_source_quarantined`,
+  `store_path_fallback`, `operation_started`, `operation_progress` and
   `operation_finished`. `--follow` is CLI-only and is not an MCP tool; the
   catalog operation `daemon_events` has `streaming_events: false` and MCP never
   follows. `--json` and `--tail`/`--limit` with `--follow` are rejected as
@@ -1589,6 +1761,16 @@ Stream a deployment or provider plan:
 ```text
 nod switch web-01 --json-stream
 nod reconcile example --json-stream
+```
+
+Serve and pull a core store closure (no `[cache]`/`[artifacts]` required):
+
+```text
+nod store serve --root /nix/store/...-closure --node-config /etc/nod/source.toml --json
+nod store pull --root /nix/store/...-closure \
+  --source <source-node-id>=nod-iroh:v1:<ticket> \
+  --closure-digest <64-hex-blake3> --idempotency-key deploy-1 \
+  --node-config /etc/nod/target.toml --json
 ```
 
 Operate the namespace cache (node config enables `[cache]`; CLI operations use
