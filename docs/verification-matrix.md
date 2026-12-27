@@ -61,7 +61,7 @@ root in the Nix dev shell unless noted.
 | Documentation handoff (I10 cache) | ADRs 072–074 (engine/HTTP, tiers/peer serving, trust/build-through/keys/hardening), authoritative specs `cache-engine-and-http.spec.md`, `cache-peer-serving-and-tiers.spec.md`, `cache-trust-build-through-and-keys.spec.md`, merged historical `cache-peer-rollout.spec.md` pointer, updated artifacts/store/VM/interface/capability specs, README, architecture overview/roadmap, configuration reference, embedded agent guide, cache operations guide, cache comparison/limits and this matrix | `docs/adr/072`–`074`, `docs/spec/cache-*.spec.md`, `docs/operations/cache.md`, `docs/architecture/cache-positioning.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `README.md` |
 | Documentation handoff (GitOps 2.0 G4) | ADRs 075–079 (optional workers/runtime, deterministic plan/hash, builder pool/fan-out/distribution, rollout state/authority/resume/federation, signed pull permits/target execution), specs `gitops-v2-model-and-plan.spec.md`, `gitops-builder-placement-and-distribution.spec.md`, `gitops-rollout-state-and-authority.spec.md`, `gitops-pull-permits.spec.md`, trimmed `gitops-reconciler-and-watch-mode.spec.md` pointing to them, updated daemon/ownership/state/interface/MCP/protocol/VM/capability/rollout-gate specs and conflicting ADRs, README, CHANGELOG GitOps 2.0 notes, architecture overview/roadmap, configuration reference, embedded agent guide and this matrix | `docs/adr/075`–`079`, `docs/spec/gitops-*.spec.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, docs/spec updates, `README.md`, `CHANGELOG.md`, `docs/architecture/` |
 | Documentation handoff (Distributed Build D0–D4) | ADRs 080–083 (graph protocol/adapter SPI, leases/fencing/protocol/config, verification modes/RebuildVerify, builder federation/shared builders), authoritative specs `distributed-build-core.spec.md`, `build-system-adapter-contract.spec.md`, `gitops-distributed-build.spec.md`, `build-rebuild-verification.spec.md`, `build-federation-and-shared-builders.spec.md`, updated machine-interface/MCP/CLI-policy/VM/GitOps specs and historical ADR count notes, README, agent guide, configuration reference, architecture overview/roadmap, CHANGELOG distributed build release notes, D0 spike cross-link and D4 benchmark baseline | `docs/adr/080`–`083`, `docs/spec/*build*.spec.md`, `docs/spec/gitops-distributed-build.spec.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/performance/distributed-build-{d0-spike,benchmark}.md`, `README.md`, `CHANGELOG.md`, `docs/architecture/` |
-| Documentation handoff (Store-Path Distribution slice 10 + security/review follow-up) | ADR-084 plus amended ADRs 053/063/064/066–068/070/072–083, new `store-path-distribution.spec.md`, rewritten generic `artifacts-and-nix-store.spec.md`, updated cache/GitOps/build/VM/capability/protocol specs, new `docs/operations/store-distribution.md`, updated README, embedded `docs/agent-guide.md`, configuration reference/module docs, cache operations/positioning, architecture overview/roadmap, store-path performance cross-links and D4 historical caveat, `CHANGELOG.md` Unreleased migration notes and this matrix (follow-up docs align strict CA/limits/preconditions/cross-process/serving/retention/provenance fixes; final full post-doc gate evidence recorded below for code commit `bc721a0`, followed by a docs-only evidence commit) | `docs/adr/084-store-path-distribution.md`, `docs/spec/store-path-distribution.spec.md`, `docs/operations/store-distribution.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/operations/cache.md`, `README.md`, `CHANGELOG.md`, `docs/architecture/`, `docs/performance/`, `docs/verification-matrix.md` |
+| Documentation handoff (Store-Path Distribution slice 10 + security/review follow-up) | ADR-084 plus amended ADRs 053/063/064/066–068/070/072–083, new `store-path-distribution.spec.md`, rewritten generic `artifacts-and-nix-store.spec.md`, updated cache/GitOps/build/VM/capability/protocol specs, new `docs/operations/store-distribution.md`, updated README, embedded `docs/agent-guide.md`, configuration reference/module docs, cache operations/positioning, architecture overview/roadmap, store-path performance cross-links and D4 historical caveat, `CHANGELOG.md` 6.0.0 migration notes and this matrix (follow-up docs align strict CA/limits/preconditions/cross-process/serving/retention/provenance fixes; final full post-doc gate evidence recorded below for code commit `bc721a0`, followed by a docs-only evidence commit) | `docs/adr/084-store-path-distribution.md`, `docs/spec/store-path-distribution.spec.md`, `docs/operations/store-distribution.md`, `docs/agent-guide.md`, `docs/reference/configuration.md`, `docs/operations/cache.md`, `README.md`, `CHANGELOG.md`, `docs/architecture/`, `docs/performance/`, `docs/verification-matrix.md` |
 
 ## Quality gate and recorded evidence
 
@@ -193,6 +193,27 @@ nix develop -c cargo test --release -p nod-infrastructure \
   - Logs: `/tmp/opencode/final-gate-{fmt,clippy,workspace-tests,schema-snapshots,nix-build-default,flake-check}.log`.
     The optional >8 GiB `vm-store-path-heavy` check remains excluded from the
     default gate and historical manual evidence stays separate.
+- **6.0.0 release gate (`2026-12-27`)** — run on the exact 6.0.0 release
+  commit on `hom-wrk-01`; the release commit changes package versions and
+  release documentation, with product code matching `bc721a0`:
+  - `nix develop --offline --command cargo fmt --all -- --check` passed.
+  - `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` passed.
+  - Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+    `/var/lib/nod`: `cargo test --workspace --offline --no-fail-fast` exited
+    0 with **1640 passed, 0 failed, 14 ignored** across 74 test-result
+    sections; no schema diff.
+  - `cargo test --offline --test schema_snapshots`: 2 passed, no schema diff.
+  - `nix build --offline --no-link --print-out-paths .#default` exited 0 and
+    produced `...-nod-6.0.0`; `bin/nod --version` reports `nod 6.0.0`.
+  - `nix flake check --offline -L` exited 0 with all 15 checks passing:
+    `providers`, `module-eval` and 13 VMs (`vm-daemon`, `vm-fleet`,
+    `vm-artifacts`, `vm-gitops-pull`, `vm-gitops-federation`,
+    `vm-gitops-build`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+    `vm-cache-build`, `vm-cache-fleet`, `vm-store-path`,
+    `vm-gitops-distributed`).
+  - Logs: `/tmp/opencode/release-6.0.0-{fmt,clippy,workspace-tests,schema-snapshots,nix-build-default,flake-check}.log`.
+    The optional >8 GiB `vm-store-path-heavy` check remains excluded from the
+    default gate.
 - **Distributed build coverage**: D0 spike evidence/classification, D1
   graph/plan/SPI/Nix local adapter, D2 protocol/leases/worker/campaign/
   CLI/catalog, D3 GitOps integration/RebuildVerify/federation and D4

@@ -1,18 +1,18 @@
 # Changelog
 
-All notable changes to `nod` are documented here. Releases are tagged `v5.x`;
-`v5.0.3` is the current release and `v4.0.0` is the first public tagged release.
+All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
+`v6.0.0` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (5.0.3):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (6.0.0):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
 
-## Unreleased
+## 6.0.0 — 2026-12-27
 
 Core store-path distribution (`store-path-v1`, ADR-084) replaces whole-closure
 artifact transfer across deployments, GitOps, pull permits and distributed
 build. This is a breaking protocol/config/CLI/state change with no backward
-compatibility shims; no new release version or date is assigned here.
+compatibility shims.
 
 ### Highlights
 
@@ -168,6 +168,23 @@ compatibility shims; no new release version or date is assigned here.
 
 ### Verification and limits
 
+Verified at the 6.0.0 release commit (2026-12-27) on Linux x86_64 (`hom-wrk-01`)
+with the Nix development shell and optimized release package build:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` (`cargo test --workspace --offline --no-fail-fast`) —
+  **1640 passed, 0 failed, 14 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files
+  with no diff.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-6.0.0`; `bin/nod --version` reports `nod 6.0.0`.
+- `nix flake check --offline -L` — all 15 checks passed: `providers`,
+  `module-eval` and the 13 offline NixOS VM checks.
+
+Store-path evidence and limits (pre-release code commits):
 - Store-path evidence is recorded in
   [docs/verification-matrix.md](docs/verification-matrix.md): slice 9 and
   security/review follow-up runs — 1622-test workspace run, 13 targeted VMs,
@@ -184,8 +201,10 @@ compatibility shims; no new release version or date is assigned here.
   `nix build --offline --no-link .#default` produced
   `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and
   `nix flake check --offline -L` passed all 15 checks in 10m42s with no
-  retries/flakes. The final evidence commit is docs-only after that gate; see
-  the verification matrix for per-VM timings and logs.
+  retries/flakes. The final evidence commit is docs-only after that gate; the
+  historical store-path evidence remains recorded in the verification matrix
+  for per-VM timings and logs, while the 6.0.0 release commit records its own
+  full gate above.
 - CppNix is not live-tested (Lix 2.95.4 tested; JSON shapes for newer Nix
   formats handled). The >8 GiB heavy VM check is optional/tagged and not part
   of the default `nix flake check`. `[cache]` and `[artifacts]` remain

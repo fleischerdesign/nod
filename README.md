@@ -19,7 +19,7 @@ nix profile install github:fleischerdesign/nod#default
 nix build github:fleischerdesign/nod#default
 ```
 
-Releases are tagged `v5.x`; `v5.0.3` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+Releases are tagged `v6.x`; `v6.0.0` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
 
 Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
 
@@ -163,22 +163,20 @@ nix flake check
 
 `nix build .#default` builds the release `nod` binary with `doCheck = false`
 (the full test suite runs through `cargo test --no-fail-fast --offline`; the
-package avoids recompiling every test binary in the Nix sandbox). At the 5.0.3
-release commit (2026-12-26) the full gate recorded 1468 passed, 0 failed, 13
+package avoids recompiling every test binary in the Nix sandbox). At the 6.0.0
+release commit (2026-12-27) the full gate recorded 1640 passed, 0 failed, 14
 ignored (5 ignored release benchmarks pass separately); `nix build .#default
---no-link --print-out-paths` produced `...-nod-5.0.3` (and the package builds
-against `nixpkgs-unstable` rev
-`1e69be93f90631933f1b6cb823bc985c152d2575`). Post-release store-path evidence
-(slice 9 plus security/review follow-ups) is recorded in
-`docs/verification-matrix.md` (full workspace run 1622 tests passed at
-`50391d6` with all 13 targeted VMs/module-eval/schema snapshots; full
-15-check gate with all 13 VMs plus full workspace/schema checks at `c1cbcf8`;
-fmt/clippy/module-eval/node-config/schema checks at `b42675c`; final
-post-doc full gate on `bc721a0`: 1640 passed / 0 failed / 14 ignored across
+--no-link --print-out-paths` produced `...-nod-6.0.0` (`bin/nod --version`
+reports `nod 6.0.0`) and `nix flake check --offline -L` passed all 15 checks
+(`providers`, `module-eval` and 13 VMs). The 6.0.0 release commit changes
+package versions and release documentation; product code matches the final
+store-path gate on code commit `bc721a0` recorded in
+`docs/verification-matrix.md` (1640 passed / 0 failed / 14 ignored across
 74 test-result sections, schema snapshots 2 passed, `nix build` output
 `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and all 15
 `nix flake check` checks passed in 10m42s; final evidence commit is
-docs-only).
+docs-only), with earlier slice 9 and security/review follow-up evidence at
+`50391d6`, `c1cbcf8` and `b42675c`.
 `nix flake check` runs
 the 15 checks: `providers`, `module-eval` and the deterministic offline `vm-daemon`,
 `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
@@ -223,7 +221,7 @@ Hexagonal architecture in workspace crates:
 
 ## Documentation
 
-- [Changelog](CHANGELOG.md) — release history and migration notes (including the Unreleased store-path breaking changes)
+- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Core store-path distribution operations guide](docs/operations/store-distribution.md) and [spec](docs/spec/store-path-distribution.spec.md)

@@ -1,17 +1,17 @@
 # nod — Architecture Roadmap
 
-> **Status:** Current — implemented `nod` v5 capabilities: I1–I10 engineering,
+> **Status:** Current — implemented `nod` v6 capabilities: I1–I10 engineering,
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
 > Distributed Build D0–D4 (ADRs 080–083) and core store-path distribution
-> (ADR-084), with documentation synchronized on `develop` and Unreleased
-> migration notes in `CHANGELOG.md`. Historical SSH/agentless entries in older
-> ADRs/specs are annotated as superseded.
+> (ADR-084), with documentation synchronized on `develop` and 6.0.0
+> release/migration notes in `CHANGELOG.md`. Historical SSH/agentless entries
+> in older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 5.0.3 is released (2026-12-26). The store-path distribution
-> work is on `develop` and passed its final full post-doc gate on code commit
-> `bc721a0` (see `docs/verification-matrix.md`); it awaits release. Nixfiles
-> migration to the current
+> **Next:** `nod` 6.0.0 is released (2026-12-27), including core store-path
+> distribution after its final pre-release full gate on code commit `bc721a0`
+> and the 6.0.0 release-commit full gate (see `docs/verification-matrix.md`).
+> Nixfiles migration to the current
 > `nod.node.gitops`/runtime-only/worker module options is in progress as a
 > consumer follow-up outside this repository; next features (F5→F9) remain
 > planned and not started. Nothing beyond the completed capabilities below is
@@ -318,11 +318,12 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 5.0.3 release commit (2026-12-26): 1468
-  passed, 0 failed, 13 ignored; post-release slice 9 evidence (1600 passed,
+  Last recorded full gate at the 6.0.0 release commit (2026-12-27): 1640
+  passed, 0 failed, 14 ignored; the earlier 5.0.3 release gate (1468 passed,
+  0 failed, 13 ignored), post-release slice 9 evidence (1600 passed,
   0 failed, 14 ignored) and the final post-doc full gate on `bc721a0`
   (1640 passed, 0 failed, 14 ignored; 15 `nix flake check` checks passed in
-  10m42s; `nix build` output `...-nod-5.0.3`) are in
+  10m42s; `nix build` output `...-nod-5.0.3`) remain recorded in
   `docs/verification-matrix.md` (`doCheck = false` package; full suite via
   `cargo test --no-fail-fast --offline`).
 - Ignored reproducible performance baselines for transport, streams,
@@ -341,16 +342,18 @@
   integration, RebuildVerify and federation specs),
   `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
-  and distributed build release notes plus Unreleased store-path migration
-  notes in `CHANGELOG.md`, updated README/architecture/agent guide and
+  and distributed build release notes plus 6.0.0 store-path migration notes
+  in `CHANGELOG.md`, updated README/architecture/agent guide and
   verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 5.0.3 (2026-12-26) releases GitOps 2.0 and
-  Distributed Build D0–D4 (including the 5.0.1 zstd packaging fix, the 5.0.2
-  NixOS-module metadata deserialization fix and the 5.0.3 CppNix/Lix
-  source-snapshot materialization fix). Nixfiles
+- **Current release status**: `nod` 6.0.0 (2026-12-27) releases core
+  store-path distribution (`store-path-v1`, ADR-084) together with GitOps 2.0
+  and Distributed Build D0–D4. It includes the 5.0.1 zstd packaging fix, the
+  5.0.2 NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
+  source-snapshot materialization fix and the 6.0.0 store-path
+  protocol/config/CLI/state breaking changes. Nixfiles
   migration to the current `nod.node.gitops`/runtime-only/worker module options
   is in progress as a consumer follow-up outside this repository; next features
   (F5→F9) remain planned and not started. Do not treat the items below as
