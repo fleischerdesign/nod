@@ -12,10 +12,12 @@
 > `store-path-v1` protocol, so `nix flake check` now has 15 checks
 > (`vm-store-path` added); the optional >8 GiB `vm-store-path-heavy` check is
 > under `legacyPackages.<system>` and not in the default gate. The real-Iroh
-> release baseline is `docs/performance/store-path-benchmark.md`. The prior
-> VM/gate note below (14 checks, 1462 tests at 796e195) is historical; see
-> `verification-matrix.md` for the latest recorded slice-9 evidence and pending
-> final post-doc gate.
+> release baseline is `docs/performance/store-path-benchmark.md` (historical
+> per-stream-export measurements predate the shared per-path export cache).
+> The prior VM/gate note below (14 checks, 1462 tests at 796e195) is
+> historical; see `verification-matrix.md` for slice-9, security/review
+> follow-up (`50391d6`/`c1cbcf8`/`b42675c`) evidence and the pending final
+> post-doc gate.
 >
 > **Amended 2026-12-25 (ADRs 072–083):** the current gate uses
 > `cargo clippy --all-targets --offline -- -D warnings`,
@@ -63,12 +65,17 @@ explicit rather than implied.
   unreachable error mapping, idle timeout, local relay outage events/
   fail-closed and relay failover.
 - **Store-path/artifacts**: core store-path tests (unit/property/integration/
-  failure-injection/real-Iroh) cover path manifests/closure digests, trust/
-  revocation/CA, delta pulls, conflicts, GC/staging/quota, bounded parallel/
-  disk-backed planning, resume/corruption/fallback, strict NAR validation and
-  idempotency; generic artifact tests cover opaque chunk transfer over
-  `iroh-blobs`, serving default-deny/resume, HTTP source, disk preflight and
-  opaque manifests (no Nix semantics).
+  failure-injection/real-Iroh) cover path manifests/closure digests, strict
+  CA syntax/derivation/NAR-hash/content-proof validation, trust/revocation/
+  source identity lifecycle, deterministic SCC/delta pulls, conflicts,
+  GC/staging/quota and non-destructive cross-process cleanup, dual-filesystem
+  disk preflight, spool/plan metadata bounds, bounded parallel paths/chunks,
+  shared serving export cache, stream timeouts/connection recovery,
+  resume/corruption/fallback, byte-oriented strict NAR validation, idempotency
+  and daemon-routed CLI serve/pull (`tests/store_path_cli.rs`); generic
+  artifact tests cover opaque chunk transfer over `iroh-blobs`, serving
+  default-deny/resume, HTTP source, disk preflight and opaque manifests (no
+  Nix semantics).
 - **Coordinator/multi-node**: 2–3 node + coordinator integration tests over
   Iroh cover presence/heartbeat, desired-state offline queue and restart with
   new endpoint, reconnect, fleet capability routing, lease conflict/stale
@@ -155,8 +162,11 @@ Documented in `docs/verification-matrix.md`:
   host/VM network harnesses; loopback reconnect/relay outage/failover are
   covered.
 - `vm-artifacts`/`vm-store-path` use real Nix stores over Iroh and do not fill
-  a VM disk; disk-full and large transfer/resume are integration tests, with
-  the optional manual >8 GiB `vm-store-path-heavy` check available.
+  a VM disk; VM configs set `[store.staging].min_free_bytes = 0` so small test
+  disks do not trip the production 1 GiB reserve, while the default and
+  dual-filesystem preflight are covered by config/unit tests. Disk-full and
+  large transfer/resume are integration tests, with the optional manual
+  >8 GiB `vm-store-path-heavy` check available.
 - Long-running soak/leak testing is not part of the normal gate; ignored
   performance harnesses can be repeated.
 - Cache tiers/peer caching (I10) are implemented (ADR-072–074): cache engine

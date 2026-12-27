@@ -9,8 +9,10 @@
 
 > **Amended 2026-12-27 (ADR-084):** runtime startup also starts the core
 > store-path distribution service when `[store.serve].enabled` is set
-> (independent of cache/artifacts); enabled pull requires `[authority]`,
-> `store.pull`, `desired.gitops` and local capabilities, not `[artifacts]`.
+> (independent of cache/artifacts), reloads `published.json`, and runs
+> periodic maintenance at `[store.staging].cleanup_interval_secs`; enabled
+> pull requires `[authority]`, node identity + enabled Iroh, `store.pull`,
+> `desired.gitops` and local capabilities, not `[artifacts]`.
 > `RuntimeSnapshot.metrics.store_distribution` joins JSON metrics; `[store]`
 > is the core distribution config.
 

@@ -1,7 +1,11 @@
 # Core store-path distribution Iroh benchmark baseline
 
 Measured on **2026-12-27** on `hom-wrk-01` (`develop` tree including slice 9 follow-up,
-optimized `--release` profile, Nix dev shell). Related: [ADR-084](../adr/084-store-path-distribution.md),
+optimized `--release` profile, Nix dev shell). **Historical caveat:** these
+measurements predate the shared per-path export cache added by later serving
+fixes; source export call counts and amplification below describe the measured
+per-stream-export baseline and were not re-benchmarked after that cache.
+Related: [ADR-084](../adr/084-store-path-distribution.md),
 [store-path-distribution spec](../spec/store-path-distribution.spec.md),
 [store-distribution operations guide](../operations/store-distribution.md),
 [verification matrix](../verification-matrix.md) and the historical
@@ -74,7 +78,7 @@ The test is `#[ignore]` so the normal gate does not run it. It prints one
 
 ## Results (`--release`, 2026-12-27)
 
-### Synthetic store + real Iroh endpoints
+### Synthetic store + real Iroh endpoints (pre-shared-export-cache baseline)
 
 | Case | Raw bytes | Elapsed | Throughput | Source wire bytes | Wire ratio | Notes |
 |---|---:|---:|---:|---:|---:|---|
@@ -105,38 +109,47 @@ SHA-256/NAR verification.
   NAR bytes because chunks travel as base64 JSON over the node protocol
   (roughly 1.37×–1.58× for large payloads; up to ~6.8× for tiny 4 KiB paths
   where metadata/handshake/closure overhead dominates).
-- **Source export amplification is visible**: every manifest/chunk stream
-  request re-exports the path through `export_nar` (serving currently exports
-  the raw NAR to a temporary file per stream, then chunks it). The 100 MiB
-  single-path case shows 8 export calls / ~8× NAR bytes because 408 chunks
-  require 7 chunk-request batches plus the manifest export; the 1000-path case
-  shows 2× (manifest + chunk stream per path). This is a source CPU/disk cost
-  and a future caching optimization target, not a correctness failure.
+- **Source export amplification was measured before the export cache**: the
+  historical run had every manifest/chunk stream request re-export the path
+  through `export_nar` (a temporary file per stream, then chunked). The
+  100 MiB single-path case showed 8 export calls / ~8× NAR bytes because 408
+  chunks required 7 chunk-request batches plus the manifest export; the
+  1000-path case showed 2× (manifest + chunk stream per path). Current core
+  serving shares one verified temporary NAR per `(path, nar_hash, nar_size)`
+  across overlapping manifest/chunk streams and cleans it up when the last
+  stream closes, so these export counts are a historical baseline and were
+  not re-measured; the cost was CPU/disk overhead, not a correctness failure.
 - **Bounded path-level pull parallelism is implemented**: independent ready
   missing paths run concurrently up to `max_parallel_paths` (default 2,
-  validated 1..=16) in deterministic path order; references are satisfied
-  before referrers and cycle fallback groups run sequentially. On the 16-leaf
+  validated 1..=16, clamped to `max_concurrent_transfers`) in deterministic
+  path order; references are satisfied before referrers using deterministic
+  Kosaraju SCC condensation, where only cycle groups run sequentially before
+  parallel scheduling resumes for unlocked dependents. On the 16-leaf
   independent fan-out, `max_parallel_paths=1` → `8` improved 391.8 ms → 245.3 ms
   (~1.60×, 65.23 MiB/s); remaining limits are the source
   `max_concurrent_exports=4` cap and per-path manifest/export setup. The
   dependent root still waits for all leaves, so chain workloads remain
   sequential as required by dependency order.
-- **Closure planning is disk-backed and bounded-memory**: verified closure
-  entries stay in a JSONL spool plus fixed-width offset index; delta states,
-  dependency counts, ready bitset and reverse edges are disk-backed, and
-  reverse edges are external-sorted in bounded 8,192-record runs (16-way
-  merge). The scheduler keeps at most `max_parallel_paths` in-flight entries,
-  one decoded entry per streaming check and the bounded largest-size list;
-  final local verification streams 1,024-entry batches against the spool.
-  Residual memory is bounded by the in-flight/frontier working set plus fixed
-  read/sort buffers (no O(closure paths) entry collection). A synthetic
-  100,000-entry deep-chain + wide-DAG + cycle test exercises this planner in
-  `crates/nod-application/src/store_path/plan.rs`.
+- **Closure planning is disk-backed with bounded spool/metadata budgets**:
+  verified closure entries stay in a JSONL spool plus fixed-width offset index;
+  delta states, dependency counts, ready bitset and reverse edges are
+  disk-backed, and reverse edges are external-sorted in bounded 8,192-record
+  runs (16-way merge). The scheduler keeps at most `max_parallel_paths`
+  in-flight entries, one decoded entry per streaming check and the bounded
+  largest-size list; final local verification streams 1,024-entry batches
+  against the spool. Cumulative spool and plan metadata are bounded by
+  `max_closure_spool_bytes`/`max_plan_metadata_bytes`. Residual memory includes
+  SCC adjacency/reverse vectors for the closure (within configured closure
+  limits), plus the in-flight/frontier working set and fixed read/sort buffers.
+  A synthetic 100,000-entry deep-chain + wide-DAG + cycle test exercises this
+  planner in `crates/nod-application/src/store_path/plan.rs`.
 - **Parallel chunk streams help modestly**: with 2-entry batches, 8 parallel
-  chunk streams were ~1.27× faster than 1 on 8 × 4 MiB paths; source export
-  serialization/re-export cost and the default `max_concurrent_exports=4`
-  server cap bound the benefit (concurrent export-limit `Busy` responses are
-  retried within the same pull while preserving staged progress).
+  chunk streams were ~1.27× faster than 1 on 8 × 4 MiB paths; in the historical
+  run source export serialization/re-export cost and the default
+  `max_concurrent_exports=4` server cap bounded the benefit (concurrent
+  export-limit `Busy` responses are retried within the same pull while
+  preserving staged progress). The shared export cache was added after this
+  measurement.
 - **D4 baseline caveat**: the distributed-build D4 benchmark measured mock
   orchestration and trivial fixtures, not real store-path transfer. These
   numbers are a new loopback baseline over real Iroh endpoints with synthetic

@@ -126,16 +126,23 @@
   whole-closure artifacts across deployments, GitOps, pull permits, distributed
   build and cache Tier 0/Tier 1b/Tier 2 peer serving: signed paginated closure
   graphs, signed `StorePathManifest`s (shared format, namespace external),
-  FastCDC/BLAKE3 chunks, strict NAR validation, delta pulls skipping locally
-  valid paths, bounded parallel paths/chunks, disk-backed bounded-memory
-  planning, persistent staging with reservations/refcounts/TTL resume, GC-root
-  leases/roots, per-root/per-path flock locks, `published.json` serving
-  registry, durable operation journal/idempotency, explicit `[store]` config/
-  `[store.trust]`/peer `store_serve` grants, and typed stable `store.*` errors.
+  FastCDC/BLAKE3 chunks, strict byte-oriented NAR/CA/content-proof validation,
+  delta pulls skipping locally valid paths, deterministic Kosaraju SCC cycle
+  ordering, bounded parallel paths/chunks, disk-backed planning bounded by
+  spool/plan metadata caps, persistent staging with reservations/refcounts/TTL
+  resume and non-destructive pid/TTL cleanup, GC-root leases/roots,
+  cross-process root/path/staging/published locks including `published.lock`,
+  `published.json` serving registry with daemon reload/maintenance, durable
+  hashed operation journal/idempotency, CLI Ctrl-C cancellation, explicit
+  `[store]` config/`[store.trust]`/peer `store_serve` grants, identity/Iroh
+  preconditions for pull/builders/targets, and typed stable `store.*` errors
+  (`store.limit`, `store.disk_space`).
 - Capability descriptor v2 for `store.pull`/`store.serve` (nix/network/Iroh,
   no cache/artifacts feature gate); `nod store pull --root ... --source
   <node-id>=<ticket> [--closure-digest] [--idempotency-key] [--approval-id]`
-  and `nod store serve --root ...`; catalog schemas/CLI/MCP regenerated.
+  and `nod store serve --root ...` (daemon-routed with one-shot fallback);
+  shared per-path export cache and 30-second stream write timeouts; catalog
+  schemas/CLI/MCP regenerated.
 - Protocol/state breaks: `store-path-v1` replaces `cache-peer-v1` and cache
   manifest/chunk wire messages; `gitops-permit-v2`, `build-graph-v2`, GitOps
   plan schema v2, permit/rollout/build campaign/builder state v2, shared cache
@@ -154,11 +161,18 @@
   `legacyPackages.<system>.vm-store-path-heavy` (not in default
   `nix flake check`).
 - Limits: CppNix not live-tested (Lix 2.95.4 tested; JSON shapes handled),
-  source re-exports a NAR per manifest/chunk stream, no public relay/WAN
-  benchmark, no automatic source rebuild on missing path, no cross-node
-  multi-writer state, no Nix daemon remote-store protocol, cache/artifacts
-  disabled by default, optional heavy VM/manual run, fail-closed typed errors
-  for old/mixed peers/config/state/index.
+  serving uses a shared per-path export cache while the historical benchmark
+  measured per-stream export before that cache (not re-run), no public
+  relay/WAN benchmark, membership/manifest/SCC state stays in memory within
+  configured bounds, publication ownership is root-keyed without per-consumer
+  refcount, some application modules still use direct filesystem I/O, MCP
+  pulls have no external cancel trigger, retries have no backoff; no automatic
+  source rebuild on missing path, no cross-node multi-writer state, no Nix
+  daemon remote-store protocol, cache/artifacts disabled by default, optional
+  heavy VM/manual run, fail-closed typed errors for old/mixed
+  peers/config/state/index. `tests/store_path_cli.rs` covers daemon reload,
+  daemon-routed serve/pull, replay/leaks and one-shot CLI mount, not live CLI
+  Ctrl-C or MCP live-daemon routing.
 - Remote execution goes through capability-aware routing over the node
   protocol; activation/rollback/health/probe/store/eval/build/source/provider
   run as local node capabilities (`exec.*`, `store.*`, `git.sync`,
@@ -196,11 +210,15 @@
 
 ### Artifacts and store
 - Core store-path distribution (`store-path-v1`, ADR-084): signed closure
-  graphs/manifests, FastCDC/BLAKE3 chunks, NAR validation, path-level delta
-  import/export, trust/revocation/CA policy, GC-root leases/roots, bounded
-  persistent staging, locks, disk preflight, typed errors and `store.*`
-  events/metrics; `store.pull`/`store.serve` (descriptor version 2) and
-  `nod store pull|serve` operate path-by-path over Iroh without cache/artifacts.
+  graphs/manifests, FastCDC/BLAKE3 chunks, strict byte-oriented NAR validation,
+  strict CA syntax/derivation/NAR-hash/content-proof validation, path-level
+  delta import/export, trust/revocation and source identity-lifecycle checks,
+  GC-root leases/roots, bounded persistent staging, cross-process locks,
+  dual-filesystem disk preflight, non-destructive cleanup, typed errors and
+  `store.*` events/metrics; `store.pull`/`store.serve` (descriptor version 2),
+  identity/Iroh preconditions for pull/builders/targets, and `nod store
+  pull|serve` (daemon-routed serve) operate path-by-path over Iroh without
+  cache/artifacts.
 - Generic artifacts: signed opaque canonical manifests, BLAKE3 chunking,
   `iroh-blobs` transfer with bounded parallel pulls, resume after partial
   failure, disk-space preflight and optional HTTP source; no Nix store
@@ -358,12 +376,17 @@
   is claimed).
 - **Store-path deferred items**: CppNix not live-tested (Lix 2.95.4 tested;
   JSON shapes handled), optional >8 GiB heavy VM not in the default gate,
-  no public-relay/WAN benchmark, source serving re-exports a NAR per manifest/
-  chunk stream, no automatic source rebuild on a missing path, no Nix daemon
-  remote-store protocol, no cross-node multi-writer state, no external
-  discovery/availability registry for core (earlier-wave sources are
-  plan/rollout-derived), and persistent import roots under `shared/store/roots/`
-  require manual cleanup when retired.
+  no public-relay/WAN benchmark, shared per-path export cache postdates the
+  historical per-stream-export benchmark (not re-run), no automatic source
+  rebuild on a missing path, no Nix daemon remote-store protocol, no
+  cross-node multi-writer state, no external discovery/availability registry
+  for core (earlier-wave sources are plan/rollout-derived), in-memory
+  membership/manifest/SCC state bounded by configured limits, root-keyed
+  publication ownership without per-consumer refcount, some application
+  modules still use direct filesystem I/O, MCP pulls have no external cancel
+  trigger, retries have no backoff, unacked retained build results persist
+  until final ack/restart validation/state bounds, and persistent import roots
+  under `shared/store/roots/` require manual cleanup when retired.
 - **Cache deferred items** (I10 is implemented; documented limits are tracked
   in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
   `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a

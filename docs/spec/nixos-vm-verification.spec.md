@@ -31,18 +31,22 @@
   optional `--flake`/`--config`/`--policy`/`--event-notify`/extraArgs; no
   GitOps sync/selection flags or `--reconcile-providers`), permissions,
   generated `node.toml` (including `transport.iroh`, `transport.tls_fallback`,
-  core `[store]`/`[store.serve]`/`[store.trust]`/limits/transfer/staging/
-  cleanup with no retired namespace/allowlist fields, generic-only
-  `[artifacts]` with retired Nix fields absent, `cache` including storage/
-  scrub options, `audit.forward`, relay TLS roots, `providers.reconcile` and
-  the complete `[gitops]`/build/pull rendering), runtime-only/pull/
-  provider-loop configurations, builder-node `nod.node.build` mirror and
-  appended `build.execute`/`store.serve`/`store.pull` capabilities (artifacts
-  not required), distributed GitOps controller fixture, non-participating
-  runtime node without build fields, `desired.gitops` capability append, and
+  core `[store]`/`[store.serve]`/`[store.trust]`/limits (including
+  `max_closure_spool_bytes`/`max_plan_metadata_bytes` and aligned max_chunks)/
+  transfer/staging/cleanup with no retired namespace/allowlist fields,
+  generic-only `[artifacts]` with retired Nix fields absent, `cache` including
+  storage/scrub options, `audit.forward`, relay TLS roots,
+  `providers.reconcile` and the complete `[gitops]`/build/pull rendering),
+  runtime-only/pull/provider-loop configurations, builder-node
+  `nod.node.build` mirror and appended
+  `build.execute`/`store.serve`/`store.pull` capabilities (artifacts not
+  required), distributed GitOps controller fixture, non-participating runtime
+  node without build fields, `desired.gitops` capability append, and
   default/disabled/assertion cases (package, state-dir match, GitOps/provider
-  flake or config paths, pull authority, build adapters/store serving,
-  distributed requires build, verification requires distributed).
+  flake or config paths, pull authority, identity/Iroh assertions for
+  `store.pull`/target pulls/builders/`build.execute` nodes, build adapters/
+  store serving, distributed requires build, verification requires
+  distributed).
 - `vm-daemon`: boots one NixOS VM with systemd and the module. It verifies the
   service user/group, socket mode 0660, private/shared state modes, node key
   generation with 0600, a ready direct-only Iroh transport, no `openssh`
@@ -103,7 +107,10 @@
   GC fallback to a trusted earlier-wave peer, corrupt-source failover, target
   daemon restart, path conflict, >1 KiB closure under a 1 KiB artifact limit,
   concurrent pulls, partly-GC'd rollback closure, target GC during pull and
-  strict config rejection.
+  strict config rejection. Small VM disks set
+  `[store.staging].min_free_bytes = 0` in test configs so the production 1 GiB
+  free-space reserve does not reject fixture transfers; the default and
+  dual-filesystem preflight are covered by config/unit tests.
 - `vm-cache`: boots cache, builder and target VMs with separate Nix store roots.
   The cache VM runs `nod daemon` with the opt-in HTTP binary-cache listener,
   mapped `[cache]` config, server Nix signing key, hashed basic/bearer auth and
@@ -168,8 +175,13 @@
 - Store-path VM/transport limits: CppNix is not live-tested (Lix 2.95.4 is
   tested; JSON shape/format tests cover newer Nix formats); the >8 GiB heavy
   check is optional/tagged and excluded from the default gate; no public
-  relay/WAN benchmarks; source serving re-exports a path NAR per
-  manifest/chunk stream; no automatic source rebuild on a missing path.
+  relay/WAN benchmarks; core serving shares a per-path export cache while the
+  historical benchmark measured per-stream export before that cache (not
+  re-run); no automatic source rebuild on a missing path; membership/manifest/
+  SCC in-memory state and root-keyed publication ownership remain documented
+  residual limits; `tests/store_path_cli.rs` covers daemon reload/daemon-routed
+  serve/pull/replay/leaks/one-shot CLI mount but not live CLI Ctrl-C or MCP
+  live-daemon routing.
 - Cache TLS/mTLS termination is not in core (plain opt-in HTTP listener behind
   a reverse proxy); xz/bzip2 codecs, real cloud S3 services, public discovery/
   WAN relays and multi-writer S3 coordination are explicit deferrals.

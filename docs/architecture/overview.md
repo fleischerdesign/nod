@@ -182,9 +182,13 @@ target's local executor over the Iroh node protocol (or the optional TLS
 fallback). The target verifies the signed request, policy, approvals, plan hash
 and authority epoch, acquires `/run/nod/deploy.lock`, activates, verifies
 health and records signed audit. Nix closures move path-by-path over
-`store-path-v1` (signed closure pages/manifests, FastCDC/BLAKE3 chunks, NAR/
-trust verification and GC-root leases); generic artifacts move opaque content
-through content-addressed signed manifests and `iroh-blobs` chunks. GitOps adds
+`store-path-v1` (signed closure pages/manifests, FastCDC/BLAKE3 chunks, strict
+NAR/CA verification, trust and identity-lifecycle checks, disk preflight and
+GC-root leases); generic artifacts move opaque content through
+content-addressed signed manifests and `iroh-blobs` chunks. `store.pull`,
+remote builders and GitOps pull targets require node identity plus enabled
+Iroh; `nod store serve`/MCP `store_serve` route through a running local daemon
+with one-shot fallback. GitOps adds
 a deterministic plan schema v2 (source pin, normalized scope, targets, builder
 pool/candidates, distribution, waves, authority, plan hash); build groups fan
 out in batches, remote builders receive the pinned source closure and return
@@ -206,9 +210,14 @@ steps in parallel/batches over signed `build-graph-v2` leases to runtime-only
 builders, transfers native inputs/outputs through core store-path distribution
 (and graph documents/opaque adapter content through generic artifacts) with
 GC-root leases, verifies outputs via trusted/content-addressed/independent-
-rebuild modes, persists schema-v2 campaign and builder state for resume/
-fencing, and feeds verified final outputs back into the existing G2/G3
-distribution/rollout paths. A node's effective capabilities
+rebuild modes, verifies signed cached-output evidence (rebuilding legacy
+unsigned records), retains accepted outputs across `RebuildVerify`
+acknowledgements via `retain_outputs` until final ack, verifies local/self
+closures through a bound store-distribution service, persists schema-v2
+campaign and builder state for resume/fencing, and feeds verified final
+outputs back into the existing G2/G3 distribution/rollout paths. Cross-node
+graph builds with remote builders fail typed `artifact.unavailable` during
+dispatch/transfer when `[artifacts]` is disabled. A node's effective capabilities
 are its configured capabilities intersected with verified runtime preconditions
 and local policy. Coordinator workers use the same engine and node protocol to
 manage presence, desired-state queues, leases, routing, TTL-bound cache
@@ -226,20 +235,33 @@ read-only catalog operations and the CLI.
   outbox with acknowledged batches.
 - **State**: root `0750`; daemon-private `private/` `0700`/`0600` (including
   `pull-permits.json` v2 and `build/state.json` v2); shared operational state
-  `shared/` `2770`/`0660` (including `gitops-rollout.json` v2, core
-  `shared/store/` staging/tmp/leases/roots/locks/published.json, generic
+  `shared/` `2770`/`0660` (including `gitops-rollout.json` v2 with host
+  `current_closure_digest`/`current_store_sources` provenance, core
+  `shared/store/` staging/chunks/ops (owner/pid/expiry records plus
+  `.lock`)/tmp/leases/roots/locks (`root-*`, `path-*`, `published.lock`)/
+  `published.json` with non-destructive dead-pid/TTL cleanup
+  (`staging.ttl_secs`, `cleanup.temp_ttl_secs`,
+  `cleanup.stale_lease_ttl_secs`, `cleanup.published_root_ttl_secs`), generic
   `artifacts/`, `build-campaigns/` v2, `cache/` schema v2, `runtime.lock`,
   `sync.lock`); one current layout, legacy files/old cache formats rejected.
 - **Store-path trust/authority**: core `[store.trust]` trusted source nodes/
-  Nix keys/revoked keys + peer `store_serve` grants gate `store-path-v1`;
-  GitOps remote builders/targets use `[store.trust].trusted_nodes` and store
-  capabilities (not artifacts); pull permits are signed by the configured
-  authority, verified for tenant/domain/target/action/epoch/sequence/expiry/
-  nonce on the target, enforced under local policy with actor `node:<signer>`,
-  and persisted privately; rollout authority epochs and per-target permit
-  sequences are monotonic. No secrets appear in plans/permits/events/audit/
-  logs, and there is no consensus/multi-writer claim beyond disjoint declared
-  scopes.
+  Nix keys/revoked keys, local source identity-lifecycle checks, strict CA
+  binding/content-proof validation and peer `store_serve` grants gate
+  `store-path-v1`; `store.pull`/GitOps targets/builders require identity and
+  enabled Iroh. GitOps remote builders/targets use
+  `[store.trust].trusted_nodes` and store capabilities (not artifacts);
+  pull permits are signed by the configured authority, verified for
+  tenant/domain/target/action/epoch/sequence/expiry/nonce on the target,
+  enforced under local policy with actor `node:<signer>`, and persisted
+  privately; rollback permits are populated from stored host
+  `current_closure_digest`/`current_store_sources` provenance; rollout
+  authority epochs and per-target permit sequences are monotonic. Store
+  stream writes time out after 30 seconds, active streams keep connections
+  open, and stale reused client connections retry once; denial events are
+  bounded and rate limits precede denial accounting. Iroh endpoint tickets
+  are public addressing metadata, not private keys; no secrets appear in
+  plans/permits/events/audit/logs, and there is no consensus/multi-writer
+  claim beyond disjoint declared scopes.
 - **Distributed build trust/federation**: builder admission is local and
   authoritative (signature/peer/tenant/epoch/fencing/nonce, optional
   allowlist/policy, disk preflight, global slots, explicit
@@ -250,7 +272,13 @@ read-only catalog operations and the CLI.
   `ContentAddressed` expected content/NAR identity, `RebuildVerify` explicit
   adapter/step metadata plus independent second builder comparing canonical
   NAR/content digests, never timestamped manifest hashes); mismatches
-  quarantine without activation. Builder fleet capacity is shared without
+  quarantine without activation. Cached output reuse verifies signed
+  `BuildOutputEvidence` against plan trust/local identity and rebuilds legacy
+  unsigned records; `retain_outputs` keeps accepted outputs leased/served
+  through retained RebuildVerify acknowledgements until final ack; local/self
+  closure verification requires a bound store-distribution service and remote
+  self-built targets are verified on the target. Builder fleet capacity is
+  shared without
   consensus or rollout authority; GC-root release is best-effort. State:
   `shared/build-campaigns/<id>.json`+lock (0660) and private
   `private/build/state.json` (0600), shared `shared/build-artifacts/` blobs/
@@ -269,7 +297,8 @@ read-only catalog operations and the CLI.
   chunk store, shared `StorePathManifest` (namespace external)/narinfo,
   embedded redb index schema v2, local sharded objects or optional
   S3-compatible objects, opt-in Nix HTTP read/write frontend, shared Nix
-  trust/revocation verification, signing/conflict/proof-of-possession and key
+  trust/revocation and strict CA/content-proof verification,
+  signing/conflict/proof-of-possession and key
   rotation/revocation, Tier 0 on-demand local-store serving with GC-root
   leases over `store-path-v1` cache scope, bounded Tier 1 staging, optional
   Tier 1b bounded peer cache, Tier 2 retained cache with pins/closure-aware
@@ -282,16 +311,24 @@ read-only catalog operations and the CLI.
   `vm-cache*` VM checks and `docs/performance/cache-benchmark.md`.
 - **Core store-path distribution**: implemented across `domain::store_path`,
   `application::store_path` and `infrastructure::store_path` with signed
-  closure/manifest/chunk verification, delta planning, persistent staging,
-  GC-root leases, locks/publication registry, serving/pull support for
-  deployments and GitOps, bounded transport/protocol limits and explicit
-  trust/revocation;
+  closure/manifest/chunk verification, deterministic SCC/delta planning,
+  bounded spool/plan metadata and persistent staging, GC-root leases,
+  cross-process locks/publication registry, serving/pull support for
+  deployments and GitOps, shared per-path export cache, bounded
+  transport/protocol limits and explicit trust/CA/revocation;
   independent of cache/artifacts. Verification: domain/application/
   infrastructure/failure-injection/real-Iroh tests, `vm-store-path` (plus
   optional `legacyPackages.<system>.vm-store-path-heavy`) and
-  `docs/performance/store-path-benchmark.md`. Limits: Lix 2.95.4 tested
-  (CppNix not live-tested; JSON shapes handled), no WAN/public relay
-  benchmark, source re-exports a NAR per manifest/chunk stream, no automatic
+  `docs/performance/store-path-benchmark.md`; `tests/store_path_cli.rs`
+  covers daemon reload, daemon-routed serve/pull over real Iroh, replay/leak
+  checks and the one-shot CLI mount, without live CLI Ctrl-C or MCP
+  live-daemon end-to-end coverage. Limits: Lix 2.95.4 tested (CppNix not
+  live-tested; JSON shapes handled), no WAN/public relay benchmark, shared
+  per-path export cache postdates the historical per-stream-export benchmark
+  (not re-run), membership/manifest/SCC state stays in memory within
+  configured bounds, publication ownership is root-keyed without per-consumer
+  refcount, some application modules still use direct filesystem I/O, MCP
+  pulls have no external cancel trigger, retries have no backoff, no automatic
   source rebuild on missing path, optional heavy >8 GiB check.
 - **Distributed build verification**: domain model/property, failure-injection/
   crash-consistency, protocol codec/fuzz, second non-Nix adapter and vendor-
@@ -300,8 +337,9 @@ read-only catalog operations and the CLI.
   `docs/performance/distributed-build-benchmark.md` (single-host loopback,
   documented methodology/limits); limits include Lix CA/dynamic/impure
   unsupported, no Nix remote-store wire protocol or consensus, GC-root
-  release is best-effort; campaign retention pruning runs only on new
-  campaign creation (terminal states older than the window; active/recent/
+  release is best-effort, unacked retained results persist until final ack/
+  restart validation/state bounds; campaign retention pruning runs only on
+  new campaign creation (terminal states older than the window; active/recent/
   boundary/missing/future/locked retained; no periodic background pruner).
 - **Product boundary**: generic ports/worker library and self-hosted parity
   only; no multi-tenant SaaS API/UI/auth/billing/database/hosted gateway is
