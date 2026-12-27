@@ -65,6 +65,9 @@ let
       );
     in
     withBuild;
+  nodeIdentityConfigured = node.identity.keyPath != null || node.identity.nodeId != null;
+  storePullCapabilityEnabled = builtins.elem "store.pull" nodeCapabilitiesEnabled;
+  builderRoleEnabled = node.build != null || builtins.elem "build.execute" nodeCapabilitiesEnabled;
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
   nodeIdType = lib.types.strMatching "^[0-9a-f]{64}$";
 
@@ -3459,6 +3462,22 @@ in
       {
         assertion = node.gitops == null || !node.gitops.pull.enabled || node.transport.iroh.enabled;
         message = "options.nod.node.gitops.pull.enabled requires transport.iroh.enabled = true";
+      }
+      {
+        assertion = !storePullCapabilityEnabled || nodeIdentityConfigured;
+        message = "options.nod.node.capabilities.enabled store.pull requires node identity configuration";
+      }
+      {
+        assertion = !storePullCapabilityEnabled || node.transport.iroh.enabled;
+        message = "options.nod.node.capabilities.enabled store.pull requires transport.iroh.enabled = true";
+      }
+      {
+        assertion = !builderRoleEnabled || nodeIdentityConfigured;
+        message = "options.nod.node.build or options.nod.node.capabilities.enabled build.execute requires node identity configuration";
+      }
+      {
+        assertion = !builderRoleEnabled || node.transport.iroh.enabled;
+        message = "options.nod.node.build or options.nod.node.capabilities.enabled build.execute requires transport.iroh.enabled = true";
       }
       {
         assertion = node.gitops == null || node.gitops.build.distributed == "off" || node.build != null;
