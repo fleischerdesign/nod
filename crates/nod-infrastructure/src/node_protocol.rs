@@ -66,6 +66,9 @@ const NODE_OPTIONAL_FEATURES: &[&str] = &[
 ];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
 const OPERATION_DEADLINE_SECS: u64 = 300;
+/// Bound on any single store-path stream frame write so a slow/stalled peer
+/// cannot pin export permits, leases or temp files indefinitely.
+const STORE_PATH_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn node_features() -> Vec<String> {
     NODE_REQUIRED_FEATURES
@@ -130,6 +133,43 @@ pub(crate) async fn send_message(
         .send(&bytes)
         .await
         .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))
+}
+
+async fn send_store_stream_message(
+    stream: &mut Box<dyn StreamPort>,
+    message: Message,
+    correlation_id: Option<String>,
+) -> Result<(), NodError> {
+    send_store_stream_message_with_timeout(
+        stream,
+        message,
+        correlation_id,
+        STORE_PATH_STREAM_WRITE_TIMEOUT,
+    )
+    .await
+}
+
+async fn send_store_stream_message_with_timeout(
+    stream: &mut Box<dyn StreamPort>,
+    message: Message,
+    correlation_id: Option<String>,
+    timeout: Duration,
+) -> Result<(), NodError> {
+    tokio::time::timeout(timeout, send_message(stream, message, correlation_id))
+        .await
+        .map_err(|_| NodError::timeout("store-path stream write timed out"))?
+}
+
+async fn send_store_operation_error(
+    stream: &mut Box<dyn StreamPort>,
+    operation_id: &str,
+    error: NodError,
+) {
+    let _ = tokio::time::timeout(
+        STORE_PATH_STREAM_WRITE_TIMEOUT,
+        send_operation_error(stream, operation_id, error),
+    )
+    .await;
 }
 
 pub(crate) async fn recv_message(
@@ -1156,7 +1196,7 @@ async fn handle_server_stream(
                 let request_id = request.request_id.clone();
                 match handler.closure_page(session.peer_node_id, request).await {
                     Ok(page) => {
-                        if send_message(
+                        if send_store_stream_message(
                             &mut stream,
                             Message::StoreClosurePage(page),
                             Some(request_id),
@@ -1164,11 +1204,12 @@ async fn handle_server_stream(
                         .await
                         .is_err()
                         {
+                            let _ = stream.close().await;
                             break;
                         }
                     }
                     Err(error) => {
-                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                        send_store_operation_error(&mut stream, &request_id, error.into()).await;
                     }
                 }
             }
@@ -1189,7 +1230,7 @@ async fn handle_server_stream(
                 match handler.manifest_stream(session.peer_node_id, request).await {
                     Ok(mut manifest) => {
                         let header = manifest.header().clone();
-                        if send_message(
+                        if send_store_stream_message(
                             &mut stream,
                             Message::StorePathManifestHeader(header),
                             Some(request_id.clone()),
@@ -1198,13 +1239,14 @@ async fn handle_server_stream(
                         .is_err()
                         {
                             let _ = manifest.close().await;
+                            let _ = stream.close().await;
                             break;
                         }
                         let mut failure: Option<NodError> = None;
                         loop {
                             match manifest.next_page().await {
                                 Ok(Some(page)) => {
-                                    if send_message(
+                                    if send_store_stream_message(
                                         &mut stream,
                                         Message::StorePathManifestChunkPage(page),
                                         Some(request_id.clone()),
@@ -1213,6 +1255,7 @@ async fn handle_server_stream(
                                     .is_err()
                                     {
                                         let _ = manifest.close().await;
+                                        let _ = stream.close().await;
                                         return Ok(());
                                     }
                                 }
@@ -1225,11 +1268,11 @@ async fn handle_server_stream(
                         }
                         let _ = manifest.close().await;
                         if let Some(error) = failure {
-                            send_operation_error(&mut stream, &request_id, error).await;
+                            send_store_operation_error(&mut stream, &request_id, error).await;
                         }
                     }
                     Err(error) => {
-                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                        send_store_operation_error(&mut stream, &request_id, error.into()).await;
                     }
                 }
             }
@@ -1268,7 +1311,7 @@ async fn handle_server_stream(
                                         raw_len: chunk.raw_len,
                                         data_base64: encoded,
                                     };
-                                    if let Err(error) = send_message(
+                                    if let Err(error) = send_store_stream_message(
                                         &mut stream,
                                         Message::StorePathChunkData(message),
                                         Some(request_id.clone()),
@@ -1276,6 +1319,7 @@ async fn handle_server_stream(
                                     .await
                                     {
                                         let _ = chunks.close().await;
+                                        let _ = stream.close().await;
                                         return Err(error);
                                     }
                                     chunks_sent = chunks_sent.saturating_add(1);
@@ -1299,8 +1343,8 @@ async fn handle_server_stream(
                         }
                         let _ = chunks.close().await;
                         if let Some(error) = failure {
-                            send_operation_error(&mut stream, &request_id, error).await;
-                        } else if send_message(
+                            send_store_operation_error(&mut stream, &request_id, error).await;
+                        } else if send_store_stream_message(
                             &mut stream,
                             Message::StorePathChunkEnd(ProtocolStorePathChunkEnd {
                                 request_id: request_id.clone(),
@@ -1312,11 +1356,12 @@ async fn handle_server_stream(
                         .await
                         .is_err()
                         {
+                            let _ = stream.close().await;
                             break;
                         }
                     }
                     Err(error) => {
-                        send_operation_error(&mut stream, &request_id, error.into()).await;
+                        send_store_operation_error(&mut stream, &request_id, error.into()).await;
                     }
                 }
             }
@@ -1345,7 +1390,7 @@ async fn handle_server_stream(
 }
 
 async fn send_store_feature_error(stream: &mut Box<dyn StreamPort>, request_id: &str) {
-    let _ = send_message(
+    let _ = send_store_stream_message(
         stream,
         Message::OperationError(OperationError {
             operation_id: request_id.to_string(),
@@ -1362,7 +1407,7 @@ async fn send_store_feature_error(stream: &mut Box<dyn StreamPort>, request_id: 
 }
 
 async fn send_store_capability_unavailable(stream: &mut Box<dyn StreamPort>, request_id: &str) {
-    let _ = send_message(
+    let _ = send_store_stream_message(
         stream,
         Message::OperationError(OperationError {
             operation_id: request_id.to_string(),
@@ -3543,5 +3588,53 @@ mod tests {
         );
         server.shutdown().await;
         transport.close().await.unwrap();
+    }
+
+    struct StalledStream;
+
+    #[async_trait]
+    impl StreamPort for StalledStream {
+        async fn send(
+            &mut self,
+            _frame: &[u8],
+        ) -> Result<(), nod_domain::ports::transport::TransportError> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn recv(
+            &mut self,
+        ) -> Result<Option<Vec<u8>>, nod_domain::ports::transport::TransportError> {
+            Ok(None)
+        }
+
+        async fn close(&mut self) -> Result<(), nod_domain::ports::transport::TransportError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn store_path_stream_writes_time_out_without_waiting_for_stalled_peer() {
+        let mut stream: Box<dyn StreamPort> = Box::new(StalledStream);
+        let message = Message::OperationError(OperationError {
+            operation_id: "stall".into(),
+            error: ProtocolErrorBody::new(
+                ProtocolErrorKind::Transport,
+                "transport.protocol",
+                "test",
+                false,
+            ),
+        });
+        let started = std::time::Instant::now();
+        let error = send_store_stream_message_with_timeout(
+            &mut stream,
+            message,
+            Some("stall".into()),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, NodError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

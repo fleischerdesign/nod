@@ -18,11 +18,11 @@ use nod_domain::ports::store_path::{
     StorePathStagingPort,
 };
 use nod_domain::store_path::{
-    manifest_metadata_matches, ChunkingSpec, ClosureDigestAccumulator, StoreClosureBinding,
-    StoreClosureEntry, StoreClosurePage, StoreClosurePageRequest, StorePathChunkData,
-    StorePathChunkRequest, StorePathError, StorePathGcLease, StorePathManifest,
-    StorePathManifestChunkPage, StorePathManifestHeader, StorePathManifestRequest,
-    StorePathProvenance, StorePathScope, StorePathValidity,
+    manifest_metadata_matches, ChunkingSpec, StoreClosureBinding, StoreClosureEntry,
+    StoreClosurePage, StoreClosurePageRequest, StorePathChunkData, StorePathChunkRequest,
+    StorePathError, StorePathGcLease, StorePathManifest, StorePathManifestChunkPage,
+    StorePathManifestHeader, StorePathManifestRequest, StorePathProvenance, StorePathScope,
+    StorePathValidity,
 };
 use nod_domain::time::from_unix_secs;
 
@@ -30,84 +30,7 @@ use super::{metadata_cache_key, ServeGuard, StoreDistributionService};
 
 const DETERMINISTIC_SERVED_MANIFEST_TIMESTAMP_SECS: u64 = 0;
 
-pub(crate) struct LocalClosureScan {
-    pub(crate) digest: ArtifactHash,
-    pub(crate) path_count: u64,
-    pub(crate) total_nar_bytes: u64,
-    pub(crate) page_entries: Vec<StoreClosureEntry>,
-}
-
 impl StoreDistributionService {
-    /// Scans the local closure under a temporary root GC lease, accumulating
-    /// the deterministic digest/counts and optionally capturing a page slice.
-    pub(crate) async fn scan_local_closure(
-        &self,
-        root: &str,
-        page: Option<(u64, u64)>,
-    ) -> Result<LocalClosureScan, StorePathError> {
-        let lease = self.ports.gc_leases.register_export_lease(root).await?;
-        let result = self.scan_local_closure_leased(root, page).await;
-        let _ = self.ports.gc_leases.release_lease(&lease).await;
-        result
-    }
-
-    async fn scan_local_closure_leased(
-        &self,
-        root: &str,
-        page: Option<(u64, u64)>,
-    ) -> Result<LocalClosureScan, StorePathError> {
-        let limits = &self.options.limits.paths;
-        let mut stream = self.ports.nix.query_closure(root, limits).await?;
-        let mut accumulator = ClosureDigestAccumulator::new(root, limits)?;
-        let mut path_count = 0u64;
-        let mut total_nar_bytes = 0u64;
-        let mut root_seen = false;
-        let mut page_entries = Vec::new();
-        let result: Result<(), StorePathError> = async {
-            while let Some(batch) = stream.next_batch(256).await? {
-                for entry in batch {
-                    let index = path_count;
-                    path_count = path_count.saturating_add(1);
-                    if path_count > limits.max_closure_paths as u64 {
-                        return Err(StorePathError::Limit(format!(
-                            "local closure exceeds {} paths",
-                            limits.max_closure_paths
-                        )));
-                    }
-                    total_nar_bytes =
-                        total_nar_bytes.checked_add(entry.nar_size).ok_or_else(|| {
-                            StorePathError::Limit("closure total NAR bytes overflow".into())
-                        })?;
-                    if entry.path == root {
-                        root_seen = true;
-                    }
-                    if let Some((offset, limit)) = page {
-                        if index >= offset && index < offset.saturating_add(limit) {
-                            page_entries.push(entry.clone());
-                        }
-                    }
-                    accumulator.push_entry(&entry)?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        let _ = stream.close().await;
-        result?;
-        if !root_seen {
-            return Err(StorePathError::Closure(format!(
-                "root `{root}` is missing from local closure"
-            )));
-        }
-        let digest = accumulator.finish()?;
-        Ok(LocalClosureScan {
-            digest,
-            path_count,
-            total_nar_bytes,
-            page_entries,
-        })
-    }
-
     async fn validate_membership_entry(
         &self,
         root: &str,
@@ -365,6 +288,19 @@ impl StorePathManifestStream for CoreManifestStream {
     }
 }
 
+impl Drop for CoreManifestStream {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let gc_leases = self.gc_leases.clone();
+                handle.spawn(async move {
+                    let _ = gc_leases.release_lease(&lease).await;
+                });
+            }
+        }
+    }
+}
+
 struct CoreChunkStream {
     manifest: StorePathManifest,
     request_id: String,
@@ -486,6 +422,18 @@ impl Drop for CoreChunkStream {
         if let Some(path) = self.temp_path.take() {
             let _ = std::fs::remove_file(path);
         }
+        if let Some(lease) = self.lease.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let gc_leases = self.gc_leases.clone();
+                handle.spawn(async move {
+                    let _ = gc_leases.release_lease(&lease).await;
+                });
+            }
+        }
+        self.permit.take();
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+        }
     }
 }
 
@@ -518,42 +466,36 @@ impl StorePathServePort for StoreDistributionService {
                 request.offset
             )));
         }
-        let scan = match self
-            .scan_local_closure(&request.root, Some((request.offset, page_size as u64)))
-            .await
-        {
-            Ok(scan) => scan,
-            Err(StorePathError::NotFound(detail)) => return Err(StorePathError::NotFound(detail)),
-            Err(error) => return Err(error),
-        };
-        if scan.digest != published.closure_digest
-            || scan.path_count != published.path_count
-            || scan.total_nar_bytes != published.total_nar_bytes
-        {
-            self.invalidate_membership(&request.root);
-            return Err(StorePathError::ClosureStale(
-                "published closure content changed or was collected".into(),
-            ));
-        }
+        // Serve pages from the precomputed publication membership snapshot
+        // with bounded work; no full closure rescan per page request. Confirm
+        // the published root is still locally valid so collected/changed
+        // closures fail closed.
+        let (root_entry, page_entries) =
+            self.membership_page(&request.root, request.offset, page_size)?;
+        self.validate_membership_pair(&request.root, &root_entry, &root_entry)
+            .await?;
         let end = request
             .offset
-            .checked_add(scan.page_entries.len() as u64)
+            .checked_add(page_entries.len() as u64)
             .ok_or_else(|| StorePathError::Limit("closure page offset overflow".into()))?;
-        if scan.page_entries.is_empty() && request.offset < scan.path_count {
+        if page_entries.is_empty() && request.offset < published.path_count {
             return Err(StorePathError::Closure(
                 "closure page produced no entries".into(),
             ));
         }
-        let complete = end >= scan.path_count;
+        // Derive total paths from the bounded membership snapshot, which was
+        // verified at publication/reload and matches published.path_count.
+        let total_paths = published.path_count;
+        let complete = end >= total_paths;
         let mut page = StoreClosurePage {
             version: nod_domain::store_path::STORE_CLOSURE_VERSION,
             request_id: request.request_id,
             root: request.root,
-            closure_digest: scan.digest,
+            closure_digest: published.closure_digest,
             page_index: request.offset / page_size.max(1) as u64,
             offset: request.offset,
-            total_paths: scan.path_count,
-            entries: scan.page_entries,
+            total_paths,
+            entries: page_entries,
             next_offset: (!complete).then_some(end),
             complete,
             serving_node_id: self.options.node_id,

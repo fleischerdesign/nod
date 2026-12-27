@@ -271,7 +271,6 @@ impl RuntimeStorePath {
                 peer_id,
                 StorePeerGrant {
                     max_concurrent_requests: peer.max_concurrent_requests.unwrap_or(8),
-                    max_requests_per_sec: 0,
                     max_bytes_per_sec: peer.max_bytes_per_sec.unwrap_or(0),
                 },
             );

@@ -2790,6 +2790,196 @@ async fn partial_wave_progress_retries_remaining_chunks_after_transient_busy() {
 }
 
 #[tokio::test]
+async fn dropping_serving_streams_releases_leases_concurrency_and_temp_files() {
+    let source = NodeKit::new(31);
+    let peer = NodeKit::new(32);
+    let (_base, root) = normal_fixture(&source);
+    let mut options = server_options(&source, &[], Vec::new());
+    options.max_concurrent_exports = 1;
+    options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    let service = source.service(options, None);
+    let reference = service.publish_closure(&root, "owner", None).await.unwrap();
+    let binding = nod_domain::store_path::StoreClosureBinding {
+        root: root.clone(),
+        closure_digest: reference.closure_digest,
+    };
+    let manifest_request = StorePathManifestRequest {
+        request_id: "drop-m".into(),
+        scope: nod_domain::store_path::StorePathScope::Core,
+        store_path: root.clone(),
+        expected_nar_hash: None,
+        closure_binding: Some(binding),
+        deriver_hint: None,
+    };
+    {
+        let stream = service
+            .manifest_stream(peer.node_id, manifest_request)
+            .await
+            .unwrap();
+        assert_eq!(source.gc.active_count(), 1);
+        drop(stream);
+        for _ in 0..10 {
+            if source.gc.active_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(source.gc.active_count(), 0);
+    }
+    let mut stream = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "drop-m2".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: root.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: root.clone(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let manifest_hash = stream.header().manifest_hash;
+    stream.close().await.unwrap();
+    {
+        let chunks = service
+            .chunks(
+                peer.node_id,
+                StorePathChunkRequest {
+                    request_id: "drop-c".into(),
+                    scope: nod_domain::store_path::StorePathScope::Core,
+                    store_path: root,
+                    manifest_hash,
+                    chunks: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(source.gc.active_count(), 1);
+        assert!(!source.staging.temp_files().is_empty());
+        drop(chunks);
+        for _ in 0..10 {
+            if source.gc.active_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(source.gc.active_count(), 0);
+        // Drop removes temp synchronously; permit is released on drop.
+        assert!(source.staging.temp_files().is_empty());
+    }
+    // Export concurrency permit is available again.
+    let mut again = service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "drop-m3".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+    again.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn serving_denial_events_and_global_rate_limits_are_bounded() {
+    let source = NodeKit::new(21);
+    let peer = NodeKit::new(22);
+    let (_base, root) = normal_fixture(&source);
+    let events = Arc::new(OpsRecordingEvents::default());
+    let mut options = server_options(&source, &[], Vec::new());
+    // No peer grant: each request is denied. Denial events must be bounded
+    // (same/next second budget), not emitted once per request.
+    let service = StoreDistributionService::new(source.ports(None), options.clone())
+        .with_journal(Arc::new(source.journal.clone()))
+        .with_event_sink(events.clone());
+    service.publish_closure(&root, "owner", None).await.unwrap();
+    for index in 0..100 {
+        let err = service
+            .closure_page(
+                peer.node_id,
+                StoreClosurePageRequest {
+                    request_id: format!("deny-{index}"),
+                    root: root.clone(),
+                    closure_digest: None,
+                    offset: 0,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "store.denied");
+    }
+    let denied_events = events
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event, Event::StorePathDenied { .. }))
+        .count();
+    assert!(
+        (1..=2).contains(&denied_events),
+        "denied event flood was not bounded: {denied_events}"
+    );
+
+    // Global rate cap is applied before denial accounting/events: after the
+    // first request, additional denied requests are rate-limited without
+    // emitting more denial events.
+    let events2 = Arc::new(OpsRecordingEvents::default());
+    options.max_requests_per_sec = 1;
+    let limited = StoreDistributionService::new(source.ports(None), options)
+        .with_journal(Arc::new(source.journal.clone()))
+        .with_event_sink(events2.clone());
+    limited.publish_closure(&root, "owner", None).await.unwrap();
+    let mut saw_rate_limited = false;
+    for index in 0..10 {
+        let err = limited
+            .closure_page(
+                peer.node_id,
+                StoreClosurePageRequest {
+                    request_id: format!("limited-{index}"),
+                    root: root.clone(),
+                    closure_digest: None,
+                    offset: 0,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        if err.code() == "store.rate_limited" {
+            saw_rate_limited = true;
+        } else {
+            assert_eq!(err.code(), "store.denied");
+        }
+    }
+    assert!(saw_rate_limited);
+    let denied_events2 = events2
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event, Event::StorePathDenied { .. }))
+        .count();
+    assert!(denied_events2 <= 2, "denied events: {denied_events2}");
+}
+
+#[tokio::test]
 async fn serving_membership_index_avoids_repeated_closure_queries_and_fails_closed_on_stale_roots()
 {
     let source = NodeKit::new(11);
@@ -2808,6 +2998,26 @@ async fn serving_membership_index_avoids_repeated_closure_queries_and_fails_clos
         root: root.clone(),
         closure_digest: reference.closure_digest,
     };
+    // Closure pages are served from the precomputed publication membership
+    // snapshot with bounded page work and no full closure rescan.
+    for offset in 0..2u64 {
+        let page = service
+            .closure_page(
+                peer.node_id,
+                StoreClosurePageRequest {
+                    request_id: format!("page-{offset}"),
+                    root: root.clone(),
+                    closure_digest: Some(reference.closure_digest),
+                    offset,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        page.verify_signature().unwrap();
+    }
+    assert_eq!(source.nix.closure_queries(), queries_after_publish);
     // Repeated manifest and chunk requests use the derived membership index
     // and must not re-query the full local closure.
     for request_index in 0..3 {
@@ -3182,7 +3392,6 @@ async fn serving_pages_manifests_chunks_auth_limits_cache_and_publication() {
         peer2.node_id,
         StorePeerGrant {
             max_concurrent_requests: 1,
-            max_requests_per_sec: 0,
             max_bytes_per_sec: 0,
         },
     );

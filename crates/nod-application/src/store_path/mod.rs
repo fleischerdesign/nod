@@ -35,8 +35,6 @@ use nod_domain::time::{now, to_unix_secs, Timestamp};
 pub struct StorePeerGrant {
     /// Maximum concurrent requests/streams from this peer (0/1 minimum).
     pub max_concurrent_requests: u32,
-    /// Per-peer request rate cap (0 = unlimited).
-    pub max_requests_per_sec: u32,
     /// Per-peer bandwidth cap in bytes/sec (0 = unlimited).
     pub max_bytes_per_sec: u64,
 }
@@ -45,7 +43,6 @@ impl Default for StorePeerGrant {
     fn default() -> Self {
         Self {
             max_concurrent_requests: 8,
-            max_requests_per_sec: 0,
             max_bytes_per_sec: 0,
         }
     }
@@ -127,10 +124,16 @@ impl StoreDistributionOptions {
     }
 }
 
+const MAX_DENIED_EVENTS_PER_PEER_PER_SEC: u32 = 1;
+const MAX_DENIED_EVENTS_GLOBAL_PER_SEC: u32 = 100;
+const MAX_TRACKED_PEERS: usize = 1024;
+
 #[derive(Debug, Clone, Default)]
 struct GlobalRateState {
     second: Option<u64>,
     count: u32,
+    denied_event_second: Option<u64>,
+    denied_events: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +141,9 @@ pub(crate) struct PeerServeState {
     active: u32,
     rate_second: Option<u64>,
     rate_count: u32,
+    denied_event_second: Option<u64>,
+    denied_event_count: u32,
+    denied_suppressed: u64,
     requests_served: u64,
     bytes_served: u64,
     denied: u64,
@@ -253,12 +259,21 @@ impl Drop for ServeGuard {
 }
 
 /// Expected closure membership derived once at publication/reload for a
-/// published root. Manifest/chunk authorization looks up paths here instead
-/// of re-querying the full local closure on every request.
+/// published root. Manifest/chunk authorization and closure pages use this
+/// sorted snapshot instead of re-querying the full local closure per request.
 #[derive(Debug, Clone)]
 pub(crate) struct PublishedMembership {
     pub(crate) root_entry: StoreClosureEntry,
-    pub(crate) entries: BTreeMap<String, StoreClosureEntry>,
+    pub(crate) entries: Vec<StoreClosureEntry>,
+}
+
+impl PublishedMembership {
+    fn entry_for_path(&self, path: &str) -> Option<&StoreClosureEntry> {
+        self.entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok()
+            .map(|index| &self.entries[index])
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -637,45 +652,54 @@ impl StoreDistributionService {
             .clone()
     }
 
-    /// Authorizes a peer for core store serving and enforces global/per-peer
-    /// request rate + concurrency caps.
+    /// Enforces the global store-serving request rate cap before any peer
+    /// authorization or denial accounting/events.
+    fn reserve_global_request(&self, peer: NodeId, now_sec: u64) -> Result<(), StorePathError> {
+        if self.options.max_requests_per_sec == 0 {
+            return Ok(());
+        }
+        let mut global = self
+            .global_rate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if global.second != Some(now_sec) {
+            global.second = Some(now_sec);
+            global.count = 0;
+        }
+        if global.count >= self.options.max_requests_per_sec {
+            drop(global);
+            let mut peers = self
+                .peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = peers.get_mut(&peer) {
+                state.rate_limited = state.rate_limited.saturating_add(1);
+            }
+            return Err(StorePathError::RateLimited(
+                "global store serving request rate cap reached".into(),
+            ));
+        }
+        global.count = global.count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Authorizes a peer for core store serving and enforces global request
+    /// rate, per-peer concurrency and denial-event budgets.
     pub(crate) fn authorize_peer(&self, peer: NodeId) -> Result<ServeGuard, StorePathError> {
+        let now_sec = to_unix_secs(now());
+        self.reserve_global_request(peer, now_sec)?;
         if !self.options.serve_enabled {
-            self.record_denied(peer, "serving_disabled");
+            self.record_denied(peer, "serving_disabled", now_sec);
             return Err(StorePathError::Denied(
                 "store serving is disabled on this node".into(),
             ));
         }
         let Some(grant) = self.options.peer_grants.get(&peer).cloned() else {
-            self.record_denied(peer, "peer_not_granted");
+            self.record_denied(peer, "peer_not_granted", now_sec);
             return Err(StorePathError::Denied(
                 "peer is not granted store_serve".into(),
             ));
         };
-        let now_sec = to_unix_secs(now());
-        {
-            let mut global = self
-                .global_rate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if global.second != Some(now_sec) {
-                global.second = Some(now_sec);
-                global.count = 0;
-            }
-            if self.options.max_requests_per_sec > 0
-                && global.count >= self.options.max_requests_per_sec
-            {
-                let mut peers = self
-                    .peers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let state = peers.entry(peer).or_default();
-                state.rate_limited = state.rate_limited.saturating_add(1);
-                return Err(StorePathError::RateLimited(
-                    "global store serving request rate cap reached".into(),
-                ));
-            }
-        }
         let mut peers = self
             .peers
             .lock()
@@ -684,12 +708,6 @@ impl StoreDistributionService {
         if state.rate_second != Some(now_sec) {
             state.rate_second = Some(now_sec);
             state.rate_count = 0;
-        }
-        if grant.max_requests_per_sec > 0 && state.rate_count >= grant.max_requests_per_sec {
-            state.rate_limited = state.rate_limited.saturating_add(1);
-            return Err(StorePathError::RateLimited(
-                "peer store serving request rate cap reached".into(),
-            ));
         }
         let concurrency = grant.max_concurrent_requests.max(1);
         if state.active >= concurrency {
@@ -702,17 +720,6 @@ impl StoreDistributionService {
         state.rate_count = state.rate_count.saturating_add(1);
         state.requests_served = state.requests_served.saturating_add(1);
         drop(peers);
-        {
-            let mut global = self
-                .global_rate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if global.second != Some(now_sec) {
-                global.second = Some(now_sec);
-                global.count = 0;
-            }
-            global.count = global.count.saturating_add(1);
-        }
         let bandwidth_limit = combine_bandwidth(
             self.options.max_bandwidth_bytes_per_sec,
             grant.max_bytes_per_sec,
@@ -724,19 +731,69 @@ impl StoreDistributionService {
         })
     }
 
-    fn record_denied(&self, peer: NodeId, reason: &str) {
-        let mut peers = self
-            .peers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = peers.entry(peer).or_default();
-        state.denied = state.denied.saturating_add(1);
-        drop(peers);
-        self.emit_event(Event::StorePathDenied {
-            peer_node_id: peer.to_hex(),
-            scope: "core".into(),
-            reason: reason.to_string(),
-        });
+    /// Records a denial counter and emits a bounded-rate `StorePathDenied`
+    /// event (at most one per peer per second and a bounded global budget).
+    fn record_denied(&self, peer: NodeId, reason: &str, now_sec: u64) {
+        let mut emit = false;
+        {
+            let mut peers = self
+                .peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = peers.get_mut(&peer) {
+                state.denied = state.denied.saturating_add(1);
+                if state.denied_event_second != Some(now_sec) {
+                    state.denied_event_second = Some(now_sec);
+                    state.denied_event_count = 0;
+                }
+                if state.denied_event_count >= MAX_DENIED_EVENTS_PER_PEER_PER_SEC {
+                    state.denied_suppressed = state.denied_suppressed.saturating_add(1);
+                } else {
+                    state.denied_event_count = state.denied_event_count.saturating_add(1);
+                    emit = true;
+                }
+            } else if peers.len() < MAX_TRACKED_PEERS {
+                let state = peers.entry(peer).or_default();
+                state.denied = 1;
+                state.denied_event_second = Some(now_sec);
+                state.denied_event_count = 1;
+                emit = true;
+            } else {
+                // Do not grow the per-peer state map without bound; the global
+                // denial event budget still caps emitted events.
+                emit = true;
+            }
+        }
+        if emit {
+            let global_cap = if self.options.max_requests_per_sec > 0 {
+                self.options
+                    .max_requests_per_sec
+                    .min(MAX_DENIED_EVENTS_GLOBAL_PER_SEC)
+                    .max(1)
+            } else {
+                MAX_DENIED_EVENTS_GLOBAL_PER_SEC
+            };
+            let mut global = self
+                .global_rate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if global.denied_event_second != Some(now_sec) {
+                global.denied_event_second = Some(now_sec);
+                global.denied_events = 0;
+            }
+            if global.denied_events >= global_cap {
+                emit = false;
+            } else {
+                global.denied_events = global.denied_events.saturating_add(1);
+            }
+        }
+        if emit {
+            self.emit_event(Event::StorePathDenied {
+                peer_node_id: peer.to_hex(),
+                scope: "core".into(),
+                reason: reason.to_string(),
+            });
+        }
     }
 
     pub(crate) fn try_acquire_export_permit(
@@ -803,8 +860,50 @@ impl StoreDistributionService {
         };
         Ok(Some((
             membership.root_entry.clone(),
-            membership.entries.get(path).cloned(),
+            membership.entry_for_path(path).cloned(),
         )))
+    }
+
+    /// Bounded lookup of one closure page slice from the precomputed
+    /// membership snapshot (no full closure rescan per request).
+    pub(crate) fn membership_page(
+        &self,
+        root: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<(StoreClosureEntry, Vec<StoreClosureEntry>), StorePathError> {
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(published_root) = published.roots.get(root) else {
+            return Err(StorePathError::Denied(
+                "requested root is not published for serving".into(),
+            ));
+        };
+        let Some(membership) = published.memberships.get(root) else {
+            return Err(StorePathError::ClosureStale(
+                "published root membership index is unavailable; republish or reload".into(),
+            ));
+        };
+        if membership.entries.len() as u64 != published_root.path_count {
+            return Err(StorePathError::ClosureStale(
+                "published root membership index is incomplete".into(),
+            ));
+        }
+        let start = usize::try_from(offset).map_err(|_| {
+            StorePathError::Closure(format!("closure page offset {offset} is out of range"))
+        })?;
+        if start >= membership.entries.len() {
+            return Err(StorePathError::Closure(format!(
+                "closure page offset {offset} is outside published closure"
+            )));
+        }
+        let end = start.saturating_add(limit).min(membership.entries.len());
+        Ok((
+            membership.root_entry.clone(),
+            membership.entries[start..end].to_vec(),
+        ))
     }
 
     /// Finds published roots whose membership index contains `path`.
@@ -820,7 +919,7 @@ impl StoreDistributionService {
                 missing_membership = true;
                 continue;
             };
-            if let Some(found) = membership.entries.get(path) {
+            if let Some(found) = membership.entry_for_path(path) {
                 candidates.push(MembershipCandidate {
                     published: entry.clone(),
                     root_entry: membership.root_entry.clone(),
@@ -904,7 +1003,7 @@ impl StoreDistributionService {
                 total_nar_bytes,
             },
             root_entry,
-            entries,
+            entries: entries.into_values().collect(),
         })
     }
 }
@@ -922,7 +1021,7 @@ pub(crate) struct LocalClosureSummary {
 pub(crate) struct LocalClosureIndex {
     pub(crate) summary: LocalClosureSummary,
     pub(crate) root_entry: StoreClosureEntry,
-    pub(crate) entries: BTreeMap<String, StoreClosureEntry>,
+    pub(crate) entries: Vec<StoreClosureEntry>,
 }
 
 fn combine_bandwidth(global: u64, per_peer: u64) -> u64 {

@@ -61,6 +61,9 @@ pub const DEFAULT_MAX_STREAMS: u32 = 128;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Timeout for establishing a connection or opening a stream.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Bound on writing one stream frame to a peer; a stalled reader times out
+/// and closes the stream so server resources are released.
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TICKET_PREFIX: &str = "nod-iroh:v1:";
 const STREAM_PREFACE: &[u8] = b"NODIROH1";
@@ -1100,25 +1103,43 @@ fn start_stream(
 }
 
 async fn stream_writer(mut send: IrohSendStream, mut receiver: mpsc::Receiver<StreamCommand>) {
-    while let Some(command) = receiver.recv().await {
+    let mut aborted = false;
+    loop {
+        let command = match tokio::time::timeout(STREAM_WRITE_TIMEOUT, receiver.recv()).await {
+            Ok(Some(command)) => command,
+            Ok(None) => break,
+            Err(_) => {
+                aborted = true;
+                break;
+            }
+        };
         match command {
             StreamCommand::Frame(payload) => {
-                let len = (payload.len() as u32).to_be_bytes();
-                if send.write_all(&len).await.is_err() {
-                    break;
-                }
-                if send.write_all(&payload).await.is_err() {
+                let write = tokio::time::timeout(STREAM_WRITE_TIMEOUT, async {
+                    let len = (payload.len() as u32).to_be_bytes();
+                    send.write_all(&len).await?;
+                    send.write_all(&payload).await?;
+                    Ok::<(), ::iroh::endpoint::WriteError>(())
+                })
+                .await;
+                if !matches!(write, Ok(Ok(()))) {
+                    aborted = true;
                     break;
                 }
             }
             StreamCommand::Close(ack) => {
-                let _ = send.finish();
+                let _ = tokio::time::timeout(STREAM_WRITE_TIMEOUT, async {
+                    let _ = send.finish();
+                })
+                .await;
                 let _ = ack.send(());
                 return;
             }
         }
     }
-    let _ = send.finish();
+    if !aborted {
+        let _ = send.finish();
+    }
 }
 
 async fn stream_reader(
