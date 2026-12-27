@@ -464,6 +464,7 @@ async fn build_store_distribution(
         nod_domain::capability::NodeCapabilityId::parse("store.pull").unwrap(),
     ];
     config.identity.node_id = Some(key.node_id().to_hex());
+    config.transport.iroh.enabled = true;
     let runtime = RuntimeStorePath::start(&config, Some(key.clone()), None, None)
         .await
         .unwrap();
@@ -977,6 +978,46 @@ async fn nix_cached_outputs_report_store_closures_and_require_verified_provenanc
         evaluate_cached_outputs(&step, &presence, VerificationMode::TrustedBuilder).unwrap(),
         CacheDecision::UseCached(_)
     ));
+    // A builder outside the plan's trust policy is not trusted even when the
+    // local record carries a valid signature.
+    let other_builder = NodeKeypair::from_secret_bytes([99; 32]).node_id();
+    let untrusted = transfer
+        .cached_outputs_with_trust(
+            &step,
+            VerificationMode::TrustedBuilder,
+            &BuildTrustPolicy {
+                trust_local: false,
+                ..Default::default()
+            },
+            other_builder,
+        )
+        .await
+        .unwrap();
+    assert!(!untrusted[0].trusted);
+
+    // Unsigned/forged local record metadata fails closed even though the
+    // closure content is locally present.
+    let verified_dir = temp.path().join("transfer").join("verified");
+    let record_path = std::fs::read_dir(&verified_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("verified record file");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["evidence"]["builder_signature"] = serde_json::Value::Null;
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let forged = transfer
+        .cached_outputs(&step, VerificationMode::TrustedBuilder)
+        .await
+        .unwrap();
+    assert!(!forged[0].trusted);
+    assert!(matches!(
+        evaluate_cached_outputs(&step, &forged, VerificationMode::TrustedBuilder).unwrap(),
+        CacheDecision::Rebuild(_)
+    ));
+    transfer.publish_output(evidence).await.unwrap();
     for lease in &result.gc_root_leases {
         store.release_gc_root_lease(lease).await.unwrap();
     }

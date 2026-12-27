@@ -1704,6 +1704,11 @@
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
+        "retain_outputs": {
+          "default": false,
+          "description": "Ask the builder to keep output GC-root leases active until a later\nfinal acknowledgement for the same step (used while a RebuildVerify\nfirst result awaits independent confirmation).",
+          "type": "boolean"
+        },
         "schema_version": {
           "description": "Message schema version.",
           "format": "uint32",

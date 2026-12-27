@@ -218,11 +218,18 @@ impl BuildContentTransferPort for RemoteBuildArtifactTransfer {
         self.inner.publish_output(evidence).await
     }
 
+    async fn release_reference(&self, reference: &BuildContentRef) -> Result<(), NodError> {
+        self.inner.release_reference(reference).await
+    }
+
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError> {
-        let mut reference = self.inner.put_graph(graph).await?;
         let Some(service) = &self.artifacts else {
-            return Ok(reference);
+            return Err(NodError::artifact(
+                "artifact.unavailable",
+                "cross-node build graph transfer requires [artifacts] enabled",
+            ));
         };
+        let mut reference = self.inner.put_graph(graph).await?;
         {
             let cached = self.graphs.lock().await;
             if let Some(existing) = cached.get(graph.digest.as_str()) {
@@ -338,5 +345,21 @@ impl BuildContentTransferPort for RemoteBuildArtifactTransfer {
         verification: VerificationMode,
     ) -> Result<Vec<CachedOutputPresence>, NodError> {
         self.inner.cached_outputs(step, verification).await
+    }
+
+    async fn cached_outputs_with_trust(
+        &self,
+        step: &nod_domain::build::BuildStep,
+        verification: VerificationMode,
+        trust: &nod_domain::build::plan::BuildTrustPolicy,
+        local_node_id: nod_domain::identity::NodeId,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        self.inner
+            .cached_outputs_with_trust(step, verification, trust, local_node_id)
+            .await
+    }
+
+    fn remote_transfer_available(&self) -> bool {
+        self.artifacts.is_some()
     }
 }

@@ -16,8 +16,8 @@ use nod_domain::build::descriptor::VerificationMode;
 use nod_domain::build::error::BuildError;
 use nod_domain::build::model::{
     ArtifactRef, BuildContentRef, BuildGraph, BuildOutputEvidence, CanonicalDigest,
-    VerificationRecord,
 };
+use nod_domain::build::plan::BuildTrustPolicy;
 use nod_domain::build::scheduler::CachedOutputPresence;
 use nod_domain::errors::NodError;
 use nod_domain::ports::artifact::{GcRootLease, GcRootLeasePort};
@@ -37,8 +37,10 @@ pub struct LocalBuildArtifactTransfer {
 struct CachedOutputRecord {
     root: String,
     closure_digest: String,
-    canonical_digest: CanonicalDigest,
-    verification: VerificationRecord,
+    /// Full builder-signed output evidence; trust is derived from its
+    /// signature, content binding and the active plan trust policy, never
+    /// from the unsigned record fields alone.
+    evidence: BuildOutputEvidence,
 }
 
 impl LocalBuildArtifactTransfer {
@@ -284,8 +286,31 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
                     .validate()
                     .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
                 let service = self.store_distribution()?;
+                let owner = format!(
+                    "build-output-{}",
+                    &ArtifactHash::of_bytes(
+                        format!(
+                            "{}\0{}\0{}\0{}",
+                            evidence.provenance.step_id,
+                            evidence.provenance.graph_digest,
+                            evidence.output,
+                            evidence
+                                .provenance
+                                .lease_id
+                                .as_ref()
+                                .map(|lease| lease.as_str())
+                                .unwrap_or("none")
+                        )
+                        .as_bytes()
+                    )
+                    .to_hex()[..32]
+                );
                 let published = service
-                    .publish_closure(&closure.root, "build-output", Some(86_400))
+                    .publish_closure(
+                        &closure.root,
+                        &owner,
+                        Some(service.options().cleanup.published_root_ttl_secs),
+                    )
                     .await
                     .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
                 if published.closure_digest != closure.closure_digest {
@@ -307,8 +332,7 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
                 self.write_verified_record(&CachedOutputRecord {
                     root: closure.root.clone(),
                     closure_digest: closure.closure_digest.to_hex(),
-                    canonical_digest: evidence.canonical_digest.clone(),
-                    verification: evidence.verification.clone(),
+                    evidence: evidence.clone(),
                 })
                 .await?;
                 Ok(summary.total_nar_bytes)
@@ -329,6 +353,21 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
                 }
                 Ok(artifact.size_bytes)
             }
+        }
+    }
+
+    async fn release_reference(&self, reference: &BuildContentRef) -> Result<(), NodError> {
+        match reference {
+            BuildContentRef::StoreClosure(closure) => {
+                if let Some(service) = &self.store_distribution {
+                    service
+                        .unpublish_closure(&closure.root)
+                        .await
+                        .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
+                }
+                Ok(())
+            }
+            BuildContentRef::Artifact(_) => Ok(()),
         }
     }
 
@@ -393,8 +432,16 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
         if service.closure_summary(locator).await.is_err() {
             return Ok(None);
         }
+        let owner = format!(
+            "build-external-input-{}",
+            &ArtifactHash::of_bytes(locator.as_bytes()).to_hex()[..32]
+        );
         let reference = service
-            .publish_closure(locator, "build-external-input", Some(86_400))
+            .publish_closure(
+                locator,
+                &owner,
+                Some(service.options().cleanup.published_root_ttl_secs),
+            )
             .await
             .map_err(|error| NodError::store_path(error.code(), error.to_string()))?;
         Ok(Some(BuildContentRef::StoreClosure(reference)))
@@ -469,7 +516,33 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
     async fn cached_outputs(
         &self,
         step: &nod_domain::build::BuildStep,
+        verification: VerificationMode,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        self.cached_outputs_internal(step, verification, None).await
+    }
+
+    async fn cached_outputs_with_trust(
+        &self,
+        step: &nod_domain::build::BuildStep,
+        verification: VerificationMode,
+        trust: &BuildTrustPolicy,
+        local_node_id: nod_domain::identity::NodeId,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        self.cached_outputs_internal(step, verification, Some((trust, local_node_id)))
+            .await
+    }
+
+    fn remote_transfer_available(&self) -> bool {
+        false
+    }
+}
+
+impl LocalBuildArtifactTransfer {
+    async fn cached_outputs_internal(
+        &self,
+        step: &nod_domain::build::BuildStep,
         _verification: VerificationMode,
+        trust: Option<(&BuildTrustPolicy, nod_domain::identity::NodeId)>,
     ) -> Result<Vec<CachedOutputPresence>, NodError> {
         let (Some(service), Some(store)) = (&self.store_distribution, &self.store) else {
             return Ok(Vec::new());
@@ -478,6 +551,7 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
             Ok(payload) => payload,
             Err(_) => return Ok(Vec::new()),
         };
+        let action_digest = step.action.action_digest().ok();
         let mut presence = Vec::with_capacity(step.outputs.len());
         for spec in &step.outputs {
             let Some(output) = payload
@@ -487,8 +561,16 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
             else {
                 continue;
             };
+            let owner = format!(
+                "build-cache-{}",
+                &ArtifactHash::of_bytes(output.path.as_bytes()).to_hex()[..32]
+            );
             let reference = match service
-                .publish_closure(&output.path, "build-cache", Some(86_400))
+                .publish_closure(
+                    &output.path,
+                    &owner,
+                    Some(service.options().cleanup.published_root_ttl_secs),
+                )
                 .await
             {
                 Ok(reference) => reference,
@@ -522,16 +604,41 @@ impl BuildContentTransferPort for LocalBuildArtifactTransfer {
             let record = self
                 .read_verified_record(&reference.root, &reference.closure_digest.to_hex())
                 .await;
-            let (trusted, verification) = match record {
-                Some(record)
-                    if record.root == reference.root
-                        && record.closure_digest == reference.closure_digest.to_hex()
-                        && record.canonical_digest == canonical_digest =>
-                {
-                    (true, Some(record.verification))
-                }
-                _ => (false, None),
-            };
+            let (trusted, verification) =
+                match record {
+                    Some(record)
+                        if record.root == reference.root
+                            && record.closure_digest == reference.closure_digest.to_hex()
+                            && record.evidence.validate().is_ok()
+                            && record.evidence.verify_signature().is_ok()
+                            && record.evidence.output == spec.name
+                            && record.evidence.provenance.step_id == step.id
+                            && action_digest.as_ref()
+                                == Some(&record.evidence.provenance.action_digest)
+                            && record.evidence.canonical_digest == canonical_digest
+                            && record.evidence.reference.as_store_closure().is_some_and(
+                                |cached| {
+                                    cached.root == reference.root
+                                        && cached.closure_digest == reference.closure_digest
+                                },
+                            ) =>
+                    {
+                        let builder = record.evidence.provenance.builder_node_id;
+                        let trust_ok = match trust {
+                            None => true,
+                            Some((policy, local_node_id)) => {
+                                policy.trusted_builder_node_ids.contains(&builder)
+                                    || (policy.trust_local && builder == local_node_id)
+                            }
+                        };
+                        if trust_ok {
+                            (true, Some(record.evidence.verification))
+                        } else {
+                            (false, None)
+                        }
+                    }
+                    _ => (false, None),
+                };
             presence.push(CachedOutputPresence {
                 output: spec.name.clone(),
                 present: true,

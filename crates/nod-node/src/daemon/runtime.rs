@@ -1428,6 +1428,10 @@ impl DaemonRuntime {
         handle.set_capability_executor(handler.clone());
         if let Some(router) = ctx.execution_router() {
             router.set_local_executor(handler.clone());
+            if let Some(store_path) = &store_path_runtime {
+                let distribution: Arc<dyn StorePathDistributionPort> = store_path.service();
+                router.set_store_distribution(distribution);
+            }
             if let Some(keypair) = &config.node_keypair {
                 router.set_node_keypair(keypair.clone());
             }

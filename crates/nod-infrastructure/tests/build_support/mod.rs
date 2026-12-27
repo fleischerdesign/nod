@@ -403,6 +403,7 @@ pub struct AdapterControls {
     pub verifier_fail: AtomicBool,
     pub emit_native_locator: AtomicBool,
     pub emit_store_closure: AtomicBool,
+    pub acquire_gc_roots: AtomicBool,
 }
 
 impl Default for AdapterControls {
@@ -414,6 +415,7 @@ impl Default for AdapterControls {
             verifier_fail: AtomicBool::new(false),
             emit_native_locator: AtomicBool::new(true),
             emit_store_closure: AtomicBool::new(false),
+            acquire_gc_roots: AtomicBool::new(false),
         }
     }
 }
@@ -1026,7 +1028,7 @@ impl BuildStepExecutorPort for TestExecutor {
             attempts: 1,
             cache_hits: 0,
         };
-        let result = BuildStepResult::succeeded(
+        let mut result = BuildStepResult::succeeded(
             request.graph_digest.clone(),
             request.step.id.clone(),
             request.attempt,
@@ -1034,6 +1036,21 @@ impl BuildStepExecutorPort for TestExecutor {
             evidences,
             usage,
         );
+        if self.controls.acquire_gc_roots.load(Ordering::SeqCst) {
+            for evidence in &result.outputs {
+                if let Some(closure) = evidence.reference.as_store_closure() {
+                    let lease_id = format!(
+                        "{}-{}-{}",
+                        request.step.id, evidence.output, request.attempt
+                    );
+                    let lease = self
+                        .transfer
+                        .acquire_gc_roots(&lease_id, std::slice::from_ref(&closure.root))
+                        .await?;
+                    result.gc_root_leases.push(lease);
+                }
+            }
+        }
         let result = self.stamp(request, result, now)?;
         self.executed.lock().unwrap().push(request.step.id.clone());
         Ok(result)

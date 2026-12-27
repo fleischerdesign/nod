@@ -27,7 +27,6 @@ use nod_domain::build::model::{
 use nod_domain::build::{BuildConfig, BuilderLeaseStatus};
 use nod_domain::errors::NodError;
 use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
-use nod_domain::ports::artifact::GcRootLease;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{
     build_action, BuildAdapterRegistryPort, BuildBuilderStatePort, BuildContentTransferPort,
@@ -276,6 +275,9 @@ impl BuildBuilderWorker {
                 )?;
                 for root_lease in &result.gc_root_leases {
                     let _ = self.artifacts.release_gc_roots(root_lease).await;
+                }
+                for evidence in &result.outputs {
+                    let _ = self.artifacts.release_reference(&evidence.reference).await;
                 }
                 replaced.push((lease.lease_id, result.step_id, result.attempt, failed));
             }
@@ -1170,6 +1172,14 @@ impl BuildBuilderWorker {
                 "result ack coordinator does not match authenticated peer".into(),
             )));
         }
+        self.apply_result_ack(ack, now).await
+    }
+
+    async fn apply_result_ack(
+        &self,
+        ack: &BuildStepResultAck,
+        now: Timestamp,
+    ) -> Result<(), NodError> {
         let Some(fencing_token) = ack.fencing_token else {
             return Err(NodError::build(BuildError::StateInconsistent(
                 "result ack requires fencing_token".into(),
@@ -1181,27 +1191,48 @@ impl BuildBuilderWorker {
             ))
         })?;
         let mut state = self.state.lock().await;
-        let leases: Option<Vec<GcRootLease>> = state
+        let previous = state.clone();
+        let record = state
             .lease(&lease_id)
             .and_then(|entry| {
                 entry.results.iter().find(|record| {
                     record.result.step_id == ack.step_id && record.result.attempt == ack.attempt
                 })
             })
-            .map(|record| record.result.gc_root_leases.clone());
-        if ack.accepted || leases.is_some() {
-            let previous = state.clone();
-            state.mark_result_acked(&lease_id, &ack.step_id, ack.attempt, fencing_token, now)?;
-            if let Err(error) = self.state_store.save(&state).await {
-                *state = previous;
-                return Err(error);
-            }
+            .cloned()
+            .ok_or_else(|| {
+                NodError::build(BuildError::LeaseConflict(format!(
+                    "no retained result for step `{}` attempt {}",
+                    ack.step_id, ack.attempt
+                )))
+            })?;
+        if state
+            .lease(&lease_id)
+            .is_some_and(|entry| entry.lease.fencing_token != fencing_token)
+        {
+            return Err(NodError::build(BuildError::StaleFencing(format!(
+                "result ack for lease `{lease_id}` carries stale fencing token"
+            ))));
+        }
+        if record.acked && !ack.retain_outputs {
+            return Ok(());
+        }
+        if ack.retain_outputs {
+            // Keep the result unacknowledged so the builder retains its GC-root
+            // leases and resends it; a later terminal ack releases it.
+            return Ok(());
+        }
+        state.mark_result_acked(&lease_id, &ack.step_id, ack.attempt, fencing_token, now)?;
+        if let Err(error) = self.state_store.save(&state).await {
+            *state = previous;
+            return Err(error);
         }
         drop(state);
-        if let Some(leases) = leases {
-            for lease in &leases {
-                let _ = self.artifacts.release_gc_roots(lease).await;
-            }
+        for lease in &record.result.gc_root_leases {
+            let _ = self.artifacts.release_gc_roots(lease).await;
+        }
+        for evidence in &record.result.outputs {
+            let _ = self.artifacts.release_reference(&evidence.reference).await;
         }
         Ok(())
     }
@@ -1211,37 +1242,10 @@ impl BuildBuilderWorker {
         ack: &BuildStepResultAck,
         now: Timestamp,
     ) -> Result<(), NodError> {
-        let Some(fencing) = ack.fencing_token else {
+        if ack.fencing_token.is_none() || ack.lease_id.is_none() {
             return Ok(());
-        };
-        let Some(lease_id) = &ack.lease_id else {
-            return Ok(());
-        };
-        let mut state = self.state.lock().await;
-        let leases: Option<Vec<GcRootLease>> = state.lease(lease_id).and_then(|entry| {
-            entry
-                .results
-                .iter()
-                .find(|record| {
-                    record.result.step_id == ack.step_id && record.result.attempt == ack.attempt
-                })
-                .map(|record| record.result.gc_root_leases.clone())
-        });
-        if leases.is_some() {
-            let previous = state.clone();
-            state.mark_result_acked(lease_id, &ack.step_id, ack.attempt, fencing, now)?;
-            if let Err(error) = self.state_store.save(&state).await {
-                *state = previous;
-                return Err(error);
-            }
         }
-        drop(state);
-        if let Some(leases) = leases {
-            for lease in &leases {
-                let _ = self.artifacts.release_gc_roots(lease).await;
-            }
-        }
-        Ok(())
+        self.apply_result_ack(ack, now).await
     }
 
     /// Builds and sends a signed pull-mode claim to `coordinator`, accepting

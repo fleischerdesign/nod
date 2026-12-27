@@ -26,6 +26,7 @@ use nod_domain::ports::capability_executor::{
 };
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::store::StorePort;
+use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::store_path::{
     path_hash_key, ServedStoreClosure, StoreClosureRef, StorePullReport, StoreServeOutput,
 };
@@ -41,6 +42,7 @@ pub struct ExecutionRouter {
     actor_chain: Vec<Principal>,
     local_node_config: Option<NodeConfig>,
     permit_signer: RwLock<Option<Arc<NodeKeypair>>>,
+    store_distribution: RwLock<Option<Arc<dyn StorePathDistributionPort>>>,
 }
 
 impl ExecutionRouter {
@@ -52,7 +54,67 @@ impl ExecutionRouter {
             actor_chain: vec![Principal::local_user("local", None, Vec::new())],
             local_node_config: None,
             permit_signer: RwLock::new(None),
+            store_distribution: RwLock::new(None),
         }
+    }
+
+    /// Binds the local store-path distribution service used to verify closure
+    /// completeness and digests before activation/distribution.
+    pub fn with_store_distribution(self, service: Arc<dyn StorePathDistributionPort>) -> Self {
+        self.set_store_distribution(service);
+        self
+    }
+
+    /// Replaces the bound local store-path distribution service.
+    pub fn set_store_distribution(&self, service: Arc<dyn StorePathDistributionPort>) {
+        if let Ok(mut slot) = self.store_distribution.write() {
+            *slot = Some(service);
+        }
+    }
+
+    fn store_distribution(&self) -> Option<Arc<dyn StorePathDistributionPort>> {
+        self.store_distribution
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    async fn verify_local_closure_complete(
+        &self,
+        closure: &str,
+        expected_digest: Option<&str>,
+    ) -> Result<Option<String>, NodError> {
+        let service = self.store_distribution().ok_or_else(|| {
+            NodError::capability(
+                "capability.precondition",
+                format!(
+                    "local store-path distribution service is unavailable to verify closure {closure}"
+                ),
+            )
+        })?;
+        let summary = service.closure_summary(closure).await.map_err(|error| {
+            NodError::capability(
+                "capability.precondition",
+                format!("local closure {closure} is incomplete or invalid: {error}"),
+            )
+        })?;
+        if let Some(expected) = expected_digest {
+            let expected_hash =
+                ArtifactHash::parse_hex(expected).map_err(|error| NodError::StorePath {
+                    code: "store.invalid".into(),
+                    detail: format!("expected closure digest is invalid: {error}"),
+                })?;
+            if summary.closure_digest != expected_hash {
+                return Err(NodError::StorePath {
+                    code: "store.closure.mismatch".into(),
+                    detail: format!(
+                        "local closure {closure} digest {} does not match pinned digest {expected}",
+                        summary.closure_digest
+                    ),
+                });
+            }
+        }
+        Ok(Some(summary.closure_digest.to_hex()))
     }
 
     /// Binds the local node configuration used for artifact trust checks.
@@ -277,7 +339,40 @@ impl ExecutionRouter {
         let closure_str = closure.path.display().to_string();
         if let Some(provenance) = &closure.provenance {
             if provenance.builder == host.name {
-                // The target built its own closure locally.
+                // The target built its own closure locally; verify local
+                // completeness and the pinned closure digest before returning.
+                let expected_digest = match &provenance.store_closure {
+                    Some(reference) => {
+                        reference.validate().map_err(|error| NodError::StorePath {
+                            code: error.code().to_string(),
+                            detail: error.to_string(),
+                        })?;
+                        if reference.root != closure_str {
+                            return Err(NodError::capability(
+                                "capability.precondition",
+                                format!(
+                                    "builder '{}' store closure root {} does not match realized closure {closure_str}",
+                                    provenance.builder, reference.root
+                                ),
+                            ));
+                        }
+                        if let Some(builder_node) = &provenance.builder_node_id {
+                            if builder_node != &reference.source_node_id.to_hex() {
+                                return Err(NodError::capability(
+                                    "capability.precondition",
+                                    format!(
+                                        "store closure signer {} does not match builder node {builder_node}",
+                                        reference.source_node_id
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(reference.closure_digest.to_hex())
+                    }
+                    None => None,
+                };
+                self.verify_local_closure_complete(&closure_str, expected_digest.as_deref())
+                    .await?;
                 return Ok(());
             }
             let reference = provenance.store_closure.as_ref().ok_or_else(|| {
@@ -406,7 +501,10 @@ impl ExecutionRouter {
                 .await;
         }
 
-        // Local build: already present on the executor store.
+        // Local build: verify local completeness/digest before returning or
+        // serving the closure to a remote target.
+        self.verify_local_closure_complete(&closure_str, None)
+            .await?;
         if host.is_self {
             return Ok(());
         }
@@ -2816,6 +2914,134 @@ mod tests {
             .to_string()
             .contains("expected declared output"));
     }
+    struct FakeLocalClosureStore {
+        summary: Result<
+            nod_domain::store_path::StoreClosureSummary,
+            nod_domain::store_path::StorePathError,
+        >,
+    }
+
+    #[async_trait]
+    impl StorePathDistributionPort for FakeLocalClosureStore {
+        async fn publish_closure(
+            &self,
+            _root: &str,
+            _owner: &str,
+            _ttl_secs: Option<u64>,
+        ) -> Result<StoreClosureRef, nod_domain::store_path::StorePathError> {
+            Err(nod_domain::store_path::StorePathError::Unavailable(
+                "not used".into(),
+            ))
+        }
+
+        async fn unpublish_closure(
+            &self,
+            _root: &str,
+        ) -> Result<(), nod_domain::store_path::StorePathError> {
+            Ok(())
+        }
+
+        async fn pull_closure(
+            &self,
+            _request: nod_domain::store_path::StoreClosurePullRequest,
+        ) -> Result<StorePullReport, nod_domain::store_path::StorePathError> {
+            Err(nod_domain::store_path::StorePathError::Unavailable(
+                "not used".into(),
+            ))
+        }
+
+        async fn verify_closure_digest(
+            &self,
+            _reference: &StoreClosureRef,
+        ) -> Result<nod_domain::build::model::CanonicalDigest, nod_domain::store_path::StorePathError>
+        {
+            Err(nod_domain::store_path::StorePathError::Unavailable(
+                "not used".into(),
+            ))
+        }
+
+        async fn materialize_closure(
+            &self,
+            _reference: &StoreClosureRef,
+        ) -> Result<StorePullReport, nod_domain::store_path::StorePathError> {
+            Err(nod_domain::store_path::StorePathError::Unavailable(
+                "not used".into(),
+            ))
+        }
+
+        async fn closure_summary(
+            &self,
+            _root: &str,
+        ) -> Result<
+            nod_domain::store_path::StoreClosureSummary,
+            nod_domain::store_path::StorePathError,
+        > {
+            match &self.summary {
+                Ok(summary) => Ok(summary.clone()),
+                Err(error) => Err(error.clone()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_closure_distribution_verifies_completeness_and_pinned_digest() {
+        let self_node = "e".repeat(64);
+        let host = HostEntity::new("self", "local", true);
+        let closure = RealizedClosure {
+            target: "self".into(),
+            path: CLOSURE.into(),
+            provenance: Some(provenance(
+                "self",
+                &self_node,
+                "ticket-self",
+                CLOSURE,
+                DIGEST_D,
+            )),
+        };
+        let make_router = |summary| {
+            ExecutionRouter::new(
+                Arc::new(ScriptedLocal(ScriptedState::new(&[], &[]))),
+                Arc::new(ScriptedRemote(ScriptedState::new(&[], &[]))),
+            )
+            .with_store_distribution(Arc::new(FakeLocalClosureStore { summary }))
+        };
+
+        let incomplete = make_router(Err(nod_domain::store_path::StorePathError::Closure(
+            "missing local dependency".into(),
+        )));
+        let error = incomplete
+            .distribute_closure(&host, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.precondition"),
+            "{error:?}"
+        );
+
+        let complete = make_router(Ok(nod_domain::store_path::StoreClosureSummary {
+            root: CLOSURE.into(),
+            closure_digest: ArtifactHash::parse_hex(DIGEST_D).unwrap(),
+            path_count: 1,
+            total_nar_bytes: 3,
+        }));
+        complete.distribute_closure(&host, &closure).await.unwrap();
+
+        let drifted = make_router(Ok(nod_domain::store_path::StoreClosureSummary {
+            root: CLOSURE.into(),
+            closure_digest: ArtifactHash::parse_hex(DIGEST_B).unwrap(),
+            path_count: 1,
+            total_nar_bytes: 3,
+        }));
+        let error = drifted
+            .distribute_closure(&host, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::StorePath { ref code, .. } if code == "store.closure.mismatch"),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn internal_pull_idempotency_tokens_track_source_endpoints() {
         let node = nod_domain::identity::NodeId::parse_hex(&"a".repeat(64)).unwrap();

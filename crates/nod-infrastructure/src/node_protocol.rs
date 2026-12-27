@@ -3394,6 +3394,7 @@ mod tests {
                 fencing_token: result.fencing_token,
                 accepted: true,
                 duplicate: false,
+                retain_outputs: false,
                 code: None,
                 message: None,
                 tenant: result.tenant.clone(),

@@ -262,6 +262,7 @@ fn sample_result_ack(lease: &BuildLease, coordinator: &NodeKeypair) -> BuildStep
         fencing_token: Some(lease.fencing_token),
         accepted: true,
         duplicate: false,
+        retain_outputs: false,
         code: None,
         message: None,
         tenant: lease.tenant.clone(),

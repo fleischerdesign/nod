@@ -464,6 +464,7 @@ async fn coordinator_crash_restart_resume_and_builder_restart_recovery() {
         fencing_token: Some(lease.fencing_token),
         accepted: true,
         duplicate: false,
+        retain_outputs: false,
         code: None,
         message: None,
         tenant: Some("acme".into()),

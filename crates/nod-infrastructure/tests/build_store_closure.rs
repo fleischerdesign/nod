@@ -562,3 +562,106 @@ async fn builder_restart_revalidates_and_republishes_unacked_store_closures() {
     );
     assert!(unacked[0].outputs.is_empty());
 }
+
+#[tokio::test]
+async fn retained_rebuild_result_ack_keeps_builder_gc_root_until_final_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let network = FakeStoreNetwork::new();
+    let builder_state = temp.path().join("builder-retain");
+    let builder_id = builder_id_for(&builder_state);
+    let builder_key = NodeKeypair::from_secret_bytes({
+        let seed: [u8; 32] = Sha256::digest(builder_state.to_string_lossy().as_bytes()).into();
+        seed
+    });
+    let coordinator_key = NodeKeypair::from_secret_bytes([1; 32]);
+    let controls = Arc::new(AdapterControls::default());
+    controls.emit_store_closure.store(true, Ordering::SeqCst);
+    controls.acquire_gc_roots.store(true, Ordering::SeqCst);
+    let transfer_root = temp.path().join("transfer");
+    let transfer =
+        Arc::new(TestTransfer::new(&transfer_root).with_fake_store(builder_id, network.clone()));
+    let graph = build_graph();
+    let graph_ref = transfer.put_graph(&graph).await.unwrap();
+    let at = from_unix_secs(1_700_000_000);
+    let mut lease = signed_lease(
+        &coordinator_key,
+        &builder_key,
+        "campaign-retain",
+        "lease-retain",
+        &["leaf-a"],
+        1,
+        1,
+        1,
+        3,
+        at,
+        from_unix_secs(1_700_000_060),
+    );
+    lease.graph_digest = graph.digest.clone();
+    lease.steps[0].action_digest = graph
+        .step(&nod_domain::build::StepId::parse("leaf-a").unwrap())
+        .unwrap()
+        .action
+        .action_digest()
+        .unwrap();
+    lease.graph_ref = Some(graph_ref);
+    lease.signature = None;
+    lease.sign(&coordinator_key).unwrap();
+    let worker = make_builder_with(
+        &builder_state,
+        transfer.clone(),
+        builder_config(1),
+        None,
+        controls.clone(),
+    )
+    .await
+    .worker;
+    worker
+        .handle_lease(lease.clone(), coordinator_key.node_id(), at)
+        .await
+        .unwrap();
+    let results = worker.execute_lease(&lease.lease_id, at).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, BuildStepResultStatus::Succeeded);
+    assert_eq!(transfer.roots.lock().unwrap().len(), 1);
+
+    let make_ack = |retain_outputs: bool| {
+        let mut ack = nod_domain::build::message::BuildStepResultAck {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            campaign_id: lease.campaign_id.clone(),
+            step_id: lease.steps[0].step_id.clone(),
+            attempt: 1,
+            lease_id: Some(lease.lease_id.clone()),
+            fencing_token: Some(lease.fencing_token),
+            accepted: true,
+            duplicate: false,
+            retain_outputs,
+            code: None,
+            message: None,
+            tenant: lease.tenant.clone(),
+            trust_domain: lease.trust_domain.clone(),
+            issued_at: at,
+            expires_at: from_unix_secs(1_700_000_060),
+            nonce: nod_domain::identity::Nonce::from_bytes([9; 32]),
+            coordinator_node_id: coordinator_key.node_id(),
+            signature: None,
+        };
+        ack.sign(&coordinator_key).unwrap();
+        ack
+    };
+
+    let retain = make_ack(true);
+    worker
+        .handle_result_ack(&retain, coordinator_key.node_id(), at)
+        .await
+        .unwrap();
+    assert_eq!(worker.unacked_results().await.len(), 1);
+    assert_eq!(transfer.roots.lock().unwrap().len(), 1);
+
+    let final_ack = make_ack(false);
+    worker
+        .handle_result_ack(&final_ack, coordinator_key.node_id(), at)
+        .await
+        .unwrap();
+    assert!(worker.unacked_results().await.is_empty());
+    assert!(transfer.roots.lock().unwrap().is_empty());
+}

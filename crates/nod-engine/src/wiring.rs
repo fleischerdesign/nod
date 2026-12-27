@@ -389,12 +389,15 @@ fn production_with_config(
     }
     let build_registry: Arc<dyn nod_domain::ports::build::BuildAdapterRegistryPort> =
         Arc::new(build_registry);
-    let router = Arc::new(
-        ExecutionRouter::new(local_handler.clone(), remote_client)
-            .with_actor_chain(vec![Principal::from_actor(&actor)])
-            .with_local_node_config(node_config.clone())
-            .with_node_keypair(keypair.clone()),
-    );
+    let mut router_builder = ExecutionRouter::new(local_handler.clone(), remote_client)
+        .with_actor_chain(vec![Principal::from_actor(&actor)])
+        .with_local_node_config(node_config.clone())
+        .with_node_keypair(keypair.clone());
+    if let Some(service) = &store_path_service {
+        let distribution: Arc<dyn StorePathDistributionPort> = service.clone();
+        router_builder = router_builder.with_store_distribution(distribution);
+    }
+    let router = Arc::new(router_builder);
     let remote_deployer: Arc<dyn DeployerPort> = router.clone();
     let remote_store: Arc<dyn StorePort> = router.clone();
 

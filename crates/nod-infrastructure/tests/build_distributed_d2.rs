@@ -1739,6 +1739,7 @@ async fn builder_admission_slots_quotas_duplicate_replay_cancel_and_recovery() {
         fencing_token: Some(active.fencing_token),
         accepted: true,
         duplicate: false,
+        retain_outputs: false,
         code: None,
         message: None,
         tenant: Some("acme".into()),

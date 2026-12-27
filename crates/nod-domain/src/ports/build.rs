@@ -509,6 +509,13 @@ pub trait BuildContentTransferPort: Send + Sync {
     /// serving publication, returning bytes published.
     async fn publish_output(&self, evidence: &BuildOutputEvidence) -> Result<u64, NodError>;
 
+    /// Releases a serving publication for a reference once the coordinator
+    /// acknowledged consumption or the producing attempt is terminal.
+    async fn release_reference(&self, reference: &BuildContentRef) -> Result<(), NodError> {
+        let _ = reference;
+        Ok(())
+    }
+
     /// Stores a content-addressed graph document, returning its artifact ref.
     async fn put_graph(&self, graph: &BuildGraph) -> Result<ArtifactRef, NodError>;
 
@@ -551,6 +558,26 @@ pub trait BuildContentTransferPort: Send + Sync {
     ) -> Result<Vec<CachedOutputPresence>, NodError> {
         let _ = (step, verification);
         Ok(Vec::new())
+    }
+
+    /// Cache/presence query with the active plan trust policy and local node
+    /// identity so signed cached-output provenance can be checked against the
+    /// plan's trusted builder set.
+    async fn cached_outputs_with_trust(
+        &self,
+        step: &BuildStep,
+        verification: VerificationMode,
+        trust: &crate::build::plan::BuildTrustPolicy,
+        local_node_id: NodeId,
+    ) -> Result<Vec<CachedOutputPresence>, NodError> {
+        let _ = (trust, local_node_id);
+        self.cached_outputs(step, verification).await
+    }
+
+    /// Whether this transfer can publish/fetch graph artifacts across nodes
+    /// (requires the optional artifact plane).
+    fn remote_transfer_available(&self) -> bool {
+        true
     }
 }
 

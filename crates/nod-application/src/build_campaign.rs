@@ -547,7 +547,16 @@ impl BuildCampaignCoordinator {
             let Some(step) = graph.step(&step_id) else {
                 continue;
             };
-            match self.artifacts.cached_outputs(step, plan.verification).await {
+            match self
+                .artifacts
+                .cached_outputs_with_trust(
+                    step,
+                    plan.verification,
+                    &plan.trust,
+                    self.coordinator_node_id,
+                )
+                .await
+            {
                 Ok(presence) if !presence.is_empty() => {
                     match evaluate_cached_outputs(step, &presence, plan.verification) {
                         Ok(CacheDecision::UseCached(selected)) => {
@@ -966,6 +975,12 @@ impl BuildCampaignCoordinator {
                 "selected builder candidate has no node identity".into(),
             ))
         })?;
+        if !candidate.local && !self.artifacts.remote_transfer_available() {
+            return Err(NodError::artifact(
+                "artifact.unavailable",
+                "distributed graph builds with remote builders require [artifacts] enabled",
+            ));
+        }
         self.authorize(
             build_action::LEASE,
             plan,
@@ -1340,6 +1355,10 @@ impl BuildCampaignCoordinator {
                         && record.first_lease_id == result.lease_id
                         && record.first_fencing_token == result.fencing_token
                         && record.first_outputs == result.outputs;
+                    let matched_first_duplicate = record.phase == RebuildVerifyPhase::Matched
+                        && record.first_lease_id == result.lease_id
+                        && record.first_fencing_token == result.fencing_token
+                        && record.first_outputs == result.outputs;
                     let matched_duplicate = record.phase == RebuildVerifyPhase::Matched
                         && result
                             .lease_id
@@ -1356,8 +1375,9 @@ impl BuildCampaignCoordinator {
                             })
                         && digests_from_evidence(&result.outputs).ok()
                             == digests_from_evidence(&record.first_outputs).ok();
-                    if same_first || matched_duplicate {
-                        let ack = self.result_ack(result, true, true, None, None, now)?;
+                    if same_first || matched_first_duplicate || matched_duplicate {
+                        let ack =
+                            self.result_ack(result, true, true, same_first, None, None, now)?;
                         return Ok(AppliedBuildResult {
                             ack,
                             duplicate: true,
@@ -1373,7 +1393,7 @@ impl BuildCampaignCoordinator {
             }
         };
         if outcome == BuildEventOutcome::Duplicate {
-            let ack = self.result_ack(result, true, true, None, None, now)?;
+            let ack = self.result_ack(result, true, true, false, None, None, now)?;
             return Ok(AppliedBuildResult {
                 ack,
                 duplicate: true,
@@ -1438,7 +1458,7 @@ impl BuildCampaignCoordinator {
                             ),
                         )
                         .await;
-                        let ack = self.result_ack(result, true, false, None, None, now)?;
+                        let ack = self.result_ack(result, true, false, false, None, None, now)?;
                         Ok(AppliedBuildResult {
                             ack,
                             duplicate: false,
@@ -1485,7 +1505,7 @@ impl BuildCampaignCoordinator {
                             ),
                         )
                         .await;
-                        let ack = self.result_ack(result, true, false, None, None, now)?;
+                        let ack = self.result_ack(result, true, false, true, None, None, now)?;
                         Ok(AppliedBuildResult {
                             ack,
                             duplicate: false,
@@ -1544,7 +1564,7 @@ impl BuildCampaignCoordinator {
                             ),
                         )
                         .await;
-                        let ack = self.result_ack(result, true, false, None, None, now)?;
+                        let ack = self.result_ack(result, true, false, false, None, None, now)?;
                         Ok(AppliedBuildResult {
                             ack,
                             duplicate: false,
@@ -1587,6 +1607,7 @@ impl BuildCampaignCoordinator {
                             result,
                             false,
                             false,
+                            false,
                             Some(error.code().to_string()),
                             Some(error.detail().to_string()),
                             now,
@@ -1614,7 +1635,7 @@ impl BuildCampaignCoordinator {
                     )
                     .await;
                 }
-                let ack = self.result_ack(result, true, false, None, None, now)?;
+                let ack = self.result_ack(result, true, false, false, None, None, now)?;
                 Ok(AppliedBuildResult {
                     ack,
                     duplicate: false,
@@ -2022,6 +2043,7 @@ impl BuildCampaignCoordinator {
                 result,
                 false,
                 false,
+                false,
                 Some(error.code().to_string()),
                 Some(error.detail().to_string()),
                 now,
@@ -2035,6 +2057,7 @@ impl BuildCampaignCoordinator {
                 fencing_token: result.fencing_token,
                 accepted: false,
                 duplicate: false,
+                retain_outputs: false,
                 code: Some(error.code().to_string()),
                 message: Some(error.detail().to_string()),
                 tenant: plan.authority.tenant.clone(),
@@ -2054,11 +2077,13 @@ impl BuildCampaignCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn result_ack(
         &self,
         result: &BuildStepResult,
         accepted: bool,
         duplicate: bool,
+        retain_outputs: bool,
         code: Option<String>,
         message: Option<String>,
         now: Timestamp,
@@ -2077,6 +2102,7 @@ impl BuildCampaignCoordinator {
             fencing_token: result.fencing_token,
             accepted,
             duplicate,
+            retain_outputs,
             code,
             message,
             tenant: result.tenant.clone(),

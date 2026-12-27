@@ -2169,6 +2169,7 @@ mod tests {
             fencing_token: Some(1),
             accepted: true,
             duplicate: false,
+            retain_outputs: false,
             code: None,
             message: None,
             tenant: Some("acme".into()),

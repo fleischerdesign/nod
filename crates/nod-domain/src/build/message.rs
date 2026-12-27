@@ -547,6 +547,11 @@ pub struct BuildStepResultAck {
     pub accepted: bool,
     /// Whether the result was an idempotent duplicate.
     pub duplicate: bool,
+    /// Ask the builder to keep output GC-root leases active until a later
+    /// final acknowledgement for the same step (used while a RebuildVerify
+    /// first result awaits independent confirmation).
+    #[serde(default)]
+    pub retain_outputs: bool,
     /// Stable rejection code, when rejected.
     #[serde(default)]
     pub code: Option<String>,
@@ -750,6 +755,7 @@ mod tests {
             fencing_token: Some(3),
             accepted: true,
             duplicate: false,
+            retain_outputs: false,
             code: None,
             message: None,
             tenant: None,
