@@ -25,7 +25,8 @@ use nod_domain::store_path::manifest::validate_label;
 use nod_domain::store_path::path::path_hash_key;
 use nod_domain::store_path::{
     PublishedRoot, StoreCleanupLimits, StoreClosureEntry, StoreClosureRef, StorePathError,
-    StorePathManifest, StorePathMetadata, StorePathStageStats, StoreTrustPolicy,
+    StorePathManifest, StorePathMetadata, StorePathStageStats, StoreStagingLimits,
+    StoreTrustPolicy,
 };
 use nod_domain::time::{now, to_unix_secs, Timestamp};
 
@@ -77,6 +78,8 @@ pub struct StoreDistributionOptions {
     pub manifest_cache_entries: usize,
     /// Explicit per-peer serving grants (default deny).
     pub peer_grants: BTreeMap<NodeId, StorePeerGrant>,
+    /// Staging quota/disk-reserve policy used by pull/serve preflight.
+    pub staging: StoreStagingLimits,
     /// Cleanup TTLs.
     pub cleanup: StoreCleanupLimits,
 }
@@ -98,6 +101,7 @@ impl StoreDistributionOptions {
             max_bandwidth_bytes_per_sec: 0,
             manifest_cache_entries: 256,
             peer_grants: BTreeMap::new(),
+            staging: StoreStagingLimits::default(),
             cleanup: StoreCleanupLimits::default(),
         }
     }
@@ -372,6 +376,54 @@ impl StoreDistributionService {
         self.options.signing_key.clone().ok_or_else(|| {
             StorePathError::Unavailable("store serving signing key is not configured".into())
         })
+    }
+
+    /// Disk preflight against both the Nix store filesystem and the
+    /// staging/state/temp filesystem, preserving configured `min_free_bytes`.
+    pub(crate) async fn preflight_disk(
+        &self,
+        store_required: u64,
+        staging_required: u64,
+    ) -> Result<(), StorePathError> {
+        let min_free = self.options.staging.min_free_bytes;
+        let store_total = store_required.saturating_add(min_free);
+        if store_total > 0 {
+            let available = self.ports.nix.available_bytes().await?;
+            if available < store_total {
+                return Err(StorePathError::DiskSpace {
+                    required: store_total,
+                    available,
+                });
+            }
+        }
+        let staging_total = staging_required.saturating_add(min_free);
+        if staging_total > 0 {
+            let available = self.ports.staging.available_bytes().await?;
+            if available < staging_total {
+                return Err(StorePathError::DiskSpace {
+                    required: staging_total,
+                    available,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Incremental check that the staging filesystem still preserves the
+    /// configured minimum free reserve while metadata is written.
+    pub(crate) async fn check_staging_reserve(&self) -> Result<(), StorePathError> {
+        let min_free = self.options.staging.min_free_bytes;
+        if min_free == 0 {
+            return Ok(());
+        }
+        let available = self.ports.staging.available_bytes().await?;
+        if available < min_free {
+            return Err(StorePathError::DiskSpace {
+                required: min_free,
+                available,
+            });
+        }
+        Ok(())
     }
 
     /// Startup/reload: cleans stale staging/temp/leases, reloads and verifies

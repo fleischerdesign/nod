@@ -2724,6 +2724,14 @@ trusted_nix_keys = ["cache.example.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcD
         assert!(default.store.trust.content_addressed_exempt);
         assert_eq!(default.store.limits.max_chunk_bytes, 1_048_576);
         assert_eq!(default.store.limits.max_closure_paths, 1_000_000);
+        assert_eq!(
+            default.store.limits.max_closure_spool_bytes,
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            default.store.limits.max_plan_metadata_bytes,
+            512 * 1024 * 1024
+        );
         assert_eq!(default.store.transfer.max_parallel_paths, 2);
         assert_eq!(default.store.staging.max_disk_percent, 50);
         assert_eq!(default.store.cleanup.published_root_ttl_secs, 86_400);
@@ -2763,6 +2771,8 @@ max_closure_paths = 64
 max_references_per_path = 32
 max_closure_page_entries = 16
 max_chunk_request_entries = 8
+max_closure_spool_bytes = 1048576
+max_plan_metadata_bytes = 2097152
 
 [store.transfer]
 max_parallel_paths = 4
@@ -2831,6 +2841,8 @@ published_root_ttl_secs = 7200
             "[store.limits]\nmax_references_per_path = 0\n",
             "[store.limits]\nmax_closure_page_entries = 0\n",
             "[store.limits]\nmax_chunk_request_entries = 0\n",
+            "[store.limits]\nmax_closure_spool_bytes = 0\n",
+            "[store.limits]\nmax_plan_metadata_bytes = 0\n",
             "[store.transfer]\nmax_parallel_paths = 0\n",
             "[store.transfer]\nmax_parallel_paths = 17\n",
             "[store.transfer]\nmax_parallel_chunks = 0\n",

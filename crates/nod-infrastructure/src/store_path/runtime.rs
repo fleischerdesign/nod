@@ -258,6 +258,7 @@ impl RuntimeStorePath {
         options.max_requests_per_sec = config.store.serve.max_requests_per_sec;
         options.max_bandwidth_bytes_per_sec = config.store.serve.max_bandwidth_bytes_per_sec;
         options.manifest_cache_entries = config.store.serve.manifest_cache_entries.max(1) as usize;
+        options.staging = config.store.staging.clone();
         options.cleanup = config.store.cleanup.clone();
         for (name, peer) in &config.peers {
             if !peer.store_serve {

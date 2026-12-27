@@ -92,10 +92,12 @@ struct ImportLeaseLog {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
     count: u64,
+    bytes: u64,
+    max_bytes: u64,
 }
 
 impl ImportLeaseLog {
-    fn create(path: PathBuf) -> Result<Self, StorePathError> {
+    fn create(path: PathBuf, max_bytes: u64) -> Result<Self, StorePathError> {
         let file = File::create(&path).map_err(|error| {
             StorePathError::Io(format!("cannot create import lease log: {error}"))
         })?;
@@ -103,6 +105,8 @@ impl ImportLeaseLog {
             path,
             writer: Some(BufWriter::new(file)),
             count: 0,
+            bytes: 0,
+            max_bytes,
         })
     }
 
@@ -125,12 +129,24 @@ impl ImportLeaseLog {
             .ok_or_else(|| StorePathError::Io("import lease log is already closed".into()))?;
         let line = serde_json::to_vec(&encoded)
             .map_err(|error| StorePathError::Invalid(error.to_string()))?;
+        let next_bytes = self
+            .bytes
+            .checked_add(line.len() as u64)
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(|| StorePathError::Limit("import lease log size overflow".into()))?;
+        if next_bytes > self.max_bytes {
+            return Err(StorePathError::Limit(format!(
+                "import lease log metadata exceeds max_plan_metadata_bytes {}",
+                self.max_bytes
+            )));
+        }
         writer
             .write_all(&line)
             .and_then(|_| writer.write_all(b"\n"))
             .map_err(|error| {
                 StorePathError::Io(format!("cannot write import lease log: {error}"))
             })?;
+        self.bytes = next_bytes;
         self.count = self.count.saturating_add(1);
         Ok(())
     }
@@ -396,6 +412,9 @@ impl StoreDistributionService {
         let root_lock = super::locks::lock_root(&*self.ports.locks, root, lock_timeout).await?;
         cancellation.check()?;
 
+        // 0) Preflight both filesystems (including min_free_bytes) before
+        // creating closure metadata or downloading anything.
+        self.preflight_disk(0, 0).await?;
         // 1) Fetch and verify the signed closure graph into the disk spool.
         let verified = self
             .fetch_verified_closure(
@@ -423,6 +442,9 @@ impl StoreDistributionService {
             Arc::clone(&verified.spool),
             &*self.ports.nix,
             max_parallel_paths,
+            &self.options.limits.paths,
+            &*self.ports.staging,
+            self.options.staging.min_free_bytes,
             cancellation,
         )
         .await?;
@@ -439,20 +461,22 @@ impl StoreDistributionService {
             source_node_id: Some(verified.source_node_id),
             gc_root: None,
         };
-        let mut lease_log = ImportLeaseLog::create(verified.spool.derive_path("import-leases"))
-            .map_err(normalize_io)?;
+        let mut lease_log = ImportLeaseLog::create(
+            verified.spool.derive_path("import-leases"),
+            self.options.limits.paths.max_plan_metadata_bytes,
+        )
+        .map_err(normalize_io)?;
         let result: Result<StorePullReport, StorePathError> = async {
-            // 3) Disk/staging preflight before any download.
+            // 3) Disk/staging preflight on both filesystems before any
+            // download or assembly, including configured min_free_bytes.
             if stats.missing > 0 {
                 let overhead = staging_overhead(
                     &stats.largest_missing_sizes,
                     max_parallel_paths,
                 );
-                let required = stats.bytes_missing.saturating_add(overhead);
-                let available = self.ports.nix.available_bytes().await?;
-                if available < required {
-                    return Err(StorePathError::DiskSpace { required, available });
-                }
+                let staging_required = stats.bytes_missing.saturating_add(overhead);
+                self.preflight_disk(stats.bytes_missing, staging_required)
+                    .await?;
                 let staging = self.ports.staging.stats().await?;
                 if staging.effective_max_bytes > 0 {
                     let used = staging
@@ -623,6 +647,7 @@ impl StoreDistributionService {
             Ok(candidates) => candidates,
             Err(error) => return Err(error),
         };
+        self.preflight_disk(0, 0).await?;
         let mut last_error: Option<StorePathError> = None;
         for source in candidates {
             cancellation.check()?;
@@ -632,7 +657,7 @@ impl StoreDistributionService {
                     Ok(validator) => validator,
                     Err(error) => return Err(error),
                 };
-            let mut writer = match ClosureSpoolWriter::create(&*self.ports.staging).await {
+            let mut writer = match ClosureSpoolWriter::create(&*self.ports.staging, limits).await {
                 Ok(writer) => writer,
                 Err(error) => return Err(normalize_io(error)),
             };
@@ -659,9 +684,11 @@ impl StoreDistributionService {
                             "closure page count exceeds max_closure_paths".into(),
                         ));
                     }
+                    self.check_staging_reserve().await?;
                     for entry in accepted {
-                        writer.push(entry)?;
+                        writer.push(entry).map_err(normalize_io)?;
                     }
+                    self.check_staging_reserve().await?;
                     emit_progress(
                         progress,
                         StorePathProgress {
@@ -683,7 +710,7 @@ impl StoreDistributionService {
                     })?;
                 }
                 let page_digest = validator.finish()?;
-                let spool = writer.finish()?;
+                let spool = writer.finish().map_err(normalize_io)?;
                 let digest = spool.validate_verified(root, limits, expected_digest, page_digest)?;
                 Ok(VerifiedClosure {
                     spool: Arc::new(spool),
@@ -1093,6 +1120,10 @@ impl StoreDistributionService {
             }
 
             cancellation.check()?;
+            // Recheck both filesystems before assembly/import in case
+            // concurrent activity changed available space.
+            self.preflight_disk(manifest.nar_size, manifest.nar_size)
+                .await?;
             let temp = self
                 .ports
                 .staging

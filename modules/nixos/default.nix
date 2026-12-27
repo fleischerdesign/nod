@@ -342,6 +342,8 @@ let
         max_references_per_path = node.store.limits.maxReferencesPerPath;
         max_closure_page_entries = node.store.limits.maxClosurePageEntries;
         max_chunk_request_entries = node.store.limits.maxChunkRequestEntries;
+        max_closure_spool_bytes = node.store.limits.maxClosureSpoolBytes;
+        max_plan_metadata_bytes = node.store.limits.maxPlanMetadataBytes;
       };
       transfer = {
         max_parallel_paths = node.store.transfer.maxParallelPaths;
@@ -2481,6 +2483,16 @@ in
                         type = lib.types.ints.between 1 4096;
                         default = 64;
                         description = "Maximum chunk indices in one chunk request.";
+                      };
+                      maxClosureSpoolBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 268435456;
+                        description = "Maximum cumulative closure spool and offset-index metadata bytes.";
+                      };
+                      maxPlanMetadataBytes = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 536870912;
+                        description = "Maximum cumulative closure plan metadata (state/count/edge/ready) bytes.";
                       };
                     };
                   };

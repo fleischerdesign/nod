@@ -169,6 +169,7 @@ impl StoreDistributionService {
                 "manifest chunk count exceeds addressable chunk index space".into(),
             ));
         }
+        self.preflight_disk(0, manifest.nar_size).await?;
         let temp = self.ports.staging.create_temp_path("verify-nar").await?;
         let mut guard = TempFileGuard::new(temp.clone());
         let mut stream = match source_port

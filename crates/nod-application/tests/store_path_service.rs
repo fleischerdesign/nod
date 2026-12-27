@@ -821,6 +821,7 @@ struct FakeStaging {
     inner: Arc<Mutex<FakeStagingInner>>,
     tmp_dir: PathBuf,
     max_bytes: u64,
+    available: Arc<AtomicU64>,
 }
 
 struct FakeChunk {
@@ -859,7 +860,12 @@ impl FakeStaging {
             })),
             tmp_dir,
             max_bytes,
+            available: Arc::new(AtomicU64::new(u64::MAX)),
         }
+    }
+
+    fn set_available(&self, bytes: u64) {
+        self.available.store(bytes, Ordering::SeqCst);
     }
 
     fn temp_files(&self) -> Vec<PathBuf> {
@@ -1172,6 +1178,10 @@ impl StorePathStagingPort for FakeStaging {
             }
         }
         Ok(removed)
+    }
+
+    async fn available_bytes(&self) -> Result<u64, StorePathError> {
+        Ok(self.available.load(Ordering::SeqCst))
     }
 }
 
@@ -3940,6 +3950,244 @@ async fn cancelled_and_failed_pull_replay_journal_outcome_without_refetch() {
     assert_eq!(replay.code(), "store.disk_space");
     assert_eq!(source_port.calls().len(), calls_after_fail);
     assert!(target2.nix.import_order().is_empty());
+}
+
+#[tokio::test]
+async fn disk_preflight_covers_store_staging_min_free_and_serving_exports() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+
+    // Staging filesystem below min_free_bytes fails before any network call.
+    let mut options = target_options(&target, &[source.node_id]);
+    options.staging.min_free_bytes = 1024;
+    target.staging.set_available(100);
+    let target_service = target.service(
+        options.clone(),
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    assert!(source_port.calls().is_empty());
+    assert!(target.nix.import_order().is_empty());
+
+    // Store filesystem still preflighted with min_free_bytes.
+    target.staging.set_available(u64::MAX);
+    target.nix.set_available(500);
+    let err = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    target.nix.set_available(64 * 1024 * 1024 * 1024);
+    target.staging.set_available(u64::MAX);
+
+    // Serving a manifest export preflights temp disk against local NAR size
+    // plus min_free_bytes before creating/exporting a temp NAR.
+    let serve_source = NodeKit::new(3);
+    let peer = NodeKit::new(4);
+    let (serve_base, serve_root) = normal_fixture(&serve_source);
+    let mut serve_options = server_options(&serve_source, &[], Vec::new());
+    serve_options
+        .peer_grants
+        .insert(peer.node_id, StorePeerGrant::default());
+    serve_options.staging.min_free_bytes = 1024;
+    let serve_service = serve_source.service(serve_options, None);
+    let reference = serve_service
+        .publish_closure(&serve_root, "owner", None)
+        .await
+        .unwrap();
+    let base_size = serve_source.nix.metadata(&serve_base).unwrap().nar_size;
+    // Enough for the NAR itself, but not for NAR + min_free_bytes.
+    serve_source.staging.set_available(base_size + 10);
+    let exports_before = serve_source.nix.exports().len();
+    let err = serve_service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "disk-m".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: serve_base.clone(),
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: serve_root.clone(),
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    assert_eq!(serve_source.nix.exports().len(), exports_before);
+    assert_eq!(serve_source.gc.active_count(), 0);
+    assert!(serve_source.staging.temp_files().is_empty());
+
+    // Chunk stream export has the same preflight (uses root NAR size).
+    let err = serve_service
+        .chunks(
+            peer.node_id,
+            StorePathChunkRequest {
+                request_id: "disk-c".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: serve_root.clone(),
+                manifest_hash: ArtifactHash::of_bytes(b"any"),
+                chunks: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.disk_space");
+    assert_eq!(serve_source.nix.exports().len(), exports_before);
+    assert_eq!(serve_source.gc.active_count(), 0);
+    assert!(serve_source.staging.temp_files().is_empty());
+    // Restore plenty of space: manifest stream succeeds and creates a lease.
+    serve_source.staging.set_available(u64::MAX);
+    let mut stream = serve_service
+        .manifest_stream(
+            peer.node_id,
+            StorePathManifestRequest {
+                request_id: "disk-m2".into(),
+                scope: nod_domain::store_path::StorePathScope::Core,
+                store_path: serve_base,
+                expected_nar_hash: None,
+                closure_binding: Some(nod_domain::store_path::StoreClosureBinding {
+                    root: serve_root,
+                    closure_digest: reference.closure_digest,
+                }),
+                deriver_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(serve_source.gc.active_count(), 1);
+    stream.close().await.unwrap();
+    assert_eq!(serve_source.gc.active_count(), 0);
+}
+
+#[tokio::test]
+async fn closure_spool_and_plan_metadata_caps_fail_before_downloads() {
+    let source = NodeKit::new(1);
+    let target = NodeKit::new(2);
+    let (_base, root) = normal_fixture(&source);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+
+    // Spool cap is enforced while streaming closure pages.
+    let mut spool_options = target_options(&target, &[source.node_id]);
+    spool_options.limits.paths.max_closure_spool_bytes = 1;
+    let spool_service = target.service(
+        spool_options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = spool_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+    assert!(target.nix.import_order().is_empty());
+    assert!(target.staging.temp_files().is_empty());
+    assert!(!source_port
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("manifest:") || call.starts_with("chunks:")));
+
+    // Fixed plan index cap fails before downloading manifests/chunks.
+    let source_port2 = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port2.add_server(source.node_id, source_service.clone());
+    let mut plan_options = target_options(&target, &[source.node_id]);
+    plan_options.limits.paths.max_plan_metadata_bytes = 1;
+    let plan_service = target.service(
+        plan_options,
+        Some(source_port2.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = plan_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+    assert!(target.nix.import_order().is_empty());
+    assert!(target.staging.temp_files().is_empty());
+    assert!(!source_port2
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("manifest:") || call.starts_with("chunks:")));
+
+    // Edge/index cumulative cap triggers while building dependency edges.
+    let source_port3 = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port3.add_server(source.node_id, source_service);
+    let mut edge_options = target_options(&target, &[source.node_id]);
+    // Fixed index bytes for 2 paths = 11; one edge needs another 32 peak.
+    edge_options.limits.paths.max_plan_metadata_bytes = 20;
+    let edge_service = target.service(
+        edge_options,
+        Some(source_port3.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let err = edge_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "store.limit");
+    assert!(target.nix.import_order().is_empty());
+    assert!(target.staging.temp_files().is_empty());
+    assert!(!source_port3
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("manifest:") || call.starts_with("chunks:")));
 }
 
 #[tokio::test]

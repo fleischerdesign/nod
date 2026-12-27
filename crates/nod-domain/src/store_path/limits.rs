@@ -27,6 +27,10 @@ pub const DEFAULT_MAX_REFERENCES_PER_PATH: usize = 100_000;
 pub const DEFAULT_MAX_CLOSURE_PAGE_ENTRIES: usize = 1024;
 /// Default maximum chunk indices in one chunk request.
 pub const DEFAULT_MAX_CHUNK_REQUEST_ENTRIES: usize = 64;
+/// Default cumulative closure spool + offset-index metadata bytes (256 MiB).
+pub const DEFAULT_MAX_CLOSURE_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
+/// Default cumulative closure plan metadata bytes (512 MiB).
+pub const DEFAULT_MAX_PLAN_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Per-path/manifest/protocol bounds. There is deliberately no total-closure
 /// byte cap: per-path and per-chunk bounds are 64-bit and configurable.
@@ -57,6 +61,12 @@ pub struct StorePathLimits {
     /// Maximum chunk indices in one chunk request.
     #[serde(default = "default_max_chunk_request_entries")]
     pub max_chunk_request_entries: usize,
+    /// Maximum cumulative closure spool plus offset-index bytes.
+    #[serde(default = "default_max_closure_spool_bytes")]
+    pub max_closure_spool_bytes: u64,
+    /// Maximum cumulative closure plan metadata (state/count/edge/ready) bytes.
+    #[serde(default = "default_max_plan_metadata_bytes")]
+    pub max_plan_metadata_bytes: u64,
 }
 
 fn default_max_chunk_bytes() -> u64 {
@@ -87,6 +97,14 @@ fn default_max_chunk_request_entries() -> usize {
     DEFAULT_MAX_CHUNK_REQUEST_ENTRIES
 }
 
+fn default_max_closure_spool_bytes() -> u64 {
+    DEFAULT_MAX_CLOSURE_SPOOL_BYTES
+}
+
+fn default_max_plan_metadata_bytes() -> u64 {
+    DEFAULT_MAX_PLAN_METADATA_BYTES
+}
+
 impl Default for StorePathLimits {
     fn default() -> Self {
         Self {
@@ -98,6 +116,8 @@ impl Default for StorePathLimits {
             max_references_per_path: DEFAULT_MAX_REFERENCES_PER_PATH,
             max_closure_page_entries: DEFAULT_MAX_CLOSURE_PAGE_ENTRIES,
             max_chunk_request_entries: DEFAULT_MAX_CHUNK_REQUEST_ENTRIES,
+            max_closure_spool_bytes: DEFAULT_MAX_CLOSURE_SPOOL_BYTES,
+            max_plan_metadata_bytes: DEFAULT_MAX_PLAN_METADATA_BYTES,
         }
     }
 }
@@ -138,6 +158,16 @@ impl StorePathLimits {
         if self.max_chunk_request_entries == 0 || self.max_chunk_request_entries > 4096 {
             return Err(StorePathError::Invalid(
                 "max_chunk_request_entries must be 1..=4096".into(),
+            ));
+        }
+        if self.max_closure_spool_bytes == 0 {
+            return Err(StorePathError::Invalid(
+                "max_closure_spool_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.max_plan_metadata_bytes == 0 {
+            return Err(StorePathError::Invalid(
+                "max_plan_metadata_bytes must be greater than zero".into(),
             ));
         }
         Ok(())
@@ -462,6 +492,8 @@ mod tests {
         assert_eq!(limits.max_references_per_path, 100_000);
         assert_eq!(limits.max_closure_page_entries, 1024);
         assert_eq!(limits.max_chunk_request_entries, 64);
+        assert_eq!(limits.max_closure_spool_bytes, 256 * 1024 * 1024);
+        assert_eq!(limits.max_plan_metadata_bytes, 512 * 1024 * 1024);
         let transfer = StoreTransferLimits::default();
         assert_eq!(transfer.max_parallel_paths, 2);
         assert_eq!(transfer.max_parallel_chunks, 8);

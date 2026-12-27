@@ -9,8 +9,8 @@
 //! behavior: verify/retain staged chunks until TTL, remove temp/ops debris).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +24,7 @@ use nod_domain::ports::store_path::StorePathStagingPort;
 use nod_domain::store_path::path::NixSha256;
 use nod_domain::store_path::{
     StorePathError, StorePathLimits, StorePathManifest, StorePathStageChunkNeed,
-    StorePathStageLease, StorePathStageRelease, StorePathStageStats,
+    StorePathStageLease, StorePathStageRelease, StorePathStageStats, HARD_MAX_CHUNK_BYTES,
 };
 use nod_domain::time::Timestamp;
 
@@ -260,6 +260,22 @@ fn filesystem_total_bytes(path: &Path) -> Result<u64, StagingError> {
         )));
     }
     Ok((stat.f_frsize as u64).saturating_mul(stat.f_blocks as u64))
+}
+
+fn filesystem_available_bytes(path: &Path) -> Result<u64, StagingError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| StagingError::Invalid("staging path contains NUL".into()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if result != 0 {
+        return Err(StagingError::Io(format!(
+            "cannot stat staging filesystem {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok((stat.f_frsize as u64).saturating_mul(stat.f_bavail as u64))
 }
 
 type ChunkKey = (String, ArtifactHash);
@@ -565,11 +581,45 @@ impl StagingEngine {
                                 let _ = fs::remove_file(&path);
                                 continue;
                             };
-                            let data = match fs::read(&path) {
-                                Ok(data) => data,
+                            // Bound startup inspection by stat size and stream
+                            // the hash in fixed-size buffers; never fs::read an
+                            // arbitrarily large/untrusted file into memory.
+                            let size = match fs::metadata(&path) {
+                                Ok(metadata) => metadata.len(),
                                 Err(_) => continue,
                             };
-                            if ArtifactHash::of_bytes(&data) != hash || data.is_empty() {
+                            if size == 0 || size > HARD_MAX_CHUNK_BYTES {
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
+                            let mut file = match File::open(&path) {
+                                Ok(file) => file,
+                                Err(_) => continue,
+                            };
+                            let mut hasher = blake3::Hasher::new();
+                            let mut buffer = [0u8; 64 * 1024];
+                            let mut total = 0u64;
+                            let mut read_ok = true;
+                            loop {
+                                match file.read(&mut buffer) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        total = total.saturating_add(read as u64);
+                                        if total > size {
+                                            read_ok = false;
+                                            break;
+                                        }
+                                        hasher.update(&buffer[..read]);
+                                    }
+                                    Err(_) => {
+                                        read_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let digest = *hasher.finalize().as_bytes();
+                            if !read_ok || total != size || ArtifactHash::from_bytes(digest) != hash
+                            {
                                 let _ = fs::remove_file(&path);
                                 continue;
                             }
@@ -577,7 +627,6 @@ impl StagingEngine {
                                 + chrono::Duration::seconds(
                                     i64::try_from(config.ttl_secs).unwrap_or(i64::MAX),
                                 );
-                            let size = data.len() as u64;
                             used_bytes = used_bytes.saturating_add(size);
                             chunks.insert(
                                 (scope.to_string(), hash),
@@ -656,6 +705,17 @@ impl StagingEngine {
             )));
         }
         Ok(())
+    }
+
+    /// Free bytes available on the staging filesystem.
+    pub fn available_bytes(&self) -> Result<u64, StagingError> {
+        let root = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .root
+            .clone();
+        filesystem_available_bytes(&root)
     }
 
     /// Effective hard quota.
@@ -1460,6 +1520,10 @@ impl StorePathStagingPort for LocalStorePathStaging {
     async fn cleanup_temp(&self) -> Result<u64, StorePathError> {
         self.engine.cleanup_temp().map_err(StorePathError::from)
     }
+
+    async fn available_bytes(&self) -> Result<u64, StorePathError> {
+        self.engine.available_bytes().map_err(StorePathError::from)
+    }
 }
 
 #[cfg(test)]
@@ -1563,6 +1627,54 @@ mod tests {
             StagingEngine::open(&root, config(1024, 10), clock, StagingMode::Ephemeral).unwrap();
         assert!(!chunk_path.exists());
         assert_eq!(reopened.stats().used_bytes, 0);
+    }
+
+    #[test]
+    fn persistent_startup_bounds_chunk_inspection_and_rejects_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("stage");
+        let (clock, _) = clock_at(100);
+        let engine = StagingEngine::open(
+            &root,
+            config(4 * 1024 * 1024, 60),
+            clock.clone(),
+            StagingMode::Persistent,
+        )
+        .unwrap();
+        drop(engine);
+        let valid = b"valid chunk".to_vec();
+        let valid_hash = ArtifactHash::of_bytes(&valid);
+        let valid_path = root
+            .join("chunks/core")
+            .join(&valid_hash.to_hex()[..2])
+            .join(valid_hash.to_hex());
+        if let Some(parent) = valid_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&valid_path, &valid).unwrap();
+        let huge = vec![0u8; HARD_MAX_CHUNK_BYTES as usize + 1];
+        let huge_hash = ArtifactHash::of_bytes(&huge);
+        let huge_path = root
+            .join("chunks/core")
+            .join(&huge_hash.to_hex()[..2])
+            .join(huge_hash.to_hex());
+        if let Some(parent) = huge_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&huge_path, &huge).unwrap();
+        let reopened = StagingEngine::open(
+            &root,
+            config(4 * 1024 * 1024, 60),
+            clock,
+            StagingMode::Persistent,
+        )
+        .unwrap();
+        assert!(
+            !huge_path.exists(),
+            "oversized chunk must not be loaded/hashed"
+        );
+        assert!(valid_path.exists());
+        assert_eq!(reopened.stats().used_bytes, valid.len() as u64);
     }
 
     #[test]

@@ -608,6 +608,7 @@ impl StorePathServePort for StoreDistributionService {
                     manifest
                 }
                 _ => {
+                    self.preflight_disk(0, metadata.nar_size).await?;
                     let permit = self.try_acquire_export_permit()?;
                     let temp = self
                         .ports
@@ -689,6 +690,7 @@ impl StorePathServePort for StoreDistributionService {
                 .query_path_metadata(&request.store_path)
                 .await?;
             metadata.validate_with_limits(&self.options.limits.paths)?;
+            self.preflight_disk(0, metadata.nar_size).await?;
             let temp = self.ports.staging.create_temp_path("serve-chunks").await?;
             let cleanup = |path: &PathBuf| {
                 let staging = self.ports.staging.clone();

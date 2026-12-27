@@ -326,6 +326,9 @@ pub trait StorePathStagingPort: Send + Sync {
 
     /// Cleans orphan temporary files according to TTL/startup policy.
     async fn cleanup_temp(&self) -> Result<u64, StorePathError>;
+
+    /// Free bytes available on the staging/state/temp filesystem.
+    async fn available_bytes(&self) -> Result<u64, StorePathError>;
 }
 
 /// Shared GC-root lease/root management port.

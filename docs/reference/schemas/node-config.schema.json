@@ -2744,8 +2744,10 @@
             "max_chunks": 2532409,
             "max_closure_page_entries": 1024,
             "max_closure_paths": 1000000,
+            "max_closure_spool_bytes": 268435456,
             "max_manifest_bytes": 268435456,
             "max_nar_bytes": 0,
+            "max_plan_metadata_bytes": 536870912,
             "max_references_per_path": 100000
           },
           "description": "Path/manifest/protocol limits."
@@ -2858,6 +2860,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "max_closure_spool_bytes": {
+          "default": 268435456,
+          "description": "Maximum cumulative closure spool plus offset-index bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_manifest_bytes": {
           "default": 268435456,
           "description": "Maximum canonical manifest size in bytes.",
@@ -2868,6 +2877,13 @@
         "max_nar_bytes": {
           "default": 0,
           "description": "Optional per-path NAR size guardrail; `0` means unlimited.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_plan_metadata_bytes": {
+          "default": 536870912,
+          "description": "Maximum cumulative closure plan metadata (state/count/edge/ready) bytes.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -3593,8 +3609,10 @@
           "max_chunks": 2532409,
           "max_closure_page_entries": 1024,
           "max_closure_paths": 1000000,
+          "max_closure_spool_bytes": 268435456,
           "max_manifest_bytes": 268435456,
           "max_nar_bytes": 0,
+          "max_plan_metadata_bytes": 536870912,
           "max_references_per_path": 100000
         },
         "nix_store_root": null,

@@ -60,7 +60,25 @@ impl Drop for TempFiles {
 }
 
 fn io_error(context: &str, error: std::io::Error) -> StorePathError {
-    StorePathError::Io(format!("{context}: {error}"))
+    if error.kind() == std::io::ErrorKind::StorageFull || error.raw_os_error() == Some(28) {
+        StorePathError::DiskSpace {
+            required: 0,
+            available: 0,
+        }
+    } else {
+        StorePathError::Io(format!("{context}: {error}"))
+    }
+}
+
+fn plan_fixed_bytes(count: u64) -> Result<u64, StorePathError> {
+    let counts_bytes = count
+        .checked_mul(4)
+        .ok_or_else(|| StorePathError::Limit("closure plan metadata size overflow".into()))?;
+    let ready_bytes = count.div_ceil(8);
+    count
+        .checked_add(counts_bytes)
+        .and_then(|bytes| bytes.checked_add(ready_bytes))
+        .ok_or_else(|| StorePathError::Limit("closure plan metadata size overflow".into()))
 }
 
 fn read_exact_at(
@@ -174,19 +192,25 @@ pub(crate) struct ClosureSpoolWriter {
     offsets: BufWriter<File>,
     spool_len: u64,
     count: u64,
+    max_bytes: u64,
 }
 
 impl ClosureSpoolWriter {
-    /// Creates spool and offset files under the staging temp directory.
-    pub(crate) async fn create(staging: &dyn StorePathStagingPort) -> Result<Self, StorePathError> {
+    /// Creates spool and offset files under the staging temp directory with
+    /// the configured cumulative metadata byte budget.
+    pub(crate) async fn create(
+        staging: &dyn StorePathStagingPort,
+        limits: &StorePathLimits,
+    ) -> Result<Self, StorePathError> {
         let spool_path = staging.create_temp_path("closure-spool").await?;
         let offsets_path = staging.create_temp_path("closure-offsets").await?;
-        Self::create_with_paths(spool_path, offsets_path)
+        Self::create_with_paths(spool_path, offsets_path, limits.max_closure_spool_bytes)
     }
 
     pub(crate) fn create_with_paths(
         spool_path: PathBuf,
         offsets_path: PathBuf,
+        max_bytes: u64,
     ) -> Result<Self, StorePathError> {
         let mut files = TempFiles::default();
         files.track(spool_path.clone());
@@ -207,13 +231,37 @@ impl ClosureSpoolWriter {
             offsets,
             spool_len: 0,
             count: 0,
+            max_bytes,
         })
     }
 
-    /// Appends one sorted entry line and records its byte offset.
+    /// Appends one sorted entry line and records its byte offset, enforcing
+    /// the cumulative spool + offset-index byte cap before writing.
     pub(crate) fn push(&mut self, entry: &StoreClosureEntry) -> Result<(), StorePathError> {
         let line = serde_json::to_vec(entry)
             .map_err(|error| StorePathError::Invalid(error.to_string()))?;
+        let new_spool_len = self
+            .spool_len
+            .checked_add(line.len() as u64)
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(|| StorePathError::Limit("closure spool size overflow".into()))?;
+        let new_count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| StorePathError::Limit("closure spool entry count overflow".into()))?;
+        let index_bytes = new_count
+            .checked_add(1)
+            .and_then(|entries| entries.checked_mul(8))
+            .ok_or_else(|| StorePathError::Limit("closure offset index size overflow".into()))?;
+        let total = new_spool_len
+            .checked_add(index_bytes)
+            .ok_or_else(|| StorePathError::Limit("closure spool size overflow".into()))?;
+        if total > self.max_bytes {
+            return Err(StorePathError::Limit(format!(
+                "closure spool metadata {total} bytes exceeds max_closure_spool_bytes {}",
+                self.max_bytes
+            )));
+        }
         self.offsets
             .write_all(&self.spool_len.to_le_bytes())
             .map_err(|error| io_error("cannot write closure offset index", error))?;
@@ -221,11 +269,8 @@ impl ClosureSpoolWriter {
             .write_all(&line)
             .and_then(|_| self.spool.write_all(b"\n"))
             .map_err(|error| io_error("cannot write closure spool", error))?;
-        self.spool_len = self
-            .spool_len
-            .saturating_add(line.len() as u64)
-            .saturating_add(1);
-        self.count = self.count.saturating_add(1);
+        self.spool_len = new_spool_len;
+        self.count = new_count;
         Ok(())
     }
 
@@ -543,10 +588,12 @@ struct EdgeSorter {
     runs: Vec<PathBuf>,
     sequence: u64,
     count: u64,
+    fixed_bytes: u64,
+    max_bytes: u64,
 }
 
 impl EdgeSorter {
-    fn new(base_path: PathBuf, final_path: PathBuf) -> Self {
+    fn new(base_path: PathBuf, final_path: PathBuf, fixed_bytes: u64, max_bytes: u64) -> Self {
         Self {
             files: TempFiles::default(),
             base_path,
@@ -555,6 +602,8 @@ impl EdgeSorter {
             runs: Vec::new(),
             sequence: 0,
             count: 0,
+            fixed_bytes,
+            max_bytes,
         }
     }
 
@@ -573,8 +622,29 @@ impl EdgeSorter {
     }
 
     fn push(&mut self, edge: Edge) -> Result<(), StorePathError> {
+        let next_count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| StorePathError::Limit("closure edge count overflow".into()))?;
+        // Edge sorting keeps sorted runs plus the merged output on disk at
+        // peak; reserve a conservative 2x edge-byte budget along with the
+        // fixed state/count/ready index files.
+        let peak_edges = next_count
+            .checked_mul(EDGE_BYTES as u64)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .ok_or_else(|| StorePathError::Limit("closure plan edge bytes overflow".into()))?;
+        let total = self
+            .fixed_bytes
+            .checked_add(peak_edges)
+            .ok_or_else(|| StorePathError::Limit("closure plan metadata size overflow".into()))?;
+        if total > self.max_bytes {
+            return Err(StorePathError::Limit(format!(
+                "closure plan metadata {total} bytes exceeds max_plan_metadata_bytes {}",
+                self.max_bytes
+            )));
+        }
         self.buffer.push(edge);
-        self.count = self.count.saturating_add(1);
+        self.count = next_count;
         if self.buffer.len() >= EDGE_RUN_RECORDS {
             self.flush_run()?;
         }
@@ -668,9 +738,29 @@ impl ClosurePlan {
         spool: Arc<ClosureSpool>,
         nix: &dyn StorePathNixPort,
         max_parallel_paths: usize,
+        limits: &StorePathLimits,
+        staging: &dyn StorePathStagingPort,
+        min_free_bytes: u64,
         cancellation: &StorePathCancellation,
     ) -> Result<Self, StorePathError> {
         let count = spool.count();
+        let fixed_bytes = plan_fixed_bytes(count)?;
+        if fixed_bytes > limits.max_plan_metadata_bytes {
+            return Err(StorePathError::Limit(format!(
+                "closure plan metadata {fixed_bytes} bytes exceeds max_plan_metadata_bytes {}",
+                limits.max_plan_metadata_bytes
+            )));
+        }
+        if min_free_bytes > 0 {
+            let available = staging.available_bytes().await?;
+            let required = fixed_bytes.saturating_add(min_free_bytes);
+            if available < required {
+                return Err(StorePathError::DiskSpace {
+                    required,
+                    available,
+                });
+            }
+        }
         let mut files = TempFiles::default();
         let states_path = spool.derive_path("states");
         files.track(states_path.clone());
@@ -686,6 +776,15 @@ impl ClosurePlan {
         let mut index = 0u64;
         while let Some(entry) = reader.next_entry()? {
             cancellation.check()?;
+            if index % 1024 == 0 && min_free_bytes > 0 {
+                let available = staging.available_bytes().await?;
+                if available < min_free_bytes {
+                    return Err(StorePathError::DiskSpace {
+                        required: min_free_bytes,
+                        available,
+                    });
+                }
+            }
             let state = match nix.path_validity(&entry.path, &entry).await? {
                 StorePathValidity::Valid => {
                     present = present.saturating_add(1);
@@ -772,13 +871,27 @@ impl ClosurePlan {
             File::open(&states_path)
                 .map_err(|error| io_error("cannot open closure state index", error))?,
         );
-        let mut edge_sorter = EdgeSorter::new(spool.derive_path("edges"), edges_path.clone());
+        let mut edge_sorter = EdgeSorter::new(
+            spool.derive_path("edges"),
+            edges_path.clone(),
+            fixed_bytes,
+            limits.max_plan_metadata_bytes,
+        );
         let mut reader = spool.reader()?;
         let mut index = 0u64;
         let mut cached_path: Option<String> = None;
         let mut cached_index = 0u64;
         while let Some(entry) = reader.next_entry()? {
             cancellation.check()?;
+            if index % 1024 == 0 && min_free_bytes > 0 {
+                let available = staging.available_bytes().await?;
+                if available < min_free_bytes {
+                    return Err(StorePathError::DiskSpace {
+                        required: min_free_bytes,
+                        available,
+                    });
+                }
+            }
             let mut state = [0u8; 1];
             state_reader
                 .read_exact(&mut state)
@@ -1313,6 +1426,10 @@ mod tests {
         async fn cleanup_temp(&self) -> Result<u64, StorePathError> {
             Ok(0)
         }
+
+        async fn available_bytes(&self) -> Result<u64, StorePathError> {
+            Ok(u64::MAX)
+        }
     }
 
     fn test_path(index: u64) -> String {
@@ -1367,7 +1484,8 @@ mod tests {
     #[tokio::test]
     async fn spool_validation_and_lookup_use_bounded_structures() {
         let staging = DummyStaging;
-        let mut writer = ClosureSpoolWriter::create(&staging).await.unwrap();
+        let limits = StorePathLimits::default();
+        let mut writer = ClosureSpoolWriter::create(&staging, &limits).await.unwrap();
         let root_index = 4u64;
         let mut accumulator =
             ClosureDigestAccumulator::new(&test_path(root_index), &StorePathLimits::default())
@@ -1411,8 +1529,8 @@ mod tests {
         let root_index = 99_999u64;
         let root = test_path(root_index);
         let staging = DummyStaging;
-        let mut writer = ClosureSpoolWriter::create(&staging).await.unwrap();
         let limits = StorePathLimits::default();
+        let mut writer = ClosureSpoolWriter::create(&staging, &limits).await.unwrap();
         let mut accumulator = ClosureDigestAccumulator::new(&root, &limits).unwrap();
         for index in 0..total {
             let references = synthetic_references(index, chain_end, wide_start, cycle_start);
@@ -1436,9 +1554,10 @@ mod tests {
             missing: AtomicU64::new(0),
         };
         let cancellation = StorePathCancellation::new();
-        let mut plan = ClosurePlan::build(spool.clone(), &nix, 8, &cancellation)
-            .await
-            .unwrap();
+        let mut plan =
+            ClosurePlan::build(spool.clone(), &nix, 8, &limits, &staging, 0, &cancellation)
+                .await
+                .unwrap();
         assert_eq!(plan.stats().missing, total);
         assert_eq!(plan.stats().present, 0);
         assert_eq!(plan.stats().largest_missing_sizes.len(), 8);
