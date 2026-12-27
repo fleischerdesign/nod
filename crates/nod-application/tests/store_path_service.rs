@@ -1189,6 +1189,8 @@ enum Fault {
     HugeManifestHeader,
     TamperChunkOnce,
     BusyAfterFirstChunk,
+    DuplicateFirstChunk,
+    DropLastChunk,
 }
 
 #[derive(Clone)]
@@ -1261,6 +1263,83 @@ impl FakeSourcePort {
     fn manifest_stats(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();
         (inner.active_manifests, inner.max_active_manifests)
+    }
+}
+
+enum IndexFault {
+    DuplicateFirst,
+    DropLast,
+}
+
+struct IndexFaultChunkStream {
+    inner: Box<dyn StorePathChunkStream>,
+    fault: IndexFault,
+    duplicated: bool,
+    pending: Option<StorePathChunkData>,
+    done: bool,
+}
+
+impl IndexFaultChunkStream {
+    fn new(inner: Box<dyn StorePathChunkStream>, fault: IndexFault) -> Self {
+        Self {
+            inner,
+            fault,
+            duplicated: false,
+            pending: None,
+            done: false,
+        }
+    }
+}
+
+#[async_trait]
+impl StorePathChunkStream for IndexFaultChunkStream {
+    async fn next_chunk(&mut self) -> Result<Option<StorePathChunkData>, StorePathError> {
+        if self.done {
+            return Ok(None);
+        }
+        match self.fault {
+            IndexFault::DuplicateFirst => {
+                if let Some(duplicate) = self.pending.take() {
+                    return Ok(Some(duplicate));
+                }
+                let chunk = self.inner.next_chunk().await?;
+                if let Some(chunk) = &chunk {
+                    if !self.duplicated {
+                        self.duplicated = true;
+                        self.pending = Some(chunk.clone());
+                    }
+                }
+                Ok(chunk)
+            }
+            IndexFault::DropLast => {
+                if self.pending.is_none() {
+                    let Some(first) = self.inner.next_chunk().await? else {
+                        self.done = true;
+                        return Ok(None);
+                    };
+                    self.pending = Some(first);
+                }
+                let current = self.pending.take().expect("pending chunk checked");
+                match self.inner.next_chunk().await? {
+                    Some(next) => {
+                        self.pending = Some(next);
+                        Ok(Some(current))
+                    }
+                    None => {
+                        self.done = true;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), StorePathError> {
+        self.inner.close().await
+    }
+
+    fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth_limit_bytes_per_sec()
     }
 }
 
@@ -1549,14 +1628,25 @@ impl StorePathSourcePort for FakeSourcePort {
             }
         }
         let tracker = self.inner.clone();
-        Ok(Box::new(TamperedChunkStream {
+        let base: Box<dyn StorePathChunkStream> = Box::new(TamperedChunkStream {
             inner,
             tampered: !tamper,
             cancel_after_first: cancel,
             fail_after_first,
             yielded_first: false,
             tracker: Some(tracker),
-        }) as Box<dyn StorePathChunkStream>)
+        });
+        Ok(match fault {
+            Fault::DuplicateFirstChunk => {
+                Box::new(IndexFaultChunkStream::new(base, IndexFault::DuplicateFirst))
+                    as Box<dyn StorePathChunkStream>
+            }
+            Fault::DropLastChunk => {
+                Box::new(IndexFaultChunkStream::new(base, IndexFault::DropLast))
+                    as Box<dyn StorePathChunkStream>
+            }
+            _ => base,
+        })
     }
 }
 
@@ -3612,6 +3702,95 @@ async fn distribution_port_remote_verify_does_not_import_and_materialize_is_delt
         .await
         .unwrap();
     assert_eq!(local_canonical, canonical);
+}
+
+#[tokio::test]
+async fn remote_verify_rejects_duplicate_missing_index_and_wrong_nar_hash() {
+    use nod_domain::ports::store_path::StorePathDistributionPort;
+    use nod_domain::store_path::StoreClosureRef;
+
+    let source = NodeKit::new(41);
+    let target = NodeKit::new(42);
+    let root = source.nix.add_path(
+        "verify-fault-root",
+        b"verify-fault-root-content-with-multiple-chunks",
+        &[],
+        None,
+        None,
+    );
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let published = source_service
+        .publish_closure(&root, "test", None)
+        .await
+        .unwrap();
+    let reference = StoreClosureRef {
+        root: root.clone(),
+        closure_digest: published.closure_digest,
+        source_node_id: source.node_id,
+        source_ticket: Some(format!("fake-ticket-{}", source.node_id)),
+    };
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service.clone());
+    let target_service = target.target_service_for(&source_port);
+
+    // Duplicate chunk index.
+    source_port.set_fault(source.node_id, Fault::DuplicateFirstChunk);
+    let err = target_service
+        .verify_closure_digest(&reference)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.chunk");
+    assert!(target.nix.import_order().is_empty());
+
+    // Missing final chunk index.
+    source_port.set_fault(source.node_id, Fault::DropLastChunk);
+    let err = target_service
+        .verify_closure_digest(&reference)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.chunk");
+    assert!(target.nix.import_order().is_empty());
+
+    // Valid chunk bytes/descriptors but assembled NAR hash does not match the
+    // signed manifest/closure entry.
+    source_port.set_fault(source.node_id, Fault::None);
+    let source_bad = NodeKit::new(43);
+    let root_bad = source_bad.nix.add_path(
+        "verify-wrong-nar-root",
+        b"wrong-nar-root-content-with-multiple-chunks",
+        &[],
+        None,
+        None,
+    );
+    let mut metadata = source_bad.nix.metadata(&root_bad).unwrap();
+    metadata.nar_hash = NixSha256::of_bytes(b"not-the-nar-hash");
+    source_bad.nix.insert_conflict(
+        metadata,
+        b"wrong-nar-root-content-with-multiple-chunks".to_vec(),
+    );
+    let target_bad = NodeKit::new(44);
+    let source_bad_service = publish_source(&source_bad, target_bad.node_id, &root_bad).await;
+    let published_bad = source_bad_service
+        .publish_closure(&root_bad, "test", None)
+        .await
+        .unwrap();
+    let reference_bad = StoreClosureRef {
+        root: root_bad.clone(),
+        closure_digest: published_bad.closure_digest,
+        source_node_id: source_bad.node_id,
+        source_ticket: Some(format!("fake-ticket-{}", source_bad.node_id)),
+    };
+    let source_port_bad = Arc::new(FakeSourcePort::new(target_bad.node_id));
+    source_port_bad.add_server(source_bad.node_id, source_bad_service);
+    // Note: FakeNix serves manifest chunks from the file while keeping the
+    // signed metadata NAR hash; the assembled NAR hash check must reject it.
+    let target_bad_service = target_bad.target_service_for(&source_port_bad);
+    let err = target_bad_service
+        .verify_closure_digest(&reference_bad)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.hash_mismatch");
+    assert!(target_bad.nix.import_order().is_empty());
 }
 
 #[tokio::test]

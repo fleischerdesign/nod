@@ -1,19 +1,47 @@
 //! `StorePathDistributionPort` implementation over the core service.
 
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 
 use nod_domain::artifact::ArtifactHash;
 use nod_domain::build::model::CanonicalDigest;
+use nod_domain::identity::NodeId;
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::store_path::{
-    NarChunk, StoreClosureEntry, StoreClosurePullRequest, StoreClosureRef, StoreClosureSummary,
+    NixSha256, StoreClosureEntry, StoreClosurePullRequest, StoreClosureRef, StoreClosureSummary,
     StorePathCancellation, StorePathChunkRequest, StorePathError, StorePathScope, StorePathSource,
     StorePullReport,
 };
 
 use super::StoreDistributionService;
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 fn root_canonical_digest(entry: &StoreClosureEntry) -> Result<CanonicalDigest, StorePathError> {
     let mut hex = String::with_capacity(64);
@@ -41,7 +69,7 @@ impl StoreDistributionService {
         };
         source.validate()?;
         let cancellation = StorePathCancellation::new();
-        let sources = vec![source.clone()];
+        let sources = vec![source];
         let verified = self
             .fetch_verified_closure(
                 &reference.root,
@@ -58,39 +86,110 @@ impl StoreDistributionService {
                 StorePathError::Closure("verified closure does not contain its root".into())
             })?;
         // Verify every path manifest and chunk stream without importing.
-        let source_port = self.ports.source.clone().ok_or_else(|| {
-            StorePathError::Unavailable("no store-path source transport is configured".into())
-        })?;
+        if self.ports.source.is_none() {
+            return Err(StorePathError::Unavailable(
+                "no store-path source transport is configured".into(),
+            ));
+        }
+        let path_timeout =
+            Duration::from_secs(self.options.limits.transfer.path_timeout_secs.max(1));
         let mut preferred_source = Some(verified.source_node_id);
         let entry_count = verified.spool.count();
         for index in 0..entry_count {
             cancellation.check()?;
             let entry = verified.spool.entry_at(index)?;
-            let (verified_manifest, source_node) = self
-                .fetch_manifest_with_fallback(
+            let source_node = tokio::time::timeout(
+                path_timeout,
+                self.verify_remote_entry(
                     &reference.root,
                     reference.closure_digest,
                     &entry,
                     &sources,
                     preferred_source,
                     &cancellation,
-                )
-                .await?;
-            let manifest = verified_manifest.manifest;
-            let pending_ca = verified_manifest.pending_ca;
+                ),
+            )
+            .await
+            .map_err(|_| {
+                StorePathError::Timeout(format!(
+                    "remote verification timed out for `{}`",
+                    entry.path
+                ))
+            })??;
             preferred_source = Some(source_node);
-            let manifest_hash = manifest.manifest_hash()?;
-            let request = StorePathChunkRequest {
-                request_id: self.next_request_id("verify-chunk"),
-                scope: StorePathScope::Core,
-                store_path: entry.path.clone(),
-                manifest_hash,
-                chunks: Vec::new(),
-            };
-            request.validate(&self.options.limits.paths)?;
-            let mut stream = source_port.open_chunk_stream(&source, &request).await?;
-            let result: Result<(), StorePathError> = async {
-                let mut seen = 0u64;
+        }
+        root_canonical_digest(&root_entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_remote_entry(
+        &self,
+        root: &str,
+        closure_digest: ArtifactHash,
+        entry: &StoreClosureEntry,
+        sources: &[StorePathSource],
+        preferred_source: Option<NodeId>,
+        cancellation: &StorePathCancellation,
+    ) -> Result<NodeId, StorePathError> {
+        let source_port = self.ports.source.clone().ok_or_else(|| {
+            StorePathError::Unavailable("no store-path source transport is configured".into())
+        })?;
+        let (verified_manifest, source_node) = self
+            .fetch_manifest_with_fallback(
+                root,
+                closure_digest,
+                entry,
+                sources,
+                preferred_source,
+                cancellation,
+            )
+            .await?;
+        let manifest = verified_manifest.manifest;
+        let pending_ca = verified_manifest.pending_ca;
+        let selected_source = sources
+            .iter()
+            .find(|source| source.node_id == source_node)
+            .cloned()
+            .ok_or_else(|| {
+                StorePathError::TrustNode(format!(
+                    "selected manifest source {source_node} is not an allowed source"
+                ))
+            })?;
+        let manifest_hash = manifest.manifest_hash()?;
+        let request = StorePathChunkRequest {
+            request_id: self.next_request_id("verify-chunk"),
+            scope: StorePathScope::Core,
+            store_path: entry.path.clone(),
+            manifest_hash,
+            chunks: Vec::new(),
+        };
+        request.validate(&self.options.limits.paths)?;
+        if manifest.chunks.len() > u32::MAX as usize {
+            return Err(StorePathError::Limit(
+                "manifest chunk count exceeds addressable chunk index space".into(),
+            ));
+        }
+        let temp = self.ports.staging.create_temp_path("verify-nar").await?;
+        let mut guard = TempFileGuard::new(temp.clone());
+        let mut stream = match source_port
+            .open_chunk_stream(&selected_source, &request)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = self.ports.staging.remove_temp_path(&temp).await;
+                guard.disarm();
+                return Err(error);
+            }
+        };
+        let result: Result<(), StorePathError> = async {
+            let (actual_hash, actual_size) = {
+                let mut file = File::create(&temp).map_err(|error| {
+                    StorePathError::Io(format!("cannot create verification NAR temp: {error}"))
+                })?;
+                let mut hasher = Sha256::new();
+                let mut total_size = 0u64;
+                let mut expected_index = 0u32;
                 while let Some(chunk) = stream.next_chunk().await? {
                     cancellation.check()?;
                     if chunk.request_id != request.request_id
@@ -102,39 +201,97 @@ impl StoreDistributionService {
                             "chunk stream metadata does not match request".into(),
                         ));
                     }
-                    let descriptor: &NarChunk = manifest
-                        .chunks
-                        .get(chunk.chunk_index as usize)
-                        .ok_or_else(|| StorePathError::Chunk("chunk index out of range".into()))?;
-                    if descriptor.content_hash != chunk.content_hash
-                        || descriptor.raw_len != chunk.raw_len
-                        || chunk.data.len() as u64 != chunk.raw_len
-                        || ArtifactHash::of_bytes(&chunk.data) != chunk.content_hash
-                    {
+                    if chunk.chunk_index as usize >= manifest.chunks.len() {
+                        return Err(StorePathError::Chunk(format!(
+                            "chunk index {} is out of manifest range {}",
+                            chunk.chunk_index,
+                            manifest.chunks.len()
+                        )));
+                    }
+                    if chunk.chunk_index != expected_index {
+                        return Err(StorePathError::Chunk(format!(
+                            "chunk index {} is duplicated, missing or out of order (expected {expected_index})",
+                            chunk.chunk_index
+                        )));
+                    }
+                    let descriptor = &manifest.chunks[expected_index as usize];
+                    chunk.validate_descriptor(
+                        descriptor,
+                        expected_index,
+                        &self.options.limits.paths,
+                    )?;
+                    total_size = total_size
+                        .checked_add(chunk.raw_len)
+                        .ok_or_else(|| StorePathError::Limit("NAR size overflow".into()))?;
+                    if total_size > manifest.nar_size {
                         return Err(StorePathError::HashMismatch {
-                            expected: format!(
-                                "{} / {} bytes",
-                                descriptor.content_hash, descriptor.raw_len
-                            ),
-                            actual: format!("{} / {} bytes", chunk.content_hash, chunk.data.len()),
+                            expected: format!("{} bytes", manifest.nar_size),
+                            actual: format!("at least {total_size} bytes"),
                         });
                     }
-                    seen = seen.saturating_add(1);
+                    hasher.update(&chunk.data);
+                    file.write_all(&chunk.data).map_err(|error| {
+                        StorePathError::Io(format!("cannot write verification NAR temp: {error}"))
+                    })?;
+                    expected_index = expected_index.checked_add(1).ok_or_else(|| {
+                        StorePathError::Limit("chunk index overflow".into())
+                    })?;
                 }
-                if seen != manifest.chunks.len() as u64 {
+                if expected_index as usize != manifest.chunks.len() {
                     return Err(StorePathError::Chunk(format!(
-                        "chunk stream sent {seen} chunks, manifest declares {}",
+                        "chunk stream sent {expected_index} chunks, manifest declares {}",
                         manifest.chunks.len()
                     )));
                 }
-                let _ = pending_ca;
-                Ok(())
+                file.flush().map_err(|error| {
+                    StorePathError::Io(format!("cannot flush verification NAR temp: {error}"))
+                })?;
+                let digest = hasher.finalize();
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(&digest);
+                (NixSha256::from_bytes(bytes), total_size)
+            };
+            if actual_size != manifest.nar_size || actual_hash != manifest.nar_hash {
+                return Err(StorePathError::HashMismatch {
+                    expected: format!("{} / {} bytes", manifest.nar_hash, manifest.nar_size),
+                    actual: format!("{actual_hash} / {actual_size} bytes"),
+                });
             }
-            .await;
-            let _ = stream.close().await;
-            result?;
+            if actual_size != entry.nar_size || actual_hash != entry.nar_hash {
+                return Err(StorePathError::HashMismatch {
+                    expected: format!("{} / {} bytes", entry.nar_hash, entry.nar_size),
+                    actual: format!("{actual_hash} / {actual_size} bytes"),
+                });
+            }
+            self.ports
+                .nix
+                .validate_nar_file(&temp, &self.options.limits.paths)
+                .await?;
+            if let Some(binding) = pending_ca {
+                let content_digest = self
+                    .ports
+                    .nix
+                    .flat_nar_content_digest(&temp, &self.options.limits.paths)
+                    .await?
+                    .ok_or_else(|| {
+                        StorePathError::Invalid(
+                            "flat/text content-addressed path NAR root must be a regular file"
+                                .into(),
+                        )
+                    })?;
+                self.options
+                    .trust
+                    .verify_pending_ca_content(binding, content_digest)?;
+            }
+            Ok(())
         }
-        root_canonical_digest(&root_entry)
+        .await;
+        let _ = stream.close().await;
+        let cleanup = self.ports.staging.remove_temp_path(&temp).await;
+        guard.disarm();
+        result?;
+        cleanup?;
+        Ok(source_node)
     }
 }
 
