@@ -1072,6 +1072,12 @@ mod tests {
         let registry = Arc::new(InMemoryBuildAdapterRegistry::with_adapters([adapter]).unwrap());
         let mut config = NodeConfig::parse(
             r#"
+[identity]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[transport.iroh]
+enabled = true
+
 [capabilities]
 enabled = ["desired.gitops", "build.execute", "store.serve", "store.pull"]
 [build]
@@ -1097,6 +1103,12 @@ enabled = true
     fn builder_host(name: &str, node_id: NodeId) -> HostEntity {
         let node = NodeConfig::parse(
             r#"
+[identity]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[transport.iroh]
+enabled = true
+
 [capabilities]
 enabled = ["build.execute", "store.serve", "store.pull"]
 [store.serve]

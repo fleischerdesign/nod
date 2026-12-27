@@ -6,6 +6,7 @@ use std::sync::Arc;
 use colored::Colorize;
 
 use crate::application::contract::ApiError;
+use crate::application::operations::store::StoreServeOutput;
 use crate::application::operations::store::{
     cache_serve, store_pull, store_serve, CacheServeInput, StorePathSource, StorePullInput,
     StoreServeInput,
@@ -14,9 +15,11 @@ use crate::application::operations::OperationsContext;
 use crate::application::store_path::StoreDistributionService;
 use crate::commands::output::OutputOptions;
 use crate::commands::wiring;
+use crate::domain::control::ResolvedDaemonTarget;
 use crate::domain::node_config::NodeConfig;
 use crate::domain::ports::transport::TransportPort;
 use crate::infrastructure::artifacts::RuntimeArtifacts;
+use crate::infrastructure::control::{local_daemon_socket, DaemonClient};
 use crate::infrastructure::transport::IrohTransport;
 
 struct ArtifactRuntimeGuard {
@@ -153,6 +156,13 @@ pub async fn execute_pull(
         .map(|source| parse_source_arg(source))
         .collect::<Result<Vec<_>, _>>()?;
     let runtime = wiring::start_store_path_runtime(&config, true).await?;
+    let cancellation = crate::domain::store_path::StorePathCancellation::new();
+    let signal_cancellation = cancellation.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal_cancellation.cancel();
+        }
+    });
     let ctx = build_store_operations_context(
         governance,
         flake_path,
@@ -160,7 +170,8 @@ pub async fn execute_pull(
         output,
         node_config_path,
         &config,
-    )?;
+    )?
+    .with_store_path_cancellation(cancellation);
     let result = store_pull(
         &ctx,
         StorePullInput {
@@ -172,6 +183,7 @@ pub async fn execute_pull(
         },
     )
     .await;
+    signal_task.abort();
     runtime.shutdown().await;
     let report = result?;
     if output.is_machine() {
@@ -227,18 +239,44 @@ pub async fn execute_serve(
     } else {
         roots
     };
-    let runtime = wiring::start_store_path_runtime(&config, false).await?;
-    let ctx = build_store_operations_context(
-        governance,
-        flake_path,
-        runtime.service(),
-        output,
-        node_config_path,
-        &config,
-    )?;
-    let result = store_serve(&ctx, StoreServeInput { roots, approval_id }).await;
-    runtime.shutdown().await;
-    let served = result?;
+    let daemon_target = ResolvedDaemonTarget::Local {
+        socket: local_daemon_socket(),
+    };
+    let daemon = DaemonClient::from_env();
+    let served = if daemon.ping(&daemon_target).await.is_ok() {
+        // A running daemon owns the live Iroh endpoint and published state;
+        // register the closure there instead of creating a competing
+        // one-shot serving process.
+        let value = daemon
+            .execute_capability(
+                &daemon_target,
+                "store.serve",
+                serde_json::json!({
+                    "roots": roots,
+                    "approval_id": approval_id,
+                }),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        serde_json::from_value::<StoreServeOutput>(value).map_err(|error| {
+            ApiError::internal(format!(
+                "daemon store.serve returned invalid output: {error}"
+            ))
+        })?
+    } else {
+        let runtime = wiring::start_store_path_runtime(&config, false).await?;
+        let ctx = build_store_operations_context(
+            governance,
+            flake_path,
+            runtime.service(),
+            output,
+            node_config_path,
+            &config,
+        )?;
+        let result = store_serve(&ctx, StoreServeInput { roots, approval_id }).await;
+        runtime.shutdown().await;
+        result?
+    };
     if output.is_machine() {
         output.emit_success(
             crate::application::catalog::CapabilityId::StoreServe.as_str(),

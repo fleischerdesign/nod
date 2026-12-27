@@ -312,6 +312,31 @@ impl DaemonClient {
         }
     }
 
+    /// Executes one local capability through the daemon control socket and
+    /// returns its result payload.
+    pub async fn execute_capability(
+        &self,
+        target: &ResolvedDaemonTarget,
+        capability: &str,
+        arguments: Value,
+    ) -> Result<Value, DaemonControlError> {
+        let value = self
+            .request(
+                target,
+                "capability.execute",
+                json!({
+                    "capability": capability,
+                    "arguments": arguments,
+                }),
+            )
+            .await?;
+        let mut payload = parse_result::<Value>(value, "capability.execute")?;
+        Ok(payload
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(payload))
+    }
+
     /// Resolves the peer actor for this client's token.
     pub async fn auth_resolve(
         &self,

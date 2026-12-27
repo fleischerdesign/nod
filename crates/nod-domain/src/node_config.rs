@@ -161,6 +161,23 @@ impl NodeConfig {
                 "store.serve.enabled requires capabilities.enabled to include store.serve",
             ));
         }
+        if self
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == crate::capability::builtin::STORE_PULL)
+        {
+            if !self.transport.iroh.enabled {
+                return Err(NodError::config(
+                    "store.pull capability requires [transport.iroh] enabled = true",
+                ));
+            }
+            if !self.identity_enabled() {
+                return Err(NodError::config(
+                    "store.pull capability requires node identity configuration ([identity])",
+                ));
+            }
+        }
         self.build.validate()?;
         self.validate_build_role()?;
         if let Some(gitops) = &self.gitops {
@@ -246,6 +263,16 @@ impl NodeConfig {
         if !self.store.serve.enabled {
             return Err(NodError::config(
                 "builder output serving requires [store.serve].enabled = true",
+            ));
+        }
+        if !self.transport.iroh.enabled {
+            return Err(NodError::config(
+                "builder nodes require [transport.iroh] enabled = true",
+            ));
+        }
+        if !self.identity_enabled() {
+            return Err(NodError::config(
+                "builder nodes require node identity configuration ([identity])",
             ));
         }
         Ok(())
@@ -2652,6 +2679,9 @@ max_streams = 64
     fn store_capabilities_follow_transport_preconditions_without_artifacts_or_cache() {
         let config = NodeConfig::parse(
             r#"
+[identity]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
 [capabilities]
 enabled = ["store.pull", "store.serve", "cache.serve", "build.execute"]
 
@@ -3144,6 +3174,12 @@ actions = ["switch", "rollback"]
     #[test]
     fn build_role_config_validation_requires_builder_capability_and_store_serve() {
         let builder = r#"
+[identity]
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[transport.iroh]
+enabled = true
+
 [capabilities]
 enabled = ["build.execute", "store.serve", "exec.status"]
 [store.serve]
@@ -3180,7 +3216,7 @@ lease_renew_interval_secs = 30
         .is_err());
         // Artifacts are not required for a builder node.
         assert!(NodeConfig::parse(
-            "[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n[build]\nadapters = [\"nix\"]\n"
+            "[identity]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n[transport.iroh]\nenabled = true\n[capabilities]\nenabled = [\"build.execute\", \"store.serve\"]\n[store.serve]\nenabled = true\n[build]\nadapters = [\"nix\"]\n"
         )
         .is_ok());
         // Missing store.serve capability.

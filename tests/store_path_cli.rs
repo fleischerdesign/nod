@@ -61,13 +61,17 @@ fn stdout_json(output: &std::process::Output) -> Value {
 }
 
 fn run_nod(args: &[&str], cwd: &Path) -> std::process::Output {
+    run_nod_with_socket(args, cwd, &cwd.join("no-daemon.sock"))
+}
+
+fn run_nod_with_socket(args: &[&str], cwd: &Path, socket: &Path) -> std::process::Output {
     Command::new(nod_bin())
         .args(args)
         .current_dir(cwd)
         .env_remove("NOD_POLICY")
         .env_remove("NOD_NODE_CONFIG")
         .env_remove("NOD_STATE_DIR")
-        .env("NOD_DAEMON_SOCKET", cwd.join("no-daemon.sock"))
+        .env("NOD_DAEMON_SOCKET", socket)
         .env("NIX_CONFIG", "build-users-group =")
         .output()
         .expect("nod binary runs")
@@ -199,6 +203,9 @@ serve_paths = []
 
 [store.trust]
 require_nix_signatures = false
+
+[store.staging]
+cleanup_interval_secs = 1
 
 [peers.target]
 node_id = "{}"
@@ -770,6 +777,178 @@ async fn store_serve_daemon_reload_and_cli_pull_over_real_iroh_without_cache_or_
     let _ = target2_daemon.kill().await;
     let _ = target2_daemon.wait().await;
 
+    let _ = source_daemon.kill().await;
+    let _ = source_daemon.wait().await;
+}
+
+#[tokio::test]
+async fn cli_store_serve_routes_through_running_daemon_and_reloads_external_publication() {
+    if !nix_available() {
+        eprintln!("skipping store-path CLI e2e test: nix is not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = fixture(&temp);
+    let (
+        flake,
+        source_config,
+        target_config,
+        _target2_config,
+        source_state,
+        target_state,
+        _target2_state,
+    ) = write_node_configs(temp.path(), &fixture);
+    let cwd = temp.path();
+    let source_socket = temp.path().join("source-routed.sock");
+    let mut source_daemon = tokio::process::Command::new(nod_bin())
+        .args([
+            "daemon",
+            "--flake",
+            flake.to_str().unwrap(),
+            "--node-config",
+            source_config.to_str().unwrap(),
+            "--state-dir",
+            source_state.to_str().unwrap(),
+            "--socket",
+            source_socket.to_str().unwrap(),
+            "--interval",
+            "60",
+            "--gate-interval",
+            "0",
+        ])
+        .current_dir(cwd)
+        .env_remove("NOD_POLICY")
+        .env_remove("NOD_NODE_CONFIG")
+        .env_remove("NOD_STATE_DIR")
+        .env("NOD_DAEMON_SOCKET", cwd.join("no-daemon.sock"))
+        .env("NIX_CONFIG", "build-users-group =")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = wait_daemon_ready(&source_socket, &flake, cwd).await;
+    let descriptor = &status["data"]["snapshot"]["node_descriptor"];
+    assert_eq!(descriptor["node_id"].as_str().unwrap(), fixture.source_id);
+    let daemon_ticket = descriptor["transports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["transport"] == "iroh" && entry["ready"] == true)
+        .and_then(|entry| entry["address"].as_str())
+        .unwrap_or_else(|| panic!("no ready iroh transport: {descriptor}"))
+        .to_string();
+
+    // An external one-shot publication in the same shared state is observed
+    // by the daemon's periodic maintenance reload (no daemon capability call).
+    let external = run_nod(
+        &[
+            "--json",
+            "store",
+            "serve",
+            "--node-config",
+            source_config.to_str().unwrap(),
+            "--flake",
+            flake.to_str().unwrap(),
+            "--root",
+            &fixture.root,
+        ],
+        cwd,
+    );
+    assert!(
+        external.status.success(),
+        "external one-shot store serve failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&external.stdout),
+        String::from_utf8_lossy(&external.stderr)
+    );
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    // CLI store serve with the daemon socket bound routes through the daemon
+    // and returns the daemon's live endpoint ticket.
+    let routed = run_nod_with_socket(
+        &[
+            "--json",
+            "store",
+            "serve",
+            "--node-config",
+            source_config.to_str().unwrap(),
+            "--flake",
+            flake.to_str().unwrap(),
+            "--root",
+            &fixture.root,
+        ],
+        cwd,
+        &source_socket,
+    );
+    assert!(
+        routed.status.success(),
+        "routed store serve failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&routed.stdout),
+        String::from_utf8_lossy(&routed.stderr)
+    );
+    let routed = stdout_json(&routed);
+    assert_eq!(routed["ok"], true, "{routed}");
+    assert_eq!(routed["operation"], "store_serve");
+    let served = &routed["data"];
+    assert_eq!(served["roots"][0]["root"], fixture.root);
+    assert_eq!(served["roots"][0]["signer_node_id"], fixture.source_id);
+    assert_eq!(served["source_ticket"], daemon_ticket);
+    let closure_digest = served["roots"][0]["closure_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let source = format!("{}={}", fixture.source_id, daemon_ticket);
+    let pull_args = [
+        "--json",
+        "store",
+        "pull",
+        "--node-config",
+        target_config.to_str().unwrap(),
+        "--flake",
+        flake.to_str().unwrap(),
+        "--root",
+        &fixture.root,
+        "--source",
+        &source,
+        "--idempotency-key",
+        "cli-routed-pull-1",
+    ];
+    let pulled = run_nod(&pull_args, cwd);
+    assert!(
+        pulled.status.success(),
+        "store pull failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pulled.stdout),
+        String::from_utf8_lossy(&pulled.stderr)
+    );
+    let pulled = stdout_json(&pulled);
+    assert_eq!(pulled["ok"], true, "{pulled}");
+    assert_eq!(pulled["data"]["closure_digest"], closure_digest);
+    assert_eq!(pulled["data"]["paths_imported"], 2);
+    assert!(target_state.join("shared/store/roots").is_dir());
+
+    let metrics = run_nod(
+        &[
+            "--json",
+            "daemon",
+            "metrics",
+            "--format",
+            "json",
+            "--socket",
+            source_socket.to_str().unwrap(),
+            "--flake",
+            flake.to_str().unwrap(),
+        ],
+        cwd,
+    );
+    assert!(metrics.status.success());
+    let metrics = stdout_json(&metrics);
+    assert!(
+        metrics["data"]["metrics"]["store_distribution"]["served_requests"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
     let _ = source_daemon.kill().await;
     let _ = source_daemon.wait().await;
 }

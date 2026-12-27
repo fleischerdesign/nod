@@ -18,7 +18,7 @@ use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
 use nod_domain::store_path::{
     path_hash_key, validate_nix_store_path, ServedStoreClosure, StoreClosurePullRequest,
-    StorePathCancellation, StorePathProgress, StorePathSource as DomainStorePathSource,
+    StorePathProgress, StorePathSource as DomainStorePathSource,
 };
 pub use nod_domain::store_path::{StorePullReport, StoreServeOutput};
 use nod_domain::time::now;
@@ -215,7 +215,7 @@ pub async fn store_pull(
         idempotency_key: input.idempotency_key,
     };
     let result = service
-        .pull_closure_controlled(request, StorePathCancellation::new(), progress)
+        .pull_closure_controlled(request, ctx.store_path_cancellation(), progress)
         .await
         .map_err(ApiError::from);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -317,6 +317,23 @@ pub async fn store_serve(
     .map_err(ApiError::from)?;
     let app = ctx.app()?;
     let service = app.store_path_service().map_err(ApiError::from)?;
+    if !service.options().serve_enabled {
+        return Err(ApiError::from(nod_domain::store_path::StorePathError::Denied(
+            "store serving is disabled; enable [store.serve].enabled and capabilities.enabled store.serve".into(),
+        )));
+    }
+    if let Some(config) = app.node_config() {
+        let capability_enabled = config
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == nod_domain::capability::builtin::STORE_SERVE);
+        if !config.store.serve.enabled || !capability_enabled {
+            return Err(ApiError::from(nod_domain::store_path::StorePathError::Denied(
+                "store serving is disabled; enable [store.serve].enabled and capabilities.enabled store.serve".into(),
+            )));
+        }
+    }
     let events = OperationEvents::start(&app, CapabilityId::StoreServe.as_str(), Vec::new());
     let started = Instant::now();
     let ttl_secs = Some(service.options().cleanup.published_root_ttl_secs);

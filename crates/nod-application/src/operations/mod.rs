@@ -22,6 +22,7 @@ use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::coordinator::CoordinatorSnapshotStorePort;
 use nod_domain::ports::daemon_control::DaemonControlPort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
+use nod_domain::store_path::StorePathCancellation;
 use nod_domain::time::Timestamp;
 use nod_domain::trust::{ApprovalAssertion, Principal};
 use nod_domain::watch::SyncOptions;
@@ -61,6 +62,7 @@ pub struct OperationsContext {
     coordinator_snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     state_dir: PathBuf,
     system: Option<Arc<dyn SystemPort>>,
+    store_path_cancellation: Option<StorePathCancellation>,
 }
 
 /// Default shared governance state directory (`/var/lib/nod`).
@@ -110,6 +112,7 @@ impl OperationsContext {
             provider_config: None,
             provider_state_dir: state_dir,
             system: Some(system),
+            store_path_cancellation: None,
         }
     }
 
@@ -132,7 +135,20 @@ impl OperationsContext {
             coordinator_snapshot_store: None,
             state_dir,
             system: None,
+            store_path_cancellation: None,
         }
+    }
+
+    /// Binds a cooperative store-path cancellation token for this operation
+    /// context (for example CLI Ctrl-C or an adapter-owned cancel handle).
+    pub fn with_store_path_cancellation(mut self, cancellation: StorePathCancellation) -> Self {
+        self.store_path_cancellation = Some(cancellation);
+        self
+    }
+
+    /// Returns the bound store-path cancellation token or a fresh one.
+    pub fn store_path_cancellation(&self) -> StorePathCancellation {
+        self.store_path_cancellation.clone().unwrap_or_default()
     }
 
     /// Resolves the application context or reports it is unbound.

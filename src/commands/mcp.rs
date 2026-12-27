@@ -198,18 +198,32 @@ impl NodMcpServer {
                 )),
             )
         } else {
-            match self.build_context_inner(id, &args, event_sink, true).await {
-                Ok((ctx, runtime)) => {
-                    let result = execute_capability(id, &ctx, args).await;
-                    if let Some(runtime) = runtime {
-                        runtime.shutdown().await;
-                    }
-                    match result {
-                        Ok(data) => Envelope::success(id.as_str(), data),
-                        Err(error) => Envelope::error(id.as_str(), error),
-                    }
+            let daemon_target = ResolvedDaemonTarget::Local {
+                socket: local_daemon_socket(),
+            };
+            let daemon = DaemonClient::from_env();
+            if id == CapabilityId::StoreServe && daemon.ping(&daemon_target).await.is_ok() {
+                match daemon
+                    .execute_capability(&daemon_target, "store.serve", args)
+                    .await
+                {
+                    Ok(data) => Envelope::success(id.as_str(), data),
+                    Err(error) => Envelope::error(id.as_str(), ApiError::from(error)),
                 }
-                Err(error) => Envelope::error(id.as_str(), error),
+            } else {
+                match self.build_context_inner(id, &args, event_sink, true).await {
+                    Ok((ctx, runtime)) => {
+                        let result = execute_capability(id, &ctx, args).await;
+                        if let Some(runtime) = runtime {
+                            runtime.shutdown().await;
+                        }
+                        match result {
+                            Ok(data) => Envelope::success(id.as_str(), data),
+                            Err(error) => Envelope::error(id.as_str(), error),
+                        }
+                    }
+                    Err(error) => Envelope::error(id.as_str(), error),
+                }
             }
         };
         let is_error = !envelope.is_ok();
