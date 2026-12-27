@@ -111,6 +111,32 @@ async fn iroh_reuses_one_connection_per_peer_and_reconnects_after_close() {
 }
 
 #[tokio::test]
+async fn iroh_idle_connection_remains_acceptable_for_later_streams() {
+    // Regression: waiting for the next peer-initiated stream on an idle
+    // connection must not time out and tear down the accept loop.
+    let server = bind_direct(98, direct_config()).await;
+    let client = bind_direct(99, direct_config()).await;
+    let endpoint = server.transport_endpoint().unwrap();
+    let client_conn = client.connect(&endpoint).await.unwrap();
+    let server_conn = server.accept().await.unwrap();
+    let accept_task = tokio::spawn(async move { server_conn.accept_stream().await });
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let mut client_stream = client_conn.open_stream().await.unwrap();
+    let mut server_stream = accept_task
+        .await
+        .unwrap()
+        .expect("idle connection accept stream must not time out");
+    client_stream.send(b"idle-reuse").await.unwrap();
+    let received = server_stream.recv().await.unwrap().expect("frame present");
+    assert_eq!(received, b"idle-reuse");
+    client_stream.close().await.unwrap();
+    server_stream.close().await.unwrap();
+    client_conn.close().await.unwrap();
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn iroh_enforces_connection_and_stream_limits() {
     let server_a = bind_direct(83, direct_config()).await;
     let server_b = bind_direct(84, direct_config()).await;

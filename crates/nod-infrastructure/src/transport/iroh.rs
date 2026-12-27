@@ -587,6 +587,31 @@ impl IrohTransport {
         &self.alpn
     }
 
+    /// Returns whether a live cached connection to `node_id` is present.
+    pub fn has_live_connection(&self, node_id: NodeId) -> bool {
+        endpoint_id_from_node_id(&node_id)
+            .ok()
+            .and_then(|endpoint_id| self.connection_is_live(&endpoint_id))
+            .is_some()
+    }
+
+    /// Closes and evicts any cached connection to `node_id` so the next
+    /// `connect` creates a fresh connection (used to recover from a stale
+    /// reused connection after the remote endpoint restarted).
+    pub fn evict_connection(&self, node_id: NodeId) {
+        let Ok(endpoint_id) = endpoint_id_from_node_id(&node_id) else {
+            return;
+        };
+        let removed = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.remove(&endpoint_id));
+        if let Some(inner) = removed.and_then(|weak| weak.upgrade()) {
+            inner.close_sync();
+        }
+    }
+
     /// The underlying Iroh endpoint (shared by mounted protocols such as
     /// `iroh-blobs`).
     pub fn endpoint(&self) -> Endpoint {
@@ -1018,13 +1043,16 @@ impl ConnectionPort for IrohConnection {
         if self.inner.is_closed() {
             return Err(TransportError::Closed);
         }
-        let (send, mut recv) = tokio::time::timeout(
-            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
-            self.inner.connection.accept_bi(),
-        )
-        .await
-        .map_err(|_| TransportError::Timeout)?
-        .map_err(map_connection_error)?;
+        // A live connection may legitimately stay idle between streams; waiting
+        // for the next peer-initiated stream must not tear down the connection
+        // accept loop after an arbitrary idle interval. Shutdown cancels the
+        // caller's accept future via the connection task's shutdown signal.
+        let (send, mut recv) = self
+            .inner
+            .connection
+            .accept_bi()
+            .await
+            .map_err(map_connection_error)?;
 
         let mut preface = [0u8; STREAM_PREFACE.len()];
         match tokio::time::timeout(
@@ -1105,13 +1133,8 @@ fn start_stream(
 async fn stream_writer(mut send: IrohSendStream, mut receiver: mpsc::Receiver<StreamCommand>) {
     let mut aborted = false;
     loop {
-        let command = match tokio::time::timeout(STREAM_WRITE_TIMEOUT, receiver.recv()).await {
-            Ok(Some(command)) => command,
-            Ok(None) => break,
-            Err(_) => {
-                aborted = true;
-                break;
-            }
+        let Some(command) = receiver.recv().await else {
+            break;
         };
         match command {
             StreamCommand::Frame(payload) => {

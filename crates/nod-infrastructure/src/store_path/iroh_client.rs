@@ -32,6 +32,7 @@ use crate::node_protocol::{node_features, recv_message, send_message};
 use crate::transport::{IrohEndpointTicket, IrohTransport};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT_SECS: i64 = 60;
 
 /// Maps a protocol error body to a typed store-path error when it carries a
@@ -139,6 +140,15 @@ impl StorePathIrohClient {
         }
     }
 
+    fn should_retry_reused_handshake(error: &StorePathError) -> bool {
+        matches!(
+            error,
+            StorePathError::Protocol(_)
+                | StorePathError::Timeout(_)
+                | StorePathError::Unavailable(_)
+        )
+    }
+
     async fn open_session(
         &self,
         source: &StorePathSource,
@@ -158,61 +168,98 @@ impl StorePathIrohClient {
         let encoded = ticket
             .encode()
             .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
-        let connection = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            self.transport.connect(&TransportEndpoint::new(encoded)),
-        )
-        .await
-        .map_err(|_| StorePathError::Timeout("timed out connecting to store source".into()))?
-        .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
-        let mut stream = connection
-            .open_stream()
-            .await
-            .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
-        let features = node_features();
-        let hello = create_hello(
-            &self.keypair,
-            vec![NODE_PROTOCOL_VERSION],
-            self.config.trust.tenant.clone(),
-            self.config.trust.trust_domain.clone(),
-            BTreeMap::new(),
-            Vec::new(),
-            features.clone(),
-            Default::default(),
-            random_nonce().map_err(|error| StorePathError::Protocol(error.to_string()))?,
-            now() + chrono::Duration::seconds(HANDSHAKE_TIMEOUT_SECS),
-        )
-        .map_err(handshake_error)?;
-        send_message(&mut stream, Message::Hello(hello.clone()), None)
-            .await
-            .map_err(nod_to_store)?;
-        let ack = match recv_message(&mut stream).await.map_err(nod_to_store)? {
-            Some(Message::HelloAck(ack)) => ack,
-            Some(Message::OperationError(error)) => {
-                return Err(store_path_error_from_protocol(&error.error))
+        let mut gave_up = None;
+        for attempt in 0..2 {
+            let reused = self.transport.has_live_connection(source.node_id);
+            let result: Result<Box<dyn StreamPort>, StorePathError> = async {
+                let connection = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    self.transport
+                        .connect(&TransportEndpoint::new(encoded.clone())),
+                )
+                .await
+                .map_err(|_| {
+                    StorePathError::Timeout("timed out connecting to store source".into())
+                })?
+                .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
+                let mut stream = connection
+                    .open_stream()
+                    .await
+                    .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
+                let handshake = async {
+                    let features = node_features();
+                    let hello = create_hello(
+                        &self.keypair,
+                        vec![NODE_PROTOCOL_VERSION],
+                        self.config.trust.tenant.clone(),
+                        self.config.trust.trust_domain.clone(),
+                        BTreeMap::new(),
+                        Vec::new(),
+                        features.clone(),
+                        Default::default(),
+                        random_nonce()
+                            .map_err(|error| StorePathError::Protocol(error.to_string()))?,
+                        now() + chrono::Duration::seconds(HANDSHAKE_TIMEOUT_SECS),
+                    )
+                    .map_err(handshake_error)?;
+                    send_message(&mut stream, Message::Hello(hello.clone()), None)
+                        .await
+                        .map_err(nod_to_store)?;
+                    let ack = match recv_message(&mut stream).await.map_err(nod_to_store)? {
+                        Some(Message::HelloAck(ack)) => ack,
+                        Some(Message::OperationError(error)) => {
+                            return Err(store_path_error_from_protocol(&error.error))
+                        }
+                        _ => {
+                            return Err(StorePathError::Protocol(
+                                "expected NodeHelloAck from store source".into(),
+                            ))
+                        }
+                    };
+                    let expectation = HandshakeExpectation {
+                        anchors: TrustAnchors::new([source.node_id]),
+                        tenant: self.config.trust.tenant.clone(),
+                        trust_domain: self.config.trust.trust_domain.clone(),
+                        required_features: vec![
+                            "capabilities-v1".to_string(),
+                            STORE_PATH_FEATURE.to_string(),
+                        ],
+                    };
+                    ack.verify(&hello, &expectation, now())
+                        .map_err(handshake_error)?;
+                    let finish =
+                        create_finish(&self.keypair, &hello, &ack).map_err(handshake_error)?;
+                    send_message(&mut stream, Message::HandshakeFinish(finish), None)
+                        .await
+                        .map_err(nod_to_store)?;
+                    Ok::<(), StorePathError>(())
+                };
+                if reused {
+                    tokio::time::timeout(HANDSHAKE_ATTEMPT_TIMEOUT, handshake)
+                        .await
+                        .map_err(|_| {
+                            StorePathError::Timeout("store-path source handshake timed out".into())
+                        })??;
+                } else {
+                    handshake.await?;
+                }
+                Ok(stream)
             }
-            _ => {
-                return Err(StorePathError::Protocol(
-                    "expected NodeHelloAck from store source".into(),
-                ))
+            .await;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error)
+                    if attempt == 0 && reused && Self::should_retry_reused_handshake(&error) =>
+                {
+                    self.transport.evict_connection(source.node_id);
+                    gave_up = Some(error);
+                }
+                Err(error) => return Err(error),
             }
-        };
-        let expectation = HandshakeExpectation {
-            anchors: TrustAnchors::new([source.node_id]),
-            tenant: self.config.trust.tenant.clone(),
-            trust_domain: self.config.trust.trust_domain.clone(),
-            required_features: vec![
-                "capabilities-v1".to_string(),
-                STORE_PATH_FEATURE.to_string(),
-            ],
-        };
-        ack.verify(&hello, &expectation, now())
-            .map_err(handshake_error)?;
-        let finish = create_finish(&self.keypair, &hello, &ack).map_err(handshake_error)?;
-        send_message(&mut stream, Message::HandshakeFinish(finish), None)
-            .await
-            .map_err(nod_to_store)?;
-        Ok(stream)
+        }
+        Err(gave_up.unwrap_or_else(|| {
+            StorePathError::Unavailable("store source connection retry failed".into())
+        }))
     }
 
     async fn timed<F, T>(&self, future: F) -> Result<T, StorePathError>

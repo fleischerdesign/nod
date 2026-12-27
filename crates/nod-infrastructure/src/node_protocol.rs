@@ -65,7 +65,11 @@ const NODE_OPTIONAL_FEATURES: &[&str] = &[
     STORE_PATH_FEATURE,
 ];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
+const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPERATION_DEADLINE_SECS: u64 = 300;
+/// Completely idle accepted connections are closed after this period so dead
+/// peers are reaped; active streams keep the connection accept loop alive.
+const CONNECTION_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on any single store-path stream frame write so a slow/stalled peer
 /// cannot pin export permits, leases or temp files indefinitely.
 const STORE_PATH_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -362,6 +366,7 @@ impl NodeProtocolServer {
                             connections.spawn(async move {
                                 let mut streams = JoinSet::new();
                                 loop {
+                                    let streams_active = !streams.is_empty();
                                     tokio::select! {
                                         biased;
                                         changed = conn_shutdown.changed() => {
@@ -369,8 +374,11 @@ impl NodeProtocolServer {
                                                 break;
                                             }
                                         }
-                                        stream = connection.accept_stream() => match stream {
-                                            Ok(stream) => {
+                                        stream = tokio::time::timeout(
+                                            CONNECTION_STREAM_IDLE_TIMEOUT,
+                                            connection.accept_stream(),
+                                        ) => match stream {
+                                            Ok(Ok(stream)) => {
                                                 let keypair = keypair.clone();
                                                 let expectation = expectation.clone();
                                                 let capabilities = capabilities.clone();
@@ -397,6 +405,11 @@ impl NodeProtocolServer {
                                                     }
                                                 });
                                             }
+                                            Ok(Err(nod_domain::ports::transport::TransportError::Timeout)) => {
+                                                continue;
+                                            }
+                                            Ok(Err(_)) => break,
+                                            Err(_) if streams_active => continue,
                                             Err(_) => break,
                                         },
                                         Some(result) = streams.join_next(), if !streams.is_empty() => { let _ = result; }
@@ -1659,83 +1672,11 @@ impl IrohRemoteNodePort {
         }
     }
 
-    async fn open_session(
+    async fn handshake(
         &self,
-        peer: &NodePeer,
+        mut stream: Box<dyn StreamPort>,
+        target: NodeId,
     ) -> Result<(Box<dyn StreamPort>, NodeHelloAck), NodError> {
-        let named_peer = self.config.peers.get(&peer.host);
-        let pinned_peer = peer
-            .node_id
-            .and_then(|node_id| self.config.peer_by_node_id(&node_id));
-        let endpoint = peer
-            .endpoint
-            .clone()
-            .or_else(|| named_peer.and_then(|configured| configured.endpoint.clone()))
-            .or_else(|| pinned_peer.and_then(|configured| configured.endpoint.clone()));
-        let endpoint = endpoint.as_deref().ok_or_else(|| {
-            NodError::transport(
-                "transport.unavailable",
-                format!("peer `{}` has no endpoint ticket", peer.host),
-            )
-        })?;
-        let configured_node_id = peer.node_id.or_else(|| {
-            named_peer
-                .and_then(|configured| configured.node_id().ok())
-                .or_else(|| pinned_peer.and_then(|configured| configured.node_id().ok()))
-        });
-        let (target, connection) = if let Some(tls) = &self.tls_transport {
-            let target = configured_node_id.ok_or_else(|| {
-                NodError::transport(
-                    "transport.unavailable",
-                    format!("TLS peer `{}` requires a pinned node id", peer.host),
-                )
-            })?;
-            let connection = tokio::time::timeout(
-                Duration::from_secs(10),
-                tls.connect(&TransportEndpoint::new(endpoint.to_string())),
-            )
-            .await
-            .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
-            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
-            (target, connection)
-        } else {
-            let ticket = IrohEndpointTicket::parse(endpoint).map_err(|error| {
-                NodError::transport(
-                    "transport.unavailable",
-                    format!("invalid peer endpoint for `{}`: {error}", peer.host),
-                )
-            })?;
-            let ticket_node_id = ticket
-                .node_id()
-                .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
-            let target = match configured_node_id {
-                Some(node_id) => {
-                    if node_id != ticket_node_id {
-                        return Err(NodError::unauthorized(format!(
-                            "peer `{}` ticket node id does not match pinned node id",
-                            peer.host
-                        )));
-                    }
-                    node_id
-                }
-                None => ticket_node_id,
-            };
-            let transport = self.transport().await?;
-            let connection = tokio::time::timeout(
-                Duration::from_secs(10),
-                transport.connect(&TransportEndpoint::new(ticket.encode().map_err(
-                    |error| NodError::transport("transport.unavailable", error.to_string()),
-                )?)),
-            )
-            .await
-            .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
-            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
-            (target, connection)
-        };
-        let mut stream = connection
-            .open_stream()
-            .await
-            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
         let hello = create_hello(
             &self.keypair,
             vec![NODE_PROTOCOL_VERSION],
@@ -1768,6 +1709,122 @@ impl IrohRemoteNodePort {
         let finish = create_finish(&self.keypair, &hello, &ack).map_err(handshake_error_to_nod)?;
         send_message(&mut stream, Message::HandshakeFinish(finish), None).await?;
         Ok((stream, ack))
+    }
+
+    fn should_retry_reused_handshake(error: &NodError) -> bool {
+        matches!(
+            error,
+            NodError::Transport { .. } | NodError::Timeout { .. } | NodError::Unavailable { .. }
+        )
+    }
+
+    async fn open_session(
+        &self,
+        peer: &NodePeer,
+    ) -> Result<(Box<dyn StreamPort>, NodeHelloAck), NodError> {
+        let named_peer = self.config.peers.get(&peer.host);
+        let pinned_peer = peer
+            .node_id
+            .and_then(|node_id| self.config.peer_by_node_id(&node_id));
+        let endpoint = peer
+            .endpoint
+            .clone()
+            .or_else(|| named_peer.and_then(|configured| configured.endpoint.clone()))
+            .or_else(|| pinned_peer.and_then(|configured| configured.endpoint.clone()));
+        let endpoint = endpoint.as_deref().ok_or_else(|| {
+            NodError::transport(
+                "transport.unavailable",
+                format!("peer `{}` has no endpoint ticket", peer.host),
+            )
+        })?;
+        let configured_node_id = peer.node_id.or_else(|| {
+            named_peer
+                .and_then(|configured| configured.node_id().ok())
+                .or_else(|| pinned_peer.and_then(|configured| configured.node_id().ok()))
+        });
+        if let Some(tls) = &self.tls_transport {
+            let target = configured_node_id.ok_or_else(|| {
+                NodError::transport(
+                    "transport.unavailable",
+                    format!("TLS peer `{}` requires a pinned node id", peer.host),
+                )
+            })?;
+            let connection = tokio::time::timeout(
+                Duration::from_secs(10),
+                tls.connect(&TransportEndpoint::new(endpoint.to_string())),
+            )
+            .await
+            .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
+            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            let stream = connection
+                .open_stream()
+                .await
+                .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            return self.handshake(stream, target).await;
+        }
+        let ticket = IrohEndpointTicket::parse(endpoint).map_err(|error| {
+            NodError::transport(
+                "transport.unavailable",
+                format!("invalid peer endpoint for `{}`: {error}", peer.host),
+            )
+        })?;
+        let ticket_node_id = ticket
+            .node_id()
+            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+        let target = match configured_node_id {
+            Some(node_id) => {
+                if node_id != ticket_node_id {
+                    return Err(NodError::unauthorized(format!(
+                        "peer `{}` ticket node id does not match pinned node id",
+                        peer.host
+                    )));
+                }
+                node_id
+            }
+            None => ticket_node_id,
+        };
+        let transport = self.transport().await?;
+        let encoded = ticket
+            .encode()
+            .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+        let mut gave_up = None;
+        for attempt in 0..2 {
+            let reused = transport.has_live_connection(target);
+            let result: Result<(Box<dyn StreamPort>, NodeHelloAck), NodError> = async {
+                let connection = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    transport.connect(&TransportEndpoint::new(encoded.clone())),
+                )
+                .await
+                .map_err(|_| NodError::transport("transport.unavailable", "connect timed out"))?
+                .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+                let stream = connection.open_stream().await.map_err(|error| {
+                    NodError::transport("transport.unavailable", error.to_string())
+                })?;
+                let handshake = self.handshake(stream, target);
+                if reused {
+                    tokio::time::timeout(HANDSHAKE_ATTEMPT_TIMEOUT, handshake)
+                        .await
+                        .map_err(|_| NodError::timeout("peer handshake timed out"))?
+                } else {
+                    handshake.await
+                }
+            }
+            .await;
+            match result {
+                Ok(session) => return Ok(session),
+                Err(error)
+                    if attempt == 0 && reused && Self::should_retry_reused_handshake(&error) =>
+                {
+                    transport.evict_connection(target);
+                    gave_up = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(gave_up.unwrap_or_else(|| {
+            NodError::transport("transport.unavailable", "peer connection retry failed")
+        }))
     }
 }
 
