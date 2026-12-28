@@ -721,6 +721,22 @@ exit 4) because activations are serialized by the target-side lock
 `/run/nod/deploy.lock`. Health verification during a deployment reports
 `Unverified` rather than a false verdict.
 
+Activation/rollback are restart-safe on root/systemd hosts (ADR-085): the
+switch runs in a detached transient unit that owns `/run/nod/deploy.lock` and
+writes its exit status to a durable `/run/nod/activation.json` record. A
+daemon stopped/restarted by its own upgrade is not treated as a failed
+activation; a restarted daemon waits for or reconciles the record (matching
+running/succeeded records are idempotent, genuine non-zero exits fail typed and
+roll back to the previous numeric generation with consistent
+profile/`/run/current-system` links). Resumed/idempotent activation health is
+`Unverified` (no pre-activation baseline survived); a normal activation keeps
+the baseline verdict. `exec.status` kind `activation` exposes the local record
+and link consistency; remote `exec.activate` transport loss/timeout is
+reconciled through it instead of being marked failed while activation
+succeeded. Orphaned `InProgress` capability journal entries are dropped when a
+new daemon starts under the runtime lock so permit replay can re-run
+idempotently.
+
 Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
 switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
 `build_host` > flake `config.nod.build.buildHost` > `[gitops.build].pool`
@@ -779,7 +795,12 @@ are skipped, successful build results are reused and the authority epoch and
 per-target permit sequence watermarks carry forward. A changed source/plan
 emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout
 `aborted` and refuses to mix revisions; corrupt/inconsistent state emits
-`gitops.rollout_state_invalid`, resets the store and continues. `dependsOn`
+`gitops.rollout_state_invalid`, resets the store and continues. A successful
+no-change reconciliation where every host is settled supersedes a stale
+terminal `failed`/`aborted` rollout with a fresh completed state for the
+current plan (next authority epoch, preserved permit sequence watermarks);
+incomplete rollouts keep semantic resume, active/unsettled cycles never
+overwrite state, and previews write nothing. `dependsOn`
 targets outside the selected scope fail plan creation with
 `gitops.cross_scope_dependency`. Multiple GitOps workers are allowed when
 their scopes are disjoint; a scope of `[self]` is the pull-based
@@ -810,7 +831,11 @@ and verifies the expected closure through `store.pull` (policy denial fails
 immediately; other source failures fall through ordered sources), activates
 under `/run/nod/deploy.lock`
 (skipping activation when the current closure already matches for
-switch/boot), verifies health and records results/events/audit; rollback
+switch/boot), verifies health and records results/events/audit; a daemon
+restart during permit execution clears orphaned `InProgress` capability
+journal entries and replays the pending permit safely against the durable
+activation/rollback record under the deploy lock (no duplicate activation or
+mixed generation); rollback
 permits execute local rollback and are populated from stored host provenance
 (`current_closure_digest`/`current_store_sources`). When a rollback permit
 carries closure, digest and store sources the worker delta-pulls/verifies the

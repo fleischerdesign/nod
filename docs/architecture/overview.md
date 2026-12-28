@@ -5,9 +5,10 @@
 > capability catalog, Iroh-only node transport, signed audit/policy/authority
 > foundation, coordinator worker library, the completed I10 self-hosted
 > namespace cache/peer mesh (ADRs 072–074), GitOps 2.0 (ADRs 075–079), the
-> completed Distributed Build capability D0–D4 (ADRs 080–083) and core
+> completed Distributed Build capability D0–D4 (ADRs 080–083), core
 > store-path distribution (`store-path-v1`, ADR-084) shared with cache, GitOps
-> and build.
+> and build, and restart-safe activation/rollback, journal recovery and stale
+> rollout supersession (ADR-085).
 
 ## Purpose
 
@@ -116,7 +117,8 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   builder pool placement and evaluate-once/drift-only realization, core
   store-path distribution delta pull/serve/publication/journal (`store_path/`),
   store-closure distribution/rollback, sync/GitOps with rollout
-  persistence/resume (`rollout.rs`), pull permits/target worker (`pull.rs`),
+  persistence/resume (`rollout.rs`) and stale terminal-failure supersession,
+  pull permits/target worker (`pull.rs`) with replay after journal recovery,
   provider reconciliation, generic artifact export/pull/import, namespace
   cache engine and tier/peer orchestration (`cache.rs`, `cache_peer/`),
   distributed build planning/fallback (`build.rs`), campaign coordination
@@ -142,7 +144,7 @@ Adapters implement the domain ports:
 | Port | Adapter | Backing |
 |---|---|---|
 | Evaluator | `NixCliEvaluator` | Nix CLI; source snapshot via `nix flake metadata --json`; batched resolve/realize |
-| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation under `/run/nod/deploy.lock`; capability routing over node protocol; distribution before activation |
+| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation/rollback under `/run/nod/deploy.lock` with detached transient-unit wrapper and durable `/run/nod/activation.json` record (ADR-085), reconciled across daemon restarts; capability routing over node protocol with activation-record reconciliation; distribution before activation |
 | Store path distribution | `LocalStorePathNix`, `LocalStorePathGcRoots`, `LocalStorePathStaging`, `FileStorePathState`, `FileStorePathLocks`, `StorePathIrohClient`, `StorePathServeRouter` | shared Nix/NAR/FastCDC/GC/staging state machine, persistent staging/state under `shared/store`, `store-path-v1` Iroh client/server (core and cache scope); independent of cache/artifacts |
 | Generic artifacts | `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | content-addressed opaque cache, `iroh-blobs`, optional HTTP cache; graph documents and non-Nix adapter payloads only (no Nix closure semantics) |
 | Build | `NixBuildAdapter` (`NixBuildPlanner`/`NixBuildExecutor`/`NixBuildVerifier`), `LocalBuildArtifactTransfer`, `RemoteBuildArtifactTransfer`, `JsonBuildCampaignStore`, `FileBuildCampaignLock`, `PrivateBuildBuilderStateStore`, `LocalNixStoreAdapter` | Nix derivation graph extraction/local sandbox execution/canonical NAR verification; `BuildContentRef` store-closure transfer via core store-path distribution plus generic graph/opaque artifacts; content-addressed build graph/blob store; shared campaign state/lock; private builder lease/fencing/result state; explicit GC-root lease/release |
@@ -365,4 +367,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083 and store-path distribution ADR-084) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084 and restart-safe activation/stale rollout recovery ADR-085) and [specifications](../spec/)

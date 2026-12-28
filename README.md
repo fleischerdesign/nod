@@ -19,7 +19,7 @@ nix profile install github:fleischerdesign/nod#default
 nix build github:fleischerdesign/nod#default
 ```
 
-Releases are tagged `v6.x`; `v6.0.1` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+Releases are tagged `v6.x`; `v6.0.2` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
 
 Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
 
@@ -163,18 +163,23 @@ nix flake check
 
 `nix build .#default` builds the release `nod` binary with `doCheck = false`
 (the full test suite runs through `cargo test --no-fail-fast --offline`; the
-package avoids recompiling every test binary in the Nix sandbox). At the 6.0.1
-release commit (2026-12-28) the full gate recorded 1644 passed, 0 failed, 14
-ignored (5 ignored release benchmarks pass separately); `nix build .#default
---no-link --print-out-paths` produced `...-nod-6.0.1` (`bin/nod --version`
-reports `nod 6.0.1`) and `nix flake check --offline -L` passed all 15 checks
-(`providers`, `module-eval` and 13 VMs). The 6.0.1 patch ignores optional local
-Nix DB deriver provenance in store-path local closure checks while keeping NAR
-hash/size, reference and CA conflicts fail-closed. The 6.0.0 release commit
-(2026-12-27) recorded 1640 passed, 0 failed, 14 ignored, produced
-`...-nod-6.0.0` and passed all 15 checks; the pre-release store-path gate on
-code commit `bc721a0` recorded 1640 passed / 0 failed / 14 ignored across
-74 test-result sections, schema snapshots 2 passed, `nix build` output
+package avoids recompiling every test binary in the Nix sandbox). At the 6.0.2
+release commit (2026-12-28) the full gate recorded 1667 passed, 0 failed,
+14 ignored (5 ignored release benchmarks pass separately); `nix build .#default
+--no-link --print-out-paths` produced `...-nod-6.0.2` (`bin/nod --version`
+reports `nod 6.0.2`) and `nix flake check --offline -L` passed all 15 checks
+(`providers`, `module-eval` and 13 VMs). The 6.0.2 patch fixes store-path
+capacity-busy retries/requeues, restart-safe activation/rollback with durable
+records and lock ownership (ADR-085), interrupted capability journal recovery,
+remote activation reconciliation and stale terminal rollout supersession. The
+6.0.1 release commit (2026-12-28) recorded 1644 passed, 0 failed, 14 ignored,
+produced `...-nod-6.0.1` and passed all 15 checks; the 6.0.1 patch ignores
+optional local Nix DB deriver provenance in store-path local closure checks
+while keeping NAR hash/size, reference and CA conflicts fail-closed. The 6.0.0
+release commit (2026-12-27) recorded 1640 passed, 0 failed, 14 ignored,
+produced `...-nod-6.0.0` and passed all 15 checks; the pre-release store-path
+gate on code commit `bc721a0` recorded 1640 passed / 0 failed / 14 ignored
+across 74 test-result sections, schema snapshots 2 passed, `nix build` output
 `/nix/store/ainy71sj7nqq3cdkflbgws0jchi26nsy-nod-5.0.3`, and all 15
 `nix flake check` checks passed in 10m42s (final evidence commit docs-only),
 with earlier slice 9 and security/review follow-up evidence at `50391d6`,
@@ -223,7 +228,7 @@ Hexagonal architecture in workspace crates:
 
 ## Documentation
 
-- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes and 6.0.1 local-metadata fix)
+- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes and 6.0.1/6.0.2 fixes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Core store-path distribution operations guide](docs/operations/store-distribution.md) and [spec](docs/spec/store-path-distribution.spec.md)

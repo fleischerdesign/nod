@@ -1,11 +1,95 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
-`v6.0.1` is the current release and `v4.0.0` is the first public tagged release.
+`v6.0.2` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (6.0.1):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (6.0.2):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 6.0.2 — 2026-12-28
+
+Patch release fixing fleet upgrade and rollout convergence issues observed
+during the nod 6.0.1 fleet rollout: capacity-busy store-path pulls, daemon
+restart during activation/rollback, interrupted capability journal replay
+after daemon restart, and stale terminal rollout state after recovery. No
+configuration, protocol or wire-format changes; the NixOS module adds
+`util-linux` to the daemon path for detached lock handling.
+
+### Fixes
+
+- **Store-path capacity retry with bounded backoff**: `store.busy`/
+  `store.rate_limited` responses from serving concurrency caps now retry with
+  bounded exponential backoff (100 ms base doubling to a 1 s cap) during
+  closure-page, manifest and chunk-open requests. A path that still fails
+  with a capacity error after the inline retry budget is requeued within its
+  `path_timeout_secs` deadline after sibling paths in the batch finish and
+  release serving capacity; successful sibling paths keep their imports and
+  progress, retries never hold serving permits while sleeping or quarantine a
+  merely busy source, and `retry_attempts` remains the bound.
+- **Restart-safe local activation and rollback (ADR-085)**: root/systemd
+  activation runs in a detached transient unit (`systemd-run --no-block
+  --collect`) that owns `/run/nod/deploy.lock` for the whole switch and records
+  its exit status in a durable `/run/nod/activation.json` record (wrapper
+  started marker, done file, captured logs), forwarding the daemon's `PATH`/
+  `HOME` (`--setenv`) so NixOS switch helpers keep their tool environment.
+  Stopping/restarting `nod-daemon`
+  during its own upgrade no longer kills the waiter or causes a false failure,
+  rollback or duplicate activation: a new daemon/caller waits for a matching
+  running record, treats a matching succeeded record as idempotent when live
+  links are consistent, repairs a profile/current split by pinning the profile
+  when `/run/current-system` already matches, and reports recorded failures
+  typed (`host.busy` for lock contention). Real NixOS `switch` success
+  requires both profile and `/run/current-system` consistency (`boot` checks
+  the profile); generic/test closures retain exit-status semantics. Resumed or
+  idempotent activation reports health `Unverified` because no pre-activation
+  baseline survived. Rollback uses the same detached record/lock flow, resolves
+  the previous generation numerically (handling duplicate target paths and
+  profile/current splits by selecting the older observed generation), and is
+  idempotent on replay. `exec.status` kind `activation` exposes the local
+  record and link consistency.
+- **Interrupted capability journal recovery**: daemon startup drops orphaned
+  `InProgress` capability journal records left by the previous process (under
+  the single runtime lock) before workers start, so a pending pull permit can
+  replay `store.pull`/`exec.activate`/`exec.rollback` after a daemon restart;
+  durable activation/rollback records and the deploy lock keep replay
+  idempotent. Completed/failed journal records keep existing semantics.
+- **Remote activation reconciliation**: a remote `exec.activate` transport
+  loss/timeout/unknown outcome is reconciled by polling `exec.status` kind
+  `activation`: wait on running records, verify target consistency on success,
+  report recorded failures as deployment errors, reissue activation only when
+  a new target explicitly reports `state: none`, and return `Unverified` for
+  unobservable post-success health. Typed activation refusals are never
+  reconciled; older targets without activation records fall back to checking
+  `current_closure` for `switch`/`test`.
+- **Stale terminal rollout state**: a successful no-change GitOps
+  reconciliation where every host is settled replaces a stale terminal
+  `failed`/`aborted` `gitops-rollout.json` with a valid `completed` state for
+  the current deterministic plan (fresh completed host states, next authority
+  epoch, preserved per-host permit sequence watermarks, no `last_error`).
+  Stale terminal state now forces full evaluation so the unchanged fast path
+  cannot retain it; incomplete rollouts keep semantic resume and are not
+  replaced, unsettled/failed cycles leave state untouched, and previews still
+  write nothing.
+
+### Verification
+
+Verified at the 6.0.2 release commit (2026-12-28) on Linux x86_64 (`hom-wrk-01`)
+with the Nix development shell and optimized release package build:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`cargo test --workspace --offline --no-fail-fast`) — **1667 passed,
+  0 failed, 14 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files
+  with no diff.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-6.0.2`; `bin/nod --version` reports `nod 6.0.2`.
+- `nix flake check --offline -L` — all 15 checks passed: `providers`,
+  `module-eval` and the 13 offline NixOS VM checks.
 
 ## 6.0.1 — 2026-12-28
 

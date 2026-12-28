@@ -447,6 +447,46 @@ path; mixed-version peers fail typed:
    longer require artifacts. `nod build`/catalog/MCP operation counts stay
    58/57/29/17; `store_pull`/`store_serve` schemas and CLI flags changed.
 
+## Restart-safe activation during upgrades
+
+When a store-path rollout or pull permit installs a closure containing `nod`,
+`switch-to-configuration` stops/restarts `nod-daemon`. On root/systemd hosts
+the switch (and rollback) runs in a detached transient unit that owns
+`/run/nod/deploy.lock` for the whole operation and writes its exit status to a
+durable `/run/nod/activation.json` record; the output logs live next to it.
+The calling daemon may disappear without classifying the activation as failed,
+and the restarted daemon observes the same record:
+
+- a matching running record is awaited (no second activation);
+- a matching succeeded record with consistent profile and
+  `/run/current-system` (for a real NixOS `switch`; profile for `boot`) is
+  idempotent; a profile/current split is repaired by pinning the profile;
+- genuine non-zero switch failures report typed errors and rollback selects
+  the previous numeric generation, preserving profile/current consistency; a
+  completed rollback is idempotent;
+- remote `exec.activate` transport loss/timeouts are reconciled through
+  `exec.status` kind `activation` (waiting on the record, checking
+  consistency, observing health) instead of triggering a false rollback;
+- orphaned `InProgress` capability journal entries are cleared on daemon
+  startup so a replayed pull permit can re-run `store.pull`/`exec.activate`
+  idempotently.
+
+A successful no-change GitOps reconciliation where every host is settled
+supersedes a stale terminal `failed`/`aborted` `gitops-rollout.json` with a
+fresh `completed` state for the current plan (next authority epoch, preserved
+permit sequence watermarks). Previews never write rollout state, and active
+incomplete rollouts keep their semantic-resume path.
+
+Limits: the first upgrade performed by a daemon older than 6.0.2 still runs
+that old daemon's waiting logic; the detached flow applies once the 6.0.2
+daemon performs/reconciles activations. Detached execution requires root,
+systemd and resolvable `systemd-run`, `flock`, `sh` and `nix-env` (the NixOS
+module includes `util-linux` in the daemon path); other environments keep the
+legacy direct wrapper. Resumed/idempotent activation health is `Unverified`
+because the pre-activation baseline did not survive the restart. Activation
+records are local `/run/nod` tmpfs files per host, not a distributed
+transaction log.
+
 ## Limits
 
 - CppNix is not live-tested; Lix 2.95.4 was tested and JSON shape handling
@@ -473,12 +513,14 @@ path; mixed-version peers fail typed:
   reverse vectors are in memory; publication ownership is root-keyed with no
   per-consumer refcount, so a root can expire while another consumer still
   expects it until republished; some application modules still perform direct
-  filesystem I/O; MCP pulls have no external cancel trigger; retries have no
-  backoff; unacked retained build results persist until final
-  acknowledgement/restart validation/state bounds. `tests/store_path_cli.rs`
-  covers daemon reload, daemon-routed `store.serve`/`store.pull` over real
-  Iroh, replay/leak checks and the one-shot CLI protocol mount; live CLI
-  Ctrl-C and MCP live-daemon routing lack a live end-to-end test.
+  filesystem I/O; MCP pulls have no external cancel trigger; retry backoff is
+  fixed bounded exponential (100 ms base doubling to a 1 s cap, no jitter or
+  source-advertised capacity negotiation); unacked retained build results
+  persist until final acknowledgement/restart validation/state bounds.
+  `tests/store_path_cli.rs` covers daemon reload, daemon-routed
+  `store.serve`/`store.pull` over real Iroh, replay/leak checks and the
+  one-shot CLI protocol mount; live CLI Ctrl-C and MCP live-daemon routing
+  lack a live end-to-end test.
 - No automatic source rebuild on missing path; no Nix daemon remote-store
   protocol; no public discovery/availability registry for core; no
   cross-node multi-writer state; old nodes/config/state/index are

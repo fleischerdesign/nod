@@ -3,15 +3,17 @@
 > **Status:** Current — implemented `nod` v6 capabilities: I1–I10 engineering,
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
-> Distributed Build D0–D4 (ADRs 080–083) and core store-path distribution
-> (ADR-084), with documentation synchronized on `develop` and 6.0.1
-> release/migration notes in `CHANGELOG.md`. Historical SSH/agentless entries
-> in older ADRs/specs are annotated as superseded.
+> Distributed Build D0–D4 (ADRs 080–083), core store-path distribution
+> (ADR-084) and restart-safe activation/rollback, journal recovery and stale
+> rollout recovery (ADR-085), with documentation synchronized on `develop` and
+> 6.0.2 release/migration notes in `CHANGELOG.md`. Historical SSH/agentless
+> entries in older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 6.0.1 is released (2026-12-28), including core store-path
-> distribution and the 6.0.1 local closure deriver-provenance fix, after the
-> final pre-release full gate on code commit `bc721a0` and the 6.0.0 / 6.0.1
-> release-commit full gates (see `docs/verification-matrix.md`).
+> **Next:** `nod` 6.0.2 is released (2026-12-28), including store-path busy
+> retry/backoff, restart-safe activation/rollback, interrupted journal
+> recovery, remote activation reconciliation and stale rollout supersession,
+> after the 6.0.2 release-commit full gate (see
+> `docs/verification-matrix.md`).
 > Nixfiles migration to the current
 > `nod.node.gitops`/runtime-only/worker module options is in progress as a
 > consumer follow-up outside this repository; next features (F5→F9) remain
@@ -29,7 +31,10 @@
   policy is shared by every build path (explicit `--builder`/configured
   `buildHost`/builder pool/self/local), inspection resolves declared closures
   without building, and deployments realize only the drift set per builder
-  group before activation.
+  group before activation. On root/systemd hosts activation and rollback run
+  in detached transient units with durable `/run/nod/activation.json` records
+  under the target deploy lock, so a daemon restarting itself does not turn a
+  successful switch into a false failure or duplicate activation (ADR-085).
 
 ### GitOps 2.0
 - Unified node runtime default for `nod daemon` with optional GitOps,
@@ -49,9 +54,11 @@
   refusals before activation. Existing plan hashes/approvals are invalid.
 - Persistent rollout state (`shared/gitops-rollout.json`, schema v2) with
   semantic resume, changed-plan reset/refusal (`gitops.plan_changed`) and
-  corrupt-state reset (`gitops.rollout_state_invalid`), durable authority
-  epochs and monotonic per-target permit sequences; federation with disjoint
-  scopes and `gitops.cross_scope_dependency` rejection; self-scope worker.
+  corrupt-state reset (`gitops.rollout_state_invalid`), next-epoch
+  supersession of stale terminal failed/aborted rollouts by clean no-change
+  reconciliation, durable authority epochs and monotonic per-target permit
+  sequences; federation with disjoint scopes and
+  `gitops.cross_scope_dependency` rejection; self-scope worker.
 - Signed `gitops-permit-v2` pull permits and target pull worker: closure
   digest + ordered `store_sources`, target verification/private queue schema
   v2/policy/trust (`[store.trust]`, not artifacts)/audit, `store.pull`
@@ -130,7 +137,9 @@
   graphs, signed `StorePathManifest`s (shared format, namespace external),
   FastCDC/BLAKE3 chunks, strict byte-oriented NAR/CA/content-proof validation,
   delta pulls skipping locally valid paths, deterministic Kosaraju SCC cycle
-  ordering, bounded parallel paths/chunks, disk-backed planning bounded by
+  ordering, bounded parallel paths/chunks with bounded exponential backoff
+  and path requeue for serving-capacity `store.busy`/`store.rate_limited`,
+  disk-backed planning bounded by
   spool/plan metadata caps, persistent staging with reservations/refcounts/TTL
   resume and non-destructive pid/TTL cleanup, GC-root leases/roots,
   cross-process root/path/staging/published locks including `published.lock`,
@@ -320,12 +329,13 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 6.0.1 release commit (2026-12-28): 1644
-  passed, 0 failed, 14 ignored; the earlier 6.0.0 release gate (1640 passed,
-  0 failed, 14 ignored), 5.0.3 release gate (1468 passed, 0 failed, 13
-  ignored), post-release slice 9 evidence (1600 passed, 0 failed, 14 ignored)
-  and the final post-doc full gate on `bc721a0` (1640 passed, 0 failed, 14
-  ignored; 15 `nix flake check` checks passed in 10m42s; `nix build` output
+  Last recorded full gate at the 6.0.2 release commit (2026-12-28):
+  1667 passed, 0 failed, 14 ignored; the earlier 6.0.1 release gate
+  (1644 passed, 0 failed, 14 ignored), 6.0.0 release gate (1640 passed, 0
+  failed, 14 ignored), 5.0.3 release gate (1468 passed, 0 failed, 13 ignored),
+  post-release slice 9 evidence (1600 passed, 0 failed, 14 ignored) and the
+  final post-doc full gate on `bc721a0` (1640 passed, 0 failed, 14 ignored; 15
+  `nix flake check` checks passed in 10m42s; `nix build` output
   `...-nod-5.0.3`) remain recorded in `docs/verification-matrix.md`
   (`doCheck = false` package; full suite via `cargo test --no-fail-fast
   --offline`).
@@ -339,22 +349,25 @@
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–084, authoritative subsystem specs
+- Documentation handoff: ADRs 058–085, authoritative subsystem specs
   (including store-path distribution, cache engine/tiers/trust specs, four
   GitOps 2.0 specs, distributed build core, adapter contract, GitOps
   integration, RebuildVerify and federation specs),
   `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
   and distributed build release notes plus 6.0.0 store-path migration and
-  6.0.1 fix notes in `CHANGELOG.md`, updated README/architecture/agent guide
-  and verification matrix.
+  6.0.1/6.0.2 fix notes in `CHANGELOG.md`, updated README/architecture/agent
+  guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 6.0.1 (2026-12-28) includes the 6.0.0
+- **Current release status**: `nod` 6.0.2 (2026-12-28) includes the 6.0.0
   core store-path distribution (`store-path-v1`, ADR-084) together with GitOps
   2.0 and Distributed Build D0–D4 plus the 6.0.1 local closure
-  deriver-provenance fix. It includes the 5.0.1 zstd packaging fix, the 5.0.2
+  deriver-provenance fix and the 6.0.2 store-path busy backoff/requeue,
+  restart-safe activation/rollback with durable records and journal recovery,
+  remote activation reconciliation and stale terminal rollout supersession
+  fixes (ADR-085). It includes the 5.0.1 zstd packaging fix, the 5.0.2
   NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
   source-snapshot materialization fix and the 6.0.0 store-path
   protocol/config/CLI/state breaking changes. Nixfiles
