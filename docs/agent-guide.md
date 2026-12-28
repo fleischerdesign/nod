@@ -962,7 +962,9 @@ outputs or `--source` carry them only as addressing inputs.
 token rejecting `/`, `\` and `|`; journal ids use
 `store_pull:<blake3(key\0digest)>`. CLI pull binds Ctrl-C cancellation
 between pages/chunks/paths (never mid-import); MCP pulls have no external
-cancel trigger; retries yield immediately with no backoff.
+cancel trigger; retries use bounded exponential backoff (100 ms base, 1 s cap),
+and serving-capacity `store.busy`/`store.rate_limited` requeues a path within
+its `path_timeout_secs` deadline after sibling paths release capacity.
 
 `nod store serve` and MCP `store_serve` probe for a running local daemon and
 route publication through capability `store.serve` when present, otherwise

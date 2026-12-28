@@ -263,7 +263,8 @@ Feature: Pulls verify one pinned closure and import only locally missing paths
     And a live in-progress duplicate returns store.busy; a stale in-progress
       record after crash resumes under the same key while staging remains
     And a previous failed/cancelled outcome is replayed typed
-    And retries (retry_attempts) yield immediately with no backoff;
+    And retries (retry_attempts) use bounded exponential backoff (100 ms
+      base doubling to a 1 s cap) for retryable source/capacity errors;
       request_timeout_secs bounds lock waits/requests and path_timeout_secs
       bounds each path operation
     And CLI pull binds Ctrl-C to cooperative cancellation while MCP pulls
@@ -337,6 +338,14 @@ Feature: Pulls verify one pinned closure and import only locally missing paths
       parallel batches (max_parallel_chunks, max_chunk_request_entries) and
       every chunk hash/length is verified into persistent staging; corrupt,
       truncated or missing staged chunks are evicted during assembly
+    And retryable serving-capacity store.busy/store.rate_limited responses
+      retry with bounded exponential backoff instead of failing immediately;
+      a path that still fails with capacity busy after the inline retry
+      budget is requeued within its path_timeout_secs deadline after sibling
+      paths in the same batch finish and release serving capacity; completed
+      sibling paths keep their imports and progress, and retries never hold
+      serving permits while sleeping, quarantine a merely busy source, or
+      starve ready paths
     And a corrupt chunk is removed, source quarantined, and remaining chunks
       are tried from the next source; without one it fails typed
     And reconnect/resume reports only chunks still missing and keeps staged
@@ -723,9 +732,10 @@ Feature: GitOps, distributed build and cache use core store-path distribution
   adjacency/reverse vectors are in memory; publication ownership is
   root-keyed without per-consumer refcounts; some application modules still
   use direct filesystem I/O; MCP pulls have no external cancel trigger;
-  retries have no backoff; existing rollout state lacks provenance until the
-  next successful deployment; unacked retained build results persist until
-  final ack/restart validation/state bounds.
+  retry backoff is fixed exponential (100 ms base, 1 s cap, no jitter or
+  source-advertised capacity negotiation); existing rollout state lacks
+  provenance until the next successful deployment; unacked retained build
+  results persist until final ack/restart validation/state bounds.
 - No automatic source rebuild on a missing path; no Nix daemon remote-store
   protocol; no external discovery/availability registry for core; no
   cross-node multi-writer state; cache/artifacts remain optional/disabled by

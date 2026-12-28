@@ -277,9 +277,13 @@ nod --json store pull \
 - Cancellation: CLI pull binds Ctrl-C to cooperative cancellation between
   pages/chunks/paths and never interrupts an import; MCP pulls have no
   external transport cancel trigger and use a fresh non-cancelled token.
-  Retries (`retry_attempts`) yield immediately with no backoff;
-  `request_timeout_secs` bounds lock waits/requests and
-  `path_timeout_secs` bounds each path operation.
+  Retries (`retry_attempts`) use bounded exponential backoff (100 ms base
+  doubling to a 1 s cap) for retryable source/capacity errors;
+  `store.busy`/`store.rate_limited` from serving concurrency caps retries
+  inline and, when that budget is exhausted, requeues the affected path
+  within `path_timeout_secs` after sibling paths release capacity without
+  quarantining the source; `request_timeout_secs` bounds lock waits/requests
+  and `path_timeout_secs` bounds each path operation including retries.
 - The JSON report carries `root`, `closure_digest`, optional `source_node_id`,
   `paths_total`, `paths_missing`, `paths_imported`, `paths_already_present`,
   `bytes_missing`, `bytes_downloaded`, `chunks_downloaded`, `chunks_reused`,
@@ -385,7 +389,7 @@ not `[artifacts].trusted_nodes`.
 | `store.trust.node` | Source node id is not in `[store.trust].trusted_nodes`, ticket NodeId does not match the pinned source node id, or the source is rejected by local identity lifecycle state (revoked, non-active enrollment or expired rotation key). Add the exact node id to target trust, check identity/revocation state and use the matching ticket. |
 | `store.trust.signature` / `store.trust.nix` / `store.trust.nix.revoked` | Page/manifest signature missing/tampered/wrong signer, non-CA path lacks a trusted Nix signature or is signed by a revoked key, or a CA field/content proof failed. Check node identity/permissions, `[store.trust]` keys, `revoked_nix_keys` and CA fields; policy is fail-closed. |
 | `store.invalid` / `store.path` (including CA field errors) | Malformed store path, CA field (only canonical `text:sha256:`, `fixed:sha256:` or `fixed:r:sha256:` bound to the path derivation), request or metadata. `fixed:r` must equal the NAR hash and flat/text CA paths need verified raw root-file content proof. Check request/content and source metadata. |
-| `store.denied` / `store.rate_limited` / `store.busy` | Serving peer lacks `[peers.<target>].store_serve = true`, serving/capability disabled, path not in a published root, publication expired, or peer/global concurrency/rate caps reached. Check source config, grants and published roots (`daemon status`/logs/events). |
+| `store.denied` / `store.rate_limited` / `store.busy` | Serving peer lacks `[peers.<target>].store_serve = true`, serving/capability disabled, path not in a published root, publication expired, or peer/global concurrency/rate caps reached. Pull retries `store.busy`/`store.rate_limited` with bounded exponential backoff and requeues capacity-busy paths within `path_timeout_secs`; a persistent failure points at sustained caps. Check source config, grants and published roots (`daemon status`/logs/events). |
 | `store.not_found` / `store.closure.stale` | Root is unpublished/expired/GC'd/changed since publication, or source closure digest differs. Republish the closure, ensure GC roots exist on the source, retry/fallback source. |
 | `store.manifest.stale` / `store.manifest.mismatch` / `store.closure.mismatch` | Source content changed, wrong expected digest/closure binding, or inconsistent fallback manifest (fallback must present an identically signed deterministic content map). Pin the correct `--closure-digest`, verify source path validity, retry another source. |
 | `store.path.conflict` | A locally valid path conflicts with the verified closure: a different NAR hash/size (before transfer), or different references/CA metadata at final verification. Deriver-only differences are accepted because local Nix DB deriver metadata is optional provenance. Do not overwrite the local store; clean/inspect the conflicting path and source, or use a consistent build/source. |

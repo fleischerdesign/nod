@@ -4,11 +4,11 @@
 //! single-path Nix import with preserved metadata, final closure verification,
 //! GC-root registration, idempotency journal and reports.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 
@@ -236,6 +236,30 @@ fn retryable_source_error(error: &StorePathError) -> bool {
             | StorePathError::Protocol(_)
             | StorePathError::RateLimited(_)
     )
+}
+
+fn capacity_retryable(error: &StorePathError) -> bool {
+    matches!(
+        error,
+        StorePathError::Busy(_) | StorePathError::RateLimited(_)
+    )
+}
+
+fn retry_backoff(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(4);
+    Duration::from_millis(100)
+        .saturating_mul(1u32 << exponent)
+        .min(Duration::from_secs(1))
+}
+
+async fn retry_delay(
+    delay: Duration,
+    cancellation: &StorePathCancellation,
+) -> Result<(), StorePathError> {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    cancellation.check()
 }
 
 impl StoreDistributionService {
@@ -525,62 +549,118 @@ impl StoreDistributionService {
 
             // 4) Schedule independent ready paths concurrently in
             // deterministic path order, bounded by max_parallel_paths.
+            // Capacity errors (busy/rate-limited server concurrency caps)
+            // requeue the affected path with bounded backoff instead of
+            // failing the whole pull, while sibling paths in the batch are
+            // allowed to finish and release serving capacity.
+            let path_timeout =
+                Duration::from_secs(self.options.limits.transfer.path_timeout_secs.max(1));
+            let retry_attempts = self.options.limits.transfer.retry_attempts;
+            let mut retry_queue: VecDeque<(u64, StoreClosureEntry, u32, Instant)> = VecDeque::new();
             while plan.remaining() > 0 {
                 cancellation.check()?;
-                let batch = plan.take_ready_batch(max_parallel_paths)?;
+                let mut batch: Vec<(u64, StoreClosureEntry, u32, Instant)> = Vec::new();
+                while batch.len() < max_parallel_paths {
+                    let Some(retrying) = retry_queue.pop_front() else {
+                        break;
+                    };
+                    batch.push(retrying);
+                }
+                if batch.len() < max_parallel_paths {
+                    for (index, entry) in
+                        plan.take_ready_batch(max_parallel_paths - batch.len())?
+                    {
+                        batch.push((index, entry, 0, Instant::now() + path_timeout));
+                    }
+                }
                 if batch.is_empty() {
                     return Err(StorePathError::Closure(
                         "store-path scheduler stalled with missing paths remaining".into(),
                     ));
                 }
-                let path_timeout = Duration::from_secs(
-                    self.options.limits.transfer.path_timeout_secs.max(1),
-                );
-                let tasks = batch.into_iter().map(|(index, entry)| {
+                let tasks = batch.into_iter().map(|(index, entry, attempt, deadline)| {
                     let sources = sources.to_vec();
                     let cancellation = cancellation.clone();
                     let progress = progress.clone();
                     let entry_path = entry.path.clone();
                     async move {
-                        let outcome = match tokio::time::timeout(
-                            path_timeout,
-                            self.process_missing_path(
-                                root,
-                                verified.digest,
-                                &entry,
-                                &sources,
-                                Some(verified.source_node_id),
-                                &cancellation,
-                                &progress,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(StorePathError::Timeout(format!(
+                        if attempt > 0 {
+                            if let Err(error) =
+                                retry_delay(retry_backoff(attempt), &cancellation).await
+                            {
+                                return (index, entry, attempt, deadline, Err(error));
+                            }
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let outcome = if remaining.is_zero() {
+                            Err(StorePathError::Timeout(format!(
                                 "path `{entry_path}` exceeded {}s",
                                 path_timeout.as_secs()
-                            ))),
+                            )))
+                        } else {
+                            match tokio::time::timeout(
+                                remaining,
+                                self.process_missing_path(
+                                    root,
+                                    verified.digest,
+                                    &entry,
+                                    &sources,
+                                    Some(verified.source_node_id),
+                                    &cancellation,
+                                    &progress,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(StorePathError::Timeout(format!(
+                                    "path `{entry_path}` exceeded {}s",
+                                    path_timeout.as_secs()
+                                ))),
+                            }
                         };
-                        (index, outcome)
+                        (index, entry, attempt, deadline, outcome)
                     }
                 });
                 let outcomes = join_all(tasks).await;
                 let mut first_error: Option<StorePathError> = None;
                 let mut cancelled = false;
-                for (_, outcome) in &outcomes {
+                for (index, entry, attempt, deadline, outcome) in outcomes {
                     match outcome {
                         Ok(path_outcome) => {
                             if let Some(lease) = &path_outcome.import_lease {
                                 lease_log.append(lease)?;
                             }
+                            counters.source_node_id = Some(path_outcome.source_node_id);
+                            counters.bytes_downloaded = counters
+                                .bytes_downloaded
+                                .saturating_add(path_outcome.bytes_downloaded);
+                            counters.chunks_downloaded = counters
+                                .chunks_downloaded
+                                .saturating_add(path_outcome.chunks_downloaded);
+                            counters.chunks_reused =
+                                counters.chunks_reused.saturating_add(path_outcome.chunks_reused);
+                            if path_outcome.imported {
+                                counters.paths_imported += 1;
+                            }
+                            if path_outcome.already_present {
+                                counters.paths_already_present += 1;
+                            }
+                            plan.complete(index)?;
                         }
                         Err(StorePathError::Cancelled) => {
                             cancelled = true;
                         }
+                        Err(error)
+                            if capacity_retryable(&error)
+                                && attempt < retry_attempts
+                                && Instant::now() < deadline =>
+                        {
+                            retry_queue.push_back((index, entry, attempt + 1, deadline));
+                        }
                         Err(error) => {
                             if first_error.is_none() {
-                                first_error = Some(error.clone());
+                                first_error = Some(error);
                             }
                         }
                     }
@@ -590,28 +670,6 @@ impl StoreDistributionService {
                 }
                 if let Some(error) = first_error {
                     return Err(error);
-                }
-                for (index, outcome) in outcomes {
-                    let outcome = outcome?;
-                    counters.source_node_id = Some(outcome.source_node_id);
-                    counters.bytes_downloaded = counters
-                        .bytes_downloaded
-                        .saturating_add(outcome.bytes_downloaded);
-                    counters.chunks_downloaded = counters
-                        .chunks_downloaded
-                        .saturating_add(outcome.chunks_downloaded);
-                    counters.chunks_reused =
-                        counters.chunks_reused.saturating_add(outcome.chunks_reused);
-                    if outcome.imported {
-                        counters.paths_imported += 1;
-                    }
-                    if outcome.already_present {
-                        counters.paths_already_present += 1;
-                    }
-                    plan.complete(index)?;
-                }
-                if cancellation.is_cancelled() {
-                    return Err(StorePathError::Cancelled);
                 }
             }
 
@@ -727,7 +785,7 @@ impl StoreDistributionService {
                             Ok(page) => break page,
                             Err(error) if attempt < retries && retryable_source_error(&error) => {
                                 attempt = attempt.saturating_add(1);
-                                tokio::task::yield_now().await;
+                                retry_delay(retry_backoff(attempt), cancellation).await?;
                             }
                             Err(error) => return Err(error),
                         }
@@ -878,7 +936,7 @@ impl StoreDistributionService {
                     match result {
                         Err(error) if attempt < retries && retryable_source_error(&error) => {
                             attempt = attempt.saturating_add(1);
-                            tokio::task::yield_now().await;
+                            retry_delay(retry_backoff(attempt), cancellation).await?;
                         }
                         other => break other,
                     }
@@ -1323,7 +1381,7 @@ async fn fetch_chunk_batch_task(
             Ok(stream) => break stream,
             Err(error) if attempt < retry_attempts && retryable_source_error(&error) => {
                 attempt = attempt.saturating_add(1);
-                tokio::task::yield_now().await;
+                retry_delay(retry_backoff(attempt), &cancellation).await?;
             }
             Err(error) => return Err(error),
         }

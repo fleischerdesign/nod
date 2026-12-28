@@ -168,10 +168,11 @@
   relay/WAN benchmark, membership/manifest/SCC state stays in memory within
   configured bounds, publication ownership is root-keyed without per-consumer
   refcount, some application modules still use direct filesystem I/O, MCP
-  pulls have no external cancel trigger, retries have no backoff; no automatic
-  source rebuild on missing path, no cross-node multi-writer state, no Nix
-  daemon remote-store protocol, cache/artifacts disabled by default, optional
-  heavy VM/manual run, fail-closed typed errors for old/mixed
+  pulls have no external cancel trigger, retry backoff is fixed exponential
+  without jitter or source-advertised capacity negotiation; no automatic source
+  rebuild on missing path, no cross-node multi-writer state, no Nix daemon
+  remote-store protocol, cache/artifacts disabled by default, optional heavy
+  VM/manual run, fail-closed typed errors for old/mixed
   peers/config/state/index. `tests/store_path_cli.rs` covers daemon reload,
   daemon-routed serve/pull, replay/leaks and one-shot CLI mount, not live CLI
   Ctrl-C or MCP live-daemon routing.
@@ -393,9 +394,10 @@
   membership/manifest/SCC state bounded by configured limits, root-keyed
   publication ownership without per-consumer refcount, some application
   modules still use direct filesystem I/O, MCP pulls have no external cancel
-  trigger, retries have no backoff, unacked retained build results persist
-  until final ack/restart validation/state bounds, and persistent import roots
-  under `shared/store/roots/` require manual cleanup when retired.
+  trigger, retry backoff is fixed exponential without jitter or source-advertised
+  capacity negotiation, unacked retained build results persist until final
+  ack/restart validation/state bounds, and persistent import roots under
+  `shared/store/roots/` require manual cleanup when retired.
 - **Cache deferred items** (I10 is implemented; documented limits are tracked
   in `docs/architecture/cache-positioning.md`, `docs/operations/cache.md` and
   `docs/verification-matrix.md`): cache TLS/mTLS termination in core (use a

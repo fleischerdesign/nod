@@ -190,8 +190,14 @@ connection and retries once on a fresh connection.
    outcomes. CLI pull binds a Ctrl-C cancellation token into the operations
    context; MCP has no external transport cancel trigger, so its pull uses a
    fresh token that is never externally cancelled. Retries (`retry_attempts`)
-   are immediate yields with no backoff; `path_timeout_secs` bounds each path
-   operation and `request_timeout_secs` bounds lock waits/requests.
+   use bounded exponential backoff (100 ms base doubling to a 1 s cap) for
+   retryable source/capacity errors; pull pages/manifests/chunk opens retry
+   inline, while a path whose inline budget is exhausted by serving-capacity
+   `store.busy`/`store.rate_limited` is requeued within its `path_timeout_secs`
+   deadline after sibling paths finish, preserving completed siblings and
+   never quarantining a merely busy source. `path_timeout_secs` bounds each
+   path operation including retries and `request_timeout_secs` bounds lock
+   waits/requests.
 2. Acquire a cross-process root `flock` (bounded wait; `store.busy`), then run
    disk preflight on both the Nix store filesystem and the staging/state/temp
    filesystem with configured `[store.staging].min_free_bytes` before spooling
@@ -428,8 +434,9 @@ published.json                           published root registrations
   the existing transport model; there is no transparency log beyond signed
   manifests/evidence/audit; cross-node source rebuild on a missing path is not
   automatic; unbound store routers fail closed (`capability.precondition`);
-  MCP pulls have no external cancel trigger; retries yield immediately with
-  no backoff; some application modules still perform direct filesystem I/O
+  MCP pulls have no external cancel trigger; retry backoff is fixed
+  exponential (100 ms base, 1 s cap) without jitter or source-advertised
+  capacity negotiation; some application modules still perform direct filesystem I/O
   rather than through storage ports; existing rollout state has no stored
   provenance until the next successful deployment; unacked retained build
   results remain until final acknowledgement, restart validation or state

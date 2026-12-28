@@ -335,9 +335,10 @@ nix develop -c cargo test --release -p nod-infrastructure \
   and SCC adjacency/reverse vectors remain in memory within configured bounds;
   publication ownership is root-keyed without per-consumer refcount; some
   application modules still use direct filesystem I/O; MCP pulls have no
-  external transport cancel trigger and retries have no backoff; existing
-  rollout state lacks provenance until the next successful deployment records
-  it; unacked retained build results persist until final ack/restart
+  external transport cancel trigger and retry backoff is fixed exponential
+  without jitter or source-advertised capacity negotiation; existing rollout
+  state lacks provenance until the next successful deployment records it;
+  unacked retained build results persist until final ack/restart
   validation/state bounds; persistent import roots under `shared/store/roots/`
   require manual cleanup; the >8 GiB `vm-store-path-heavy` check is optional/
   tagged under `legacyPackages` and not in the default gate; old nodes/config/

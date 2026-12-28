@@ -328,8 +328,9 @@ read-only catalog operations and the CLI.
   (not re-run), membership/manifest/SCC state stays in memory within
   configured bounds, publication ownership is root-keyed without per-consumer
   refcount, some application modules still use direct filesystem I/O, MCP
-  pulls have no external cancel trigger, retries have no backoff, no automatic
-  source rebuild on missing path, optional heavy >8 GiB check.
+  pulls have no external cancel trigger, retry backoff is fixed exponential
+  without jitter or source-advertised capacity negotiation, no automatic source
+  rebuild on missing path, optional heavy >8 GiB check.
 - **Distributed build verification**: domain model/property, failure-injection/
   crash-consistency, protocol codec/fuzz, second non-Nix adapter and vendor-
   isolation tests; `vm-gitops-distributed`/`vm-gitops-federation` VM checks;

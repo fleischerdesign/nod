@@ -1296,6 +1296,8 @@ struct FakeSourceInner {
     active_manifests: usize,
     max_active_manifests: usize,
     manifest_delay: Option<Duration>,
+    busy_chunk_opens: BTreeMap<NodeId, u32>,
+    busy_chunk_paths: BTreeMap<String, u32>,
 }
 
 impl FakeSourcePort {
@@ -1314,6 +1316,8 @@ impl FakeSourcePort {
                 active_manifests: 0,
                 max_active_manifests: 0,
                 manifest_delay: None,
+                busy_chunk_opens: BTreeMap::new(),
+                busy_chunk_paths: BTreeMap::new(),
             })),
         }
     }
@@ -1343,6 +1347,22 @@ impl FakeSourcePort {
 
     fn set_manifest_delay(&self, delay: Duration) {
         self.inner.lock().unwrap().manifest_delay = Some(delay);
+    }
+
+    fn set_busy_chunk_opens(&self, node_id: NodeId, count: u32) {
+        self.inner
+            .lock()
+            .unwrap()
+            .busy_chunk_opens
+            .insert(node_id, count);
+    }
+
+    fn set_busy_chunk_opens_for_path(&self, store_path: &str, count: u32) {
+        self.inner
+            .lock()
+            .unwrap()
+            .busy_chunk_paths
+            .insert(store_path.to_string(), count);
     }
 
     fn manifest_stats(&self) -> (usize, usize) {
@@ -1664,7 +1684,7 @@ impl StorePathSourcePort for FakeSourcePort {
         source: &StorePathSource,
         request: &StorePathChunkRequest,
     ) -> Result<Box<dyn StorePathChunkStream>, StorePathError> {
-        let (server, fault, client_peer, cancel) = {
+        let (server, fault, client_peer, cancel, busy) = {
             let mut inner = self.inner.lock().unwrap();
             inner.calls.push(format!(
                 "chunks:{}:{}",
@@ -1684,13 +1704,43 @@ impl StorePathSourcePort for FakeSourcePort {
             if matches!(fault, Fault::BusyAfterFirstChunk) {
                 inner.faults.insert(source.node_id, Fault::None);
             }
+            let busy_node =
+                inner
+                    .busy_chunk_opens
+                    .get_mut(&source.node_id)
+                    .is_some_and(|remaining| {
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+            let busy_path = inner
+                .busy_chunk_paths
+                .get_mut(&request.store_path)
+                .is_some_and(|remaining| {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            let busy = busy_node || busy_path;
             (
                 inner.servers.get(&source.node_id).cloned(),
                 fault,
                 inner.client_peer,
                 cancel,
+                busy,
             )
         };
+        if busy {
+            return Err(StorePathError::Busy(
+                "simulated store export concurrency limit reached".into(),
+            ));
+        }
         match fault {
             Fault::Unavailable => return Err(StorePathError::Unavailable("source offline".into())),
             Fault::FeatureUnavailable => {
@@ -3498,6 +3548,99 @@ async fn parallel_chunk_streams_are_bounded_and_request_batches_resume() {
     );
     // base (1 chunk) + root (25 chunks at 4 per request -> 7 streams).
     assert_eq!(opened, 8, "opened chunk streams: {opened}");
+}
+
+#[tokio::test]
+async fn capacity_busy_requeues_path_with_bounded_backoff() {
+    let source = NodeKit::new(41);
+    let target = NodeKit::new(42);
+    let content: Vec<u8> = (0..100u32).map(|index| (index % 251) as u8).collect();
+    let root = source
+        .nix
+        .add_path("busy-retry-root", &content, &[], None, None);
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    // Consume the inline retry budget (initial attempt + retry_attempts = 3
+    // opens) before capacity frees, forcing bounded backoff and a path-level
+    // capacity retry instead of a hard store.busy failure.
+    source_port.set_busy_chunk_opens(source.node_id, 3);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_chunks = 1;
+    options.limits.transfer.retry_attempts = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let started = std::time::Instant::now();
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_imported, 1);
+    assert_eq!(report.paths_total, 1);
+    assert_eq!(target.nix.import_order(), vec![root]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "capacity retries must back off instead of spinning: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn parallel_path_busy_retries_without_aborting_sibling_path() {
+    let source = NodeKit::new(43);
+    let target = NodeKit::new(44);
+    let busy_leaf = source
+        .nix
+        .add_path("busy-leaf", b"busy-leaf-content", &[], None, None);
+    let sibling_leaf =
+        source
+            .nix
+            .add_path("sibling-leaf", b"sibling-leaf-content", &[], None, None);
+    let root = source.nix.add_path(
+        "parallel-busy-root",
+        b"parallel-busy-root-content",
+        &[&busy_leaf, &sibling_leaf],
+        None,
+        None,
+    );
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    source_port.set_busy_chunk_opens_for_path(&busy_leaf, 3);
+    let mut options = target_options(&target, &[source.node_id]);
+    options.limits.transfer.max_parallel_paths = 2;
+    options.limits.transfer.max_parallel_chunks = 1;
+    options.limits.transfer.retry_attempts = 2;
+    let target_service = target.service(
+        options,
+        Some(source_port.clone() as Arc<dyn StorePathSourcePort>),
+    );
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(source.node_id, "fake-ticket-1")],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 3);
+    assert_eq!(report.paths_imported, 3);
+    let order = target.nix.import_order();
+    assert_eq!(order.len(), 3);
+    assert_eq!(order.last(), Some(&root));
+    assert!(order.contains(&busy_leaf));
+    assert!(order.contains(&sibling_leaf));
+    assert_eq!(target.gc.active_count(), 0);
+    let stats = target_service.ports().staging.stats().await.unwrap();
+    assert_eq!(stats.used_bytes, 0);
 }
 
 #[tokio::test]
